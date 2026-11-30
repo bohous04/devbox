@@ -246,8 +246,8 @@ export function openDb(path: string): Database {
     session_id TEXT PRIMARY KEY, settled_at INTEGER, settled_reason TEXT,
     snooze_until INTEGER, snooze_kind TEXT, updated_at INTEGER NOT NULL)`);
   // A settle ends the session (sessionInbox.ts): end_at is when, after the undo grace; end_error the last end that
-  // failed. Rows settled before then stay alive until the auto rule ends them: their clock starts at this migration
-  // (updated_at), so the first deploy does not end every one of them at once.
+  // failed. Rows settled before then stay alive (no end pending) until the owner deals with them; the migration
+  // stamps their updated_at.
   const attentionCols = (db.query("PRAGMA table_info(session_attention)").all() as { name: string }[]).map((c) => c.name);
   if (!attentionCols.includes("end_at")) {
     db.transaction(() => {
@@ -260,9 +260,8 @@ export function openDb(path: string): Database {
   // state says, since its container may be gone already.
   if (!attentionCols.includes("end_started_at")) db.run(`ALTER TABLE session_attention ADD COLUMN end_started_at INTEGER`);
   // When the owner last looked at a session, despite the table's name for chat sessions too (POST /api/sessions/:id/seen
-  // for tmux, /thread/seen for chat). The auto-settle clock counts it (autoSettleDue). For tmux it is also the seen
-  // marker: a done or failed state that began at or before it is seen (tmuxAttention); chat's marker is the thread
-  // store's seenSeq. Deleted with the session (deleteSession).
+  // for tmux, /thread/seen for chat). For tmux it is also the seen marker: a done or failed state that began at or
+  // before it is seen (tmuxAttention); chat's marker is the thread store's seenSeq. Deleted with the session (deleteSession).
   // Ends that are running (endsInFlight.ts): written when mgr.end starts, deleted when it finishes or fails. A row left
   // behind means devd died mid-end; the next devd finishes it. Not deleted with the session: the end deletes it itself.
   db.run(`CREATE TABLE IF NOT EXISTS ends_in_flight (

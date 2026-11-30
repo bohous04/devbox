@@ -79,7 +79,7 @@ import { ChatHub } from "./chatHub";
 import { ChatSwitch } from "./chatSwitch";
 import { EventBus } from "./eventBus";
 import { Inbox } from "./sessionInbox";
-import { AUTO_SETTLE_TICK_MS, hubShelfDeps, resetDeps, untilReset } from "./sessionAttention";
+import { hubShelfDeps, resetDeps, untilReset } from "./sessionAttention";
 import { ENDED_PURGE_TICK_MS, purgeEnded } from "./endedSessions";
 import { checkPrs, PR_WATCH_TICK_MS, PrWatch } from "./prWatch";
 import { chatAttention, chatBusy } from "./attention";
@@ -1391,7 +1391,6 @@ try { inbox.armEnds(); } catch (e) { console.error("inbox: pending ends not arme
 // Every other end a restart cut short (F9, `dev end`, the dashboard, cron) is finished the way it was asked for.
 try { resumeEnds({ db, end: (id, soloAction, opts) => mgr.end(id, soloAction, opts), notify }); }
 catch (e) { console.error("ends cut short by the restart not resumed:", e); }
-setInterval(guardedTick("auto-settle", async () => { await inbox.autoSettle(); }), AUTO_SETTLE_TICK_MS);
 // Ended transcripts are kept 30 days (endedSessions.ts); a failed removal is logged there and retried on the next run.
 const purgeEndedTick = () => {
   for (const id of purgeEnded(db, Date.now(), (m) => console.error(m))) bus.publish("inbox-ended", { id, removed: true });

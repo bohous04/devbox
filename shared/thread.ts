@@ -81,7 +81,7 @@ export interface ThreadEffort { model: string | null; supported: string[] | null
 /** devd's connection to a chat session's agent bridge socket. */
 export type LinkStatus = "connecting" | "connected" | "disconnected";
 
-/** `settled` and `snoozed` are shelves the user (or the 7-day idle rule) put a session on; `reason` and `since` stay
+/** `settled` and `snoozed` are shelves the user put a session on; `reason` and `since` stay
  *  those of the state underneath (devd/src/sessionAttention.ts). */
 export type InboxSection = "needs_you" | "working" | "idle" | "settled" | "snoozed";
 /** Where a session belongs in the inbox and why; `since` is when that state began (0 = nothing happened yet). */
@@ -131,7 +131,7 @@ export interface InboxItem {
   /** Only in POST settle's answer: ms from devd's now to endsAt, so a client bounds its Undo without comparing its own
    *  clock with devd's. */
   endsIn?: number | null;
-  /** Why the auto rule leaves this quiet session alive ("Uncommitted changes", "Worktree state unknown"): an end
+  /** Why an automatic settle left this quiet session alive ("Uncommitted changes", "Worktree state unknown"): an end
    *  would delete work nobody committed. null when nothing holds it. Optional: older devd does not send it. */
   autoEndHold?: string | null;
 }
