@@ -3,7 +3,7 @@ import { sessionTitle, type NotifyFn, type NotifySession } from "./agentEvents";
 import type { PrHold } from "./attention";
 import {
   clearPrWatchSeed, deleteSessionPr, getSessionPr, listSessionPrs, logEvent, prWatchSeedPending, putSessionPr,
-  type PrChecks, type PrStatus, type SessionPrRow, type SessionRow, type SettleReason,
+  type PrChecks, type PrStatus, type SessionPrRow, type SessionRow,
 } from "./db";
 import type { Activity } from "./sessionAttention";
 import { workspacePath } from "./tree";
@@ -114,7 +114,6 @@ export class PrWatch {
     check: (sessions: SessionRow[], onError: (sessionId: string, e: Error) => void, want?: (sessionId: string, head: string) => boolean) => Promise<PrPoll[]>;
     inbox: {
       changedSafe: (id: string) => void;
-      settleWhenIdle: (id: string, reason: SettleReason) => boolean;
       activity: (id: string, kind: Activity) => void;
     };
     notify: NotifyFn;
@@ -308,7 +307,7 @@ export class PrWatch {
     if (!r || r.state !== "merged" || r.merge_settled_at !== null) return;
     // A merged PR no longer settles the session: a settle ends it (#143), and a session often goes on to its next
     // PR, so the owner's work was ended between two tasks. The merge is only recorded, which stops polling that PR;
-    // the idle rule still settles the session when nothing happens for a day.
+    // the session stays until the owner settles it.
     const now = this.now();
     putSessionPr(this.d.db, { ...r, merge_settled_at: now, updated_at: now });
     logEvent(this.d.db, sessionId, "pr_merged", { number: r.number });

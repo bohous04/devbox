@@ -12,7 +12,7 @@ import {
   getSeenAt, putSessionAttention, type SessionRow,
 } from "../src/db";
 import { EventBus } from "../src/eventBus";
-import { AUTO_END_HOLDS, AUTO_END_PER_TICK, AUTO_SETTLE_IDLE_MS, AUTO_SETTLE_TICK_MS, AUTO_SETTLE_SEEN_IDLE_MS, autoSettleDue, hubShelfDeps, resetDeps, untilReset, type ResetDeps } from "../src/sessionAttention";
+import { AUTO_END_HOLDS, hubShelfDeps, resetDeps, untilReset, type ResetDeps } from "../src/sessionAttention";
 import { Inbox, RESUME_POLL_MS, RESUME_WAIT_MS, SETTLE_END_GRACE_MS } from "../src/sessionInbox";
 import { ThreadStore } from "../src/threadStore";
 import type { Attention, BackgroundWork, BridgeEvent, InboxItem } from "../../shared/thread";
@@ -282,157 +282,6 @@ test("a shelf that cannot be updated is logged; the hook is still handled", () =
   expect(t.section(TMUX.id)).toBe("settled"); // what the user sees: the session stays on the shelf until unsettled
 });
 
-// --- auto-settle ---
-
-const NEVER = { seenAt: null, stateKnown: true } as const;
-const SEEN_AT_0 = { seenAt: 0, stateKnown: true } as const;
-
-test("auto-settle: idle (seen, nothing to say) after 24 h; needs-you (unseen done, failed, CI) after 7 days", () => {
-  const s: SessionRow = { ...TMUX, created_at: 0, last_active_at: 0 };
-  const idle = { section: "idle", reason: null, since: 0 } as const;
-  expect(AUTO_SETTLE_SEEN_IDLE_MS).toBe(DAY);
-  expect(autoSettleDue(idle, s, null, SEEN_AT_0, DAY - 60_000)).toBe(false); // 23:59
-  expect(autoSettleDue(idle, s, null, SEEN_AT_0, DAY)).toBe(true);
-  for (const reason of ["completed", "failed", "ci-failed"] as const) {
-    const needsYou = { section: "needs_you", reason, since: 0 } as const;
-    expect(autoSettleDue(needsYou, s, null, SEEN_AT_0, DAY)).toBe(false);
-    expect(autoSettleDue(needsYou, s, null, SEEN_AT_0, AUTO_SETTLE_IDLE_MS - 1)).toBe(false);
-    expect(autoSettleDue(needsYou, s, null, SEEN_AT_0, AUTO_SETTLE_IDLE_MS)).toBe(true);
-  }
-});
-
-test("auto-settle: idle that was never seen, or whose agent state devd does not know, keeps 7 days", () => {
-  const s: SessionRow = { ...TMUX, created_at: 0, last_active_at: 0 };
-  const idle = { section: "idle", reason: null, since: 0 } as const;
-  for (const look of [NEVER, { seenAt: 0, stateKnown: false }]) {
-    expect(autoSettleDue(idle, s, null, look, DAY)).toBe(false);
-    expect(autoSettleDue(idle, s, null, look, AUTO_SETTLE_IDLE_MS - 1)).toBe(false);
-    expect(autoSettleDue(idle, s, null, look, AUTO_SETTLE_IDLE_MS)).toBe(true);
-  }
-});
-
-test("auto-settle: a tmux session seen once, whose finish devd missed while down (state unknown), is not settled after 24 h", async () => {
-  const t = setup();
-  const tmux = getSession(t.db, TMUX.id)!;
-  t.hub.handle(tmux, "user_prompt_submit");
-  t.hub.handle(tmux, "stop");
-  t.tick(2000);
-  t.hub.sweep();
-  t.inbox.seen(TMUX.id);
-  t.hub.handle(tmux, "user_prompt_submit"); // working; the stop that follows is lost while devd is down
-  const restarted = new AgentEventHub({ db: t.db, notify: () => {}, now: t.now });
-  restarted.loadPersisted([tmux]); // working is not restored: unknown
-  const inbox = new Inbox({
-    db: t.db, sessions: () => [tmux], session: (id) => getSession(t.db, id), threads: t.threads,
-    chatLink: () => null, tmuxLive: (id) => restarted.liveSnapshot(id), bus: new EventBus(), now: t.now, coalesceMs: 0,
-    end: async () => {}, worktreeChanges: async () => [],
-  });
-  expect(restarted.liveSnapshot(TMUX.id)?.status).toBe("unknown");
-  expect(inbox.item(tmux).attention.section).toBe("idle");
-  t.tick(AUTO_SETTLE_SEEN_IDLE_MS + DAY);
-  expect(await inbox.autoSettle()).toEqual([]);
-  t.tick(AUTO_SETTLE_IDLE_MS);
-  expect(await inbox.autoSettle()).toEqual([TMUX.id]);
-});
-
-test("auto-settle: a seen quiet session after 24 h, an unseen completion after 7 days (reason idle), not before", async () => {
-  const t = setup();
-  t.feed(CHAT.id, [started("r1"), completed("r1")]); // unseen: needs-you
-  const tmux = getSession(t.db, TMUX.id)!;
-  t.hub.handle(tmux, "user_prompt_submit");
-  t.hub.handle(tmux, "stop");
-  t.tick(2000);
-  t.hub.sweep();
-  t.inbox.seen(TMUX.id); // done and seen: idle
-  t.tick(AUTO_SETTLE_SEEN_IDLE_MS - 1);
-  expect((await t.inbox.autoSettle())).toEqual([]);
-  t.tick(1);
-  expect((await t.inbox.autoSettle())).toEqual([TMUX.id]);
-  expect(getSessionAttention(t.db, TMUX.id)?.settled_reason).toBe("idle");
-  t.tick(AUTO_SETTLE_IDLE_MS - AUTO_SETTLE_SEEN_IDLE_MS - 2000 - 1);
-  expect((await t.inbox.autoSettle())).toEqual([]);
-  t.tick(1);
-  expect((await t.inbox.autoSettle())).toEqual([CHAT.id]);
-  expect(t.section(CHAT.id)).toBe("settled");
-  expect(getSessionAttention(t.db, CHAT.id)?.settled_reason).toBe("idle");
-  expect((await t.inbox.autoSettle())).toEqual([]); // already settled
-});
-
-test("auto-settle counts a look as activity: idle at the look + 24 h, not before", () => {
-  const s: SessionRow = { ...TMUX, created_at: 0, last_active_at: 0 };
-  const idle = { section: "idle", reason: null, since: 0 } as const;
-  const look = { seenAt: 3 * DAY, stateKnown: true };
-  expect(autoSettleDue(idle, s, null, look, 3 * DAY + AUTO_SETTLE_SEEN_IDLE_MS - 1)).toBe(false);
-  expect(autoSettleDue(idle, s, null, look, 3 * DAY + AUTO_SETTLE_SEEN_IDLE_MS)).toBe(true);
-});
-
-test("a chat Done last active 3 days ago and seen now settles at now + 24 h, not minutes after the look", async () => {
-  const t = setup();
-  t.feed(CHAT.id, [started("r1"), completed("r1")]);
-  t.tick(3 * DAY);
-  expect(t.section(CHAT.id)).toBe("needs_you");
-  const store = t.threads(CHAT.id);
-  store.markSeen(store.lastSeq()); // what POST /thread/seen does
-  t.inbox.seen(CHAT.id);
-  expect(t.section(CHAT.id)).toBe("idle");
-  t.tick(AUTO_SETTLE_SEEN_IDLE_MS - 1);
-  expect((await t.inbox.autoSettle())).not.toContain(CHAT.id);
-  t.tick(1);
-  expect((await t.inbox.autoSettle())).toContain(CHAT.id);
-});
-
-test("a tmux Done last active 3 days ago and seen now settles at now + 24 h, not minutes after the look", async () => {
-  const t = setup();
-  const tmux = getSession(t.db, TMUX.id)!;
-  t.hub.handle(tmux, "user_prompt_submit");
-  t.hub.handle(tmux, "stop");
-  t.tick(2000);
-  t.hub.sweep();
-  t.tick(3 * DAY);
-  expect(t.section(TMUX.id)).toBe("needs_you");
-  t.inbox.seen(TMUX.id);
-  expect(t.section(TMUX.id)).toBe("idle");
-  t.tick(AUTO_SETTLE_SEEN_IDLE_MS - 1);
-  expect((await t.inbox.autoSettle())).not.toContain(TMUX.id);
-  t.tick(1);
-  expect((await t.inbox.autoSettle())).toContain(TMUX.id);
-});
-
-test("auto-settle counts idle time from the last activity of the session, not from an old attention", async () => {
-  const t = setup();
-  t.db.run("UPDATE sessions SET last_active_at=? WHERE id=?", [T0 + 3 * DAY, TMUX.id]);
-  t.tick(AUTO_SETTLE_IDLE_MS);
-  expect((await t.inbox.autoSettle())).toEqual([CHAT.id]); // idle since T0
-  t.tick(3 * DAY - 1);
-  expect((await t.inbox.autoSettle())).toEqual([]);
-  t.tick(1);
-  expect((await t.inbox.autoSettle())).toEqual([TMUX.id]);
-});
-
-test("a pending request, an active run, holding work or a snooze block auto-settle", async () => {
-  const cases: ((t: ReturnType<typeof setup>) => void)[] = [
-    (t) => t.feed(CHAT.id, [started("r1"), asked("r1", "q1")]),
-    (t) => t.feed(CHAT.id, [started("r1")]),
-    (t) => t.feed(CHAT.id, [started("r1"), { type: "background.changed", work: [wakeup] }, completed("r1")]),
-    (t) => t.inbox.snooze(CHAT.id, t.now() + 30 * DAY, "time"),
-  ];
-  for (const arrange of cases) {
-    const t = setup();
-    t.db.run("UPDATE sessions SET last_active_at=? WHERE id=?", [T0 + 30 * DAY, TMUX.id]); // only CHAT is old
-    arrange(t);
-    t.tick(AUTO_SETTLE_IDLE_MS + DAY);
-    expect((await t.inbox.autoSettle())).toEqual([]);
-  }
-});
-
-test("a tmux session waiting for permission is not auto-settled", async () => {
-  const t = setup();
-  t.hub.handle(getSession(t.db, TMUX.id)!, "permission_request");
-  t.db.run("UPDATE sessions SET last_active_at=? WHERE id=?", [T0 + 30 * DAY, CHAT.id]);
-  t.tick(AUTO_SETTLE_IDLE_MS + DAY);
-  expect((await t.inbox.autoSettle())).toEqual([]);
-});
-
 test("an ended session's settle state is deleted with it", () => {
   const t = setup();
   t.inbox.settle(TMUX.id, "manual");
@@ -644,75 +493,12 @@ test("a settle pending over a devd restart ends when its time comes (armEnds)", 
   expect(ends).toEqual([`${TMUX.id}:manual`]);
 });
 
-test("auto-settle ends the session (reason idle), logged, and never one that works", async () => {
-  const t = setup();
-  t.feed(CHAT.id, [started("r1")]); // working
-  t.tick(AUTO_SETTLE_IDLE_MS);
-  expect((await t.inbox.autoSettle())).toEqual([TMUX.id]);
-  t.tick(SETTLE_END_GRACE_MS);
-  t.timers.due();
-  await settled();
-  expect(t.ends).toEqual([`${TMUX.id}:idle`]);
-  expect(t.logs.some((l) => l.includes(TMUX.id) && l.includes("auto"))).toBe(true);
-});
-
-test("a session settled before settles ended (no end pending) is ended by the auto rule, counted from the migration", async () => {
-  const t = setup();
-  // What a settle before this change left: settled, no end; the migration stamped updated_at with its time.
-  putSessionAttention(t.db, { session_id: TMUX.id, settled_at: T0, settled_reason: "manual", snooze_until: null, snooze_kind: null, updated_at: T0 + 10 * DAY, end_at: null, end_error: null });
-  t.tick(10 * DAY + AUTO_SETTLE_IDLE_MS - 1);
-  expect((await t.inbox.autoSettle())).not.toContain(TMUX.id);
-  t.tick(1);
-  expect((await t.inbox.autoSettle())).toContain(TMUX.id);
-});
-
-test("auto-settle starts at most AUTO_END_PER_TICK ends per tick, counting the ones still pending or running", async () => {
-  let release!: () => void;
-  const t = setup({ endGate: new Promise<void>((r) => { release = r; }) });
-  for (const n of [1, 2, 3]) insertSession(t.db, { ...TMUX, id: `dev-a-more-${n}`, container: `dev-a-more-${n}`, port_base: 40300 + 100 * n, created_at: T0, last_active_at: T0 });
-  t.tick(AUTO_SETTLE_IDLE_MS);
-  expect((await t.inbox.autoSettle())).toHaveLength(AUTO_END_PER_TICK);
-  // Their grace runs: the next tick starts none.
-  expect(await t.inbox.autoSettle()).toEqual([]);
-  t.tick(SETTLE_END_GRACE_MS);
-  t.timers.due();
-  await settled();
-  expect(t.ends).toHaveLength(AUTO_END_PER_TICK);
-  // Their ends run (minutes): still none.
-  expect(await t.inbox.autoSettle()).toEqual([]);
-  release();
-  await settled();
-  expect((await t.inbox.autoSettle())).toHaveLength(AUTO_END_PER_TICK);
-});
-
-test("a due session past the per-tick cap still gets its hold rechecked: no stale Uncommitted changes chip", async () => {
-  const changes: Record<string, string[] | null> = { "dev-a-more-3": ["M a.ts"] };
-  const t = setup({ changes });
-  for (const n of [1, 2, 3]) insertSession(t.db, { ...TMUX, id: `dev-a-more-${n}`, container: `dev-a-more-${n}`, port_base: 40300 + 100 * n, created_at: T0 - 10 + n, last_active_at: T0 });
-  t.db.run("UPDATE sessions SET last_active_at=? WHERE id IN (?, ?)", [T0 + 30 * DAY, CHAT.id, TMUX.id]); // only the three are due
-  t.tick(AUTO_SETTLE_IDLE_MS);
-  expect(await t.inbox.autoSettle()).toEqual(["dev-a-more-1", "dev-a-more-2"]);
-  expect(t.inbox.item(getSession(t.db, "dev-a-more-3")!).autoEndHold).toBe(AUTO_END_HOLDS.dirty);
-  t.tick(SETTLE_END_GRACE_MS);
-  t.timers.due();
-  await settled();
-  // A fourth due one ahead of it takes the cap; the owner committed in dev-a-more-3 meanwhile.
-  insertSession(t.db, { ...TMUX, id: "dev-a-more-0", container: "dev-a-more-0", port_base: 40900, created_at: T0 - 20, last_active_at: T0 });
-  insertSession(t.db, { ...TMUX, id: "dev-a-more-00", container: "dev-a-more-00", port_base: 41000, created_at: T0 - 20, last_active_at: T0 });
-  changes["dev-a-more-3"] = [];
-  await t.inbox.autoSettle();
-  expect(t.inbox.item(getSession(t.db, "dev-a-more-3")!).autoEndHold).toBeNull();
-});
-
-test("a held quiet session keeps its chip while it stays dirty, also after a merged PR's settle was taken back", async () => {
+test("a merged PR's settle taken back for uncommitted changes leaves the session with its chip", async () => {
   const t = setup({ changes: { [TMUX.id]: ["M a.ts"] } });
   t.inbox.settle(TMUX.id, "merged");
   t.tick(SETTLE_END_GRACE_MS);
   t.timers.due();
   await settled();
-  expect(t.inbox.item(getSession(t.db, TMUX.id)!).autoEndHold).toBe(AUTO_END_HOLDS.dirty);
-  t.tick(AUTO_SETTLE_TICK_MS);
-  await t.inbox.autoSettle();
   expect(t.inbox.item(getSession(t.db, TMUX.id)!).autoEndHold).toBe(AUTO_END_HOLDS.dirty);
 });
 
@@ -839,16 +625,6 @@ test("a settle the owner confirmed for a working agent still ends it", async () 
   expect(t.ends).toEqual([`${CHAT.id}:manual`]);
 });
 
-test("the auto clock of a snoozed session counts from when the snooze ended", () => {
-  const s = { ...TMUX, created_at: T0, last_active_at: T0 };
-  const idle: Attention = { section: "idle", reason: null, since: T0 };
-  const wake = T0 + 2 * DAY;
-  const row = { session_id: TMUX.id, settled_at: null, settled_reason: null, snooze_until: wake, snooze_kind: "time" as const, updated_at: T0, end_at: null, end_error: null };
-  const look = { seenAt: T0, stateKnown: true };
-  expect(autoSettleDue(idle, s, row, look, wake + 10 * 60_000)).toBe(false);
-  expect(autoSettleDue(idle, s, row, look, wake + AUTO_SETTLE_SEEN_IDLE_MS)).toBe(true);
-});
-
 test("while the end runs it cannot be taken back: unsettle and snooze refuse and leave end_at for a restart", async () => {
   let release!: () => void;
   const t = setup({ endGate: new Promise<void>((r) => { release = r; }) });
@@ -863,31 +639,6 @@ test("while the end runs it cannot be taken back: unsettle and snooze refuse and
   release();
   await settled();
   expect(t.inbox.unsettle(CHAT.id)).toBe(true);
-});
-
-test("the auto rule leaves a due session with uncommitted changes alive: its row says why, logged once, not every tick", async () => {
-  const t = setup({ changes: { [TMUX.id]: ["M a.ts", "?? b.ts"] } });
-  t.tick(AUTO_SETTLE_IDLE_MS);
-  expect(await t.inbox.autoSettle()).toEqual([CHAT.id]);
-  expect(t.inbox.item(getSession(t.db, TMUX.id)!)).toMatchObject({ autoEndHold: AUTO_END_HOLDS.dirty, attention: { section: "idle" } });
-  expect(await t.inbox.autoSettle()).toEqual([]);
-  t.tick(AUTO_SETTLE_TICK_MS);
-  expect(await t.inbox.autoSettle()).toEqual([]);
-  expect(t.logs.filter((l) => l.includes(TMUX.id) && l.includes("stays"))).toHaveLength(1);
-  expect(t.published.some((i) => i.sessionId === TMUX.id && i.autoEndHold === AUTO_END_HOLDS.dirty)).toBe(true);
-  // Activity clears the hold: the session is not due any more.
-  t.inbox.settle(TMUX.id, "manual");
-  expect(t.inbox.item(getSession(t.db, TMUX.id)!).autoEndHold).toBeNull();
-});
-
-test("the auto rule does not end a session whose worktree state is unknown (unknown is not clean)", async () => {
-  const t = setup({ changes: { [TMUX.id]: null, [CHAT.id]: null } });
-  t.tick(AUTO_SETTLE_IDLE_MS);
-  expect(await t.inbox.autoSettle()).toEqual([]);
-  expect(t.inbox.item(getSession(t.db, TMUX.id)!).autoEndHold).toBe(AUTO_END_HOLDS.unknown);
-  t.timers.due();
-  await settled();
-  expect(t.ends).toEqual([]);
 });
 
 test("a merged PR's settle (not checked by the idle rule) still keeps a session with uncommitted changes alive", async () => {

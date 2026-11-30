@@ -5,7 +5,7 @@ import type { AgentLiveSnapshot } from "./agentEvents";
 import { chatAttention, lastEndedRun, tmuxAttention, WORKING_GRACE_MS, type LinkState, type PrHold } from "./attention";
 import { getSessionAttention, getSeenAt, pendingEnds, putSessionAttention, setSeenAt, snoozedSessionIds, type SessionAttentionRow, type SessionRow, type SettleReason, type SnoozeKind } from "./db";
 import type { EventBus } from "./eventBus";
-import { AUTO_END_HOLDS, AUTO_END_PER_TICK, autoSettleDue, shelve, snoozeActive, type Activity } from "./sessionAttention";
+import { AUTO_END_HOLDS, shelve, snoozeActive, type Activity } from "./sessionAttention";
 import { storedRuntime } from "./sessions";
 import type { ThreadStore } from "./threadStore";
 
@@ -55,7 +55,7 @@ export class Inbox {
   /** Sessions whose end runs now (minutes: the storage guard backs the container up first), with the item they show
    *  meanwhile: in Settled, `ending`. Kept here because devd's session list leaves ending sessions out. */
   private ending = new Map<string, InboxItem>();
-  /** Why the auto rule leaves a due session alive (AUTO_END_HOLDS), shown on its row and logged once per change. */
+  /** Why an automatic settle left a session alive (AUTO_END_HOLDS), shown on its row and logged once per change. */
   private holds = new Map<string, string>();
   /** Settles the owner confirmed (devd's 409 question answered yes): their end goes ahead even while the agent works.
    *  Kept in memory only: after a restart a busy session is not ended (runEnd). */
@@ -85,7 +85,7 @@ export class Inbox {
      *  A rejection brings the session back out of Settled with the error. */
     end: (id: string, reason: SettleReason) => Promise<void>;
     /** The session worktree's uncommitted and untracked changes (git status), [] for none or no worktree of its own,
-     *  null when they could not be read. The auto rule ends only a session with none: an end deletes them. */
+     *  null when they could not be read. An automatic settle ends only a session with none: an end deletes them. */
     worktreeChanges: (s: SessionRow) => Promise<string[] | null>;
   }) {
     this.coalesceMs = d.coalesceMs ?? INBOX_COALESCE_MS;
@@ -98,7 +98,8 @@ export class Inbox {
   /** A session whose end runs shows its `ending` item, whatever its own state says meanwhile. */
   item(s: SessionRow): InboxItem { return this.ending.get(s.id) ?? this.build(s).item; }
 
-  /** Settle by hand (`manual`), by the idle rule (`idle`) or a merged PR (`merged`); ends a snooze. The session ends
+  /** Settle by hand (`manual`); `idle` and `merged` are the reasons of automatic settles, which devd no longer makes
+   *  but a pending end from before may still carry over a restart (armEnds). Ends a snooze. The session ends
    *  SETTLE_END_GRACE_MS later unless unsettled before. `confirmed`: the owner said yes to ending it even busy. */
   settle(sessionId: string, reason: SettleReason, o: { confirmed?: boolean } = {}): void {
     const now = this.now();
@@ -142,9 +143,6 @@ export class Inbox {
     }, Math.max(0, at - this.now())));
   }
 
-  /** Sessions whose end is pending (grace) or runs: the auto rule's per-tick cap counts them. */
-  private endsInFlight(): number { return this.endTimers.size + this.ending.size; }
-
   /** Whether the session's end runs now (it cannot be taken back). */
   isEnding(sessionId: string): boolean { return this.ending.has(sessionId); }
 
@@ -160,8 +158,7 @@ export class Inbox {
   private async runEnd(sessionId: string, reason: SettleReason, resumed: "no" | "resumed" | "started", waitUntil = 0) {
     const s = this.d.session(sessionId);
     if (s && reason !== "manual" && resumed !== "started") {
-      // An automatic settle (the idle rule checked before it, a merged PR did not) never ends a session with work
-      // nobody committed: it stays alive, its row says why.
+      // An automatic settle never ends a session with work nobody committed: it stays alive, its row says why.
       const hold = await this.autoEndHold(s);
       if (hold !== null) {
         const row = getSessionAttention(this.d.db, sessionId);
@@ -223,7 +220,7 @@ export class Inbox {
     return null;
   }
 
-  /** Why the auto rule must not end `s` now (AUTO_END_HOLDS), or null. Logged when it changes, not every tick. */
+  /** Why an automatic settle must not end `s` now (AUTO_END_HOLDS), or null. Logged when it changes. */
   private async autoEndHold(s: SessionRow): Promise<string | null> {
     const changes = await this.d.worktreeChanges(s);
     const hold = changes === null ? AUTO_END_HOLDS.unknown : changes.length > 0 ? AUTO_END_HOLDS.dirty : null;
@@ -236,17 +233,6 @@ export class Inbox {
     if (hold === null) this.holds.delete(sessionId); else this.holds.set(sessionId, hold);
     if (hold !== null) this.log(`inbox: ${sessionId} is due to settle and end, but stays: ${why}`);
     this.changedSafe(sessionId);
-  }
-
-  /** Settles unless the session is busy (an active run, holding work, a pending request): the merged-PR rule settles
-   *  at the session's next idle moment, so the caller retries. Returns whether it settled. */
-  settleWhenIdle(sessionId: string, reason: SettleReason): boolean {
-    const s = this.d.session(sessionId);
-    if (!s) return false;
-    const a = this.base(s).item.attention;
-    if (a.section === "working" || a.reason === "request") return false;
-    this.settle(sessionId, reason);
-    return true;
   }
 
   /** Back into the inbox: ends a settle and a snooze. False while the end runs: it cannot be taken back, and end_at
@@ -272,8 +258,8 @@ export class Inbox {
     return true;
   }
 
-  /** The owner looked at the session: the auto-settle clock restarts, and a tmux session's current done or failed
-   *  state is seen (chat's is the thread store's seenSeq, which the caller advances). */
+  /** The owner looked at the session: a tmux session's current done or failed state is seen (chat's is the thread
+   *  store's seenSeq, which the caller advances). */
   seen(sessionId: string): void {
     setSeenAt(this.d.db, sessionId, this.now());
     this.changedSafe(sessionId);
@@ -302,33 +288,6 @@ export class Inbox {
   /** At startup: a snooze set before a devd restart still ends with an inbox update. Publishing arms its timer. */
   armSnoozes(): void {
     for (const id of snoozedSessionIds(this.d.db, this.now())) this.changedSafe(id);
-  }
-
-  /** The idle rule (index.ts runs it every AUTO_SETTLE_TICK_MS): settles, and so ends, the sessions that are due, at
-   *  most AUTO_END_PER_TICK in flight (an end is heavy: a backup, a container removal). A due session with
-   *  uncommitted changes, or whose worktree cannot be read, stays (autoEndHold). Returns the settled ids. */
-  async autoSettle(): Promise<string[]> {
-    const now = this.now();
-    const settled: string[] = [];
-    for (const s of this.d.sessions()) {
-      const live = storedRuntime(s) === "tmux" ? this.d.tmuxLive(s.id) : null;
-      const stateKnown = storedRuntime(s) === "chat" || (live !== null && live.status !== "unknown");
-      const look = { seenAt: getSeenAt(this.d.db, s.id), stateKnown };
-      if (!autoSettleDue(this.base(s).item.attention, s, getSessionAttention(this.d.db, s.id), look, now)) {
-        // Its clock restarted (a look, a merged PR's settle taken back): a hold still says why while it is true.
-        if (this.holds.has(s.id)) await this.autoEndHold(s);
-        continue;
-      }
-      if (await this.autoEndHold(s) !== null) continue;
-      // Ends still in their grace or running count too: each backs up and removes a container.
-      if (this.endsInFlight() >= AUTO_END_PER_TICK) continue;
-      // The session may have changed (a prompt, a settle by hand, an end) while git ran.
-      const again = this.d.session(s.id);
-      if (!again || !autoSettleDue(this.base(again).item.attention, again, getSessionAttention(this.d.db, s.id), look, this.now())) continue;
-      this.settle(s.id, "idle");
-      settled.push(s.id);
-    }
-    return settled;
   }
 
   list(): InboxItem[] {
