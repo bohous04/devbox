@@ -86,10 +86,11 @@ enum ChatType {
 
 enum ChatLayout {
     #if os(macOS)
-    /// The thread's reading column, centred in the window.
-    static let column: CGFloat = 740
+    /// The thread's reading column, centred in the window. Wide enough that a wide window is not mostly margin and a
+    /// table has room for its columns; the composer keeps the same width.
+    static let column: CGFloat = 1200
     /// The user's bubble: at most ~70% of the column.
-    static let bubble: CGFloat = 520
+    static let bubble: CGFloat = 840
     /// Room between the header and the first message.
     static let top: CGFloat = 24
     /// A long prompt folds to this many lines.

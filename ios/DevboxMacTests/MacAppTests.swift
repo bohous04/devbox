@@ -66,10 +66,10 @@ final class MacAppTests: XCTestCase {
         XCTAssertEqual(InboxView.statusParts(try item("idle", reason: nil, since: 1_000), now: 1_000 + 3 * 60_000)?.ago, "3m")
     }
 
-    /// Columns that fit keep their width and the last takes the rest; a narrow column keeps its width when the
-    /// others have to share.
+    /// Columns that fit keep their width (the table is as wide as its content); a narrow column keeps its width when
+    /// the others have to share.
     func testTableColumnsShareByContent() {
-        XCTAssertEqual(TableColumns.widths(natural: [100, 50], available: 300), [100, 200])
+        XCTAssertEqual(TableColumns.widths(natural: [100, 50], available: 300), [100, 50])
         XCTAssertEqual(TableColumns.widths(natural: [400, 80], available: 300), [220, 80])
         XCTAssertEqual(TableColumns.widths(natural: [400, 400], available: 300), [150, 150])
     }
