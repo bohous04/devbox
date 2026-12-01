@@ -98,6 +98,17 @@ enum MirrorView {
         return info.sendBlock?.message ?? (info.agent.map { "Chat view isn't supported for \($0) yet." } ?? "Chat view isn't supported for this session yet.")
     }
 
+    /// The header's state after the place (the iPhone's and the Mac's): a tmux session's comes from devd's look at the
+    /// pane, as the web's: its transcript has no turn yet while the agent thinks or waits for an answer only the terminal
+    /// can give. Otherwise, and for a chat session (no `mirror`), the thread's runs decide (ThreadView.runState).
+    static func headerState(_ mirror: MirrorInfo?, thread: ThreadSnapshot?, now: Int) -> String? {
+        switch mirror?.activity {
+        case "busy": return "Working…"
+        case "waiting": return "Needs you"
+        default: return thread.flatMap { ThreadView.runState($0, now: now) }
+        }
+    }
+
     /// devd repeats the info on every (re)connect: a refused send's lock goes only when the pane really changed.
     static func keepsLock(from old: MirrorInfo?, to new: MirrorInfo) -> Bool {
         guard let old else { return true }
