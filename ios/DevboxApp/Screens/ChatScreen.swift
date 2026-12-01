@@ -28,7 +28,8 @@ struct ChatScreen: View {
     /// Room under the thread's end that keeps a sliver of a row from showing at the top edge (ThreadEdge, Mac).
     @State private var edgePad: CGFloat = 0
     @State private var rowFrames = ThreadEdge.Frames()
-    @State private var viewportTop: CGFloat = 0
+    /// The thread's visible height, between the header and the composer (ThreadEdge).
+    @State private var viewportHeight: CGFloat = 0
     /// The thread's height without that room: a change (a card that loaded, a row that grew) measures the edge again.
     @State private var contentHeight = 0
     private let sessionId: String
@@ -291,20 +292,28 @@ struct ChatScreen: View {
                         Text("background: \(t.background.map(\.label).joined(separator: ", "))")
                             .font(Theme.F.meta).foregroundStyle(Theme.C.mutedForeground)
                     }
-                    if edgePad > 0 { Color.clear.frame(height: edgePad).accessibilityHidden(true) }
                     // Follow the conversation while the user is at its end; leave them alone when they scrolled up.
-                    Color.clear.frame(height: 1).id("end")
+                    // The edge's room sits on this marker, not in a row of its own: a row would add the stack's
+                    // spacing too, which `contentHeight` does not take off, so every lift would measure the edge again.
+                    // The thread's bottom margin is on it too, so scrolling to it shows the thread's very end, where it
+                    // rests (ThreadEdge measures there).
+                    Color.clear.frame(height: 1).padding(.top, edgePad).padding(.bottom, Theme.S.screenPadding).id("end")
                         .onAppear { atEnd = true }
                         .onDisappear { atEnd = false }
                 }
-                .padding(Theme.S.screenPadding)
+                .padding([.horizontal, .top], Theme.S.screenPadding)
                 .padding(.top, ChatLayout.top)
+                .coordinateSpace(name: ThreadEdge.space)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     if ChatLayout.trimTopEdge { contentHeight = Int(($0 - edgePad).rounded()) }
                 }
                 // The Mac reads in a centred column; the iPhone's is the screen.
                 .frame(maxWidth: ChatLayout.column)
                 .frame(maxWidth: .infinity)
+            }
+            // The scroll view's own frame lies between the toolbar and the composer (their insets are outside it).
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                if ChatLayout.trimTopEdge { viewportHeight = $0 }
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
@@ -327,7 +336,10 @@ struct ChatScreen: View {
                 guard ChatLayout.trimTopEdge, atEnd else { return }
                 edgePad = 0
                 try? await Task.sleep(for: .milliseconds(400))
-                guard !Task.isCancelled, atEnd, let pad = ThreadEdge.pad(Array(rowFrames.rows.values), top: viewportTop) else { return }
+                // At its end the thread's last `viewportHeight` points show. Measured in the thread's own space: in
+                // the window's, the rows' frames lagged the toolbar's inset (52 pt off) at the first rest.
+                let top = CGFloat(contentHeight) - viewportHeight
+                guard !Task.isCancelled, atEnd, let pad = ThreadEdge.pad(Array(rowFrames.rows.values), top: top) else { return }
                 #if DEBUG
                 ThreadEdge.lifts += 1
                 #endif
@@ -381,10 +393,6 @@ struct ChatScreen: View {
             }
             .overlay(alignment: .top) {
                 Rectangle().fill(Theme.C.border).frame(height: 1 / 3).accessibilityHidden(true)
-                    // The header's edge, where a row would show cut (ThreadEdge), in the rows' space.
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: {
-                        if ChatLayout.trimTopEdge { viewportTop = $0 }
-                    }
             }
         }
     }
@@ -452,8 +460,11 @@ enum ThreadEdge {
         var quiet = false
     }
 
-    /// Row frames by row id, in the window's space (as the header's edge). A class: rows write while scrolling, and no write may
-    /// redraw the thread.
+    /// The thread's own coordinate space: a row's frame in it stays put while the thread scrolls.
+    static let space = "ThreadEdge"
+
+    /// Row frames by row id, in the thread's space. A class: rows write as they lay out, and no write may redraw the
+    /// thread.
     final class Frames { var rows: [String: Row] = [:] }
 
     struct Track: ViewModifier {
@@ -464,7 +475,7 @@ enum ThreadEdge {
         func body(content: Content) -> some View {
             if ChatLayout.trimTopEdge {
                 content
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(ThreadEdge.space)) } action: {
                         frames.rows[id] = Row(rect: $0, quiet: quiet)
                     }
                     // A lazy row out of view keeps no stale frame that could pass for a cut one.
