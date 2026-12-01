@@ -59,35 +59,46 @@ struct ChatMarkdown: View {
     }
 
     #if os(macOS)
-    /// A Mac window has room for columns: plain rules, no box (the header over a hairline, rows apart by hairlines),
-    /// within the thread's column. Columns share the width by their content (TableColumns); a prose cell that has to
-    /// give way wraps. A lone command or path stays on one line, cut at its end with the whole in its tooltip, so it
-    /// does not push its row out of line with the others.
+    /// A Mac window has room for columns: a hairline grid in a rounded box (as GitHub draws one), the header on a tint,
+    /// every cell padded and top-aligned, so a long cell reads as one block beside its row's short ones. Columns share
+    /// the width by their content (TableColumns); a prose cell that has to give way wraps. A lone command or path stays
+    /// on one line, cut at its end with the whole in its tooltip, so it does not push its row out of line with the others.
     private func grid(_ header: [String], _ rows: [[String]]) -> some View {
         let columns = max(header.count, rows.map(\.count).max() ?? 0)
         let hasHeader = !header.allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+        // One device pixel on a Retina screen: a thinner line renders as a faint smear.
+        let hairline: CGFloat = 0.5
+        // The cell fills its slot (TableColumns proposes the column's width and the row's height), so the separator
+        // on its leading edge runs the row's full height and the header's tint covers the whole row.
+        func slot(_ content: some View, column j: Int) -> some View {
+            content.padding(.horizontal, 10).padding(.vertical, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .overlay(alignment: .leading) { if j > 0 { Rectangle().fill(Theme.C.border).frame(width: hairline) } }
+        }
         @ViewBuilder func cell(_ s: String) -> some View {
             if ChatMarkdownParse.isCodeOnly(s) {
                 ChatInline.text(s).lineLimit(1).truncationMode(.tail).help(Self.codeText(s))
-                    .padding(.trailing, 16).padding(.vertical, 6)
             } else {
-                ChatInline.text(s).cutLinkHelp(s).padding(.trailing, 16).padding(.vertical, 6)
+                ChatInline.text(s).cutLinkHelp(s)
             }
         }
         return TableColumns(columns: columns, hasHeader: hasHeader) {
             if hasHeader {
                 ForEach(0..<columns, id: \.self) { j in
                     // The column names read as strongly as the cells, a step heavier.
-                    ChatInline.text(j < header.count ? header[j] : "").font(font.weight(.semibold))
-                        .foregroundStyle(Theme.C.foreground)
-                        .padding(.trailing, 16).padding(.vertical, 6)
+                    slot(ChatInline.text(j < header.count ? header[j] : "").font(font.weight(.semibold))
+                        .foregroundStyle(Theme.C.foreground), column: j)
+                        .background(Theme.C.muted.opacity(0.6))
                 }
             }
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                Rectangle().fill(Theme.C.border).frame(height: 1 / 3)
-                ForEach(0..<columns, id: \.self) { j in cell(j < row.count ? row[j] : "") }
+            ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
+                // Without a header the first row sits right under the box's own border.
+                Rectangle().fill(Theme.C.border).frame(height: i == 0 && !hasHeader ? 0 : hairline)
+                ForEach(0..<columns, id: \.self) { j in slot(cell(j < row.count ? row[j] : ""), column: j) }
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: Theme.R.lg))
+        .overlay(RoundedRectangle(cornerRadius: Theme.R.lg).strokeBorder(Theme.C.border, lineWidth: hairline))
     }
     #endif
 
@@ -252,21 +263,18 @@ struct StatusMark {
 
 #if os(macOS)
 /// A table's layout: subviews are the header's cells (when there is one), then per row a rule and its cells. Each
-/// column wants its widest cell's one-line width; when they all fit, the last column takes the rest. When they do
-/// not, the width is filled water-like: a column narrower than an even share keeps its width, the others split what
-/// is left evenly (and wrap, or cut a command). So a short column never stays wide while another wraps a lone word,
-/// and the table never runs past its column.
+/// column wants its widest cell's one-line width; when they all fit, the table is as wide as its content (a short
+/// table in a wide window is not stretched into a box of empty cells). When they do not, the width is filled
+/// water-like: a column narrower than an even share keeps its width, the others split what is left evenly (and wrap,
+/// or cut a command). So a short column never stays wide while another wraps a lone word, and the table never runs
+/// past its column.
 struct TableColumns: Layout {
     let columns: Int
     let hasHeader: Bool
 
     static func widths(natural: [CGFloat], available: CGFloat) -> [CGFloat] {
         guard !natural.isEmpty else { return [] }
-        if natural.reduce(0, +) <= available {
-            var w = natural
-            w[w.count - 1] += available - natural.reduce(0, +)
-            return w
-        }
+        if natural.reduce(0, +) <= available { return natural }
         var w = natural.map { _ in CGFloat(0) }
         var open = Set(natural.indices)
         var left = available
@@ -311,7 +319,7 @@ struct TableColumns: Layout {
         let heights = cells.map { row in
             row.enumerated().map { j, i in subviews[i].sizeThatFits(ProposedViewSize(width: widths[j], height: nil)).height }.max() ?? 0
         }
-        let ruleHeights = rules.map { r in r.map { subviews[$0].sizeThatFits(ProposedViewSize(width: available, height: nil)).height } ?? 0 }
+        let ruleHeights = rules.map { r in r.map { subviews[$0].sizeThatFits(ProposedViewSize(width: widths.reduce(0, +), height: nil)).height } ?? 0 }
         return Plan(widths: widths, heights: heights, rules: ruleHeights)
     }
 
