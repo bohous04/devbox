@@ -9,12 +9,14 @@ enum MirrorFixtures {
     static let claudeId = "dev-orchard-api-3"
     static let codexId = "dev-acme-cli"
     static let unreadableId = "dev-lumen-sketch"
+    /// A long Claude Code conversation for ThreadEdge's test; served, but not in the live list, so no screen lists it.
+    static let longId = "dev-orchard-import"
     /// Every session's here.
     static let createdAt = 1790000000000
 
     static let routes: [String: FixtureMode.Responder] = {
         var r: [String: FixtureMode.Responder] = [:]
-        for (id, body) in [(claudeId, claude), (codexId, codex), (unreadableId, grok)] {
+        for (id, body) in [(claudeId, claude), (codexId, codex), (unreadableId, grok), (longId, long)] {
             let base = "/api/sessions/\(id)"
             r["GET \(base)/thread"] = { _ in FixtureResponse(status: 409, body: Data(#"{"error":"not-a-chat-session"}"#.utf8)) }
             r["GET \(base)/mirror"] = { _ in FixtureResponse(body: Data(body.utf8)) }
@@ -69,6 +71,30 @@ enum MirrorFixtures {
        {"seq":6,"runId":"mirror:u1","itemId":"t1","kind":"tool","text":"","tool":"Bash","input":{"command":"grep -n 'listen\\|migrate' src/server.ts"},"output":"12:  await migrate(db);\n18:  app.listen(port);","isError":false,"status":"done","ts":1790000010000},
        {"seq":10,"runId":"mirror:u1","itemId":"a2","kind":"assistant","text":"The server runs the database migrations **before** it listens, so the health check has nothing to talk to until they finish. On a cold start that takes about 20 s, longer than the check's 10 s timeout.\n\nListening first and answering `503` until the migrations are done would fix it.","ts":1790000039000,"status":"done"}]}}
     """#
+
+    /// Seven turns of prompt, work and a long answer, ending in a quiet notice: resting at its end, the top edge cuts a
+    /// row at most window heights.
+    private static let long: String = {
+        let para = "The importer reads each row, normalises the dates and writes the batch in one transaction, so a failure leaves nothing half written. "
+        let answer = String(repeating: para, count: 4) + "\\n\\n- **Order:** rows keep their order.\\n- **Errors:** the first bad row stops the batch.\\n\\n"
+            + String(repeating: para, count: 3)
+        var items: [String] = [], runs: [String] = [], seq = 0
+        func next() -> Int { seq += 2; return seq }
+        for t in 1...7 {
+            let run = "mirror:u\(t)"
+            items.append(#"{"seq":\#(next()),"runId":"\#(run)","itemId":"user:u\#(t)","kind":"user","text":"Check step \#(t) of the import pipeline","ts":1790000000000,"status":"done"}"#)
+            items.append(#"{"seq":\#(next()),"runId":"\#(run)","itemId":"a\#(t)","kind":"assistant","text":"I'll look at it.","ts":1790000001000,"status":"done"}"#)
+            items.append(#"{"seq":\#(next()),"runId":"\#(run)","itemId":"t\#(t)","kind":"tool","text":"","tool":"Bash","input":{"command":"bun test test/import-\#(t).test.ts"},"output":"3 pass\n0 fail","isError":false,"status":"done","ts":1790000002000}"#)
+            items.append(#"{"seq":\#(next()),"runId":"\#(run)","itemId":"b\#(t)","kind":"assistant","text":"\#(answer)","ts":1790000003000,"status":"done"}"#)
+            runs.append(#"{"runId":"\#(run)","origin":"user","status":"completed","harness":"claude","nativeThreadId":"c-9","model":null,"queuedAt":null,"startedAt":1790000000000,"endedAt":1790000004000,"endedSeq":\#(seq),"usage":null,"error":null}"#)
+        }
+        items.append(#"{"seq":\#(next()),"runId":null,"itemId":null,"kind":"notice","text":"Conversation compacted","ts":1790000005000,"status":"done"}"#)
+        return #"""
+        {"mirror":{"state":"live","agent":"Claude Code","conversationId":"c-9","activity":"idle","terminalPrompt":null,"sendBlock":null},
+         "snapshot":{"lastSeq":\#(seq),"seenSeq":0,"pending":[],"background":[],"native":{"harness":"claude","nativeThreadId":"c-9","account":null,"model":null},
+          "runs":[\#(runs.joined(separator: ","))],"items":[\#(items.joined(separator: ","))]}}
+        """#
+    }()
 
     private static let codex = #"""
     {"mirror":{"state":"live","agent":"Codex","conversationId":"01aaaaaa-0000-7000-8000-000000000001","activity":"idle","terminalPrompt":null,

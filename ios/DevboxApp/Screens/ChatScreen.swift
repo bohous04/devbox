@@ -328,6 +328,9 @@ struct ChatScreen: View {
                 edgePad = 0
                 try? await Task.sleep(for: .milliseconds(400))
                 guard !Task.isCancelled, atEnd, let pad = ThreadEdge.pad(Array(rowFrames.rows.values), top: viewportTop) else { return }
+                #if DEBUG
+                ThreadEdge.lifts += 1
+                #endif
                 edgePad = pad
                 proxy.scrollTo("end", anchor: .bottom)
             }
@@ -438,6 +441,10 @@ struct ChatScreen: View {
 /// of a row stays (it is readable, and hiding it would hide content). Mac only (ChatLayout.trimTopEdge).
 enum ThreadEdge {
     static let maxSliver: CGFloat = 80
+    #if DEBUG
+    /// Every lift so far (ThreadEdgeRestTests): a thread at rest lifts once, not over and over.
+    nonisolated(unsafe) static var lifts = 0
+    #endif
 
     struct Row: Equatable {
         var rect: CGRect
