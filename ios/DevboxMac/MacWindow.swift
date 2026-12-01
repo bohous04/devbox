@@ -1046,7 +1046,9 @@ struct MacThreadDetail: View {
         // The window names its thread, as the inbox row does, and where it runs.
         .navigationTitle(item.map(InboxView.rowTitle) ?? threadId)
         .navigationSubtitle(item.map(Self.place) ?? "")
-        .modifier(MacThreadHeading(title: item.map(InboxView.rowTitle) ?? threadId, place: item.map(Self.place)))
+        // What the agent is doing goes with the place, as on the iPhone; only on Chat, whose stream keeps the store current.
+        .modifier(MacThreadHeading(title: item.map(InboxView.rowTitle) ?? threadId, place: item.map(Self.place),
+                                   store: shown == .chat ? state.windows.store(for: threadId, client: client) : nil))
         // Opaque, as the thread fades out under it (ChatScreen).
         .toolbarBackground(Theme.C.background, for: .windowToolbar)
         .toolbarBackground(.visible, for: .windowToolbar)
@@ -1106,6 +1108,8 @@ extension MacThreadDetail {
 private struct MacThreadHeading: ViewModifier {
     let title: String
     let place: String?
+    /// The thread's store while Chat shows it: its state ("Working…", "Finished 3m ago") follows the place.
+    let store: ThreadStore?
 
     func body(content: Content) -> some View {
         if #available(macOS 26, *) {
@@ -1127,14 +1131,34 @@ private struct MacThreadHeading: ViewModifier {
     private var heading: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.C.foreground)
-            if let place {
-                Text(place).font(.system(size: 12)).foregroundStyle(Theme.C.mutedForeground).truncationMode(.tail)
+            if let store {
+                StateLine(place: place, store: store)
+            } else if let place {
+                Self.line(place)
             }
         }
         .lineLimit(1)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.leading, 4)
         .accessibilityElement(children: .combine)
+    }
+
+    fileprivate static func line(_ text: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundStyle(Theme.C.mutedForeground).truncationMode(.tail)
+    }
+
+    /// The place and what the agent is doing (MirrorView.headerState), as the iPhone's header line.
+    private struct StateLine: View {
+        let place: String?
+        @ObservedObject var store: ThreadStore
+
+        var body: some View {
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                let state = MirrorView.headerState(store.mirror, thread: store.thread, now: InboxView.ms(context.date))
+                let text = [place, state].compactMap { $0 }.joined(separator: " · ")
+                if !text.isEmpty { MacThreadHeading.line(text) }
+            }
+        }
     }
 }
 

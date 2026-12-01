@@ -526,6 +526,9 @@ final class ThreadStore: ObservableObject {
 
     func stop() {
         wantsStream = false
+        // Notice, not info: the stream's lifecycle is what explains a thread that stopped updating, after the fact
+        // (macOS keeps info lines only while someone streams the log). Ids only, never content.
+        if stream != nil { Self.logger.notice("thread stream stopped: \(self.sessionId, privacy: .public)") }
         stream?.stop()
         stream = nil
         paused = false
@@ -681,10 +684,13 @@ final class ThreadStore: ObservableObject {
                     try await Task.sleep(for: endingRetry) // throws CancellationError when the stream is stopped
                 }
             },
-            onOpen: { [weak self] in self?.paused = false },
+            onOpen: { [weak self] in
+                Self.logger.notice("thread stream open: \(session, privacy: .public)")
+                self?.paused = false
+            },
             onEvent: { [weak self] e in self?.handle(e) },
             onDrop: { [weak self] error in
-                Self.logger.info("thread stream dropped: \(error.map { String(describing: $0) } ?? "closed by devd", privacy: .public)")
+                Self.logger.notice("thread stream dropped: \(session, privacy: .public): \(error.map { String(describing: $0) } ?? "closed by devd", privacy: .public)")
                 self?.paused = true
             }
         )

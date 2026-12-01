@@ -217,14 +217,9 @@ struct ChatScreen: View {
         #endif
     }
 
-    /// The header's state. A tmux session's comes from devd's look at the pane, as the web's: its transcript has no
-    /// turn yet while the agent waits for an answer only the terminal can give.
+    /// The header's state (MirrorView.headerState).
     private func runState(now: Date) -> String? {
-        switch store.mirror?.activity {
-        case "busy": return "Working…"
-        case "waiting": return "Needs you"
-        default: return store.thread.flatMap { ThreadView.runState($0, now: InboxView.ms(now)) }
-        }
+        MirrorView.headerState(store.mirror, thread: store.thread, now: InboxView.ms(now))
     }
 
     private var chatUnavailable: String? {

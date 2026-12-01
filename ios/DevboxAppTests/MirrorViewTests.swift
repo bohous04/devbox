@@ -102,6 +102,23 @@ final class MirrorViewTests: XCTestCase {
         XCTAssertEqual(MirrorView.unsupported(with(grok, block: .some(nil))), "Chat view isn't supported for Grok Build yet.")
     }
 
+    /// The header's state (iPhone and Mac): a tmux session's comes from devd's look at the pane, so it says the agent
+    /// works before its transcript has a turn; otherwise the thread's runs decide (ThreadView.runState).
+    func testTheHeaderSaysATmuxAgentWorksFromThePane() throws {
+        let finished = try JSONDecoder().decode(ThreadSnapshot.self, from: Data(#"""
+            {"lastSeq":2,"seenSeq":0,"items":[],"pending":[],"background":[],"native":null,"runs":[{"runId":"r","origin":"user",
+            "status":"completed","harness":"claude","nativeThreadId":null,"model":null,"queuedAt":null,"startedAt":1,
+            "endedAt":1,"endedSeq":2,"usage":null,"error":null}]}
+            """#.utf8))
+        let now = 3 * 60_000 + 1
+        XCTAssertEqual(MirrorView.headerState(with(live, activity: "busy"), thread: finished, now: now), "Working…")
+        XCTAssertEqual(MirrorView.headerState(with(live, activity: "waiting"), thread: finished, now: now), "Needs you")
+        XCTAssertEqual(MirrorView.headerState(live, thread: finished, now: now), "Finished 3m ago")
+        XCTAssertEqual(MirrorView.headerState(nil, thread: finished, now: now), "Finished 3m ago", "a chat session")
+        XCTAssertEqual(MirrorView.headerState(with(live, activity: "busy"), thread: nil, now: now), "Working…")
+        XCTAssertNil(MirrorView.headerState(nil, thread: nil, now: now))
+    }
+
     func testTheLockStaysUntilThePaneReallyChanges() {
         XCTAssertTrue(MirrorView.keepsLock(from: live, to: live))
         XCTAssertTrue(MirrorView.keepsLock(from: nil, to: live))
