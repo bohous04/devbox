@@ -585,6 +585,9 @@ struct MacNewSessionSheet: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.C.mutedForeground.opacity(0.35)))
+        // Not a text field: the pages take the keys. A click here gives them back the focus a click elsewhere took.
+        .contentShape(Rectangle())
+        .onTapGesture { listFocused = true }
     }
 
     private func list(_ all: [MacNewSession.Choice]) -> some View {
@@ -679,7 +682,8 @@ struct MacNewSessionSheet: View {
             guard !cursor.filter.isEmpty else { return .ignored }
             cursor.filter = ""
             return .handled
-        case .delete:
+        // macOS's Backspace key sends U+007F, not the U+0008 of `.delete`.
+        case .delete, KeyEquivalent("\u{7F}"):
             guard !cursor.filter.isEmpty else { return .ignored }
             cursor.filter.removeLast()
             return .handled

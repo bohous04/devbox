@@ -355,6 +355,21 @@ final class MacNewSessionTests: XCTestCase {
         XCTAssertEqual(h.seen.page, .folder)
     }
 
+    /// Backspace (U+007F on macOS) takes back the last typed character, so Esc then goes back at once.
+    func testBackspaceErasesTheFilter() throws {
+        let many = try JSONDecoder().decode([TreeProject].self, from: Data(("[" + (1...9).map {
+            #"{"folder":"acme","project":"p\#($0)","soloAgent":null,"repos":[]}"#
+        }.joined(separator: ",") + "]").utf8))
+        let h = try Host(tree: many)
+        defer { h.close() }
+        try h.press("\r", 36)
+        XCTAssertEqual(h.seen.page, .project)
+        try h.press("7", 26)
+        try h.press("\u{7f}", 51)
+        try h.press("\u{1b}", 53)
+        XCTAssertEqual(h.seen.page, .folder, "Backspace emptied the filter, so Esc went back")
+    }
+
     private func mockActions() -> SessionActions {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockURLProtocol.self]
