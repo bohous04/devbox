@@ -124,7 +124,7 @@ export function apnsCurlArgs(cfg: ApnsConfig, jwt: string, deviceToken: string, 
     // from Apple. `--max-time 10`: a hanging request (dead network, APNs not responding) must not
     // hold the queue forever — without a limit the emergency queue tick (30 s) would overtake
     // its own run and alerts would be sent several times at once.
-    "-s", "-g", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10", "--http2-prior-knowledge",
+    "-s", "-g", "-w", "\n%{http_code}", "--max-time", "10", "--http2-prior-knowledge",
     "-H", `authorization: bearer ${jwt}`,
     "-H", `apns-topic: ${cfg.bundleId}`,
     "-H", "apns-push-type: alert",
@@ -133,9 +133,15 @@ export function apnsCurlArgs(cfg: ApnsConfig, jwt: string, deviceToken: string, 
   ];
 }
 
-/** `-w "%{http_code}"` + `-o /dev/null` → stdout is purely the status code. 410 = token
- *  invalid (the caller must delete it from the DB), anything else (another code or curl
- *  itself failed) is an undifferentiated error — the caller retries the push later. */
+// Apple's 400 reasons that say the token itself is dead for this topic/environment (a token from
+// another build, e.g. a sandbox one sent to production) — it will never deliver, same as a 410.
+const DEAD_TOKEN_REASONS = ["BadDeviceToken", "DeviceTokenNotForTopic", "ExpiredToken"];
+
+/** `-w "\n%{http_code}"` → stdout is Apple's JSON body (empty on 200) and the status code on the last
+ *  line. gone = the token is dead (410, or 400 with a DEAD_TOKEN_REASONS reason; the caller must delete it
+ *  from the DB), anything else (another code or curl itself failed) is an error. Every push that is not
+ *  delivered is logged with the status and Apple's reason: a rejected token is otherwise invisible while
+ *  devd keeps recording the notification as sent. The log carries a token prefix only, never the token. */
 export async function sendApns(d: ApnsSendDeps, cfg: ApnsConfig, deviceToken: string, n: ApnsNotification): Promise<"ok" | "gone" | "error"> {
   let jwt: string;
   try {
@@ -144,12 +150,20 @@ export async function sendApns(d: ApnsSendDeps, cfg: ApnsConfig, deviceToken: st
     warnKeyUnreadable(cfg.keyPath, err);
     return "error";
   }
+  const device = `${deviceToken.slice(0, 6)}…`;
   const r = await d.run(apnsCurlArgs(cfg, jwt, deviceToken, apnsPayload(n)));
-  if (r.code !== 0) return "error";
-  const status = r.stdout.trim();
+  if (r.code !== 0) {
+    console.error(`apns: push to ${device} failed: curl exit ${r.code}`);
+    return "error";
+  }
+  const lines = r.stdout.trim().split("\n");
+  const status = lines.pop();
   if (status === "200") return "ok";
-  if (status === "410") return "gone";
-  return "error";
+  let reason = "";
+  try { reason = JSON.parse(lines.join("\n")).reason ?? ""; } catch { /* no response body */ }
+  const gone = status === "410" || (status === "400" && DEAD_TOKEN_REASONS.includes(reason));
+  console.error(`apns: push to ${device} failed: HTTP ${status} ${reason}${gone ? " (dead token)" : ""}`);
+  return gone ? "gone" : "error";
 }
 
 export interface LiveActivityPush {
