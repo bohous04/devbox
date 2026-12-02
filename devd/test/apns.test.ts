@@ -95,7 +95,7 @@ test("apnsCurlArgs: argv for the production endpoint (without the curl binary at
   const payload = { aps: { alert: { title: "a", body: "b" }, category: "done", sound: "default" } };
   const args = apnsCurlArgs(c, "jwt-token", "devicetoken123", payload);
   expect(args).toEqual([
-    "-s", "-g", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10", "--http2-prior-knowledge",
+    "-s", "-g", "-w", "\n%{http_code}", "--max-time", "10", "--http2-prior-knowledge",
     "-H", "authorization: bearer jwt-token",
     "-H", "apns-topic: com.example.app",
     "-H", "apns-push-type: alert",
@@ -143,6 +143,71 @@ test("sendApns: curl process fails (exit 6) → error", async () => {
     cfg(path), "tok", note(),
   );
   expect(r).toBe("error");
+});
+
+/** Runs `fn` with console.error captured, so a test can read what a failed push logged. */
+async function capturingErrors<T>(fn: () => Promise<T>): Promise<{ result: T; logged: string[] }> {
+  const logged: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { logged.push(a.join(" ")); };
+  try { return { result: await fn(), logged }; } finally { console.error = orig; }
+}
+
+const DEVICE = "8036a3c0ffee8036a3c0ffee";
+
+test("sendApns: HTTP 400 BadDeviceToken → gone, logged with status, reason and a token prefix only", async () => {
+  const { path } = await makeKeyFile();
+  const { result, logged } = await capturingErrors(() => sendApns(
+    { run: async () => ({ code: 0, stdout: '{"reason":"BadDeviceToken"}\n400', stderr: "" }), now: () => 1_756_000_000_000 },
+    cfg(path), DEVICE, note(),
+  ));
+  expect(result).toBe("gone");
+  expect(logged).toHaveLength(1);
+  expect(logged[0]).toContain("400");
+  expect(logged[0]).toContain("BadDeviceToken");
+  expect(logged[0]).toContain("8036a3…");
+  expect(logged[0]).not.toContain(DEVICE);
+});
+
+test("sendApns: HTTP 410 is logged too, so a removed token leaves a trace", async () => {
+  const { path } = await makeKeyFile();
+  const { result, logged } = await capturingErrors(() => sendApns(
+    { run: async () => ({ code: 0, stdout: '{"reason":"Unregistered"}\n410', stderr: "" }), now: () => 1_756_000_000_000 },
+    cfg(path), DEVICE, note(),
+  ));
+  expect(result).toBe("gone");
+  expect(logged[0]).toContain("410");
+  expect(logged[0]).toContain("Unregistered");
+});
+
+test("sendApns: HTTP 400 with a reason that is not about the token → error, token kept, logged", async () => {
+  const { path } = await makeKeyFile();
+  const { result, logged } = await capturingErrors(() => sendApns(
+    { run: async () => ({ code: 0, stdout: '{"reason":"BadTopic"}\n400', stderr: "" }), now: () => 1_756_000_000_000 },
+    cfg(path), DEVICE, note(),
+  ));
+  expect(result).toBe("error");
+  expect(logged[0]).toContain("BadTopic");
+});
+
+test("sendApns: a failed curl process is logged with its exit code", async () => {
+  const { path } = await makeKeyFile();
+  const { result, logged } = await capturingErrors(() => sendApns(
+    { run: async () => ({ code: 28, stdout: "", stderr: "" }), now: () => 1_756_000_000_000 },
+    cfg(path), DEVICE, note(),
+  ));
+  expect(result).toBe("error");
+  expect(logged[0]).toContain("curl exit 28");
+});
+
+test("sendApns: a delivered push logs nothing", async () => {
+  const { path } = await makeKeyFile();
+  const { result, logged } = await capturingErrors(() => sendApns(
+    { run: async () => ({ code: 0, stdout: "\n200", stderr: "" }), now: () => 1_756_000_000_000 },
+    cfg(path), DEVICE, note(),
+  ));
+  expect(result).toBe("ok");
+  expect(logged).toHaveLength(0);
 });
 
 test("sendApns: missing/unreadable key → error, the warning is printed only once", async () => {
