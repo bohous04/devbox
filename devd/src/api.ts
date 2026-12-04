@@ -68,12 +68,12 @@ import { createScopeGrant, keyCovered, listScopeGrants, liveScopeGrant, revokeSc
 import { dbEntry, roUrl, entitledDbs, type Catalog, type Access, type DbEntry, type ServerRef } from "./prodDb";
 import { createProposal, listProposals, getProposal, setStatus, type WriteStatus, type WriteScope } from "./prodWrites";
 import type { ListenerClient } from "./listener";
-import { agentContextTokens, ExternalStartError, FirstPromptRefused, MAX_FIRST_PROMPT_BYTES, resolveAgent, RestartError, SessionBusyError, storedRuntime, type SessionManager } from "./sessions";
+import { agentContextTokens, ExternalStartError, FirstPromptRefused, MAX_FIRST_PROMPT_BYTES, resolveAgent, RestartError, SessionBusyError, sessionGit, storedRuntime, type SessionManager } from "./sessions";
 import { localEnvProfiles } from "./localEnv";
 import { parseOtlpMetrics, pointsToRows } from "./metrics";
 import { classifyClaudeState } from "./stats";
 import { isValidTmuxName, killSessionCmd, labelSetCmd, parseProbe, probeCmd, type TmuxSession } from "./tmux";
-import { barePath, sessionWorkdir, type TreeProject } from "./tree";
+import { sessionWorkdir, type TreeProject } from "./tree";
 import { ChangesError, collectChanges, collectFileDiff } from "./sessionChanges";
 import { FILE_LISTING_TTL_MS, listRepoFiles, matchFiles, MAX_FILE_RESULTS } from "./sessionFiles";
 import type { ChangesErrorBody, ChangesErrorCode } from "../../shared/changes";
@@ -1379,7 +1379,8 @@ export function createApp(d: ApiDeps): Hono {
     // The repo git must resolve to: the session's registration in the bare clone devd created
     // (git and reregisterWorktree name it after the worktree dir), else <ws>/.git.
     const ws = sessionWorkdir(d.root, s);
-    const bare = s.worktree ? barePath(d.root, s.folder, s.project, s.repo) : null;
+    const git = sessionGit(d.root, s);
+    const bare = git ? git.own ?? git.main : null;
     const expected = bare ? { gitDir: join(bare, "worktrees", basename(ws)), commonDir: bare } : { gitDir: join(ws, ".git"), commonDir: join(ws, ".git") };
     try { return c.json(await read(ws, expected, s.id)); }
     catch (e) { if (e instanceof ChangesError) return c.json({ error: e.message, code: e.code } satisfies ChangesErrorBody, e.status); throw e; }
@@ -1435,6 +1436,11 @@ export function createApp(d: ApiDeps): Hono {
     if (!s) return c.json({ error: "unknown session" }, 404);
     { const g = ibxOnly(c, s, "Terminal share"); if (g) return g; }
     if (s.status !== "running") return c.json({ error: "session is not running" }, 409);
+    // Sharing restricts host git over the session's bare clone until a rebuild. For a session created
+    // before DEVBOX-182 that is the repo's shared bare clone — it would block every new session of the repo.
+    if (s.worktree && !s.bare) {
+      return c.json({ error: "this session works in the repo's shared git clone — sharing it would block every new session of the repo until it is rebuilt. Start a new session of the repo and share that one." }, 409);
+    }
     if (!d.dind) return c.json({ error: "sharing requires DEVD_DIND=1 — without it the session has the host docker.sock" }, 409);
     if (d.shareAvailable && !d.shareAvailable()) return c.json({ error: "sharing is disabled — the share listener (port 4302) is not running, see the devd log" }, 503);
     // Restriction BEFORE the link (final review C2/C4): the guest must not get a terminal until

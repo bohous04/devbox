@@ -61,6 +61,10 @@ export interface SessionRow {
   // after its siblings disappear and the session would silently switch to `main`. NULL = row
   // from before the column existed (recordBranches fills it in) or shared workspace without a worktree.
   branch?: string | null;
+  // The session's OWN bare clone (`_sessions/<id>.git`, objects borrowed from the repo's bare clone).
+  // NULL = the session is a worktree of the repo's shared bare clone (sessions created before
+  // DEVBOX-182, or an old-shape repo). Carried by the row like `worktree`, never re-derived from disk.
+  bare?: string | null;
   // 1 = once the agent finishes a turn, the session ends itself (scheduled run, see autoEnd.ts).
   // Optional for the same reason as `name`/`critic`: insert literals need not specify it.
   auto_end?: 0 | 1;
@@ -190,6 +194,9 @@ export function openDb(path: string): Database {
   }
   if (!sessionCols().includes("runtime")) {
     db.run(`ALTER TABLE sessions ADD COLUMN runtime TEXT NOT NULL DEFAULT 'tmux'`); // 'tmux' | 'chat'
+  }
+  if (!sessionCols().includes("bare")) {
+    db.run(`ALTER TABLE sessions ADD COLUMN bare TEXT`); // NULL = worktree of the repo's shared bare clone
   }
   // Current InstaBox base snapshot (single row). image_digest = `docker image inspect` of the
   // devbox image the snapshot was made from — the dashboard uses it to detect a stale base.
@@ -659,9 +666,9 @@ export function metricHourlyCells(db: Database, names: string[], from: number, t
 }
 
 export function insertSession(db: Database, r: SessionRow): void {
-  db.query(`INSERT INTO sessions (id,folder,project,repo,container,port_base,status,solo,created_at,last_active_at,important,agent,worktree,branch,host,instabox_machine_id,runtime)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(r.id, r.folder, r.project, r.repo, r.container, r.port_base, r.status, r.solo, r.created_at, r.last_active_at, r.important, r.agent ?? "claude", r.worktree ?? null, r.branch ?? null, r.host ?? "vps", r.instabox_machine_id ?? null, r.runtime ?? "tmux");
+  db.query(`INSERT INTO sessions (id,folder,project,repo,container,port_base,status,solo,created_at,last_active_at,important,agent,worktree,branch,bare,host,instabox_machine_id,runtime)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(r.id, r.folder, r.project, r.repo, r.container, r.port_base, r.status, r.solo, r.created_at, r.last_active_at, r.important, r.agent ?? "claude", r.worktree ?? null, r.branch ?? null, r.bare ?? null, r.host ?? "vps", r.instabox_machine_id ?? null, r.runtime ?? "tmux");
 }
 
 export function setSessionInstabox(db: Database, id: string, machineId: string | null): void {

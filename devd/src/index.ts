@@ -71,7 +71,7 @@ import { guardedTick } from "./tick";
 import { createPushover, type Pushover } from "./pushover";
 import { createApnsChannel, tickPushAlerts, type RunFn } from "./pushChannel";
 import { predictDisk } from "./aggregate";
-import { DEFAULT_CONTROL_ROOT, DEFAULT_DEVD_URL, DEFAULT_OPENROUTER_URL, SessionManager, storedRuntime, upstreamKey } from "./sessions";
+import { DEFAULT_CONTROL_ROOT, DEFAULT_DEVD_URL, DEFAULT_OPENROUTER_URL, SessionManager, sessionGit, storedRuntime, upstreamKey } from "./sessions";
 import { BridgeLinks, LEGACY_BRIDGE_UNTIL, legacyBridgeStartupLine, USER_FIRST_PROMPT_TAG } from "./bridgeLink";
 import { ThreadStore } from "./threadStore";
 import { TranscriptMirror } from "./transcriptMirror";
@@ -87,12 +87,12 @@ import { contextLengthCached } from "./openrouterModels";
 import { parseMeminfo, resourceBreakdown } from "./resources";
 import { classifyClaudeState, collectDiskUsage, collectDockerStatsAsync, collectGitStats, collectSessionGitStat, type DockerStat, type Runner } from "./stats";
 import { createTmuxProbe } from "./tmux";
-import { barePath, buildTree, ghLister, giteaLister, sessionWorkdir } from "./tree";
+import { buildTree, ghLister, giteaLister, sessionWorkdir } from "./tree";
 import { AGENT_UID, setAgentGitIdentity, setAgentGitRoots, setTrustedGitRoots, setUntrustedGitRoots } from "./safeGit";
 import { ownershipHints, untraversableForAgent } from "./agentRepos";
 import { backgroundSnapshot, memoAsync, memoAsyncStrict } from "./cache";
 import { selfUpdateStatus, startSelfUpdate, type SelfUpdateDeps } from "./selfUpdate";
-import { buildUnpushedReport, unpushedOps } from "./unpushed";
+import { buildUnpushedReport, type DiscoveredRepo, unpushedOps } from "./unpushed";
 import { ApiErrorRetry, retryContainers, sweep429 } from "./apiErrorRetry";
 import { defaultProbe, sweepIdleSessions } from "./watchdog";
 import { getConnInfo, websocket } from "hono/bun";
@@ -713,7 +713,10 @@ const tree = () => treeCache.get();
 // Unpushed commits across the whole workspace (Work in progress page). Built only in the
 // background: the API serves the last report at once (the first scan after a restart answers
 // "scanning"), so a slow repo never holds a request.
-const unpushedCache = backgroundSnapshot(() => buildUnpushedReport(root, { giteaHosts: getGiteaInstances().map((i) => i.url) }), 60_000);
+// Own bare clones of live sessions (DEVBOX-182): their branches are there, not in the repo's bare clone, until the end.
+const sessionRepos = (): DiscoveredRepo[] => listSessions(db).flatMap((s) =>
+  s.bare && existsSync(s.bare) ? [{ folder: s.folder, project: s.project, repo: s.repo, path: s.bare, bare: true }] : []);
+const unpushedCache = backgroundSnapshot(() => buildUnpushedReport(root, { giteaHosts: getGiteaInstances().map((i) => i.url), sessionRepos: sessionRepos() }), 60_000);
 // Push / Create PR from the page: git auth for Gitea same as for clone (credentialsForUrl),
 // GitHub goes through the gh helper on the host; PRs on Gitea via the API with a token from the vault.
 const unpushed = {
@@ -722,6 +725,7 @@ const unpushed = {
     authFor: credentialsForUrl,
     giteaToken: (host) => giteaTokensByHost(getGiteaInstances(), giteaTokens)[host],
     giteaUrls: () => getGiteaInstances().map((i) => i.url),
+    sessionRepos,
   }),
 };
 const diskTotal = Number(env("DEVD_DISK_TOTAL", "2000000000000"));
@@ -1070,8 +1074,12 @@ const shareFirewall = process.platform === "linux" && process.env.DEVD_SHARE_FIR
   : null;
 // Host git (proc.run → safeGit.ts, rereview N3) does not touch repos of restricted sessions at all:
 // neither the worktree nor the bare clone (which the session's worktree shares with siblings and is mounted rw).
-const sessionGitRoots = (s: SessionRow): string[] =>
-  [sessionWorkdir(root, s), ...(s.worktree ? [barePath(root, s.folder, s.project, s.repo)] : [])];
+// A session with its own bare clone (DEVBOX-182) restricts only that one; an older session restricts
+// the repo's bare clone, which all its siblings share.
+const sessionGitRoots = (s: SessionRow): string[] => {
+  const git = sessionGit(root, s);
+  return [sessionWorkdir(root, s), ...(git ? [git.own ?? git.main] : [])];
+};
 const restrictedGitRoots = (): string[] => [...restrictedView.current()].flatMap((id) => {
   const s = getSession(db, id);
   return !s || s.host === "instabox" ? [] : sessionGitRoots(s);

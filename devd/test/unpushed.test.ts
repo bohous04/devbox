@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sh } from "../src/git";
-import { buildUnpushedReport, discoverRepos, unpushedInRepo } from "../src/unpushed";
+import { buildUnpushedReport, discoverRepos, unpushedInRepo, unpushedOps } from "../src/unpushed";
 
 /** Origin (bare) + a working clone with one pushed commit — the default state
  *  "everything is pushed". Returns the paths so the test can add what it needs. */
@@ -208,6 +208,30 @@ test("report groups by folder, sums up and skips clean repos", async () => {
   expect(soloRow.noRemote).toBe(true);
   expect(soloRow.bare).toBe(false);
   expect(soloRow.path).toBe(solo);
+});
+
+// DEVBOX-182: a session's own bare clone (`_sessions/<id>.git`) holds its branch until the session ends;
+// the disk walk skips `_sessions`, so devd hands these in from the session rows.
+test("report and push include a session's own bare clone handed in by the caller", async () => {
+  const { root, origin, work } = await fixture();
+  mkdirSync(join(root, "_sessions"));
+  const own = join(root, "_sessions", "dev-acme-app-2.git");
+  await sh(root, "git", "clone", "-q", "--bare", origin, own);
+  await sh(own, "git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+  await sh(own, "git", "fetch", "-q", "origin");
+  const wt = join(root, "_sessions", "dev-acme-app-2");
+  await sh(own, "git", "worktree", "add", "-q", "-b", "session/app-2", wt, "origin/main");
+  await identity(wt); await commit(wt, "session work");
+  const sessionRepos = () => [{ folder: "acme", project: "acme", repo: "app", path: own, bare: true }];
+
+  const report = await buildUnpushedReport(root, { sessionRepos: sessionRepos() });
+  const row = report.folders.flatMap((f) => f.repos).find((r) => r.path === own);
+  expect(row?.count).toBe(1);
+  expect(row?.branches.map((b) => b.branch)).toEqual(["session/app-2"]);
+
+  const ops = unpushedOps(root, { authFor: () => ({}), giteaToken: () => undefined, giteaUrls: () => [], sessionRepos });
+  expect((await ops.push(own, "session/app-2")).ok).toBe(true);
+  expect((await sh(work, "git", "ls-remote", origin, "refs/heads/session/app-2")).stdout).toContain("session/app-2");
 });
 
 test("report on an empty root: zero of everything, no exception", async () => {

@@ -38,7 +38,6 @@ export function isBareLayout(root: string, folder: string, project: string, repo
 export function sessionWorkdir(root: string, s: SessionRow): string {
   return s.worktree ?? workspacePath(root, s.folder, s.project, s.repo);
 }
-
 function refToRepo(r: RepoRef): TreeRepo {
   const cloneUrl = r.cloneUrl ?? (r.provider === "github" && r.repo ? `https://github.com/${r.repo}.git` : "");
   return { name: r.name, cloneUrl, provider: r.provider, cloned: false };

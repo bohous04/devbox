@@ -922,6 +922,21 @@ class Safety(unittest.TestCase):
         held[0].close()
         self.assertIsNotNone(client.checkout_slot(['-C',str(repo)],slots=2,wait=0),'a freed slot is reused')
 
+    def test_checkout_slot_never_follows_a_link_another_session_planted(self):
+        # DEVBOX-182 bind-mounts the slot dir into every session of the repository.
+        repo=self.root/'repo';subprocess.run(['git','init','-q',str(repo)],check=True)
+        victim=self.root/'victim';victim.write_text('keep\n')
+        (repo/'.git'/'devbox-checkout-slots').mkdir();(repo/'.git'/'devbox-checkout-slots'/'0.lock').symlink_to(victim)
+        with patch('sys.stderr'):
+            self.assertIsNone(client.checkout_slot(['-C',str(repo)],slots=1,wait=0))
+        self.assertEqual(victim.read_text(),'keep\n')
+
+    def test_checkout_slot_does_not_hang_on_a_planted_fifo(self):
+        repo=self.root/'repo';subprocess.run(['git','init','-q',str(repo)],check=True)
+        (repo/'.git'/'devbox-checkout-slots').mkdir();os.mkfifo(repo/'.git'/'devbox-checkout-slots'/'0.lock')
+        with patch('sys.stderr'):
+            self.assertIsNone(client.checkout_slot(['-C',str(repo)],slots=1,wait=0))
+
     def test_worktree_add_is_sparse_when_the_repository_asks_for_it(self):
         git=lambda *a,cwd:subprocess.run(['git','-c','user.name=t','-c','user.email=t@t','-c','init.defaultBranch=main',*a],cwd=cwd,check=True,capture_output=True)
         src=self.root/'src';src.mkdir();git('init',cwd=src)
@@ -1034,6 +1049,40 @@ class Safety(unittest.TestCase):
         self.run_orphan_sweep(archived=archived)
         self.assertEqual(archived,[str(d)])
         self.assertFalse(d.exists());self.assertFalse(admin.exists())
+
+    def own_bare(self, name, age=7200):
+        # DEVBOX-182: a session's own bare clone next to its worktree, objects borrowed from the repo's.
+        b=self.root/'_sessions'/(name+'.git');(b/'objects'/'info').mkdir(parents=True);(b/'refs').mkdir()
+        (b/'HEAD').write_text('ref: refs/heads/main\n')
+        (b/'objects'/'info'/'alternates').write_text(str(self.root/'fivem'/'repo.git'/'objects')+'\n')
+        old=time.time()-age
+        os.utime(b,(old,old))
+        return b
+
+    def test_own_bare_of_a_live_session_is_kept(self):
+        b=self.own_bare('dev-p-r-10');c=self.own_bare('dev-p-r-11')
+        self.run_orphan_sweep(live=['dev-p-r-10'],containers=['dev-p-r-11'])
+        self.assertTrue(b.exists());self.assertTrue(c.exists())
+
+    def test_own_bare_waits_for_its_worktree_to_go_first(self):
+        # The worktree's registration lives in the own bare: removing the bare first would break it.
+        d,_=self.orphan('dev-p-r-12');b=self.own_bare('dev-p-r-12')
+        archived=[]
+        self.run_orphan_sweep(archived=archived)
+        self.assertNotIn(str(b),archived);self.assertTrue(b.exists())
+
+    def test_lone_own_bare_of_an_ended_session_is_archived_and_removed(self):
+        b=self.own_bare('dev-p-r-13')
+        archived=[]
+        self.run_orphan_sweep(archived=archived)
+        self.assertEqual(archived,[str(b)]);self.assertFalse(b.exists())
+
+    def test_discover_counts_an_own_bare_as_its_sessions(self):
+        w=self.root/'_sessions'/'dev-p-r-14';w.mkdir(parents=True);b=self.own_bare('dev-p-r-14')
+        lone=self.own_bare('dev-p-r-15')
+        self.g.discover([dict(name='dev-p-r-14',workspace=str(w))])
+        keys=set(guard.read(self.g.state/'registry.json',{}))
+        self.assertNotIn('unassigned:'+str(b),keys);self.assertIn('unassigned:'+str(lone),keys)
 
     def test_session_known_to_devd_or_with_container_is_kept(self):
         a,_=self.orphan('dev-p-r-4');b,_=self.orphan('dev-p-r-5')
