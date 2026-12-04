@@ -523,10 +523,12 @@ export async function createSessionBare(main: string, own: string, defaultBranch
 const mainObjects = (main: string) => join(realpathSync(main), "objects");
 
 /** Brings the branches of a session's own bare back into the repo's bare clone when the session ends, so
- *  ending loses no work (it never did: branches used to live in the shared bare). A branch some branch of
- *  `main` already contains needs nothing. Otherwise it goes back under its own name when that is new or a
- *  fast-forward, else (diverged, or checked out by an old-shape session's worktree) under
- *  `ended/<branch>-<time>`. Nothing in `main` is overwritten.
+ *  ending loses no work and every session branch stays visible there (as it did when branches lived in
+ *  the shared bare). A branch that `main`'s branch of the same name, or an `ended/<branch>-*` copy of it,
+ *  already contains needs nothing (an untouched default branch, an end resumed after a restart).
+ *  Otherwise it goes back under its own name when that is new or a fast-forward, else (diverged, or
+ *  checked out by an old-shape session's worktree) under `ended/<branch>-<time>`. Nothing in `main` is
+ *  overwritten.
  *
  *  Everything runs from `main`'s side: the heads are listed with `ls-remote` and fetched, so safeGit
  *  never parses `own`'s config — a shared session's own bare is restricted, and its agent may have put
@@ -547,7 +549,7 @@ export async function fetchBackBranches(main: string, own: string, at: Date): Pr
   const out: { branch: string; to: string }[] = [];
   for (const { sha, branch } of heads) {
     // An unknown object makes --contains fail: that, too, means "bring it back".
-    const contained = await inMain("for-each-ref", "--count=1", "--format=x", "--contains", sha, "refs/heads/");
+    const contained = await inMain("for-each-ref", "--count=1", "--format=x", "--contains", sha, `refs/heads/${branch}`, `refs/heads/ended/${branch}-*`);
     if (contained.code === 0 && contained.stdout.trim()) continue;
     const fetch = (to: string) => inMain("fetch", "--quiet", "--no-tags", own, `refs/heads/${branch}:refs/heads/${to}`);
     if ((await fetch(branch)).code === 0) { out.push({ branch, to: branch }); continue; }

@@ -125,6 +125,17 @@ afterEach(() => setUntrustedGitRoots(null));
 // The review's data-loss case: a shared (tainted) session's own bare is refused by safeGit, and an agent
 // can put keys safeGit refuses into its config. The branches must still come back — they are read from
 // the repo's side, whose config devd trusts.
+// A session that made no commits still leaves its branch in the repo's bare clone, as before DEVBOX-182.
+test("a session branch without commits of its own comes back under its name", async () => {
+  const { root, main } = await repo();
+  const own = join(root, "_sessions", "dev-acme-app-2.git");
+  const wt = join(root, "_sessions", "dev-acme-app-2");
+  await createSessionBare(main, own, "main", "session/app-2");
+  await ensureWorktree(own, wt, "session/app-2", "main");
+  expect(await fetchBackBranches(main, own, new Date())).toEqual([{ branch: "session/app-2", to: "session/app-2" }]);
+  expect(rev(main, "refs/heads/session/app-2")).toBe(rev(wt, "HEAD"));
+});
+
 test("branches come back from a restricted own bare with a hostile config", async () => {
   const { root, main } = await repo();
   const own = join(root, "_sessions", "dev-acme-app-2.git");
