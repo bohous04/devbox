@@ -7,8 +7,9 @@ import { run, timeoutFor, type RunResult } from "./proc";
  *  but from NO remote-tracking ref (`--branches --not --remotes`). That covers:
  *
  *  - a repo in the old form (shared workspace with a `.git` directory),
- *  - a bare clone of the new form (`<repo>.git`) — the session branches (`session/<repo>-N`) live
- *    in its `refs/heads`, so the worktrees in `_sessions/` do not need to be walked separately,
+ *  - a bare clone of the new form (`<repo>.git`) — the branches of older sessions and of every ended
+ *    one (`session/<repo>-N`) live in its `refs/heads`,
+ *  - the own bare clone of a live session (`_sessions/<id>.git`, DEVBOX-182), passed in by devd,
  *  - `claudeSolo-N` and other local repos WITHOUT a remote: there everything is unpushed and
  *    `noRemote` names it in the UI (see games/claudeSolo-1 with 41 local-only commits).
  *
@@ -480,6 +481,8 @@ export interface UnpushedOpsDeps {
   giteaToken: (host: string) => string | undefined;
   /** URLs of the configured Gitea instances (provider detection + API base). */
   giteaUrls: () => string[];
+  /** Own bare clones of live sessions (DEVBOX-182) — not on the disk walk, see buildUnpushedReport. */
+  sessionRepos?: () => DiscoveredRepo[];
   ghRun?: GhRunner;
   fetcher?: Fetcher;
 }
@@ -490,7 +493,7 @@ const validBranch = (b: string) => /^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$/.test(b)
  *  discovered under the workspace root — otherwise the route would be "run git anywhere on the host". */
 export function unpushedOps(root: string, deps: UnpushedOpsDeps) {
   const repoAt = (path: string) => {
-    const r = discoverRepos(root).find((x) => x.path === path);
+    const r = [...discoverRepos(root), ...(deps.sessionRepos?.() ?? [])].find((x) => x.path === path);
     if (!r) throw new Error("unknown repo (path is not in the workspace)");
     return r;
   };
@@ -523,11 +526,13 @@ export function unpushedOps(root: string, deps: UnpushedOpsDeps) {
 /** The whole report over the workspace root. Repos are scanned four at a time — more would
  *  only compete for the disk on a VPS with dozens of repos, fewer would needlessly drag out
  *  the first load. */
-export async function buildUnpushedReport(root: string, opts: { limit?: number; now?: number; concurrency?: number; giteaHosts?: string[] } = {}): Promise<UnpushedReport> {
+export async function buildUnpushedReport(root: string, opts: { limit?: number; now?: number; concurrency?: number; giteaHosts?: string[]; sessionRepos?: DiscoveredRepo[] } = {}): Promise<UnpushedReport> {
   // `at` is when the scan STARTED: what it reports is at least that fresh (a push after this moment may
   // or may not be in it — the dashboard hides a pushed branch until a report starts after the push).
   const at = opts.now ?? Date.now();
-  const repos = discoverRepos(root);
+  // A session with its own bare clone (DEVBOX-182) keeps its branch there until it ends — the disk walk
+  // skips `_sessions`, so devd passes those bare clones in from the session rows.
+  const repos = [...discoverRepos(root), ...(opts.sessionRepos ?? [])];
   const results: UnpushedRepo[] = new Array(repos.length);
   let next = 0;
   const worker = async () => {

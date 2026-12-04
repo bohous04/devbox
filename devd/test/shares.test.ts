@@ -242,6 +242,21 @@ test("POST /api/sessions/:id/shares: minutes 0 or 1441 → 400, nothing is creat
   expect(listActiveShares(d)).toEqual([]);
 });
 
+// DEVBOX-182: a session that is a worktree of the repo's SHARED bare clone, once shared, would block
+// host git over that bare clone — every new session of the repo — until it is rebuilt.
+test("POST /api/sessions/:id/shares: a worktree of the repo's shared bare clone → 409, one with its own bare → 201", async () => {
+  const { app, db: d } = harness();
+  insertSession(d, { ...BASE, id: "dev-p-app", repo: "app", container: "dev-p-app", port_base: portCounter++, worktree: "/srv/dev/_sessions/dev-p-app" });
+  const refused = await app.request("/api/sessions/dev-p-app/shares", post({ minutes: 30 }));
+  expect(refused.status).toBe(409);
+  expect(((await refused.json()) as { error: string }).error).toContain("new session");
+  expect(listActiveShares(d)).toEqual([]);
+
+  insertSession(d, { ...BASE, id: "dev-p-app-2", repo: "app", container: "dev-p-app-2", port_base: portCounter++,
+    worktree: "/srv/dev/_sessions/dev-p-app-2", bare: "/srv/dev/_sessions/dev-p-app-2.git" });
+  expect((await app.request("/api/sessions/dev-p-app-2/shares", post({ minutes: 30 }))).status).toBe(201);
+});
+
 test("POST /api/sessions/:id/shares: unknown session → 404", async () => {
   const { app } = harness();
   const res = await app.request("/api/sessions/dev-missing/shares", post({ minutes: 30 }));

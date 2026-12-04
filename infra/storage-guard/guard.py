@@ -653,7 +653,8 @@ class Guard:
         if sessions.exists():
             for p in sessions.iterdir():
                 if p.is_dir() and not p.is_symlink():
-                    if str(p) not in owners:
+                    # `<worktree>.git` = that session's own bare clone (DEVBOX-182), owned with its worktree.
+                    if str(p) not in owners and not (p.name.endswith('.git') and str(p)[:-len('.git')] in owners):
                         key='unassigned:'+str(p)
                         registry.setdefault(key,dict(session=None,path=str(p),first_seen=time.time(),
                                                      kind='orphan-primary-review',purpose='No local container owner; check native/remote history before removal'))
@@ -1254,8 +1255,9 @@ class Guard:
             report.append(dict(path=str(self.root/'_sessions'),reason='devd sessions unavailable after archive; ended sessions kept: '+str(err)[-200:]))
             orphans=[]
         for p in orphans:
+            owner=p.name[:-len('.git')] if p.name.endswith('.git') else p.name  # own bare clone: see orphan_sessions
             try:
-                if p.name in live or self.container_exists(p.name) or referenced(p) or sigs.get(str(p.resolve()))!=signature(p.resolve()):
+                if owner in live or self.container_exists(owner) or referenced(p) or sigs.get(str(p.resolve()))!=signature(p.resolve()):
                     report.append(dict(path=str(p),reason='Ended session changed or in use during archive; kept'))
                     continue
                 self.keep_detached_head(p)
@@ -1308,10 +1310,15 @@ class Guard:
         out=[]
         base=self.root/'_sessions'
         for d in sorted(base.iterdir()) if base.is_dir() else []:
-            if not d.name.startswith('dev-') or d.is_symlink() or not d.is_dir() or d.name in live or d.name in names:
+            # `<id>.git` is session <id>'s own bare clone (DEVBOX-182). Its worktree's registration lives
+            # in it, so it goes only after that worktree has gone.
+            owner=d.name[:-len('.git')] if d.name.endswith('.git') else d.name
+            if not d.name.startswith('dev-') or d.is_symlink() or not d.is_dir() or owner in live or owner in names:
+                continue
+            if owner!=d.name and (base/owner).exists():
                 continue
             newest=max(x.stat().st_mtime for x in (d,d/'.git') if x.exists())
-            if time.time()-newest<grace or self.container_exists(d.name) or referenced(d):
+            if time.time()-newest<grace or self.container_exists(owner) or referenced(d):
                 continue
             if any(m==str(d) or beneath(m,d) for m in mounts):
                 continue

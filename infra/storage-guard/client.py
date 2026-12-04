@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -109,7 +110,18 @@ def checkout_slot(prefix, slots, wait):
     announced = False
     while True:
         for i in range(slots):
-            f = open(root / f'{i}.lock', 'a')
+            # The slot dir is shared by every session of the repository (DEVBOX-182 bind-mounts it into
+            # each one): never follow a link another session put there.
+            try:
+                # O_NONBLOCK: a FIFO planted there would otherwise block this open forever.
+                fd = os.open(root / f'{i}.lock', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.close(fd)
+                    raise OSError(f'{root / f"{i}.lock"} is not a regular file')
+                f = os.fdopen(fd, 'a')
+            except OSError as e:
+                print(f'devbox storage: checkout limit unavailable ({e}); continuing without it.', file=sys.stderr)
+                return None
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return f

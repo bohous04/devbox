@@ -464,11 +464,101 @@ export async function archiveBranch(bare: string, branch: string, at: Date): Pro
   if ((await sh(bare, "git", "-C", bare, ...safe, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`)).code !== 0) return null;
   const used = await sh(bare, "git", "-C", bare, ...safe, "worktree", "list", "--porcelain");
   if (used.stdout.split("\n").includes(`branch refs/heads/${branch}`)) return null;
-  const stamp = at.toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
-  const target = `ended/${branch}-${stamp}`;
+  const target = endedBranch(branch, at);
   const r = await sh(bare, "git", "-C", bare, ...safe, "branch", "-m", branch, target);
   if (r.code !== 0) throw new Error(`git branch -m ${branch} failed: ${r.stderr.trim()}`);
   return target;
+}
+
+const endedBranch = (branch: string, at: Date) =>
+  `ended/${branch}-${at.toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}`;
+
+/** Creates a session's OWN bare clone `own` from the repo's bare clone `main` (DEVBOX-182): no container
+ *  ever writes `main` again, so one shared or compromised session can neither block the repo's other
+ *  sessions nor plant hooks/config that run in them. Objects are borrowed through
+ *  `objects/info/alternates` (nothing is copied — the biggest repo is 35 GB); refs come from a local
+ *  fetch of `main`'s `origin/*`; `origin` is the real upstream, so pulls and pushes from the session go
+ *  there. The repo's local default branch is copied only for the session that sits on it (`branch ===
+ *  null`) or when there is no `origin/<default>` to start from. Only the remote is taken from `main`'s
+ *  config: the rest of it was written by agents. Throws on any failure — a half-made bare must not
+ *  become a session. */
+export async function createSessionBare(main: string, own: string, defaultBranchName: string, branch: string | null): Promise<void> {
+  const inMain = (...args: string[]) => sh(main, "git", "-C", main, "-c", `safe.directory=${main}`, ...args);
+  const remote = await inMain("config", "--get", "remote.origin.url");
+  // 1 = the key is missing; anything else (a safeGit refusal, a broken repo) is reported as itself.
+  if (remote.code !== 0 && remote.code !== 1) throw new Error(`reading the remote of ${main} failed: ${remote.stderr.trim()}`);
+  const url = remote.stdout.trim();
+  if (!url) throw new Error(`${main} has no remote.origin.url — cannot create a session bare clone from it`);
+  agentOwnedDir(own);  // fails on a leftover directory instead of reusing its refs
+  const git = async (...args: string[]) => {
+    const r = await sh(own, "git", "-C", own, "-c", `safe.directory=${own}`, ...args);
+    if (r.code !== 0) throw new Error(`git ${args[0]} in ${own} failed: ${r.stderr.trim()}`);
+    return r.stdout;
+  };
+  await git("init", "--quiet", "--bare");
+  // Written by devd before any container can see `own` (the session does not exist yet), so plain fs is safe.
+  const agentFile = (path: string, text: string) => {
+    writeFileSync(path, text);
+    if (process.getuid?.() === 0) chownSync(path, AGENT_UID, AGENT_UID);
+  };
+  // Canonical: the container mounts the canonical path (sessions.ts gitMounts) and git resolves it as written.
+  agentFile(join(own, "objects", "info", "alternates"), `${mainObjects(main)}\n`);
+  const sparse = join(main, "devbox-sparse-checkout");
+  if (existsSync(sparse)) agentFile(join(own, "devbox-sparse-checkout"), readFileSync(sparse, "utf8"));
+  // Mount point for the repo's shared checkout-slot locks (sessions.ts sessionBareMounts).
+  mkdirSync(join(own, "devbox-checkout-slots"));
+  if (process.getuid?.() === 0) chownSync(join(own, "devbox-checkout-slots"), AGENT_UID, AGENT_UID);
+  await git("config", "remote.origin.url", url);
+  await git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+  const has = async (ref: string) => (await inMain("rev-parse", "--verify", "--quiet", ref)).code === 0;
+  const tracked = await has(`refs/remotes/origin/${defaultBranchName}`);
+  const copyDefault = (branch === null || !tracked) && await has(`refs/heads/${defaultBranchName}`);
+  await git("fetch", "--quiet", "--no-tags", main, "+refs/remotes/origin/*:refs/remotes/origin/*",
+    ...(copyDefault ? [`+refs/heads/${defaultBranchName}:refs/heads/${defaultBranchName}`] : []));
+  await git("symbolic-ref", "HEAD", `refs/heads/${defaultBranchName}`);
+  // As trackRemote does for the repo's bare clone: without it the default-branch session never pulls.
+  if (copyDefault && tracked) await setUpstream(own, defaultBranchName, defaultBranchName);
+}
+
+const mainObjects = (main: string) => join(realpathSync(main), "objects");
+
+/** Brings the branches of a session's own bare back into the repo's bare clone when the session ends, so
+ *  ending loses no work and every session branch stays visible there (as it did when branches lived in
+ *  the shared bare). A branch that `main`'s branch of the same name, or an `ended/<branch>-*` copy of it,
+ *  already contains needs nothing (an untouched default branch, an end resumed after a restart).
+ *  Otherwise it goes back under its own name when that is new or a fast-forward, else (diverged, or
+ *  checked out by an old-shape session's worktree) under `ended/<branch>-<time>`. Nothing in `main` is
+ *  overwritten.
+ *
+ *  Everything runs from `main`'s side: the heads are listed with `ls-remote` and fetched, so safeGit
+ *  never parses `own`'s config — a shared session's own bare is restricted, and its agent may have put
+ *  keys there that safeGit refuses. Either used to make the listing come back empty and the caller
+ *  delete the bare with the work in it. Call it only once the session's container is gone: then
+ *  nothing writes `own` while git reads it. Throws when anything cannot be brought back — the caller
+ *  must then keep `own`. */
+export async function fetchBackBranches(main: string, own: string, at: Date): Promise<{ branch: string; to: string }[]> {
+  // The agent could point `own` at another repo's objects; fetching would then copy those into `main`.
+  const altFile = join(own, "objects", "info", "alternates");
+  const alternates = lstatSync(altFile).isFile() ? readFileSync(altFile, "utf8").trim() : "";
+  if (alternates !== mainObjects(main)) throw new Error(`${own}: objects/info/alternates no longer points to ${mainObjects(main)} — not bringing its branches back automatically`);
+  const inMain = (...args: string[]) => sh(main, "git", "-C", main, "-c", `safe.directory=${main}`, ...args);
+  const listed = await inMain("ls-remote", own, "refs/heads/*");
+  if (listed.code !== 0) throw new Error(`listing the branches of ${own} failed: ${listed.stderr.trim()}`);
+  const heads = listed.stdout.split("\n").map((l) => l.trim().split("\t")).filter((p) => p.length === 2 && p[1].startsWith("refs/heads/"))
+    .map(([sha, ref]) => ({ sha, branch: ref.slice("refs/heads/".length) }));
+  const out: { branch: string; to: string }[] = [];
+  for (const { sha, branch } of heads) {
+    // An unknown object makes --contains fail: that, too, means "bring it back".
+    const contained = await inMain("for-each-ref", "--count=1", "--format=x", "--contains", sha, `refs/heads/${branch}`, `refs/heads/ended/${branch}-*`);
+    if (contained.code === 0 && contained.stdout.trim()) continue;
+    const fetch = (to: string) => inMain("fetch", "--quiet", "--no-tags", own, `refs/heads/${branch}:refs/heads/${to}`);
+    if ((await fetch(branch)).code === 0) { out.push({ branch, to: branch }); continue; }
+    const to = endedBranch(branch, at);
+    const r = await fetch(to);
+    if (r.code !== 0) throw new Error(`bringing ${branch} back from ${own} failed: ${r.stderr.trim()}`);
+    out.push({ branch, to });
+  }
+  return out;
 }
 
 export async function addWorktree(bare: string, dest: string, branch: string | null, from: string, siblings: string[] = [], onProgress?: (p: CloneProgress) => void): Promise<void> {
@@ -490,7 +580,9 @@ export async function addWorktree(bare: string, dest: string, branch: string | n
   // (workspace on an unborn branch), so the new shape must be able to as well — otherwise
   // "create an empty repo and open a session in it right away" would stop working.
   const has = async (ref: string) => (await sh(bare, "git", ...safe, "rev-parse", "--verify", "--quiet", ref)).code === 0;
-  const unborn = !await has(`${from}^{commit}`);
+  // A session's own bare clone (createSessionBare) has no local default branch unless it sits on it —
+  // `origin/<from>` alone is not an empty repo.
+  const unborn = !await has(`${from}^{commit}`) && !await has(`refs/remotes/origin/${from}^{commit}`);
   // An existing branch is ADOPTED, not reset. `-B` would also not fail on repeatedly creating a session with
   // the same number (`nextSessionId` fills gaps from the bottom), but
   // it would move the branch to `from` — i.e. discard the ended session's commits into the reflog.

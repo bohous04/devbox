@@ -1,0 +1,120 @@
+import { afterEach, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_CONFIG } from "../src/config";
+import { getSession, openDb } from "../src/db";
+import { setUntrustedGitRoots } from "../src/safeGit";
+import { SessionManager } from "../src/sessions";
+import { sh } from "./helpers/sh";
+
+// DEVBOX-182 through SessionManager: real git, a fake `docker` in PATH that only logs its argv.
+const savedPath = process.env.PATH;
+afterEach(() => { process.env.PATH = savedPath; });
+
+function fakeDocker(): () => string[] {
+  const dir = mkdtempSync(join(tmpdir(), "fake-docker-"));
+  const log = join(dir, "log");
+  writeFileSync(log, "");
+  writeFileSync(join(dir, "docker"), `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1" in exec) echo 27.0;; esac\nexit 0\n`);
+  chmodSync(join(dir, "docker"), 0o755);
+  process.env.PATH = `${dir}:${savedPath}`;
+  return () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+}
+
+function setup() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "devd-own-bare-")));
+  const origin = join(root, "origin.git");
+  sh(root, "git", "init", "--bare", "-b", "main", origin);
+  const seed = mkdtempSync(join(tmpdir(), "seed-"));
+  sh(seed, "git", "init", "-b", "main"); sh(seed, "git", "config", "user.email", "t@t"); sh(seed, "git", "config", "user.name", "t");
+  writeFileSync(join(seed, "f.txt"), "x\n");
+  sh(seed, "git", "add", "."); sh(seed, "git", "commit", "-m", "init"); sh(seed, "git", "push", origin, "HEAD:main");
+  const db = openDb(":memory:");
+  const mgr = new SessionManager({ db, cfg: structuredClone(DEFAULT_CONFIG), root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"], controlRoot: join(root, "ctl"), dind: false });
+  return { db, mgr, root, origin, main: join(root, "acme", "app.git") };
+}
+
+const runOf = (lines: string[], id: string) => lines.find((l) => l.startsWith("run ") && l.includes(`--name ${id} `)) ?? "";
+
+test("each new session gets its own bare clone; the repo's is mounted only read-only", async () => {
+  const log = fakeDocker();
+  const { db, mgr, root, origin, main } = setup();
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin });
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin, fresh: true });
+
+  for (const id of ["dev-acme-app", "dev-acme-app-2"]) {
+    const own = join(root, "_sessions", `${id}.git`);
+    expect(getSession(db, id)?.bare).toBe(own);
+    const run = runOf(log(), id);
+    expect(run).toContain(`-v ${own}:${own} `);
+    expect(run).toContain(`-v ${main}/objects:${main}/objects:ro `);
+    expect(run).toContain(`-v ${main}/devbox-checkout-slots:${own}/devbox-checkout-slots `);
+    expect(run).not.toContain(`-v ${main}:${main}`);
+  }
+  // Both sessions sit on their usual branches, each in its own bare clone.
+  expect(sh(join(root, "_sessions", "dev-acme-app"), "git", "rev-parse", "--abbrev-ref", "HEAD").stdout.trim()).toBe("main");
+  expect(sh(join(root, "_sessions", "dev-acme-app-2"), "git", "rev-parse", "--abbrev-ref", "HEAD").stdout.trim()).toBe("session/app-2");
+});
+
+test("end brings the session's branch back to the repo and removes its own bare clone", async () => {
+  fakeDocker();
+  const { mgr, root, origin, main } = setup();
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin });
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin, fresh: true });
+  const wt = join(root, "_sessions", "dev-acme-app-2");
+  sh(wt, "git", "config", "user.email", "t@t"); sh(wt, "git", "config", "user.name", "t");
+  writeFileSync(join(wt, "work.txt"), "w\n");
+  sh(wt, "git", "add", "."); sh(wt, "git", "commit", "-m", "session work");
+  const head = sh(wt, "git", "rev-parse", "HEAD").stdout.trim();
+
+  await mgr.end("dev-acme-app-2");
+
+  expect(sh(main, "git", "rev-parse", "refs/heads/session/app-2").stdout.trim()).toBe(head);
+  expect(existsSync(`${wt}.git`)).toBe(false);
+  expect(existsSync(wt)).toBe(false);
+});
+
+test("a kept worktree keeps its own bare clone, and its branch is still brought back", async () => {
+  fakeDocker();
+  const { mgr, root, origin, main } = setup();
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin });
+  const wt = join(root, "_sessions", "dev-acme-app");
+  writeFileSync(join(wt, "dirty.txt"), "uncommitted\n");
+
+  await mgr.end("dev-acme-app", "keep", { keepWorktree: true });
+
+  expect(existsSync(wt)).toBe(true);
+  expect(sh(wt, "git", "status", "--porcelain").stdout).toContain("dirty.txt");  // git in it still works
+  expect(sh(main, "git", "rev-parse", "refs/heads/main").code).toBe(0);
+});
+
+// The review's data-loss case end to end: a shared session's own bare stays restricted for safeGit after
+// its container is gone, and its agent set a key safeGit refuses. Ending must still keep the work.
+test("ending a shared session with a hostile own-bare config keeps its commits", async () => {
+  fakeDocker();
+  const { mgr, root, origin, main } = setup();
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin });
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin, fresh: true });
+  const wt = join(root, "_sessions", "dev-acme-app-2");
+  sh(wt, "git", "config", "user.email", "t@t"); sh(wt, "git", "config", "user.name", "t");
+  writeFileSync(join(wt, "work.txt"), "w\n");
+  sh(wt, "git", "add", "."); sh(wt, "git", "commit", "-m", "session work");
+  const head = sh(wt, "git", "rev-parse", "HEAD").stdout.trim();
+  sh(`${wt}.git`, "git", "config", "url.git@example.com:.insteadOf", "https://example.com/");
+  setUntrustedGitRoots(() => [wt, `${wt}.git`]);
+  try { await mgr.end("dev-acme-app-2"); }
+  finally { setUntrustedGitRoots(null); }
+
+  expect(sh(main, "git", "rev-parse", "refs/heads/session/app-2").stdout.trim()).toBe(head);
+  expect(existsSync(`${wt}.git`)).toBe(false);
+  expect(existsSync(wt)).toBe(false);
+});
+
+test("recreating a session whose own bare clone vanished fails loudly instead of mounting an empty one", async () => {
+  fakeDocker();
+  const { mgr, root, origin } = setup();
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin });
+  rmSync(join(root, "_sessions", "dev-acme-app.git"), { recursive: true });
+  await expect(mgr.recreate("dev-acme-app")).rejects.toThrow(/own bare clone .* is missing/);
+});

@@ -5,7 +5,7 @@ import { endedAlready, HANDOFF_TRANSCRIPT, recordEnded, type ResumeSeed } from "
 import type { EndedSession } from "../../shared/ended";
 import { codexRemoteLaunchScope } from "./codexRemoteLaunch";
 import type { Database } from "bun:sqlite";
-import { chmodSync, existsSync, fchownSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, fchownSync, lchownSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { openDirNoFollow, withDir, writeFileAt, type DirHandle } from "./noFollowFs";
 import { basename, dirname, join } from "node:path";
 import { liveAgentPresent, staleAccountMounts } from "./accountMountRepair";
@@ -21,7 +21,7 @@ import { deleteEndInFlight, putEndInFlight } from "./endsInFlight";
 import { containerEnv, containerMountDestinations, containerState, execInContainer, removeContainer, runContainer, startContainer, stopContainer, type RunOpts } from "./docker";
 import { dockerArgv } from "./dockerTarget";
 import { inspectCanonicalWorkspace, removeStoppedWorkspaceContainer, type CanonicalWorkspaceContainer } from "./canonicalWorkspace";
-import { agentOwnedDir, archiveBranch, cloneBare, cloneRepo, conflictPrompt, type CloneProgress, defaultBranch, ensureWorktree, fetchBare, pullWithRebase, removeWorktree, sh, trackRemote, worktreeBranch, type PullResult } from "./git";
+import { agentOwnedDir, archiveBranch, cloneBare, cloneRepo, conflictPrompt, type CloneProgress, createSessionBare, defaultBranch, ensureWorktree, fetchBackBranches, fetchBare, pullWithRebase, removeWorktree, sh, trackRemote, worktreeBranch, type PullResult } from "./git";
 import { agentChownArgv } from "./agentRepos";
 import { contextLengthCached } from "./openrouterModels";
 import { allocatePortBase } from "./ports";
@@ -425,6 +425,54 @@ export function restoreBranch(recorded: string | null | undefined, project: stri
  *  no self-repair logic here. */
 export function worktreeMounts(bare: string, worktree: string): string[] {
   return [`${bare}:${bare}`, `${worktree}:${worktree}`];
+}
+
+/** Mounts of a session with its OWN bare clone (DEVBOX-182): its bare and worktree as above, the repo's
+ *  objects READ-ONLY at their host path (the own bare's `objects/info/alternates` points there), and the
+ *  repo's checkout-slot locks over the own bare's empty `devbox-checkout-slots`, so the storage guard's
+ *  per-repo limit on parallel checkouts still spans every session of the repo. Nothing else of the
+ *  repo's bare clone is visible: no container can plant hooks or config there for the other sessions. */
+export function sessionBareMounts(main: string, own: string, worktree: string): string[] {
+  return [
+    ...worktreeMounts(own, worktree),
+    `${join(main, "objects")}:${join(main, "objects")}:ro`,
+    `${join(main, "devbox-checkout-slots")}:${join(own, "devbox-checkout-slots")}`,
+  ];
+}
+
+/** The git a worktree session runs on: the repo's bare clone (`main`) and, for sessions created since
+ *  DEVBOX-182, the session's own bare clone (`own`); `own === null` = an older session that is a worktree
+ *  of `main` itself. */
+export interface SessionGit { main: string; own: string | null }
+
+export function sessionGit(root: string, s: Pick<SessionRow, "folder" | "project" | "repo" | "worktree" | "bare">): SessionGit | null {
+  return s.worktree ? { main: barePath(root, s.folder, s.project, s.repo), own: s.bare ?? null } : null;
+}
+
+function gitMounts(git: SessionGit, ws: string): string[] {
+  if (!git.own) return worktreeMounts(canonical(git.main), canonical(ws));
+  // Docker would create a missing one empty and root-owned: git in the container would be dead.
+  if (!existsSync(git.own)) throw new Error(`the session's own bare clone ${git.own} is missing — its branches lived only there`);
+  const main = canonical(git.main);
+  // Older sessions still mount the repo's bare clone rw, so their agents can replace these two with
+  // symlinks — docker would then bind any host path into THIS container. Only the real directories go.
+  // (Checked, not locked: such a container could still swap one between this check and `docker run`.
+  // That window closes when the repo's last older session ends.)
+  for (const name of ["objects", "devbox-checkout-slots"]) {
+    const p = join(main, name);
+    if (canonical(p) !== p) throw new Error(`${p} is not a plain directory of the repo's bare clone — refusing to mount it`);
+  }
+  return sessionBareMounts(main, canonical(git.own), canonical(ws));
+}
+
+/** The repo's checkout-slot directory must exist before docker bind-mounts it (docker would create
+ *  it root-owned, and the agent could not take a lock in it). */
+function ensureCheckoutSlots(main: string): void {
+  const slots = join(main, "devbox-checkout-slots");
+  if (existsSync(slots)) return;
+  mkdirSync(slots);
+  // lchown: an older session's agent could swap the fresh directory for a symlink to any host path.
+  if (process.getuid?.() === 0) lchownSync(slots, 1000, 1000);
 }
 
 /** A path with symlinks resolved. Git records canonical paths into both the worktree and the bare
@@ -962,8 +1010,9 @@ export class SessionManager {
   // does not have it and gets exactly the same mounts as before.
   // `remote` = the container will run on an InstaBox VM: no dind (R2), no prod-db keys, no
   // local mkdir of transcripts and with a devd address reachable from the VM (Tailscale).
-  private async runOpts(id: string, ws: string, portBase: number, project: string, repo: string, agent: AgentName, runtime: SessionRuntime, bare?: string | null, remote?: { devdUrl: string }): Promise<RunOpts> {
+  private async runOpts(id: string, ws: string, portBase: number, project: string, repo: string, agent: AgentName, runtime: SessionRuntime, git?: SessionGit | null, remote?: { devdUrl: string }): Promise<RunOpts> {
     const projectsDir = remote ? this.claudeProjectsDir(id) : await this.ensureClaudeProjectsDir(id);
+    if (git?.own) ensureCheckoutSlots(git.main);
     const prod = remote ? [] : await this.prodMounts(project, repo);
     const dind = !!this.d.dind && !remote;
     const devdUrl = remote?.devdUrl ?? this.d.devdUrl ?? DEFAULT_DEVD_URL;
@@ -972,7 +1021,7 @@ export class SessionManager {
       ...(dind ? { network: dindNetwork(id) } : {}),
       portBase, portsPerSession: this.d.cfg.settings.portsPerSession,
       bindIp: this.d.bindIp,
-      extraMounts: [...(this.d.extraMounts ?? []), `${this.controlDir(id)}:/run/devd`, `${this.d.root}/_inbox:/inbox:ro`, `${projectsDir}:/home/dev/.claude/projects/-workspace`, ...(bare ? worktreeMounts(canonical(bare), canonical(ws)) : []), ...credentialMounts(this.d.ghConfigDir && existsSync(this.d.ghConfigDir) ? this.d.ghConfigDir : undefined, this.gitTokensFor(id, remote?.devdUrl)), ...prod, ...this.accountMounts(), ...codexV2Mounts(runtime)],
+      extraMounts: [...(this.d.extraMounts ?? []), `${this.controlDir(id)}:/run/devd`, `${this.d.root}/_inbox:/inbox:ro`, `${projectsDir}:/home/dev/.claude/projects/-workspace`, ...(git ? gitMounts(git, ws) : []), ...credentialMounts(this.d.ghConfigDir && existsSync(this.d.ghConfigDir) ? this.d.ghConfigDir : undefined, this.gitTokensFor(id, remote?.devdUrl)), ...prod, ...this.accountMounts(), ...codexV2Mounts(runtime)],
       cmd: this.d.cmd,
       env: {
         DEVD_SESSION_ID: id,
@@ -1028,7 +1077,8 @@ export class SessionManager {
       // Without it a second `dev <repo>` would silently create an extra container. Without `fresh` it
       // attaches to an existing session of the repo (see existingSessionId), and only when there is none
       // is a new one created.
-      const leftover = (id: string) => existsSync(sessionWorktreePath(this.d.root, id));
+      // A leftover own bare clone (`<id>.git`) blocks the number too: createSessionBare refuses to reuse it.
+      const leftover = (id: string) => existsSync(sessionWorktreePath(this.d.root, id)) || existsSync(`${sessionWorktreePath(this.d.root, id)}.git`);
       // A request with an explicit runtime does not attach to a session of the other runtime: a chat request must
       // not silently land in a tmux one. `joinRuntimes` (a request that named no runtime, see POST /api/sessions)
       // lists the runtimes it may join, preferred first; `runtime` then only decides a new session.
@@ -1150,6 +1200,10 @@ export class SessionManager {
       : isBareLayout(this.d.root, t.folder, t.project, t.repo) || !existsSync(ws)
         ? sessionWorktreePath(this.d.root, id)
         : null;
+    // A new worktree session gets its own bare clone next to its worktree (DEVBOX-182); an existing one
+    // keeps what its row says — NULL = a worktree of the repo's bare clone, as before.
+    const own = existing ? existing.bare ?? null : worktree ? `${worktree}.git` : null;
+    const gitBare = own ?? bare;                       // the bare clone this session's worktree belongs to
     const dir = worktree ?? ws;                        // working directory of THIS session
     const phases = new OpenPhases(() => this.mono());
     this.openPhases.set(openKey(t), phases);
@@ -1197,12 +1251,18 @@ export class SessionManager {
         const archived = await archiveBranch(bare, branch, new Date(this.now()));
         if (archived) logEvent(this.d.db, id, "branch-archived", { from: branch, to: archived });
       }
-      // Siblings = worktrees of the other sessions of the SAME repo. Their registrations are normalized
-      // to host paths before `addWorktree` runs prune — otherwise prune would
-      // unregister a live session whose `gitdir` points into the container.
-      const siblings = sameRepo.map((r) => r.worktree).filter((w): w is string => !!w);
       progress({ step: "worktree" });
-      const state = await ensureWorktree(bare, worktree, branch, await defaultBranch(bare), siblings, (git) => progress({ step: "worktree", git }));
+      if (own && !existsSync(own)) {
+        // Recreating it would silently drop every commit the session had not pushed or ended with.
+        if (existing) throw new Error(`${id}: its own bare clone ${own} is missing — its branches lived only there`);
+        await createSessionBare(bare, own, await defaultBranch(bare), branch);
+        logEvent(this.d.db, id, "session-bare", { path: own });
+      }
+      // Siblings = worktrees of the other sessions of the SAME bare clone. Their registrations are normalized
+      // to host paths before `addWorktree` runs prune — otherwise prune would
+      // unregister a live session whose `gitdir` points into the container. An own bare clone has none.
+      const siblings = own ? [] : sameRepo.filter((r) => !r.bare).map((r) => r.worktree).filter((w): w is string => !!w);
+      const state = await ensureWorktree(gitBare, worktree, branch, await defaultBranch(gitBare), siblings, (git) => progress({ step: "worktree", git }));
       if (state !== "ok") {
         // The worktree metadata (registration in the bare clone, `.git` in the worktree, the computed index)
         // was written by root; the container runs as uid 1000. Without the chown git could not commit in it.
@@ -1246,7 +1306,7 @@ export class SessionManager {
 
     // After root git ops, before the container starts (uid 1000); the bare clone for the same
     // reason. Independent trees, so in parallel.
-    await Promise.all([this.ensureOwned(dir), bornWorktree ? this.ownBare(bare) : undefined]);
+    await Promise.all([this.ensureOwned(dir), bornWorktree ? this.ownBare(gitBare) : undefined]);
 
     if (existing) {
       // Reality, not the DB: after a live agent swap (agentSwitch.ts) the container has a different
@@ -1267,7 +1327,7 @@ export class SessionManager {
           await removeContainer(id);
         }
         await this.ensureDind(id);
-        await this.runContainer(await this.runOpts(id, dir, existing.port_base, t.project, t.repo, agent, storedRuntime(existing), worktree ? bare : null));
+        await this.runContainer(await this.runOpts(id, dir, existing.port_base, t.project, t.repo, agent, storedRuntime(existing), worktree ? { main: bare, own } : null));
         // Audit log: an agent switch is always logged, even when the container was missing and would
         // have to be created again anyway — "agent-switch" carries more information than a plain "recreate".
         if (switching) logEvent(this.d.db, id, "agent-switch", { from: existing.agent ?? "claude", to: agent });
@@ -1284,13 +1344,13 @@ export class SessionManager {
     const row: SessionRow = {
       id, folder: t.folder, project: t.project, repo: t.repo, container: id, port_base,
       status: "running", solo: 0, created_at: this.now(), last_active_at: this.now(), important: 0, agent,
-      worktree, branch: settledBranch, runtime: t.runtime ?? "tmux",
+      worktree, branch: settledBranch, bare: own, runtime: t.runtime ?? "tmux",
     };
     insertSession(this.d.db, row);
     try {
       progress({ step: "container", detail: "waiting for the docker sidecar" });
       const [opts] = await Promise.all([
-        this.runOpts(id, dir, port_base, t.project, t.repo, agent, row.runtime!, worktree ? bare : null),
+        this.runOpts(id, dir, port_base, t.project, t.repo, agent, row.runtime!, worktree ? { main: bare, own } : null),
         earlyDind ?? this.ensureDind(id),
       ]);
       progress({ step: "container", detail: "starting the container" });
@@ -1402,14 +1462,13 @@ export class SessionManager {
     if (s.host === "instabox") throw new Error("Recreate is not supported for InstaBox sessions (v1)");
     const ws = workspacePath(this.d.root, s.folder, s.project, s.repo);
     const dir = s.worktree ?? ws;
-    const bare = barePath(this.d.root, s.folder, s.project, s.repo);
     const agent = s.agent ?? "claude";
     this.revokeShares(id);
     await this.checkpointRecovery(id);
     await this.preserveBeforeReplace(id, s.container);
     await removeContainer(id);
     await this.ensureDind(id);
-    await this.runContainer(await this.runOpts(id, dir, s.port_base, s.project, s.repo, agent, storedRuntime(s), s.worktree ? bare : null));
+    await this.runContainer(await this.runOpts(id, dir, s.port_base, s.project, s.repo, agent, storedRuntime(s), sessionGit(this.d.root, s)));
     updateSession(this.d.db, id, { status: "running", last_active_at: this.now() });
     logEvent(this.d.db, id, "recreate", { reason });
     return getSession(this.d.db, id)!;
@@ -1493,7 +1552,7 @@ export class SessionManager {
         create: async s => {
           this.revokeShares(id); // this create() = a missing container is being created again
           await this.runContainer(await this.runOpts(id, workspace(s), s.port_base, s.project, s.repo,
-            s.agent ?? "claude", storedRuntime(s), s.worktree ? barePath(this.d.root, s.folder, s.project, s.repo) : null));
+            s.agent ?? "claude", storedRuntime(s), sessionGit(this.d.root, s)));
         },
         start: s => startContainer(s.container),
         ready: () => this.requireRecoveryReady(id),
@@ -1529,7 +1588,7 @@ export class SessionManager {
         create: async (row) => {
           this.revokeShares(id); // no-op if the session did not have a row yet (fresh Remote resume)
           await this.runContainer(await this.runOpts(id, route.cwd, row.port_base,
-            row.project, row.repo, row.agent ?? "codex", storedRuntime(getSession(this.d.db, id)!) /* inserted before create */, route.restore.bare));
+            row.project, row.repo, row.agent ?? "codex", storedRuntime(getSession(this.d.db, id)!) /* inserted before create */, route.restore.bare ? { main: route.restore.bare, own: null } : null));
         },
         allocatePort: () => allocatePortBase(this.d.db, this.d.cfg.settings),
         insert: (row) => insertSession(this.d.db, row),
@@ -1683,8 +1742,24 @@ export class SessionManager {
       // would be destructive. Orphaned branches are an acceptable price.
       // `worktree === null` means a repo in the old form with a SHARED workspace — that one
       // must not be deleted, it also belongs to the other sessions over the same repo.
-      if (s.worktree && !opts.keepWorktree && !keepRemote) {
-        await removeWorktree(barePath(this.d.root, s.folder, s.project, s.repo), s.worktree);
+      const git = sessionGit(this.d.root, s);
+      // An own bare clone (DEVBOX-182) holds the session's branches: they go back to the repo's bare
+      // clone first, kept worktree or not, so that ending still loses nothing. The container is gone,
+      // so nothing writes the own bare while git reads it. A failure throws: the own bare must stay.
+      if (git?.own && existsSync(git.own)) {
+        const moved = await fetchBackBranches(git.main, git.own, new Date(this.now()));
+        logEvent(this.d.db, id, "branches-returned", { branches: moved });
+      }
+      // A kept worktree keeps its own bare clone too: git in it needs it.
+      if (git && s.worktree && !opts.keepWorktree && !keepRemote) {
+        if (git.own) {
+          // Its registration lives in the own bare, so both go together, without git: a shared session's
+          // own bare stays restricted for safeGit even now. Every branch is in the repo's bare (above).
+          rmSync(s.worktree, { recursive: true, force: true });
+          rmSync(git.own, { recursive: true, force: true });
+        } else {
+          await removeWorktree(git.main, s.worktree);
+        }
       }
       this.d.revokePlaceholder?.(id);   // the dummy must not outlive the session it belonged to
       await this.cleanupDind(id, false);
