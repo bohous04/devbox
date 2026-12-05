@@ -100,7 +100,7 @@ final class ThreadWindows {
 
     /// The connection settings changed: stores of the old client go; windows build new ones.
     func dropStores() {
-        for s in stores.values { s.stop() }
+        for s in stores.values { s.stopAll() }
         stores = [:]
         endedStores = [:]
     }
@@ -131,7 +131,7 @@ final class ThreadWindows {
     private func dropIfUnshown(_ threadId: String) {
         guard !windows.contains(where: { $0.threadId == threadId }) else { return }
         save(threadId)
-        stores.removeValue(forKey: threadId)?.stop()
+        stores.removeValue(forKey: threadId)?.stopAll()
     }
 
     private func save(_ threadId: String) {
