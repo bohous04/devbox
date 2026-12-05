@@ -206,9 +206,13 @@ class InboxSettler: ObservableObject {
         confirming = nil
     }
 
-    /// The alert went away. Its dismissal can come before the button that answered it runs (`confirm`,
-    /// `cancelConfirm`), so it says nothing of the answer.
-    func dismissConfirm() { confirming = nil }
+    /// The alert showing `c` went away. Its dismissal can come before the button that answered it runs (`confirm`,
+    /// `cancelConfirm`), so it says nothing of the answer. Only `c` goes: on the Mac a question asked in another window
+    /// replaces it, and SwiftUI then dismisses the first window's alert through its binding.
+    func dismissConfirm(_ c: Confirming?) {
+        guard let c, c == confirming else { return }
+        confirming = nil
+    }
 
     private func settle(_ item: InboxItem, in store: InboxStore, confirmed: Bool, window: ObjectIdentifier? = nil) async {
         let title = InboxView.rowTitle(item)
@@ -323,7 +327,7 @@ struct SettleConfirmation: ViewModifier {
     func body(content: Content) -> some View {
         let shown = Self.shows(settler.confirming, in: window) ? settler.confirming : nil
         content.alert(shown?.question ?? "",
-                      isPresented: Binding(get: { shown != nil }, set: { if !$0 { settler.dismissConfirm() } }),
+                      isPresented: Binding(get: { shown != nil }, set: { if !$0 { settler.dismissConfirm(shown) } }),
                       presenting: shown) { c in
             Button("End Session", role: .destructive) { Task { await settler.confirm(c, in: store) } }
             Button("Cancel", role: .cancel) { settler.cancelConfirm(c) }
