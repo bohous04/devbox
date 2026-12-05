@@ -21,13 +21,16 @@ final class MacSidebarChromeTests: XCTestCase {
 
     func testProbeSelectedRowMovesIntoWorking() throws {
         guard ProcessInfo.processInfo.environment["CHROME_PROBE"] != nil else { throw XCTSkip("probe off") }
-        for open in [false, true] {
-            MacSidebarLayout.debugOpenShelves = open ? ["Working"] : []
-            try probe(open: open)
+        for extra in [0, 40] {
+            for open in [false, true] {
+                MacSidebarLayout.debugOpenShelves = open ? ["Working"] : []
+                try probe(open: open, extra: extra)
+            }
         }
     }
 
-    private func probe(open: Bool) throws {
+    /// `extra`: idle tmux rows added under the fixture's, the list then scrolled to its end, as the owner's was.
+    private func probe(open: Bool, extra: Int) throws {
         var selected: String? = nil
         MacSidebarLayout.debugMeasure = { name, value in print("CHROME measure \(name)=\(Int(value))") }
         defer { MacSidebarLayout.debugMeasure = nil }
@@ -49,8 +52,18 @@ final class MacSidebarChromeTests: XCTestCase {
         func spin(_ s: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
         let deadline = Date().addingTimeInterval(8)
         while state.inbox?.items == nil, Date() < deadline { spin(0.1) }
+        if extra > 0, let store = state.inbox, let base = store.items?.first(where: { $0.sessionId == "dev-lumen-onboarding" }) {
+            store.items = (store.items ?? []) + (0..<extra).map { n in
+                InboxItem(sessionId: "dev-extra-\(n)", runtime: .tmux, title: "Extra \(n)", project: base.project, repo: base.repo,
+                          agent: base.agent, branch: nil,
+                          attention: Attention(section: .idle, reason: nil, since: base.attention.since + (n + 1) * 60_000, until: nil),
+                          lastText: nil, topic: nil)
+            }
+            spin(1)
+            if let list = Self.lists(window).first { list.scrollRowToVisible(list.numberOfRows - 1) }
+        }
         spin(1.5)
-        let tag = "open=\(open)"
+        let tag = "extra=\(extra) open=\(open)"
         print("CHROME \(tag) start: \(Self.describe(window))")
         let lists = Self.lists(window)
         print("CHROME \(tag) chain: \(Self.chain(from: lists.last!, to: lists.first!))")

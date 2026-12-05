@@ -7,7 +7,8 @@ extension XCTestCase {
     /// the window to the screen's full height.
     func launchMac(events: String? = nil, select: String? = nil, size: String = "1200x4000") -> XCUIApplication {
         let app = XCUIApplication()
-        var args = ["-DevboxFixtures", "demo", "-DevboxWindowSize", size]
+        // -DevboxLogSidebar: PROBE ONLY (drop before a PR), the sidebar's measures in the unified log ("SIDEBAR").
+        var args = ["-DevboxFixtures", "demo", "-DevboxWindowSize", size, "-DevboxLogSidebar"]
         if let events { args += ["-DevboxEvents", events] }
         if let select { args += ["-DevboxSelect", select] }
         app.launchArguments = args

@@ -223,6 +223,7 @@ struct MacInboxSidebar: View {
                 }
             }
             .listStyle(.sidebar)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { MacSidebarLayout.debugMeasure?("mainList", $0) }
             .focused($focusedList, equals: .list)
             .onKeyPress(.downArrow) { cross(down: true, seam) }
             .onChange(of: focusedList) { _, part in reveal(in: part, .list, proxy) }
@@ -395,6 +396,7 @@ struct MacInboxSidebar: View {
             .modifier(MacListContentHeight { shelfMeasure = MacSidebarLayout.ShelfMeasure(layout: layout, height: $0); MacSidebarLayout.debugMeasure?("shelfMeasure", $0) })
             // Measured afresh when shelves come back, not sized by the rows they had before.
             .onDisappear { shelfMeasure = nil }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { MacSidebarLayout.debugMeasure?("shelfFrame", $0) }
             .frame(height: MacSidebarLayout.shelfHeight(content: MacSidebarLayout.shelfContent(measured: shelfMeasure, layout: layout),
                                                         sidebar: sidebarHeight,
                                                         chrome: toolsHeight + footerHeight))

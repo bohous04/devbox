@@ -46,6 +46,13 @@ final class MacAppState: ObservableObject {
         loginItem = LoginItem(service: MainAppLoginItem(), defaults: .standard)
         #if DEBUG
         if let look = FixtureMode.appearance { NSApp.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua) }
+        // PROBE ONLY (drop before a PR): `-DevboxLogSidebar` logs the sidebar's measures with the key window's height.
+        if ProcessInfo.processInfo.arguments.contains("-DevboxLogSidebar") {
+            MacSidebarLayout.debugMeasure = { name, value in
+                let column = MainActor.assumeIsolated { NSApp.keyWindow?.contentLayoutRect.height ?? -1 }
+                NSLog("SIDEBAR %@=%.0f window=%.0f", name, value, column)
+            }
+        }
         // Fired on the main queue.
         FixtureEvents.onAppearance = { look in
             MainActor.assumeIsolated { NSApp.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua) }
