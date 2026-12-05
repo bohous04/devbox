@@ -96,6 +96,68 @@ final class MacSidebarChromeTests: XCTestCase {
         print("CHROME \(tag) resized: \(Self.describe(window))")
     }
 
+    /// The owner's inbox on 2026-12-02: about 9 list rows, Working 5, Settled 53 (shut). The selected list row turns
+    /// Working in the same runloop turn as it is picked (a click on a row that is moving), then dark mode.
+    func testProbeOwnersInbox() throws {
+        guard ProcessInfo.processInfo.environment["CHROME_PROBE"] != nil else { throw XCTSkip("probe off") }
+        for open in [[], ["Working"], ["Settled"]] as [Set<String>] {
+            MacSidebarLayout.debugOpenShelves = open
+            try ownersInbox(open: open)
+        }
+    }
+
+    private func ownersInbox(open: Set<String>) throws {
+        var selected: String? = "dev-acme-billing"
+        MacSidebarLayout.debugMeasure = { name, value in print("CHROME measure \(name)=\(Int(value))") }
+        defer { MacSidebarLayout.debugMeasure = nil }
+        NSApp.appearance = NSAppearance(named: .aqua)
+        defer { NSApp.appearance = nil }
+        let state = MacAppState(isTestRun: false, isFixtureRun: true)
+        state.appModel.reloadConfiguration()
+        let root = MacWindowContent(thread: Binding(get: { selected }, set: { selected = $0 }), page: .constant(nil),
+                                    newSession: .constant(false), findPending: .constant(false))
+            .environmentObject(state).environmentObject(state.appModel)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 1000),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: root)
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close(); state.inbox?.stop(); state.live?.stop() }
+        func spin(_ s: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
+        let deadline = Date().addingTimeInterval(8)
+        while state.inbox?.items == nil, Date() < deadline { spin(0.1) }
+        let store = try XCTUnwrap(state.inbox)
+        let base = try XCTUnwrap(store.items?.first { $0.sessionId == "dev-orchard-api-3" })
+        func extra(_ id: String, _ section: InboxSection, _ reason: AttentionReason?, ago minutes: Int) -> InboxItem {
+            InboxItem(sessionId: id, runtime: .tmux, title: id, project: base.project, repo: base.repo, agent: base.agent, branch: nil,
+                      attention: Attention(section: section, reason: reason,
+                                           since: Int(Date().timeIntervalSince1970 * 1000) - minutes * 60_000, until: nil),
+                      lastText: nil, topic: nil)
+        }
+        store.items = (store.items ?? []) + (0..<2).map { extra("dev-work-\($0)", .working, .running, ago: $0 + 1) }
+            + (0..<51).map { extra("dev-done-\($0)", .settled, .completed, ago: 600 + $0) }
+        spin(1.5)
+        let tag = "owners open=\(open.sorted())"
+        print("CHROME \(tag) start: \(Self.describe(window))")
+        // The pick and the move in one turn.
+        let target = "dev-orchard-api-3"
+        selected = target
+        store.items = store.items?.map { $0.sessionId == target ? Self.moved($0, to: .working) : $0 }
+        for t in [0.05, 0.5, 1.5] {
+            spin(t)
+            print("CHROME \(tag) picked+moved+\(t): \(Self.describe(window)) selected=\(selected ?? "nil")")
+        }
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        spin(1.5)
+        print("CHROME \(tag) dark: \(Self.describe(window))")
+        // And back: the row finishes and returns to the list while still selected.
+        store.items = store.items?.map { $0.sessionId == target ? Self.moved($0, to: .needsYou) : $0 }
+        spin(1.5)
+        print("CHROME \(tag) back: \(Self.describe(window))")
+    }
+
     static func lists(_ window: NSWindow) -> [NSTableView] {
         let all = allViews(window.contentView!)
         func top(_ l: NSView) -> CGFloat { let v = l.enclosingScrollView ?? l; return v.convert(v.bounds, to: nil).maxY }

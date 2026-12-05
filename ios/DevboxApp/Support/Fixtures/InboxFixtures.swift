@@ -35,6 +35,18 @@ enum InboxFixtures {
         return routes
     }()
 
+    /// The `busy` set's inbox: the demo's rows plus two more working and fifty-one more settled tmux sessions, as a
+    /// long-used inbox has (Working 5, Settled 53).
+    static func busyItems(now: Date) -> [[String: Any]] {
+        let ms = Int(now.timeIntervalSince1970 * 1000)
+        func row(_ id: String, _ section: String, _ reason: String, ago minutes: Int) -> [String: Any] {
+            ["sessionId": id, "runtime": "tmux", "title": "lumen/app", "project": "lumen", "repo": "app", "agent": "claude",
+             "attention": ["section": section, "reason": reason, "since": ms - minutes * 60_000]]
+        }
+        return items(now: now) + (0..<2).map { row("dev-lumen-app-w\($0)", "working", "running", ago: $0 + 1) }
+            + (0..<51).map { row("dev-lumen-app-s\($0)", "settled", "completed", ago: 600 + $0 * 7) }
+    }
+
     private static func listed(_ id: String) -> [String: Any] { items(now: Date()).first { $0["sessionId"] as? String == id }! }
 
     /// devd's settle: it ends the session after its grace (endsAt), and asks first for one that waits or works.

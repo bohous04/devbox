@@ -8,12 +8,13 @@ import os
 enum FixtureMode {
     typealias Responder = (URLRequest) -> FixtureResponse
     /// A set maps a request ("GET /api/inbox", query ignored) to its response. Sets register here by name.
-    /// `empty`: the demo with nothing in the inbox. `offline`: no route at all, so every request fails as an
+    /// `empty`: the demo with nothing in the inbox. `busy`: the demo with full Working and Settled shelves. `offline`: no route at all, so every request fails as an
     /// unreachable devd's would (the load error states).
     static let sets: [String: [String: Responder]] = [
         "demo": demo,
         "empty": demo.merging(["GET /api/inbox": { _ in .json(["items": [Any]()]) }]) { _, empty in empty },
         "offline": [:],
+        "busy": demo.merging(["GET /api/inbox": { _ in .json(["items": InboxFixtures.busyItems(now: Date())]) }]) { _, busy in busy },
     ]
 
     private static let demo: [String: Responder] =
