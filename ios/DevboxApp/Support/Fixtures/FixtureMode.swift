@@ -8,11 +8,18 @@ import os
 enum FixtureMode {
     typealias Responder = (URLRequest) -> FixtureResponse
     /// A set maps a request ("GET /api/inbox", query ignored) to its response. Sets register here by name.
+    /// `empty`: the demo with nothing in the inbox. `offline`: no route at all, so every request fails as an
+    /// unreachable devd's would (the load error states).
     static let sets: [String: [String: Responder]] = [
-        "demo": InboxFixtures.routes.merging(ThreadFixtures.routes) { _, _ in fatalError("two fixtures for one route") }
-            .merging(DashboardFixtures.routes) { _, _ in fatalError("two fixtures for one route") }
-            .merging(MirrorFixtures.routes) { _, _ in fatalError("two fixtures for one route") },
+        "demo": demo,
+        "empty": demo.merging(["GET /api/inbox": { _ in .json(["items": [Any]()]) }]) { _, empty in empty },
+        "offline": [:],
     ]
+
+    private static let demo: [String: Responder] =
+        InboxFixtures.routes.merging(ThreadFixtures.routes) { _, _ in fatalError("two fixtures for one route") }
+            .merging(DashboardFixtures.routes) { _, _ in fatalError("two fixtures for one route") }
+            .merging(MirrorFixtures.routes) { _, _ in fatalError("two fixtures for one route") }
 
     /// The requested set's name, or nil when the argument is absent. An unknown name stops the app: a screenshot of
     /// the wrong data must not pass for the right one. Settable for the Mac's offscreen screenshot test, which runs in
@@ -148,6 +155,18 @@ final class FixtureURLProtocol: URLProtocol {
     @objc private func deliver(_ frame: Data) {
         guard thread != nil else { return }
         client?.urlProtocol(self, didLoad: frame)
+    }
+
+    /// Drops this open stream, as a lost connection does, from any thread.
+    func fail() {
+        guard let thread else { return }
+        perform(#selector(drop), on: thread, with: nil, waitUntilDone: false)
+    }
+
+    @objc private func drop() {
+        guard thread != nil else { return }
+        thread = nil
+        client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
     }
 }
 #endif

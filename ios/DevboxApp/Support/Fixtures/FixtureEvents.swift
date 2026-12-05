@@ -6,6 +6,9 @@ import Foundation
 /// by then). Events:
 /// - `<sessionId>=<section>[:<reason>]`: devd moves that session (an `inbox` frame on the open inbox streams; the
 ///   inbox route answers with the moved row from then on, so a reload agrees with the frame).
+/// - `<sessionId>=removed`: the session leaves the inbox (a removal frame; the inbox route leaves it out).
+/// - `inbox=garbled`: an inbox frame the app cannot read.
+/// - `stream=down|up`: the inbox stream drops and is refused (503) until `up`.
 /// - `<sessionId>.activity=busy|waiting|idle`: devd's look at a tmux pane changes (a `mirror` frame on that
 ///   session's open mirror streams, and its mirror route from then on).
 /// - `appearance=light|dark`: the system's appearance switches, as the automatic dark mode does (the Mac applies it).
@@ -15,6 +18,9 @@ enum FixtureEvents {
         case move(sessionId: String, section: String, reason: String?)
         case activity(sessionId: String, activity: String)
         case appearance(String)
+        case removed(sessionId: String)
+        case garbled
+        case stream(up: Bool)
     }
 
     struct Event: Equatable {
@@ -45,7 +51,15 @@ enum FixtureEvents {
             let what = timed[0].split(separator: "=")
             guard what.count == 2 else { return nil }
             let (name, value) = (String(what[0]), String(what[1]))
-            if name == "appearance" {
+            if name == "inbox" {
+                guard value == "garbled" else { return nil }
+                out.append(Event(at: at, change: .garbled))
+            } else if name == "stream" {
+                guard ["down", "up"].contains(value) else { return nil }
+                out.append(Event(at: at, change: .stream(up: value == "up")))
+            } else if value == "removed" {
+                out.append(Event(at: at, change: .removed(sessionId: name)))
+            } else if name == "appearance" {
                 guard ["light", "dark"].contains(value) else { return nil }
                 out.append(Event(at: at, change: .appearance(value)))
             } else if name.hasSuffix(".activity") {
@@ -63,6 +77,16 @@ enum FixtureEvents {
     /// The moves that already happened, by session: the inbox route applies them.
     static var moved: [String: (section: String, reason: String?, since: Int)] {
         lock.withLock { applied }
+    }
+
+    /// The sessions that already left the inbox: the inbox route leaves them out.
+    static var removedIds: Set<String> {
+        lock.withLock { gone }
+    }
+
+    /// Whether the inbox stream is down (`stream=down`): its route then refuses.
+    static var streamDown: Bool {
+        lock.withLock { down }
     }
 
     /// The pane activities that already changed, by session: the mirror route applies them.
@@ -97,6 +121,18 @@ enum FixtureEvents {
                 fatalError("-DevboxEvents moves \(id), which the fixture inbox does not have")
             }
             send("inbox", row, on: .inbox)
+        case .removed(let id):
+            lock.withLock { _ = gone.insert(id) }
+            send("inbox", ["sessionId": id, "removed": true], on: .inbox)
+        case .garbled:
+            let frame = Data("event: inbox\ndata: {\"sessionId\": 7, \"attention\": [\n\n".utf8)
+            lock.withLock { streams.filter { $0.0 == .inbox }.compactMap(\.1.value) }.forEach { $0.send(frame) }
+        case .stream(let up):
+            let open: [FixtureURLProtocol] = lock.withLock {
+                down = !up
+                return up ? [] : streams.filter { $0.0 == .inbox }.compactMap(\.1.value)
+            }
+            open.forEach { $0.fail() }
         case .activity(let id, let activity):
             lock.withLock { looked[id] = activity }
             guard let info = MirrorFixtures.info(id) else { fatalError("-DevboxEvents changes \(id), which has no fixture mirror") }
@@ -121,5 +157,7 @@ enum FixtureEvents {
     nonisolated(unsafe) private static var streams: [(Channel, Weak)] = []
     nonisolated(unsafe) private static var applied: [String: (section: String, reason: String?, since: Int)] = [:]
     nonisolated(unsafe) private static var looked: [String: String] = [:]
+    nonisolated(unsafe) private static var gone: Set<String> = []
+    nonisolated(unsafe) private static var down = false
 }
 #endif

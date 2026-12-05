@@ -3,12 +3,12 @@ import XCTest
 /// The Mac app on the DEBUG fixtures (`-DevboxFixtures demo`): no devd is ever reached, and the run keeps a throwaway
 /// window list and registers no login item (MacAppState.isFixtureRun).
 extension XCTestCase {
-    /// `events`: FixtureEvents' script (`-DevboxEvents`). The default size is taller than any screen, so AppKit fits
+    /// `set`: the fixture set (demo, empty, offline). `events`: FixtureEvents' script (`-DevboxEvents`). The default size is taller than any screen, so AppKit fits
     /// the window to the screen's full height.
-    func launchMac(events: String? = nil, select: String? = nil, size: String = "1200x4000") -> XCUIApplication {
+    func launchMac(set: String = "demo", events: String? = nil, select: String? = nil, size: String = "1200x4000") -> XCUIApplication {
         let app = XCUIApplication()
         // -DevboxLogSidebar: PROBE ONLY (drop before a PR), the sidebar's measures in the unified log ("SIDEBAR").
-        var args = ["-DevboxFixtures", "demo", "-DevboxWindowSize", size, "-DevboxLogSidebar"]
+        var args = ["-DevboxFixtures", set, "-DevboxWindowSize", size, "-DevboxLogSidebar"]
         if let events { args += ["-DevboxEvents", events] }
         if let select { args += ["-DevboxSelect", select] }
         app.launchArguments = args

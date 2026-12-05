@@ -13,8 +13,12 @@ enum InboxFixtures {
             "GET /api/inbox": { _ in .json(["items": items(now: Date())]) },
             // The inbox's stream carries FixtureEvents' moves; a thread's (`?session=`) stays quiet.
             "GET /api/stream": { request in
+                let inbox = request.url?.query?.contains("session=") != true
+                if inbox, FixtureEvents.streamDown {
+                    return FixtureResponse(status: 503, body: Data(#"{"error":"fixture stream down"}"#.utf8))
+                }
                 var stream = FixtureResponse.openStream
-                stream.events = request.url?.query?.contains("session=") == true ? nil : .inbox
+                stream.events = inbox ? .inbox : nil
                 return stream
             },
         ]
@@ -106,10 +110,10 @@ enum InboxFixtures {
         ])
     }
 
-    /// The rows as FixtureEvents left them: a moved row is in its new section since its move.
+    /// The rows as FixtureEvents left them: a moved row is in its new section since its move, a removed one gone.
     private static func movedByEvents(_ rows: [[String: Any]]) -> [[String: Any]] {
-        let moved = FixtureEvents.moved
-        return rows.map { row in
+        let moved = FixtureEvents.moved, gone = FixtureEvents.removedIds
+        return rows.filter { !gone.contains($0["sessionId"] as? String ?? "") }.map { row in
             guard let id = row["sessionId"] as? String, let move = moved[id] else { return row }
             var out = row
             var attention: [String: Any] = ["section": move.section, "since": move.since]
