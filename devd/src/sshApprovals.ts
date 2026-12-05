@@ -133,9 +133,7 @@ export function activateApproval(db: Database, id: string, session: string | nul
 export function liveGrant(
   db: Database, session: string | null, title: string, target: string | null, now = Date.now(), restricted = false,
 ): SshApprovalRow | undefined {
-  const scope = restricted
-    ? `share_id IN (SELECT id FROM terminal_shares WHERE session_id = ssh_approvals.session_id AND revoked_at IS NULL AND expires_at > $now)`
-    : `share_id IS NULL`;
+  const scope = restricted ? `share_id IS NOT NULL AND ${SHARE_LIVE}` : `share_id IS NULL`;
   return (db.query(`SELECT * FROM ssh_approvals
     WHERE session_id IS $session AND title = $title AND target IS $target AND (grant_permanent = 1 OR grant_until > $now)
       AND status IN ('approved','activated') AND ${scope}
@@ -143,29 +141,33 @@ export function liveGrant(
     .get({ $session: session, $title: title, $target: target, $now: now }) as SshApprovalRow | null) ?? undefined;
 }
 
+/** A grant asked under a share counts only while that share is live (final review I4); `$now` must be bound. */
+const SHARE_LIVE = `(share_id IS NULL OR share_id IN (SELECT id FROM terminal_shares
+  WHERE session_id = ssh_approvals.session_id AND revoked_at IS NULL AND expires_at > $now))`;
+
 /** Any live grant of the key for the session, regardless of target. Every path
  *  that KILLS the per-session ssh-agent must use this, not liveGrant: the agent
  *  holds the key, not a target, so killing it while another target's grant for the
  *  same key is still live would break that live grant. */
 export function liveKeyGrant(db: Database, session: string | null, title: string, now = Date.now()): SshApprovalRow | undefined {
   return (db.query(`SELECT * FROM ssh_approvals
-    WHERE session_id IS ? AND title = ? AND (grant_permanent = 1 OR grant_until > ?)
-      AND status IN ('approved','activated')
+    WHERE session_id IS $session AND title = $title AND (grant_permanent = 1 OR grant_until > $now)
+      AND status IN ('approved','activated') AND ${SHARE_LIVE}
     ORDER BY grant_permanent DESC, grant_until DESC LIMIT 1`)
-    .get(session, title, now) as SshApprovalRow | null) ?? undefined;
+    .get({ $session: session, $title: title, $now: now }) as SshApprovalRow | null) ?? undefined;
 }
 
 export function listGrants(db: Database, now = Date.now()): SshApprovalRow[] {
   return db.query(`SELECT * FROM ssh_approvals
-    WHERE (grant_permanent = 1 OR grant_until > ?) AND status IN ('approved','activated')
-    ORDER BY grant_permanent DESC, grant_until DESC`).all(now) as SshApprovalRow[];
+    WHERE (grant_permanent = 1 OR grant_until > $now) AND status IN ('approved','activated') AND ${SHARE_LIVE}
+    ORDER BY grant_permanent DESC, grant_until DESC`).all({ $now: now }) as SshApprovalRow[];
 }
 
-/** Permanent grants are only removed by explicit revocation. */
+/** Permanent grants are only removed by explicit revocation — or, when asked under a share, by that share ending. */
 export function expiredGrants(db: Database, now = Date.now()): SshApprovalRow[] {
   return db.query(`SELECT * FROM ssh_approvals
-    WHERE grant_permanent = 0 AND grant_until IS NOT NULL AND grant_until <= ?
-      AND status IN ('approved','activated')`).all(now) as SshApprovalRow[];
+    WHERE ((grant_permanent = 0 AND grant_until IS NOT NULL AND grant_until <= $now) OR NOT ${SHARE_LIVE})
+      AND status IN ('approved','activated')`).all({ $now: now }) as SshApprovalRow[];
 }
 
 /** Revocation is terminal and affects grants only, never pending approvals. */
