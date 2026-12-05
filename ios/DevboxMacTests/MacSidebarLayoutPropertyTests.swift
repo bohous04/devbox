@@ -127,6 +127,26 @@ final class MacSidebarLayoutPropertyTests: XCTestCase {
         }
     }
 
+    /// A blank search filters nothing, as InboxView.matches reads it: it opens no shelf, so a typed space does not
+    /// spill every shelf's rows into the sidebar. Whatever the sidebar calls not filtering, matches lets every row through.
+    func testABlankSearchFiltersNothing() throws {
+        XCTAssertFalse(MacSidebarLayout.filters(""))
+        XCTAssertFalse(MacSidebarLayout.filters("   "))
+        XCTAssertFalse(MacSidebarLayout.filters("\t \n"))
+        XCTAssertTrue(MacSidebarLayout.filters("a"))
+        XCTAssertTrue(MacSidebarLayout.filters("  api "))
+        let item = try JSONDecoder().decode(InboxItem.self, from: Data("""
+            {"sessionId":"dev-x","runtime":"chat","title":"Billing fix","project":"acme","repo":"api","agent":"claude",
+             "attention":{"section":"idle","since":0,"reason":null}}
+            """.utf8))
+        var rng = Seeded(state: 0x5EED_0006)
+        let alphabet: [Character] = [" ", "\t", "\n", "\u{00A0}", "\u{2003}", "a", "z", "é", "#"]
+        for _ in 0..<5_000 {
+            let q = String((0..<Int.random(in: 0...6, using: &rng)).map { _ in alphabet.randomElement(using: &rng)! })
+            if !MacSidebarLayout.filters(q) { XCTAssertTrue(InboxView.matches(item, q), "“\(q)”") }
+        }
+    }
+
     /// Any order of settles, landings, abandons and picks: a landing moves the selection only from the settled row
     /// it waited for, to a row of the same part shown now, or to nothing.
     func testSettleFollowNeverSelectsARowThatIsNotThere() {
