@@ -279,7 +279,12 @@ test("adopting keeps a sparse checkout sparse", async () => {
   sh(wt, "git", "sparse-checkout", "set", "--no-cone", "/f.txt");
   expect(existsSync(join(wt, "a.txt"))).toBe(false);
   await adoptWorktree(main, own, wt, "main");
-  sh(wt, "git", "checkout", "-q", "session/app-2");
+  // A sparse checkout turns on per-worktree config, where `core.bare` of a shared config would make
+  // every worktree of the clone a bare repository ("this operation must be run in a work tree").
+  expect(sh(wt, "git", "rev-parse", "--is-inside-work-tree").stdout.trim()).toBe("true");
+  expect(sh(wt, "git", "status", "--porcelain").code).toBe(0);
+  expect(sh(own, "git", "rev-parse", "--is-bare-repository").stdout.trim()).toBe("true");
+  expect(sh(wt, "git", "checkout", "-q", "session/app-2").code).toBe(0);
   expect(existsSync(join(wt, "a.txt"))).toBe(false);
   expect(existsSync(join(wt, "f.txt"))).toBe(true);
 });

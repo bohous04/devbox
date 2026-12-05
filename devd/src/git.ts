@@ -577,6 +577,14 @@ export async function adoptWorktree(main: string, own: string, worktree: string,
       };
       await git("fetch", "--quiet", "--no-tags", main, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*");
       await copyConfig(main, own, CHECKOUT_KEYS);
+      // With per-worktree config on, a `core.bare` in the shared config applies to every worktree and
+      // makes them all bare ("this operation must be run in a work tree"): it moves to the bare clone's
+      // own config.worktree, as `git sparse-checkout` does in the repo's bare clone.
+      const perWorktree = await sh(own, "git", "-C", own, "-c", `safe.directory=${own}`, "config", "--type=bool", "--get", "extensions.worktreeConfig");
+      if (perWorktree.stdout.trim() === "true") {
+        await git("config", "--file", join(own, "config.worktree"), "core.bare", "true");
+        await git("config", "--unset", "core.bare");
+      }
       await copyUpstreams(main, own);
       for (const r of regs) copyIn(r);
       await git("config", "--list");  // the copied config must parse, or the session comes up with git dead
