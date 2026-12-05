@@ -1,4 +1,4 @@
-import { chownSync, existsSync, fchownSync, lstatSync, rmdirSync, type Stats, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chownSync, closeSync, constants as fsConstants, existsSync, fchownSync, fstatSync, openSync, lstatSync, rmdirSync, type Stats, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { type DirHandle, withDir, writeFileAt } from "./noFollowFs";
 import { basename, dirname, join } from "node:path";
 import { redactArgv, run, timeoutFor, type RunResult } from "./proc";
@@ -479,9 +479,9 @@ const endedBranch = (branch: string, at: Date) =>
  *  `objects/info/alternates` (nothing is copied — the biggest repo is 35 GB); refs come from a local
  *  fetch of `main`'s `origin/*`; `origin` is the real upstream, so pulls and pushes from the session go
  *  there. The repo's local default branch is copied only for the session that sits on it (`branch ===
- *  null`) or when there is no `origin/<default>` to start from. Only the remote is taken from `main`'s
- *  config: the rest of it was written by agents. Throws on any failure — a half-made bare must not
- *  become a session. */
+ *  null`) or when there is no `origin/<default>` to start from. Only the remote and the commit identity
+ *  are taken from `main`'s config: the rest of it was written by agents. Throws on any failure — a
+ *  half-made bare must not become a session. */
 export async function createSessionBare(main: string, own: string, defaultBranchName: string, branch: string | null): Promise<void> {
   const inMain = (...args: string[]) => sh(main, "git", "-C", main, "-c", `safe.directory=${main}`, ...args);
   const remote = await inMain("config", "--get", "remote.origin.url");
@@ -510,6 +510,7 @@ export async function createSessionBare(main: string, own: string, defaultBranch
   if (process.getuid?.() === 0) chownSync(join(own, "devbox-checkout-slots"), AGENT_UID, AGENT_UID);
   await git("config", "remote.origin.url", url);
   await git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+  await copyConfig(main, own, IDENTITY_KEYS);
   const has = async (ref: string) => (await inMain("rev-parse", "--verify", "--quiet", ref)).code === 0;
   const tracked = await has(`refs/remotes/origin/${defaultBranchName}`);
   const copyDefault = (branch === null || !tracked) && await has(`refs/heads/${defaultBranchName}`);
@@ -521,6 +522,215 @@ export async function createSessionBare(main: string, own: string, defaultBranch
 }
 
 const mainObjects = (main: string) => join(realpathSync(main), "objects");
+
+// The identity commits in the repo were made under, set by an agent in the repo's bare clone (e.g. a
+// shared "Codex" author). Without it a commit in the session fails ("Author identity unknown").
+const IDENTITY_KEYS = ["user.name", "user.email"];
+// What an adopted worktree needs to check out as it did: a per-worktree sparse checkout lives in these.
+const CHECKOUT_KEYS = ["core.repositoryformatversion", "extensions.worktreeConfig", "core.sparseCheckout", "core.sparseCheckoutCone"];
+
+async function copyConfig(main: string, own: string, keys: string[]): Promise<void> {
+  for (const key of keys) {
+    const r = await sh(main, "git", "-C", main, "-c", `safe.directory=${main}`, "config", "--get", key);
+    if (r.code === 1) continue;  // not set
+    if (r.code !== 0) throw new Error(`reading ${key} of ${main} failed: ${r.stderr.trim()}`);
+    const w = await sh(own, "git", "-C", own, "-c", `safe.directory=${own}`, "config", key, r.stdout.replace(/\n$/, ""));
+    if (w.code !== 0) throw new Error(`setting ${key} in ${own} failed: ${w.stderr.trim()}`);
+  }
+}
+
+/** Moves an older session — a worktree of the repo's bare clone `main` — onto its own bare clone `own`
+ *  (DEVBOX-182), so it can be shared and its container stops mounting `main` read-write. The session
+ *  keeps what it had: its checked-out branch, index and work in progress (registrations are copied over
+ *  as they are), the worktrees its agent created inside it (`.worktrees/<x>`), every branch and tag of
+ *  `main`, the upstreams of its branches, the commit identity and the sparse-checkout setup. Call it
+ *  only while the session's container is gone.
+ *
+ *  `main` keeps each moved registration, locked, detached at that worktree's HEAD and with `gitdir`
+ *  pointing into `own` (so `git worktree repair` in `main` cannot switch the worktree back): until the
+ *  session ends its objects (staged files, a detached HEAD, the HEAD reflog) may exist only in `main`,
+ *  borrowed through alternates, and `main`'s gc keeps what a registered worktree references. Detached,
+ *  they no longer hold the session's branches, so ending can fast-forward them;
+ *  `releaseAdoptedRegistrations` removes them when the session ends.
+ *
+ *  Throws and leaves the session as it was when anything fails before the session's own worktree is
+ *  switched. Resumable: a worktree that already points into `own` (devd stopped part-way) is finished.
+ *  Old-shape containers can still write `main`, so nothing below it is followed through a symlink. */
+export async function adoptWorktree(main: string, own: string, worktree: string, defaultBranchName: string): Promise<void> {
+  const ownReal = canonicalOwn(own);
+  const regs = registrationsOf(main, ownReal, worktree);
+  const top = regs.find((r) => r.dotGit === join(worktree, ".git")) ?? adoptedAlready(ownReal, worktree);
+  if (!top) throw new Error(`${worktree} is not a worktree registered in ${main}`);
+  const owner = process.getuid?.() === 0 ? { uid: AGENT_UID, gid: AGENT_UID } : undefined;
+  const pointAtOwn = (r: Registration) => withDir(worktree, r.dirs, false, (d) => {
+    writeFileAt(d, ".git.devd-adopt", `gitdir: ${join(ownReal, "worktrees", r.name)}\n`, { mode: 0o644, owner, replace: true });
+    renameSync(join(d.path, ".git.devd-adopt"), join(d.path, ".git"));   // atomic; no link at either name is followed
+  });
+  const copyIn = (r: Registration) => withDir(main, ["worktrees", r.name], false, (d) => copyPlainTree(d.path, join(own, "worktrees", r.name), join(main, "worktrees", r.name)));
+  if (!top.inOwn) {
+    if (existsSync(own)) throw new Error(`${own} already exists — a leftover from an earlier attempt; not reusing it`);
+    try {
+      await createSessionBare(main, own, defaultBranchName, null);
+      const git = async (...args: string[]) => {
+        const r = await sh(own, "git", "-C", own, "-c", `safe.directory=${own}`, ...args);
+        if (r.code !== 0) throw new Error(`git ${args[0]} in ${own} failed: ${r.stderr.trim()}`);
+      };
+      await git("fetch", "--quiet", "--no-tags", main, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*");
+      await copyConfig(main, own, CHECKOUT_KEYS);
+      await copyUpstreams(main, own);
+      for (const r of regs) copyIn(r);
+      await git("config", "--list");  // the copied config must parse, or the session comes up with git dead
+      pointAtOwn(top);
+    } catch (e) {
+      rmSync(own, { recursive: true, force: true });
+      throw e;
+    }
+  }
+  // From here the session runs on `own`: what fails is logged, never thrown.
+  const failed = (what: string, e: unknown) => console.error(`${worktree}: ${what} failed: ${(e as Error).message}`);
+  for (const r of regs.filter((x) => !x.inOwn && x !== top)) {
+    // A nested worktree that cannot be moved keeps its registration in `main` untouched: dead in the
+    // container, but its work stays on disk.
+    try { if (!existsSync(join(own, "worktrees", r.name))) copyIn(r); pointAtOwn(r); }
+    catch (e) { failed(`moving its worktree ${dirname(r.dotGit)}`, e); continue; }
+  }
+  for (const r of registrationsOf(main, ownReal, worktree).filter((x) => x.inOwn)) {
+    try {
+      const dir = dirname(r.dotGit);
+      const head = (await sh(own, "git", "-C", dir, "-c", `safe.directory=${dir}`, "rev-parse", "--verify", "--quiet", "HEAD")).stdout.trim();
+      withDir(main, ["worktrees", r.name], false, (d) => {
+        if (/^[0-9a-f]{40,64}$/.test(head)) writeFileAt(d, "HEAD", `${head}\n`, { mode: 0o644, owner, replace: true });
+        writeFileAt(d, "locked", "devbox: moved into the session's own bare clone; removed when the session ends\n", { mode: 0o644, owner, replace: true });
+        writeFileAt(d, "gitdir", `${join(ownReal, ADOPTED, r.name, ".git")}\n`, { mode: 0o644, owner, replace: true });
+      });
+    } catch (e) {
+      // Its branch then stays held in `main` and comes back under ended/ when the session ends.
+      failed(`detaching its old registration ${r.name} in ${main}`, e);
+    }
+  }
+}
+
+/** The registrations an adopted session left in `main` point their `gitdir` here — a path that never
+ *  exists, so `git worktree repair` in `main` leaves the live worktree alone. */
+const ADOPTED = "devbox-adopted-from-main";
+
+/** `own` with its parent resolved — the path git writes and the container mounts — even before it exists. */
+const canonicalOwn = (own: string) => join(realpathSync(dirname(own)), basename(own));
+
+/** `dirs` = the worktree's directory as segments below the session's worktree ([] for itself). */
+interface Registration { name: string; dotGit: string; dirs: string[]; inOwn: boolean }
+
+/** The registrations in `main` of `worktree` and of the worktrees nested in it: their `gitdir` names a
+ *  path in it (as a host path or, written by git in the container, under `/workspace`) whose `.git`
+ *  points back at that registration — in `main`, or already in `own` (`inOwn`). Read without following
+ *  links or blocking on FIFOs: old-shape containers can write `main`. */
+function registrationsOf(main: string, ownReal: string, worktree: string): Registration[] {
+  let names: string[];
+  try { names = withDir(main, ["worktrees"], false, (d) => readdirSync(d.path)); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
+  const mainReal = realpathSync(main);
+  const out: Registration[] = [];
+  for (const name of names) {
+    try {
+      const gitdir = withDir(main, ["worktrees", name], false, (d) => readNoFollow(join(d.path, "gitdir")).trim());
+      const rel = gitdir.startsWith("/workspace/") ? gitdir.slice("/workspace/".length)
+        : gitdir.startsWith(`${worktree}/`) ? gitdir.slice(worktree.length + 1) : null;
+      // Plain segments only, walked without following links: the agent writes these paths, and a `..`
+      // or a symlinked directory must not reach another session's worktree.
+      const dirs = rel?.split("/").slice(0, -1);
+      if (!rel || !rel.endsWith(".git") || basename(rel) !== ".git" || dirs!.some((x) => !x || x === "." || x === "..")) continue;
+      const back = /^gitdir: (.+)$/m.exec(withDir(worktree, dirs!, false, (d) => readNoFollow(join(d.path, ".git"))))?.[1]?.trim();
+      const dotGit = join(worktree, rel);
+      if (back === join(mainReal, "worktrees", name)) out.push({ name, dotGit, dirs: dirs!, inOwn: false });
+      else if (back === join(ownReal, "worktrees", name)) out.push({ name, dotGit, dirs: dirs!, inOwn: true });
+    } catch { /* not a readable registration of this session */ }
+  }
+  return out;
+}
+
+/** A worktree whose registration in `main` was already detached (adoptWorktree ran through): it points
+ *  into `own`, and that registration exists. */
+function adoptedAlready(ownReal: string, worktree: string): Registration | undefined {
+  const dotGit = join(worktree, ".git");
+  try {
+    const back = /^gitdir: (.+)$/m.exec(readNoFollow(dotGit))?.[1]?.trim() ?? "";
+    if (dirname(back) === join(ownReal, "worktrees") && lstatSync(back).isDirectory()) return { name: basename(back), dotGit, dirs: [], inOwn: true };
+  } catch { /* not adopted */ }
+  return undefined;
+}
+
+/** Did `worktree` already move onto `own` (adoptWorktree)? For a session row that does not say so yet:
+ *  devd stopped between the switch and recording it. */
+export function adoptedInto(own: string, worktree: string): boolean {
+  return adoptedAlready(canonicalOwn(own), worktree) !== undefined;
+}
+
+/** Removes the registrations an adopted session left in `main` (adoptWorktree) once its worktree is
+ *  gone — nothing needs the objects they pinned. A session that never had any has none. Cleanup only:
+ *  a failure is logged, it must not stop the session from ending. */
+export function releaseAdoptedRegistrations(main: string, own: string): void {
+  try {
+    const prefix = `${join(canonicalOwn(own), ADOPTED)}/`;
+    const names = withDir(main, ["worktrees"], false, (d) => readdirSync(d.path));
+    for (const name of names) {
+      let gitdir: string;
+      try { gitdir = withDir(main, ["worktrees", name], false, (d) => readNoFollow(join(d.path, "gitdir")).trim()); }
+      catch { continue; }
+      if (gitdir.startsWith(prefix)) withDir(main, ["worktrees"], false, (d) => rmSync(join(d.path, name), { recursive: true, force: true }));
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error(`releasing the registrations ${own} left in ${main} failed: ${(e as Error).message}`);
+  }
+}
+
+const readNoFollow = (path: string): string => readNoFollowBytes(path).toString("utf8");
+
+/** Upstreams of `main`'s branches, for `own` (adoptWorktree). Agents write `main`'s config, and these
+ *  lines are copied as text — the only safe way for thousands of keys — so only plain refname-shaped
+ *  names and values pass: a crafted subsection could otherwise close the section and add an executable
+ *  key (`core.fsmonitor`) to `own`. */
+async function copyUpstreams(main: string, own: string): Promise<void> {
+  const r = await sh(main, "git", "-C", main, "-c", `safe.directory=${main}`, "config", "-z", "--get-regexp", "^branch\\..*\\.(remote|merge)$");
+  if (r.code === 1) return;
+  if (r.code !== 0) throw new Error(`reading the upstreams of ${main} failed: ${r.stderr.trim()}`);
+  const plain = /^[A-Za-z0-9._\/@+-]+$/;
+  const lines: string[] = [];
+  for (const entry of r.stdout.split("\0").filter(Boolean)) {
+    const nl = entry.indexOf("\n");
+    const m = /^branch\.(.+)\.(remote|merge)$/.exec(nl < 0 ? entry : entry.slice(0, nl));
+    const value = nl < 0 ? "" : entry.slice(nl + 1);
+    if (!m || !plain.test(m[1]) || !plain.test(value)) continue;
+    lines.push(`[branch "${m[1]}"]\n\t${m[2]} = ${value}\n`);
+  }
+  if (lines.length) writeFileSync(join(own, "config"), lines.join(""), { flag: "a" });  // `own` is not visible to any container yet
+}
+
+/** Copies a worktree's registration (`src` = a no-follow handle path of it) into `own`, which only devd
+ *  can see yet. Anything but plain files and directories (a symlink to a host path, a FIFO) stops the
+ *  copy; files are opened without following links and handed to the agent uid. `shown` names it in
+ *  errors. */
+function copyPlainTree(src: string, dst: string, shown: string): void {
+  const owner = process.getuid?.() === 0;
+  mkdirSync(dst, { recursive: true });
+  if (owner) chownSync(dst, AGENT_UID, AGENT_UID);
+  for (const name of readdirSync(src)) {
+    const st = lstatSync(join(src, name));
+    if (st.isDirectory()) withDir(src, [name], false, (d) => copyPlainTree(d.path, join(dst, name), join(shown, name)));
+    else if (st.isFile()) {
+      writeFileSync(join(dst, name), readNoFollowBytes(join(src, name)));
+      if (owner) chownSync(join(dst, name), AGENT_UID, AGENT_UID);
+    } else throw new Error(`${join(shown, name)} is neither a file nor a directory — not adopting the worktree`);
+  }
+}
+
+const readNoFollowBytes = (path: string): Buffer => {
+  // O_NONBLOCK: a FIFO planted there must not block devd's event loop; fstat then rejects it.
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
+    return readFileSync(fd);
+  } finally { closeSync(fd); }
+};
 
 /** Brings the branches of a session's own bare back into the repo's bare clone when the session ends, so
  *  ending loses no work and every session branch stays visible there (as it did when branches lived in
@@ -546,8 +756,14 @@ export async function fetchBackBranches(main: string, own: string, at: Date): Pr
   if (listed.code !== 0) throw new Error(`listing the branches of ${own} failed: ${listed.stderr.trim()}`);
   const heads = listed.stdout.split("\n").map((l) => l.trim().split("\t")).filter((p) => p.length === 2 && p[1].startsWith("refs/heads/"))
     .map(([sha, ref]) => ({ sha, branch: ref.slice("refs/heads/".length) }));
+  // An adopted session's own bare holds every branch of `main` (adoptWorktree): one listing skips the
+  // thousands nobody moved instead of a `--contains` walk for each.
+  const inMainHeads = await inMain("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/");
+  if (inMainHeads.code !== 0) throw new Error(`listing the branches of ${main} failed: ${inMainHeads.stderr.trim()}`);
+  const same = new Set(inMainHeads.stdout.split("\n").filter(Boolean));
   const out: { branch: string; to: string }[] = [];
   for (const { sha, branch } of heads) {
+    if (same.has(`${sha} refs/heads/${branch}`)) continue;
     // An unknown object makes --contains fail: that, too, means "bring it back".
     const contained = await inMain("for-each-ref", "--count=1", "--format=x", "--contains", sha, `refs/heads/${branch}`, `refs/heads/ended/${branch}-*`);
     if (contained.code === 0 && contained.stdout.trim()) continue;

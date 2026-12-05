@@ -698,6 +698,11 @@ export function updateSession(db: Database, id: string, patch: Partial<Pick<Sess
   if (patch.last_active_at !== undefined) db.query(`UPDATE sessions SET last_active_at=? WHERE id=?`).run(patch.last_active_at, id);
 }
 
+/** An older session moved onto its own bare clone (sessions.ts adoptOlder). */
+export function setSessionBare(db: Database, id: string, bare: string): void {
+  db.query(`UPDATE sessions SET bare=? WHERE id=?`).run(bare, id);
+}
+
 export function setImportant(db: Database, id: string, important: 0 | 1): void {
   db.query(`UPDATE sessions SET important=? WHERE id=?`).run(important, id);
 }

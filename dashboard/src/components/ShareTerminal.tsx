@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, TriangleAlert } from "lucide-react";
 import { api, type ActiveShare, type CreatedShare, type SessionLive } from "../api";
-import { SHARE_PRESETS, TAINT_ACTION, TAINT_MESSAGE, shareExpiryLabel, shareWarning, taintedWithoutShare } from "../shareView";
+import { REBUILD_NOTE, SHARE_PRESETS, rebuiltMessage, TAINT_ACTION, TAINT_MESSAGE, needsRebuild, shareExpiryLabel, shareWarning, taintedWithoutShare } from "../shareView";
 import { useNow } from "../store";
 import { FormDialog } from "./FormDialog";
 import { ActionButton, ConfirmButton, Section } from "./primitives";
@@ -22,19 +22,32 @@ export function ShareTerminalDialog({ sessionId, title, open, onOpenChange, onCr
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [rebuild, setRebuild] = useState(false);
+  const [rebuilt, setRebuilt] = useState<string | null>(null);
 
   // Each opening starts clean — the old link is not shown again.
   useEffect(() => {
-    if (open) { setCreated(null); setErr(null); setCopied(false); setMinutes(SHARE_PRESETS[0].minutes); }
+    if (open) { setCreated(null); setErr(null); setCopied(false); setRebuild(false); setRebuilt(null); setMinutes(SHARE_PRESETS[0].minutes); }
   }, [open]);
 
   async function create() {
-    setBusy(true); setErr(null);
+    setBusy(true); setErr(null); setRebuild(false); setRebuilt(null);
     try {
       setCreated(await api.createShare(sessionId, minutes));
       onCreated?.();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+      setRebuild(needsRebuild(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rebuildSession() {
+    setBusy(true);
+    try {
+      const { session } = await api.recreateSession(sessionId);
+      setErr(null); setRebuild(false); setRebuilt(rebuiltMessage(session));
     } finally {
       setBusy(false);
     }
@@ -85,6 +98,15 @@ export function ShareTerminalDialog({ sessionId, title, open, onOpenChange, onCr
           </div>
         )}
         {err && <p role="alert" className="text-sm text-destructive">{err}</p>}
+        {rebuild && (
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs text-muted-foreground">{REBUILD_NOTE}</p>
+            <ConfirmButton variant="outline" confirmLabel={`${TAINT_ACTION}?`} disabled={busy} onConfirm={rebuildSession} onError={setErr}>
+              {busy ? "Rebuilding…" : TAINT_ACTION}
+            </ConfirmButton>
+          </div>
+        )}
+        {rebuilt && <p role="status" className="text-sm text-muted-foreground">{rebuilt}</p>}
       </div>
     </FormDialog>
   );

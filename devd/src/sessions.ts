@@ -16,12 +16,12 @@ import { dindCleanupPlan, dindEnsurePlan, dindName, dindNetwork, dindNetworkCrea
 import { IBX_PATHS, toRemoteRunOpts } from "./instabox/runOpts";
 import { BRIDGE_SECRET_ENV, newBridgeSecret } from "../../image/agent-bridge/src/binding";
 import type { DevConfig, Settings } from "./config";
-import { deleteGitStat, deleteSession, getRepoAgent, setBridgeSecret, getSession, insertSession, listSessions, logEvent, releaseLeasesForSession, setAutoEnd, setRepoAgent, setSessionAgent, setSessionBranch, updateSession, type AgentName, type SessionRow, type SessionRuntime } from "./db";
+import { deleteGitStat, deleteSession, getRepoAgent, setBridgeSecret, getSession, insertSession, listSessions, logEvent, releaseLeasesForSession, setAutoEnd, setRepoAgent, setSessionAgent, setSessionBare, setSessionBranch, updateSession, type AgentName, type SessionRow, type SessionRuntime } from "./db";
 import { deleteEndInFlight, putEndInFlight } from "./endsInFlight";
 import { containerEnv, containerMountDestinations, containerState, execInContainer, removeContainer, runContainer, startContainer, stopContainer, type RunOpts } from "./docker";
 import { dockerArgv } from "./dockerTarget";
 import { inspectCanonicalWorkspace, removeStoppedWorkspaceContainer, type CanonicalWorkspaceContainer } from "./canonicalWorkspace";
-import { agentOwnedDir, archiveBranch, cloneBare, cloneRepo, conflictPrompt, type CloneProgress, createSessionBare, defaultBranch, ensureWorktree, fetchBackBranches, fetchBare, pullWithRebase, removeWorktree, sh, trackRemote, worktreeBranch, type PullResult } from "./git";
+import { adoptWorktree, adoptedInto, agentOwnedDir, releaseAdoptedRegistrations, archiveBranch, cloneBare, cloneRepo, conflictPrompt, type CloneProgress, createSessionBare, defaultBranch, ensureWorktree, fetchBackBranches, fetchBare, pullWithRebase, removeWorktree, sh, trackRemote, worktreeBranch, type PullResult } from "./git";
 import { agentChownArgv } from "./agentRepos";
 import { contextLengthCached } from "./openrouterModels";
 import { allocatePortBase } from "./ports";
@@ -1202,6 +1202,12 @@ export class SessionManager {
         : null;
     // A new worktree session gets its own bare clone next to its worktree (DEVBOX-182); an existing one
     // keeps what its row says — NULL = a worktree of the repo's bare clone, as before.
+    // A row without `bare` whose worktree already points into its own bare: devd stopped between adopting
+    // it and recording that (adoptOlder) — record it now, or the container would mount the wrong clone.
+    if (existing?.worktree && !existing.bare && adoptedInto(`${existing.worktree}.git`, existing.worktree)) {
+      setSessionBare(this.d.db, id, `${existing.worktree}.git`);
+      existing.bare = `${existing.worktree}.git`;
+    }
     const own = existing ? existing.bare ?? null : worktree ? `${worktree}.git` : null;
     const gitBare = own ?? bare;                       // the bare clone this session's worktree belongs to
     const dir = worktree ?? ws;                        // working directory of THIS session
@@ -1467,11 +1473,40 @@ export class SessionManager {
     await this.checkpointRecovery(id);
     await this.preserveBeforeReplace(id, s.container);
     await removeContainer(id);
+    let git = sessionGit(this.d.root, s);
+    if (git && !git.own && s.worktree) git = await this.adoptOlder(id, git.main, s.worktree);
     await this.ensureDind(id);
-    await this.runContainer(await this.runOpts(id, dir, s.port_base, s.project, s.repo, agent, storedRuntime(s), sessionGit(this.d.root, s)));
+    await this.runContainer(await this.runOpts(id, dir, s.port_base, s.project, s.repo, agent, storedRuntime(s), git));
     updateSession(this.d.db, id, { status: "running", last_active_at: this.now() });
     logEvent(this.d.db, id, "recreate", { reason });
     return getSession(this.d.db, id)!;
+  }
+
+  private adoptions: Promise<unknown> = Promise.resolve();
+
+  /** A rebuild moves an older session (a worktree of the repo's bare clone) onto its own bare clone
+   *  (DEVBOX-182): then it can be shared, and its container no longer mounts the repo's bare clone
+   *  read-write. Its container is gone at this point, so nothing writes the worktree meanwhile. When the
+   *  move cannot be done (e.g. the session is still restricted after a share, or a leftover is in the
+   *  way), the session comes back in its old shape — a rebuild must not leave it down — and the reason
+   *  is logged and recorded as a `session-bare-failed` event. */
+  private async adoptOlder(id: string, main: string, worktree: string): Promise<SessionGit> {
+    const own = `${worktree}.git`;
+    try {
+      // One at a time: an account-mount repair can rebuild many idle sessions at once, and each adoption
+      // walks every branch of the repo (thousands on the biggest one).
+      const run = this.adoptions.then(async () => adoptWorktree(main, own, worktree, await defaultBranch(main)));
+      this.adoptions = run.catch(() => undefined);
+      await run;
+    } catch (e) {
+      console.error(`${id}: moving onto its own bare clone failed, rebuilding it in its old shape: ${(e as Error).message}`);
+      logEvent(this.d.db, id, "session-bare-failed", { error: (e as Error).message });
+      return { main, own: null };
+    }
+    setSessionBare(this.d.db, id, own);
+    await this.ownBare(own);
+    logEvent(this.d.db, id, "session-bare", { path: own, adopted: true });
+    return { main, own };
   }
 
   /** Recreate an idle running container whose baked account mounts are behind the catalog. */
@@ -1757,6 +1792,7 @@ export class SessionManager {
           // own bare stays restricted for safeGit even now. Every branch is in the repo's bare (above).
           rmSync(s.worktree, { recursive: true, force: true });
           rmSync(git.own, { recursive: true, force: true });
+          releaseAdoptedRegistrations(git.main, git.own);   // an adopted older session pinned its objects there
         } else {
           await removeWorktree(git.main, s.worktree);
         }

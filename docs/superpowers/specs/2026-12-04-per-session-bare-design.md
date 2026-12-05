@@ -57,6 +57,26 @@ writable from any container.
 - **Storage guard:** `_sessions/<id>.git` belongs to session `<id>` (orphan sweep and discovery compare
   the name without `.git`). End backups already follow `objects/info/alternates` into the main bare.
 
+## Adopting older sessions
+
+Every older (shared-bare) worktree session moves onto its own bare clone when its container is rebuilt
+(`recreate`, including automatic rebuilds and the share dialog's "Rebuild session" offer on the 409):
+
+- **What moves:** the session's registration and those of the worktrees its agent made inside it
+  (`.worktrees/<x>`, matched by a `.git` pointing back, walked without following links), copied as they
+  are (HEAD, index, reflog, `config.worktree`), so the checked-out branch and uncommitted work stay. The own
+  bare gets every branch and tag of the main bare, upstreams (only refname-shaped names/values — the
+  main bare's config is agent-written), `user.*` and the sparse-checkout keys.
+- **What stays in the main bare:** each moved registration, locked, detached at its HEAD and with `gitdir`
+  pointing to a never-existing `<own>/devbox-adopted-from-main/<name>/.git`. It pins objects the session
+  still borrows (staged blobs, a detached HEAD) against the main bare's gc, no longer holds the branch,
+  and cannot be switched back by `git worktree repair`. Removed when the session ends.
+- **Failure:** before the switch, nothing changes and the session is rebuilt in its old shape
+  (`session-bare-failed` event, the dialog says so). After the switch nothing throws. Interrupted
+  adoptions are finished by the next rebuild or recorded by the next open.
+- **Not moved:** `refs/stash` (it was one stash shared by every worktree of the main bare). A worktree kept
+  at end keeps its pins. Branches deleted from the main bare after adoption come back when the session ends.
+
 ## Accepted risks
 
 - **Main-bare gc.** The own bare borrows objects from the main bare. If the main bare ever pruned an
