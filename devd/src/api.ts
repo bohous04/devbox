@@ -2692,12 +2692,22 @@ export function createApp(d: ApiDeps): Hono {
   // account from the pool: its volume is held by every container built with the old list
   // of mounts, so `docker volume rm` fails until all of them are rebuilt.
   // Both may wait for the old container's offsite backup (sessions.ts preserveBeforeReplace): minutes.
+  // Where a running rebuild is (backup → adopt → container), for the dashboard's progress; null = none running.
+  app.get("/api/sessions/:id/rebuild-progress", (c) => c.json({ progress: d.mgr.rebuildProgressFor(c.req.param("id")) }));
+
   app.post("/api/sessions/:id/recreate", async (c) => {
     noIdleTimeout(c);
     const id = c.req.param("id");
     const s = getSession(d.db, id);
     if (!s) return c.json({ error: "unknown session" }, 404);
     { const g = ibxOnly(c, s, "Recreate"); if (g) return g; }
+    // `background`: answer at once and let the dashboard follow GET …/rebuild-progress — a rebuild waits for
+    // the offsite backup (minutes) and the tunnel cuts a request off after ~100 s (HTTP 524).
+    const body = (await c.req.json().catch(() => ({}))) as { background?: unknown };
+    if (body.background === true) {
+      const started = d.mgr.startRebuild(id, () => { identity.markChanged(); sharedSessions.invalidate(); });
+      return started ? c.json({ started: true }, 202) : c.json({ error: "a rebuild of this session is already running" }, 409);
+    }
     try {
       const session = await d.mgr.recreate(id);
       // New container = new docker id → the share taint (shareTaint.ts) does not apply to it;

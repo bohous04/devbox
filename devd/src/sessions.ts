@@ -516,16 +516,26 @@ export interface OpenProgress {
   now?: number;
 }
 
-export interface OpenPhase { step: OpenProgress["step"]; startedAt: number; endedAt?: number }
+export interface OpenPhase<S extends string = OpenProgress["step"]> { step: S; startedAt: number; endedAt?: number }
+
+/** Steps of a rebuild (recreate), reported like open()'s so the dashboard can show where a rebuild of
+ *  several minutes is: `backup` = the old container is backed up offsite before docker may remove it
+ *  (the long one), `adopt` = an older session moves onto its own bare clone, `container` = the new one starts. */
+export type RebuildStep = "backup" | "adopt" | "container";
+/** How a finished rebuild ended; `bare` = the session's own bare clone after it (null = still the shared one). */
+export interface RebuildOutcome { ok: boolean; error?: string; bare?: string | null }
+export interface RebuildProgress { phases: OpenPhase<RebuildStep>[]; now: number; outcome?: RebuildOutcome }
+/** How long a finished rebuild's outcome stays readable: the dashboard may poll late, or be reopened. */
+const REBUILD_OUTCOME_MS = 10 * 60_000;
 
 /** The start and end of each step of one open(), on a monotonic clock, so a wall-clock jump never makes a step
  *  negative or hours long. Entering a new step ends the previous one; repeated reports of the same step (git's
  *  percentages, the container's sub-steps) do not. */
-export class OpenPhases {
-  private readonly list: OpenPhase[] = [];
+export class OpenPhases<S extends string = OpenProgress["step"]> {
+  private readonly list: OpenPhase<S>[] = [];
   constructor(private readonly clock: () => number) {}
 
-  enter(step: OpenPhase["step"]): void {
+  enter(step: S): void {
     const last = this.list.at(-1);
     if (last?.step === step && last.endedAt === undefined) return;
     const at = this.clock();
@@ -539,7 +549,7 @@ export class OpenPhases {
     if (last && last.endedAt === undefined) last.endedAt = this.clock();
   }
 
-  snapshot(): OpenPhase[] { return this.list.map((p) => ({ ...p })); }
+  snapshot(): OpenPhase<S>[] { return this.list.map((p) => ({ ...p })); }
 }
 
 export class SessionManager {
@@ -565,6 +575,30 @@ export class SessionManager {
   openProgressFor(t: { folder: string; project: string; repo: string }): OpenProgress | null {
     const p = this.openProgress.get(openKey(t));
     return p ? { ...p, now: this.mono() } : null;
+  }
+
+  private readonly rebuilds = new Map<string, { phases: OpenPhases<RebuildStep>; outcome?: RebuildOutcome; endedAt?: number }>();
+  /** Where the session's rebuild is, or how the last one ended (for REBUILD_OUTCOME_MS); null = none. */
+  rebuildProgressFor(id: string): RebuildProgress | null {
+    const r = this.rebuilds.get(id);
+    if (!r) return null;
+    if (r.endedAt !== undefined && this.mono() - r.endedAt > REBUILD_OUTCOME_MS) { this.rebuilds.delete(id); return null; }
+    return { phases: r.phases.snapshot(), now: this.mono(), ...(r.outcome ? { outcome: r.outcome } : {}) };
+  }
+
+  /** Starts a rebuild without waiting for it — it takes minutes (the offsite backup), longer than a request
+   *  through the tunnel may last. Progress and outcome: rebuildProgressFor. false = one is already running.
+   *  `onDone` runs after it finished either way. */
+  startRebuild(id: string, onDone?: () => void): boolean {
+    const running = this.rebuilds.get(id);
+    if (running && running.endedAt === undefined) return false;
+    const entry = { phases: new OpenPhases<RebuildStep>(() => this.mono()) } as { phases: OpenPhases<RebuildStep>; outcome?: RebuildOutcome; endedAt?: number };
+    this.rebuilds.set(id, entry);
+    void this.recreate(id).catch((e) => {
+      // Failed before its body ran (the session lock, an unknown id): the body records everything else.
+      if (entry.endedAt === undefined) { entry.outcome = { ok: false, error: (e as Error).message }; entry.phases.finish(); entry.endedAt = this.mono(); }
+    }).finally(() => onDone?.());
+    return true;
   }
 
   private readonly ownInFlight = new Set<string>();
@@ -1469,17 +1503,35 @@ export class SessionManager {
     const ws = workspacePath(this.d.root, s.folder, s.project, s.repo);
     const dir = s.worktree ?? ws;
     const agent = s.agent ?? "claude";
-    this.revokeShares(id);
-    await this.checkpointRecovery(id);
-    await this.preserveBeforeReplace(id, s.container);
-    await removeContainer(id);
-    let git = sessionGit(this.d.root, s);
-    if (git && !git.own && s.worktree) git = await this.adoptOlder(id, git.main, s.worktree);
-    await this.ensureDind(id);
-    await this.runContainer(await this.runOpts(id, dir, s.port_base, s.project, s.repo, agent, storedRuntime(s), git));
-    updateSession(this.d.db, id, { status: "running", last_active_at: this.now() });
-    logEvent(this.d.db, id, "recreate", { reason });
-    return getSession(this.d.db, id)!;
+    let entry = this.rebuilds.get(id);
+    if (!entry || entry.endedAt !== undefined) { entry = { phases: new OpenPhases<RebuildStep>(() => this.mono()) }; this.rebuilds.set(id, entry); }
+    const { phases } = entry;
+    try {
+      phases.enter("backup");
+      this.revokeShares(id);
+      await this.checkpointRecovery(id);
+      await this.preserveBeforeReplace(id, s.container);
+      await removeContainer(id);
+      let git = sessionGit(this.d.root, s);
+      if (git && !git.own && s.worktree) {
+        phases.enter("adopt");
+        git = await this.adoptOlder(id, git.main, s.worktree);
+      }
+      phases.enter("container");
+      await this.ensureDind(id);
+      await this.runContainer(await this.runOpts(id, dir, s.port_base, s.project, s.repo, agent, storedRuntime(s), git));
+      updateSession(this.d.db, id, { status: "running", last_active_at: this.now() });
+      logEvent(this.d.db, id, "recreate", { reason });
+      const row = getSession(this.d.db, id)!;
+      entry.outcome = { ok: true, bare: row.bare ?? null };
+      return row;
+    } catch (e) {
+      entry.outcome = { ok: false, error: (e as Error).message };
+      throw e;
+    } finally {
+      phases.finish();
+      entry.endedAt = this.mono();
+    }
   }
 
   private adoptions: Promise<unknown> = Promise.resolve();

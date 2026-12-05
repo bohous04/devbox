@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { SHARE_PRESETS, TAINT_ACTION, TAINT_MESSAGE, needsRebuild, rebuiltMessage, presetMinutes, shareWarning, shareExpiryLabel, taintedWithoutShare } from "./shareView";
+import { SHARE_PRESETS, TAINT_ACTION, TAINT_MESSAGE, clockLabel, needsRebuild, rebuildView, rebuiltMessage, presetMinutes, shareWarning, shareExpiryLabel, taintedWithoutShare } from "./shareView";
 
 test("presets → minutes (30, 60, 240, 480, 1440)", () => {
   expect(SHARE_PRESETS.map((p) => p.label)).toEqual(["30 min", "1 h", "4 h", "8 h", "24 h"]);
@@ -42,4 +42,33 @@ test("rebuiltMessage: says whether the rebuild gave the session its own git clon
   expect(rebuiltMessage({ id: "x", bare: "/srv/dev/_sessions/x.git" })).toMatch(/own git clone\. Create the link/);
   expect(rebuiltMessage({ id: "x", bare: null })).toMatch(/could not be moved/);
   expect(rebuiltMessage(undefined)).toMatch(/could not be moved/);
+});
+
+test("rebuildView: the running step, finished ones with their time, the bar and the total", () => {
+  const v = rebuildView({ phases: [{ step: "backup", startedAt: 1000, endedAt: 181_000 }, { step: "adopt", startedAt: 181_000 }], now: 186_000 }, 186_000);
+  expect(v.rows.map((r) => [r.step, r.state, r.ms])).toEqual([["backup", "done", 180_000], ["adopt", "running", 5000], ["container", "pending", undefined]]);
+  expect(v.current).toBe("Moving the session onto its own git clone");
+  expect(v.totalMs).toBe(185_000);
+  expect(v.fraction).toBeGreaterThan(0.8);
+  expect(v.fraction).toBeLessThan(0.9);
+});
+
+test("rebuildView: a session that needed no move skips that step; a success fills the bar", () => {
+  const v = rebuildView({ phases: [{ step: "backup", startedAt: 0, endedAt: 60_000 }, { step: "container", startedAt: 60_000, endedAt: 70_000 }], now: 70_000, outcome: { ok: true, bare: "/x.git" } }, 70_000);
+  expect(v.rows.map((r) => r.state)).toEqual(["done", "skipped", "done"]);
+  expect(v.fraction).toBe(1);
+  expect(v.current).toBeNull();
+  expect(v.totalMs).toBe(70_000);
+});
+
+test("rebuildView: the bar keeps moving inside a long backup but never claims it is done", () => {
+  const at = (ms: number) => rebuildView({ phases: [{ step: "backup", startedAt: 0 }], now: ms }, ms).fraction;
+  expect(at(60_000)).toBeGreaterThan(at(10_000));
+  expect(at(60 * 60_000)).toBeLessThan(0.8);
+});
+
+test("clockLabel", () => {
+  expect(clockLabel(7_400)).toBe("0:07");
+  expect(clockLabel(245_000)).toBe("4:05");
+  expect(clockLabel(3_729_000)).toBe("1:02:09");
 });
