@@ -341,7 +341,7 @@ struct ChatScreen: View {
                 let top = CGFloat(contentHeight) - viewportHeight
                 guard !Task.isCancelled, atEnd, let pad = ThreadEdge.pad(Array(rowFrames.rows.values), top: top) else { return }
                 #if DEBUG
-                ThreadEdge.lifts += 1
+                ThreadEdge.lifts[sessionId, default: 0] += 1
                 #endif
                 edgePad = pad
                 proxy.scrollTo("end", anchor: .bottom)
@@ -450,8 +450,9 @@ struct ChatScreen: View {
 enum ThreadEdge {
     static let maxSliver: CGFloat = 80
     #if DEBUG
-    /// Every lift so far (ThreadEdgeRestTests): a thread at rest lifts once, not over and over.
-    nonisolated(unsafe) static var lifts = 0
+    /// Every lift so far, by session (ThreadEdgeRestTests): a thread at rest lifts once, not over and over. By session,
+    /// as a thread another test left open in a window of its own may still lift while this one is measured.
+    nonisolated(unsafe) static var lifts: [String: Int] = [:]
     #endif
 
     struct Row: Equatable {

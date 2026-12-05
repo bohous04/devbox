@@ -49,18 +49,18 @@ final class ThreadEdgeRestTests: XCTestCase {
         window.orderFront(nil)
         defer { window.close() }
 
-        let start = ThreadEdge.lifts
+        let start = ThreadEdge.lifts[MirrorFixtures.longId, default: 0]
         let deadline = Date().addingTimeInterval(8)
         while store.thread == nil, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
         XCTAssertNotNil(store.thread, "the fixture thread did not load")
         // The edge is measured 400 ms after the thread settles (ChatScreen): wait for that lift, however slow the
         // machine, then give its scroll a moment to finish.
         let liftDeadline = Date().addingTimeInterval(8)
-        while ThreadEdge.lifts == start, Date() < liftDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+        while ThreadEdge.lifts[MirrorFixtures.longId, default: 0] == start, Date() < liftDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
         RunLoop.main.run(until: Date().addingTimeInterval(1))
-        let settled = ThreadEdge.lifts
+        let settled = ThreadEdge.lifts[MirrorFixtures.longId, default: 0]
         RunLoop.main.run(until: Date().addingTimeInterval(3))
-        return (settled - start, ThreadEdge.lifts - settled)
+        return (settled - start, ThreadEdge.lifts[MirrorFixtures.longId, default: 0] - settled)
     }
 }
 #endif
