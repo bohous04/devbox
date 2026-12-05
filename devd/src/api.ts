@@ -1438,8 +1438,10 @@ export function createApp(d: ApiDeps): Hono {
     if (s.status !== "running") return c.json({ error: "session is not running" }, 409);
     // Sharing restricts host git over the session's bare clone until a rebuild. For a session created
     // before DEVBOX-182 that is the repo's shared bare clone — it would block every new session of the repo.
+    // A rebuild moves the session onto its own bare clone (sessions.ts adoptOlder); `rebuild` lets the
+    // dashboard offer it.
     if (s.worktree && !s.bare) {
-      return c.json({ error: "this session works in the repo's shared git clone — sharing it would block every new session of the repo until it is rebuilt. Start a new session of the repo and share that one." }, 409);
+      return c.json({ error: "this session still works in the repo's shared git clone — sharing it would block every new session of the repo. Rebuild the session first: that moves it onto its own git clone, keeping its branch and uncommitted work.", rebuild: true }, 409);
     }
     if (!d.dind) return c.json({ error: "sharing requires DEVD_DIND=1 — without it the session has the host docker.sock" }, 409);
     if (d.shareAvailable && !d.shareAvailable()) return c.json({ error: "sharing is disabled — the share listener (port 4302) is not running, see the devd log" }, 503);

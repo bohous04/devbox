@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG } from "../src/config";
-import { getSession, openDb } from "../src/db";
+import { getSession, insertSession, openDb } from "../src/db";
+import { adoptWorktree, ensureWorktree } from "../src/git";
 import { setUntrustedGitRoots } from "../src/safeGit";
 import { SessionManager } from "../src/sessions";
 import { sh } from "./helpers/sh";
@@ -12,11 +13,13 @@ import { sh } from "./helpers/sh";
 const savedPath = process.env.PATH;
 afterEach(() => { process.env.PATH = savedPath; });
 
-function fakeDocker(): () => string[] {
+function fakeDocker(opts: { noContainers?: boolean } = {}): () => string[] {
   const dir = mkdtempSync(join(tmpdir(), "fake-docker-"));
   const log = join(dir, "log");
   writeFileSync(log, "");
-  writeFileSync(join(dir, "docker"), `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1" in exec) echo 27.0;; esac\nexit 0\n`);
+  // noContainers: `inspect` finds nothing, as after devd stopped part-way through a rebuild.
+  const inspect = opts.noContainers ? `inspect) echo "Error: No such object" >&2; exit 1;; ` : "";
+  writeFileSync(join(dir, "docker"), `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1" in ${inspect}exec) echo 27.0;; esac\nexit 0\n`);
   chmodSync(join(dir, "docker"), 0o755);
   process.env.PATH = `${dir}:${savedPath}`;
   return () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
@@ -117,4 +120,62 @@ test("recreating a session whose own bare clone vanished fails loudly instead of
   await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin });
   rmSync(join(root, "_sessions", "dev-acme-app.git"), { recursive: true });
   await expect(mgr.recreate("dev-acme-app")).rejects.toThrow(/own bare clone .* is missing/);
+});
+
+// An older session (row without `bare`, a worktree of the repo's bare clone) moves onto its own bare clone
+// when it is rebuilt — that is what makes it shareable.
+async function olderSession(mgr: SessionManager, db: ReturnType<typeof openDb>, root: string, origin: string, main: string) {
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin });   // creates the repo's bare
+  const id = "dev-acme-app-5";
+  const wt = join(root, "_sessions", id);
+  await ensureWorktree(main, wt, "session/app-5", "main");
+  insertSession(db, { id, folder: "acme", project: "acme", repo: "app", container: id, port_base: 41000, status: "running", solo: 0, created_at: 1, last_active_at: 1, important: 0, worktree: wt, branch: "session/app-5", bare: null });
+  return { id, wt };
+}
+
+test("rebuilding an older session moves it onto its own bare clone", async () => {
+  const log = fakeDocker();
+  const { db, mgr, root, origin, main } = setup();
+  const { id, wt } = await olderSession(mgr, db, root, origin, main);
+  writeFileSync(join(wt, "wip.txt"), "w\n");
+
+  await mgr.recreate(id);
+
+  expect(getSession(db, id)?.bare).toBe(`${wt}.git`);
+  const run = runOf(log(), id);
+  expect(run).toContain(`-v ${main}/objects:${main}/objects:ro `);
+  expect(run).not.toContain(`-v ${main}:${main}`);
+  expect(sh(wt, "git", "status", "--porcelain").stdout).toContain("wip.txt");
+  expect(sh(wt, "git", "rev-parse", "--git-common-dir").stdout.trim()).toBe(`${wt}.git`);
+
+  // Ending it brings the branch back and drops the registration it left pinned in the repo's bare.
+  await mgr.end(id);
+  expect(sh(main, "git", "rev-parse", "--verify", "--quiet", "refs/heads/session/app-5").code).toBe(0);
+  expect(existsSync(join(main, "worktrees", id))).toBe(false);
+});
+
+test("an older session that cannot be adopted is rebuilt in its old shape, not left down", async () => {
+  const log = fakeDocker();
+  const { db, mgr, root, origin, main } = setup();
+  const { id, wt } = await olderSession(mgr, db, root, origin, main);
+  mkdirSync(`${wt}.git`);                                             // a leftover blocks the own bare's path
+
+  await mgr.recreate(id);
+
+  expect(getSession(db, id)?.bare ?? null).toBeNull();
+  expect(runOf(log(), id)).toContain(`-v ${main}:${main} `);
+  expect(sh(wt, "git", "status", "--porcelain").code).toBe(0);
+});
+
+test("a session adopted just before devd stopped is recorded as such when it is next opened", async () => {
+  fakeDocker();
+  const { db, mgr, root, origin, main } = setup();
+  const { id, wt } = await olderSession(mgr, db, root, origin, main);
+  await adoptWorktree(main, `${wt}.git`, wt, "main");              // …and devd stopped before setSessionBare,
+  const log = fakeDocker({ noContainers: true });                   // with the old container already removed
+
+  await mgr.open({ folder: "acme", project: "acme", repo: "app", cloneUrl: origin, sessionId: id } as Parameters<typeof mgr.open>[0]);
+
+  expect(getSession(db, id)?.bare).toBe(`${wt}.git`);
+  expect(runOf(log(), id)).not.toContain(`-v ${main}:${main} `);
 });
