@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { countdownLabel, previewUrl, shareTokenFromPath, shareWsUrl, untilLabel } from "./guest";
+import { countdownLabel, previewUrl, shareTokenFromPath, shareWsUrl, untilLabel, uploadShareImage } from "./guest";
 
 test("token from the path /s/<token>", () => {
   expect(shareTokenFromPath("/s/AbC-_09xyz")).toBe("AbC-_09xyz");
@@ -39,4 +39,17 @@ test("valid until HH:MM", () => {
   const now = new Date(2026, 9, 19, 8, 0).getTime();
   expect(untilLabel(new Date(2026, 9, 19, 9, 4).getTime(), now)).toBe("09:04");
   expect(untilLabel(new Date(2026, 9, 20, 7, 30).getTime(), now)).toBe("10/20 07:30"); // across midnight
+});
+
+test("guest image upload: posts the bytes to /s/<token>/image and returns only a session inbox path", async () => {
+  const calls: { url: string; init: RequestInit }[] = [];
+  const ok = (body: unknown, status = 201) => async (url: string, init: RequestInit) => { calls.push({ url, init }); return Response.json(body, { status }); };
+  const file = new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" });
+  const path = "/inbox/dev-a/0b5b1c0e-1111-4222-8333-444455556666.png";
+  expect(await uploadShareImage("tok", file, ok({ path }))).toBe(path);
+  expect(calls[0]!.url).toBe("/s/tok/image");
+  expect(calls[0]!.init.method).toBe("POST");
+  expect((calls[0]!.init.headers as Record<string, string>)["content-type"]).toBe("application/octet-stream");
+  await expect(uploadShareImage("tok", file, ok({ path: "/inbox/x; rm -rf ~" }))).rejects.toThrow("Invalid upload response");
+  await expect(uploadShareImage("tok", file, ok({ error: "Only png, jpeg, webp or gif images can be attached" }, 415))).rejects.toThrow("Only png");
 });

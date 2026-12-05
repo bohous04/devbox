@@ -1306,7 +1306,7 @@ const shareHost = shareHostFromEnv();
 // dist — otherwise the share host would publicly serve admin dashboard chunks too.
 const shareStaticDir = env("DEVD_SHARE_STATIC_DIR", `${dashboardDir}/share`);
 const shareApp = createShareApp({
-  db, spawnPty: realSpawnPty, staticDir: shareStaticDir, onRevoked: onShareRevoked, shareHost,
+  db, spawnPty: realSpawnPty, staticDir: shareStaticDir, root, onRevoked: onShareRevoked, shareHost,
   // Preview links only for ports where something actually listens — the same target the preview
   // then proxies to (DEVD_BIND_IP:port_base+N). At most p0…p9.
   listeningPorts: async (s) => {

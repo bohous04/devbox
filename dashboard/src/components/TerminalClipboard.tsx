@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { Terminal } from "@xterm/xterm";
 import { Button } from "./ui/button";
-import { readBrowserClipboard, uploadFile, validateFiles, writeClipboard } from "../terminalClipboard";
+import { readBrowserClipboard, validateFiles, validateImages, writeClipboard } from "../terminalClipboard";
 
 const CONTROL_CLASS = "min-h-11 border-[#26303f] bg-[#1c2230] text-[#e6edf3] hover:bg-[#26303f] hover:text-white";
 
+/** Where pasted/dropped files go. `key` names the target (session id, share URL): an upload stops when it changes. */
+export interface Uploader { key: string; send: (file: File) => Promise<string>; imagesOnly?: boolean }
+
 interface Props {
-  id?: string;
+  upload?: Uploader;
   host: RefObject<HTMLDivElement | null>;
   terminal: RefObject<Terminal | null>;
   canPaste: boolean;
@@ -14,15 +17,15 @@ interface Props {
   onDismiss: () => void;
 }
 
-export function TerminalClipboard({ id, host, terminal, canPaste, offeredText, onDismiss }: Props) {
+export function TerminalClipboard({ upload, host, terminal, canPaste, offeredText, onDismiss }: Props) {
   const [message, setMessage] = useState("");
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteDraft, setPasteDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const input = useRef<HTMLInputElement | null>(null);
   const locked = useRef(false);
-  const active = useRef({ id, canPaste });
-  active.current = { id, canPaste };
+  const active = useRef({ upload, canPaste });
+  active.current = { upload, canPaste };
 
   function pasteText(text: string) {
     if (!active.current.canPaste) throw new Error("Take control of the terminal before pasting.");
@@ -34,19 +37,20 @@ export function TerminalClipboard({ id, host, terminal, canPaste, offeredText, o
 
   async function pasteFiles(files: File[]) {
     if (!files.length) return;
-    if (!active.current.canPaste || !active.current.id) { setMessage("Take control of the session before uploading."); return; }
+    const uploader = active.current.upload;
+    if (!active.current.canPaste || !uploader) { setMessage("Take control of the session before uploading."); return; }
     if (locked.current) { setMessage("Wait for the current upload to finish."); return; }
     locked.current = true; setBusy(true);
     const paths: string[] = [];
-    const target = active.current.id;
+    const target = uploader.key;
     try {
-      validateFiles(files);
+      (uploader.imagesOnly ? validateImages : validateFiles)(files);
       for (const file of files) {
-        if (active.current.id !== target || !active.current.canPaste) throw new Error("Upload stopped because the terminal changed.");
+        if (active.current.upload?.key !== target || !active.current.canPaste) throw new Error("Upload stopped because the terminal changed.");
         setMessage(`Uploading ${file.name}…`);
-        paths.push(await uploadFile(target, file));
+        paths.push(await uploader.send(file));
       }
-      if (active.current.id !== target || !active.current.canPaste) throw new Error("Files uploaded, but the terminal changed. Open the session again to paste their paths.");
+      if (active.current.upload?.key !== target || !active.current.canPaste) throw new Error("Files uploaded, but the terminal changed. Open the session again to paste their paths.");
       pasteText(paths.join(" "));
       setMessage(`${paths.length} file${paths.length === 1 ? "" : "s"} uploaded: ${paths.join(", ")}`);
     } catch (e) {
@@ -72,7 +76,7 @@ export function TerminalClipboard({ id, host, terminal, canPaste, offeredText, o
   }
 
   useEffect(() => {
-    active.current = { id, canPaste };
+    active.current = { upload, canPaste };
     const element = host.current;
     if (!element) return;
     const onPaste = (event: ClipboardEvent) => {
@@ -96,7 +100,7 @@ export function TerminalClipboard({ id, host, terminal, canPaste, offeredText, o
     element.addEventListener("dragover", onDragOver);
     element.addEventListener("drop", onDrop, true);
     return () => {
-      active.current = { id: undefined, canPaste: false };
+      active.current = { upload: undefined, canPaste: false };
       element.removeEventListener("paste", onPaste, true);
       element.removeEventListener("dragover", onDragOver);
       element.removeEventListener("drop", onDrop, true);
@@ -107,11 +111,14 @@ export function TerminalClipboard({ id, host, terminal, canPaste, offeredText, o
     <div className="flex flex-wrap items-center gap-2">
       <Button className={CONTROL_CLASS} variant="outline" size="sm" onClick={copy}>Copy selection</Button>
       <Button className={CONTROL_CLASS} variant="outline" size="sm" onClick={paste} disabled={!canPaste || busy}>Paste</Button>
-      {id && <Button className={CONTROL_CLASS} variant="outline" size="sm" onClick={() => input.current?.click()} disabled={!canPaste || busy}>{busy ? "Uploading…" : "Upload files"}</Button>}
-      <input ref={input} type="file" multiple hidden aria-label="Upload files to the session" onChange={(event) => {
+      {upload && <Button className={CONTROL_CLASS} variant="outline" size="sm" onClick={() => input.current?.click()} disabled={!canPaste || busy}>{busy ? "Uploading…" : upload.imagesOnly ? "Upload images" : "Upload files"}</Button>}
+      <input ref={input} type="file" multiple hidden accept={upload?.imagesOnly ? "image/png,image/jpeg,image/webp,image/gif" : undefined}
+        aria-label={upload?.imagesOnly ? "Upload images to the session" : "Upload files to the session"} onChange={(event) => {
         void pasteFiles(Array.from(event.target.files ?? [])); event.target.value = "";
       }} />
-      <span className="text-xs text-[#9fb0c3]">Ctrl+V / Cmd+V: text, screenshots or files · Drop files here · Shared /inbox · 25 MB per file</span>
+      <span className="text-xs text-[#9fb0c3]">{upload?.imagesOnly
+        ? "Ctrl+V / Cmd+V: text or screenshots · Drop images here · PNG, JPEG, WebP, GIF · 5 MB per image"
+        : "Ctrl+V / Cmd+V: text, screenshots or files · Drop files here · Shared /inbox · 25 MB per file"}</span>
     </div>
     {pasteOpen && <div className="flex flex-wrap items-center gap-2 pt-2">
       <textarea autoFocus aria-label="Paste text, image or file" rows={2} className="min-w-0 flex-1 rounded border border-[#26303f] bg-[#0b0e14] p-2 text-base"

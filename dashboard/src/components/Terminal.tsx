@@ -3,8 +3,8 @@ import { Terminal as Xterm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { encodeBottom, encodeInput, encodeResize, encodeScroll, encodeUnlock, KEY_BAR, KEY_SEQ, terminalWsUrl, wheelSteps } from "../terminalProto";
-import { decodeOsc52, isPasteShortcut } from "../terminalClipboard";
-import { TerminalClipboard } from "./TerminalClipboard";
+import { decodeOsc52, isPasteShortcut, uploadFile } from "../terminalClipboard";
+import { TerminalClipboard, type Uploader } from "./TerminalClipboard";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -25,9 +25,11 @@ export interface TerminalProps {
   onSocketClose?: (ev: { code: number; opened: boolean }) => void;
   /** Connection state texts — overrides the default "connecting…" / "disconnected". */
   statusLabels?: { connecting: string; closed: string };
+  /** Share guest: where a pasted image goes (the guest has no owner inbox). Returns its path in the container. */
+  uploadImage?: (file: File) => Promise<string>;
 }
 
-export function Terminal({ id, tmux, wsUrl, startUnlocked = false, title, onClose, headerExtra, onSocketClose, statusLabels }: TerminalProps) {
+export function Terminal({ id, tmux, wsUrl, startUnlocked = false, title, onClose, headerExtra, onSocketClose, statusLabels, uploadImage }: TerminalProps) {
   const [copyOffer, setCopyOffer] = useState<string | null>(null);
   const host = useRef<HTMLDivElement | null>(null);
   const [granted, setGranted] = useState(startUnlocked);
@@ -108,6 +110,10 @@ export function Terminal({ id, tmux, wsUrl, startUnlocked = false, title, onClos
     setScrolledUp(false);
     termRef.current?.focus();
   }
+  const upload: Uploader | undefined = wsUrl
+    ? (uploadImage ? { key: wsUrl, send: uploadImage, imagesOnly: true } : undefined)
+    : (id ? { key: id, send: (file) => uploadFile(id, file) } : undefined);
+
   function toBottom() {
     if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(encodeBottom());
     setScrolledUp(false);
@@ -141,7 +147,7 @@ export function Terminal({ id, tmux, wsUrl, startUnlocked = false, title, onClos
         )}
         {onClose && <Button variant="ghost" size="sm" className="text-[#9fb0c3] hover:bg-[#1c2230] hover:text-[#e6edf3]" onClick={onClose}>Close</Button>}
       </div>
-      <TerminalClipboard offeredText={copyOffer} onDismiss={() => setCopyOffer(null)} id={wsUrl ? undefined : id} host={host} terminal={termRef} canPaste={granted && status === "open"} />
+      <TerminalClipboard offeredText={copyOffer} onDismiss={() => setCopyOffer(null)} upload={upload} host={host} terminal={termRef} canPaste={granted && status === "open"} />
       <div className="relative min-h-0 flex-1">
         <div className="h-full p-1.5" ref={host} />
         {scrolledUp && (

@@ -51,7 +51,7 @@ function setup(opts: { handler?: (req: Request) => Response | Promise<Response>;
   insertSession(db, { id: "dev-a", folder: "f", project: "p", repo: "app", container: "dev-a", port_base: up.server.port! - 3, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 } as SessionRow);
   const staticDir = mkdtempSync(join(tmpdir(), "devd-preview-static-"));
   writeFileSync(join(staticDir, "share.html"), "SHARE_PAGE");
-  const shareApp = createShareApp({ db, staticDir, onRevoked: onShareRevoked, spawnPty: () => { throw new Error("no pty"); } });
+  const shareApp = createShareApp({ db, staticDir, root: staticDir, onRevoked: onShareRevoked, spawnPty: () => { throw new Error("no pty"); } });
   const preview = createPreview({ db, bindIp: "127.0.0.1", portsPerSession: opts.portsPerSession ?? 5, onRevoked: onShareRevoked, now: opts.now });
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: createShareFetch({ shareApp, preview }), websocket });
   servers.push(server);

@@ -13,6 +13,8 @@ import { join } from "node:path";
 import { getSession, logEvent, type SessionRow } from "./db";
 import { resolveShare, type ShareRow } from "./shares";
 import { createBridge, type Bridge, type SpawnPty } from "./terminal";
+import { MAX_THREAD_IMAGE_BYTES, stageThreadImage, ThreadImageError } from "./threadImages";
+import { readUpload, UploadError } from "./uploads";
 
 /** Placeholder; the real host comes from DEVD_SHARE_HOST. */
 export const SHARE_HOST = "share.example.com";
@@ -24,16 +26,18 @@ export const CLOSE_ENDED_REASON = "Share ended";
 const INVALID_TOKEN_LIMIT = 20;
 const INVALID_TOKEN_WINDOW_MS = 60_000;
 
-/** Exact allowlist of share-host paths (GET/HEAD only). The token is base64url (createShare
- *  produces 43 characters); assets are flat Vite files `assets/<name>-<hash>.<ext>` —
- *  the first character is alphanumeric, so `.`/`..` as a name does not pass. */
+/** Exact allowlist of share-host paths: GET/HEAD, plus POST for the guest's image paste only. The
+ *  token is base64url (createShare produces 43 characters); assets are flat Vite files
+ *  `assets/<name>-<hash>.<ext>` — the first character is alphanumeric, so `.`/`..` as a name does not pass. */
 const TOKEN_ROUTE = /^\/s\/[A-Za-z0-9_-]{1,128}(\/(info|ws))?$/;
+const IMAGE_ROUTE = /^\/s\/[A-Za-z0-9_-]{1,128}\/image$/;
 const ASSET_ROUTE = /^\/assets\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export function isShareRoute(method: string, pathname: string): boolean {
   const m = method.toUpperCase();
-  if (m !== "GET" && m !== "HEAD") return false;
   if (/%(2e|2f|5c)/i.test(pathname) || pathname.includes("\\")) return false;
+  if (m === "POST") return IMAGE_ROUTE.test(pathname);
+  if (m !== "GET" && m !== "HEAD") return false;
   return TOKEN_ROUTE.test(pathname) || ASSET_ROUTE.test(pathname);
 }
 
@@ -168,6 +172,8 @@ export interface ShareAppDeps {
   spawnPty: SpawnPty;
   /** Root of the guest's static bundle (share.html + assets/) — in production dashboard/dist/share. */
   staticDir: string;
+  /** devd root: a guest's pasted images go to `<root>/_inbox/<session>/`, like the session's chat images. */
+  root: string;
   now?: () => number;
   /** Subscription to explicit share revocation (onShareRevoked from shares.ts). */
   onRevoked: (cb: (ids: string[]) => void) => void;
@@ -261,6 +267,32 @@ export function createShareApp(d: ShareAppDeps): Hono {
       },
     };
   }));
+
+  // The guest's Ctrl+V of a screenshot. Images only (sniffed, capped), stored like the session's chat images in
+  // `_inbox/<session>/` under a uuid name. The guest already has a shell in this session, so this grants nothing new there;
+  // the Origin check keeps a foreign page from posting with the guest's link.
+  app.post("/s/:token/image", async (c) => {
+    if (c.req.header("origin") !== origin) return c.text("forbidden", 403);
+    const share = lookup(c, c.req.param("token"), notFoundJson);
+    if (share instanceof Response) return share;
+    const s = getSession(d.db, share.session_id);
+    if (!s) return notFoundJson();
+    if (c.req.header("content-type") !== "application/octet-stream") {
+      return c.json({ error: "Content-Type must be application/octet-stream" }, 415);
+    }
+    try {
+      // Capped at the image limit while reading: anyone with the link can send, and devd holds the body in memory.
+      const bytes = await readUpload(c.req.raw, MAX_THREAD_IMAGE_BYTES);
+      // The owner may have revoked the link while the body was arriving.
+      if (!resolveShare(d.db, c.req.param("token"), now())) return notFoundJson();
+      const path = stageThreadImage(d.root, s.id, bytes);
+      logEvent(d.db, s.id, "file_inbox", { name: path.split("/").pop(), size: bytes.length, source: "share", share: share.id });
+      return c.json({ path }, 201);
+    } catch (e) {
+      if (e instanceof UploadError || e instanceof ThreadImageError) return c.json({ error: e.message }, e.status);
+      return c.json({ error: "Could not save the image" }, 400);
+    }
+  });
 
   app.get("/assets/:file", async (c) => {
     const file = c.req.param("file");

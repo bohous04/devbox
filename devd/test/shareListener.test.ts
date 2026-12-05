@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { websocket } from "hono/bun";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,8 +33,9 @@ function setup(opts: { listeningPorts?: (s: SessionRow) => Promise<number[]>; pr
   writeFileSync(join(staticDir, "assets", "share-abc.js"), "console.log('share')");
   const ptys: ReturnType<typeof fakePty>[] = [];
   const spawnTargets: string[] = [];
+  const root = mkdtempSync(join(tmpdir(), "devd-share-root-"));
   const shareApp = createShareApp({
-    db, staticDir, onRevoked: onShareRevoked,
+    db, staticDir, root, onRevoked: onShareRevoked,
     spawnPty: (_c, _n, target) => { spawnTargets.push(target); const f = fakePty(); ptys.push(f); return f.pty; },
     listeningPorts: opts.listeningPorts, now: opts.now,
   });
@@ -42,7 +43,10 @@ function setup(opts: { listeningPorts?: (s: SessionRow) => Promise<number[]>; pr
   servers.push(server);
   const base = `http://127.0.0.1:${server.port}`;
   const get = (path: string, headers: Record<string, string> = {}) => fetch(base + path, { headers: { host: HOST, ...headers } });
-  return { db, server, base, get, ptys, spawnTargets };
+  const post = (path: string, body: Uint8Array | string, headers: Record<string, string> = {}) => fetch(base + path, {
+    method: "POST", body, headers: { host: HOST, origin: ORIGIN, "content-type": "application/octet-stream", ...headers },
+  });
+  return { db, server, base, get, post, root, ptys, spawnTargets };
 }
 
 /** Raw HTTP request — `fetch` would normalise `..` in the path before it reached the server. */
@@ -141,6 +145,49 @@ test("static /assets/* from staticDir; non-existent → 404", async () => {
   expect(r.status).toBe(200);
   expect(await r.text()).toContain("console.log('share')");
   expect((await get("/assets/nope.js")).status).toBe(404);
+});
+
+/** A 1×1 PNG: signature + IHDR (width 1, height 1). Only the header is read. */
+const PNG_1X1 = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+
+test("image paste: a guest's image lands in the session's own inbox dir and its container path comes back", async () => {
+  const { db, post, root } = setup();
+  const { id, token } = createShare(db, "dev-a", 60);
+  const r = await post(`/s/${token}/image`, PNG_1X1);
+  expect(r.status).toBe(201);
+  const { path } = (await r.json()) as { path: string };
+  expect(path).toMatch(/^\/inbox\/dev-a\/[0-9a-f-]{36}\.png$/);
+  expect(existsSync(join(root, "_inbox", "dev-a", path.split("/").pop()!))).toBe(true);
+  const ev = listEvents(db, { session: "dev-a", type: "file_inbox" })[0];
+  expect(JSON.parse(ev!.data!)).toMatchObject({ source: "share", share: id, size: PNG_1X1.length });
+});
+
+test("image paste: refused without the share's Origin, for a bad token, for non-images and on other paths", async () => {
+  const { db, post, root } = setup();
+  const { token } = createShare(db, "dev-a", 60);
+  expect((await post(`/s/${token}/image`, PNG_1X1, { origin: "https://evil.example" })).status).toBe(403);
+  expect((await post(`/s/not-a-token/image`, PNG_1X1)).status).toBe(404);
+  expect((await post(`/s/${token}/image`, "#!/bin/sh\necho hi\n")).status).toBe(415);
+  expect((await post(`/s/${token}/image`, PNG_1X1, { "content-type": "image/png" })).status).toBe(415);
+  const big = new Uint8Array(5 * 1024 * 1024 + 1);
+  big.set(PNG_1X1);
+  const tooBig = await post(`/s/${token}/image`, big);
+  expect(tooBig.status).toBe(413);
+  expect(((await tooBig.json()) as { error: string }).error).toContain("5 MB");
+  for (const p of [`/s/${token}`, `/s/${token}/info`, `/s/${token}/ws`, "/assets/share-abc.js", "/api/sessions/dev-a/inbox"]) {
+    expect((await post(p, PNG_1X1)).status).toBe(404);
+  }
+  expect(existsSync(join(root, "_inbox", "dev-a"))).toBe(false);
+});
+
+test("image paste: a revoked share or a stopped session takes no image", async () => {
+  const { db, post } = setup();
+  const a = createShare(db, "dev-a", 60);
+  revokeShare(db, a.id);
+  expect((await post(`/s/${a.token}/image`, PNG_1X1)).status).toBe(404);
+  const b = createShare(db, "dev-a", 60);
+  db.run("UPDATE sessions SET status = 'stopped' WHERE id = 'dev-a'");
+  expect((await post(`/s/${b.token}/image`, PNG_1X1)).status).toBe(404);
 });
 
 test("rate limit: after 20 invalid tokens from one IP → 429, another IP passes", async () => {

@@ -4,9 +4,10 @@ export class UploadError extends Error {
 }
 
 // Enforce the limit while reading, including chunked requests with no Content-Length.
-export async function readUpload(req: Request): Promise<Uint8Array> {
+export async function readUpload(req: Request, max = MAX_UPLOAD_BYTES): Promise<Uint8Array> {
+  const tooBig = () => new UploadError(`File exceeds the ${max / 1024 / 1024} MB upload limit`, 413);
   const declared = Number(req.headers.get("content-length"));
-  if (declared > MAX_UPLOAD_BYTES) throw new UploadError("File exceeds the 25 MB upload limit", 413);
+  if (declared > max) throw tooBig();
   if (!req.body) throw new UploadError("File is empty", 400);
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -16,9 +17,9 @@ export async function readUpload(req: Request): Promise<Uint8Array> {
       const { value, done } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_UPLOAD_BYTES) {
+      if (size > max) {
         await reader.cancel();
-        throw new UploadError("File exceeds the 25 MB upload limit", 413);
+        throw tooBig();
       }
       chunks.push(value);
     }
