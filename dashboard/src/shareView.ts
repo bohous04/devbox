@@ -86,6 +86,13 @@ export function rebuiltMessage(session: unknown): string {
     ? "Rebuilt — the session now has its own git clone. Create the link."
     : "Rebuilt, but the session could not be moved onto its own git clone, so it still cannot be shared. The reason is in the devd log (session-bare-failed).";
 }
+/** devd refused to start a rebuild because one is already running (`running: true` on the 409) — follow it. */
+export function rebuildRunning(err: unknown): boolean {
+  const body = (err as { body?: unknown } | null)?.body;
+  return typeof body === "object" && body !== null && (body as { running?: unknown }).running === true;
+}
+/** devd no longer knows a rebuild the panel was following (devd restarted, or its outcome expired). */
+export const REBUILD_LOST = "devd no longer knows how this rebuild went (devd restarted?) — check the session before sharing it.";
 export const REBUILD_NOTE = "Rebuilding restarts the session's container (its agent stops; the conversation can be resumed) and may take several minutes.";
 
 /** Tainted sessions WITHOUT a live share — those with an active link are shown in the share list. */

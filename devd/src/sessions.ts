@@ -527,6 +527,7 @@ export interface RebuildOutcome { ok: boolean; error?: string; bare?: string | n
 export interface RebuildProgress { phases: OpenPhase<RebuildStep>[]; now: number; outcome?: RebuildOutcome }
 /** How long a finished rebuild's outcome stays readable: the dashboard may poll late, or be reopened. */
 const REBUILD_OUTCOME_MS = 10 * 60_000;
+interface RebuildEntry { phases: OpenPhases<RebuildStep>; outcome?: RebuildOutcome; endedAt?: number }
 
 /** The start and end of each step of one open(), on a monotonic clock, so a wall-clock jump never makes a step
  *  negative or hours long. Entering a new step ends the previous one; repeated reports of the same step (git's
@@ -577,7 +578,7 @@ export class SessionManager {
     return p ? { ...p, now: this.mono() } : null;
   }
 
-  private readonly rebuilds = new Map<string, { phases: OpenPhases<RebuildStep>; outcome?: RebuildOutcome; endedAt?: number }>();
+  private readonly rebuilds = new Map<string, RebuildEntry>();
   /** Where the session's rebuild is, or how the last one ended (for REBUILD_OUTCOME_MS); null = none. */
   rebuildProgressFor(id: string): RebuildProgress | null {
     const r = this.rebuilds.get(id);
@@ -592,13 +593,21 @@ export class SessionManager {
   startRebuild(id: string, onDone?: () => void): boolean {
     const running = this.rebuilds.get(id);
     if (running && running.endedAt === undefined) return false;
-    const entry = { phases: new OpenPhases<RebuildStep>(() => this.mono()) } as { phases: OpenPhases<RebuildStep>; outcome?: RebuildOutcome; endedAt?: number };
+    const entry: RebuildEntry = { phases: new OpenPhases<RebuildStep>(() => this.mono()) };
     this.rebuilds.set(id, entry);
-    void this.recreate(id).catch((e) => {
+    void this.recreate(id, "manual", entry).catch((e) => {
       // Failed before its body ran (the session lock, an unknown id): the body records everything else.
-      if (entry.endedAt === undefined) { entry.outcome = { ok: false, error: (e as Error).message }; entry.phases.finish(); entry.endedAt = this.mono(); }
+      if (entry.endedAt === undefined) this.endRebuild(id, entry, { ok: false, error: (e as Error).message });
     }).finally(() => onDone?.());
     return true;
+  }
+
+  /** Records how a rebuild ended and forgets it REBUILD_OUTCOME_MS later — automatic rebuilds are never read. */
+  private endRebuild(id: string, entry: RebuildEntry, outcome: RebuildOutcome): void {
+    entry.outcome = outcome;
+    entry.phases.finish();
+    entry.endedAt = this.mono();
+    setTimeout(() => { if (this.rebuilds.get(id) === entry) this.rebuilds.delete(id); }, REBUILD_OUTCOME_MS).unref?.();
   }
 
   private readonly ownInFlight = new Set<string>();
@@ -1491,20 +1500,21 @@ export class SessionManager {
    *  Before replacement, checkpoint the exact tmux conversations and running
    *  inner containers. A recovery-capable image restores these from the journal;
    *  interrupted work continues only with a recorded, unblocked conversation. */
-  async recreate(id: string, reason = "manual") {
-    return this.locked([id], "recreate", () => this.recreateUnlocked(id, reason));
+  async recreate(id: string, reason = "manual", entry?: RebuildEntry) {
+    return this.locked([id], "recreate", () => this.recreateUnlocked(id, reason, entry));
   }
 
-  /** Body of recreate for a caller that already holds the `id` lock (open). */
-  private async recreateUnlocked(id: string, reason: string) {
+  /** Body of recreate for a caller that already holds the `id` lock (open). `entry` = the progress record
+   *  startRebuild made for it; any other rebuild records its own. */
+  private async recreateUnlocked(id: string, reason: string, given?: RebuildEntry) {
     const s = getSession(this.d.db, id);
     if (!s) throw new Error(`Unknown session ${id}`);
     if (s.host === "instabox") throw new Error("Recreate is not supported for InstaBox sessions (v1)");
     const ws = workspacePath(this.d.root, s.folder, s.project, s.repo);
     const dir = s.worktree ?? ws;
     const agent = s.agent ?? "claude";
-    let entry = this.rebuilds.get(id);
-    if (!entry || entry.endedAt !== undefined) { entry = { phases: new OpenPhases<RebuildStep>(() => this.mono()) }; this.rebuilds.set(id, entry); }
+    const entry: RebuildEntry = given ?? { phases: new OpenPhases<RebuildStep>(() => this.mono()) };
+    this.rebuilds.set(id, entry);
     const { phases } = entry;
     try {
       phases.enter("backup");
@@ -1523,14 +1533,11 @@ export class SessionManager {
       updateSession(this.d.db, id, { status: "running", last_active_at: this.now() });
       logEvent(this.d.db, id, "recreate", { reason });
       const row = getSession(this.d.db, id)!;
-      entry.outcome = { ok: true, bare: row.bare ?? null };
+      this.endRebuild(id, entry, { ok: true, bare: row.bare ?? null });
       return row;
     } catch (e) {
-      entry.outcome = { ok: false, error: (e as Error).message };
+      this.endRebuild(id, entry, { ok: false, error: (e as Error).message });
       throw e;
-    } finally {
-      phases.finish();
-      entry.endedAt = this.mono();
     }
   }
 

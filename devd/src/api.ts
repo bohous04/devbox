@@ -2706,7 +2706,7 @@ export function createApp(d: ApiDeps): Hono {
     const body = (await c.req.json().catch(() => ({}))) as { background?: unknown };
     if (body.background === true) {
       const started = d.mgr.startRebuild(id, () => { identity.markChanged(); sharedSessions.invalidate(); });
-      return started ? c.json({ started: true }, 202) : c.json({ error: "a rebuild of this session is already running" }, 409);
+      return started ? c.json({ started: true }, 202) : c.json({ error: "a rebuild of this session is already running", running: true }, 409);
     }
     try {
       const session = await d.mgr.recreate(id);

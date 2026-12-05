@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { SHARE_PRESETS, TAINT_ACTION, TAINT_MESSAGE, clockLabel, needsRebuild, rebuildView, rebuiltMessage, presetMinutes, shareWarning, shareExpiryLabel, taintedWithoutShare } from "./shareView";
+import { SHARE_PRESETS, TAINT_ACTION, TAINT_MESSAGE, clockLabel, needsRebuild, rebuildRunning, rebuildView, rebuiltMessage, presetMinutes, shareWarning, shareExpiryLabel, taintedWithoutShare } from "./shareView";
 
 test("presets → minutes (30, 60, 240, 480, 1440)", () => {
   expect(SHARE_PRESETS.map((p) => p.label)).toEqual(["30 min", "1 h", "4 h", "8 h", "24 h"]);
@@ -71,4 +71,10 @@ test("clockLabel", () => {
   expect(clockLabel(7_400)).toBe("0:07");
   expect(clockLabel(245_000)).toBe("4:05");
   expect(clockLabel(3_729_000)).toBe("1:02:09");
+});
+
+test("rebuildRunning: only the 409 that says a rebuild is already running", () => {
+  expect(rebuildRunning({ status: 409, body: { error: "x", running: true } })).toBe(true);
+  expect(rebuildRunning({ status: 409, body: { error: "Recreate is not supported for InstaBox sessions" } })).toBe(false);
+  expect(rebuildRunning(new Error("x"))).toBe(false);
 });
