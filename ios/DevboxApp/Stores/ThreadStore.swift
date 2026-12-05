@@ -502,6 +502,12 @@ final class ThreadStore: ObservableObject {
     private var runtime: InboxItem.Runtime?
     /// Live updates of items older than the loaded window, until their page loads (ThreadView.Held).
     private var held = ThreadView.Held()
+    /// The first load on its way: a second screen opening the thread meanwhile waits for it instead of loading again,
+    /// whose later answer would replace the thread with one older than the frames the stream applied since.
+    private var firstLoad: Task<Void, Never>?
+    /// Goes up when the thread is read again from its start (`reopen`): a page of older items asked before belongs to
+    /// the thread as it was, and is dropped.
+    private var reading = 0
 
     /// `restored`: the thread as the Mac app saved it at quit; `start` then streams from its seq instead of loading it.
     init(sessionId: String, client: DevdClient, restored: ThreadSnapshot? = nil, endingRetry: Duration = .seconds(20),
@@ -530,7 +536,12 @@ final class ThreadStore: ObservableObject {
     }
 
     private func open() async {
-        if thread == nil { await load() }
+        if thread == nil {
+            let load = firstLoad ?? Task { await self.load() }
+            firstLoad = load
+            await load.value
+            if firstLoad == load { firstLoad = nil }
+        }
         guard thread != nil, wantsStream else { return }
         openStream()
         markSeen(look: true)
@@ -561,6 +572,7 @@ final class ThreadStore: ObservableObject {
     /// The session is no longer a terminal session (`noLongerTmux`): read it again from its start, as a chat thread.
     func reopen() async {
         closeStream()
+        reading += 1
         noLongerTmux = false
         isTmux = false
         runtime = nil
@@ -667,11 +679,12 @@ final class ThreadStore: ObservableObject {
         loadingOlder = true
         defer { loadingOlder = false }
         let query = "beforeSeq=\(before)&limit=\(ThreadView.pageSize)"
+        let readingAsked = reading
         do {
             let page: ThreadSnapshot = isTmux
                 ? (try await client.get("\(base)/mirror?\(query)") as MirrorResponse).snapshot
                 : try await client.get("\(base)/thread?\(query)")
-            guard let cur = thread else { return }
+            guard readingAsked == reading, let cur = thread else { return }
             let more = ThreadView.hasOlder(page)
             // Read here, after the await: the held updates of every frame that arrived meanwhile are in (main actor).
             let next = ThreadView.prependOlder(cur, page.items, pageSeq: page.lastSeq, held: held, more: more)
@@ -686,6 +699,7 @@ final class ThreadStore: ObservableObject {
             setThread(next)
         } catch {
             Self.logger.error("loading older items failed: \(String(describing: error), privacy: .public)")
+            guard readingAsked == reading else { return }
             olderError = errorText(error)
         }
     }
