@@ -412,6 +412,19 @@ final class MacNewSessionTests: XCTestCase {
         XCTAssertEqual(N.percent(OpenProgress(step: "something-new")), 0)
     }
 
+    /// devd's numbers reach `Int()`, which traps on a value it cannot hold: a report or a time JSON can carry (a percent
+    /// of 1e300, step times that add up past Double's range) must not crash the sheet. The bar stays within 0–100 and
+    /// a time that is not a number shows none.
+    func testDevdsNumbersOutOfRangeDoNotCrash() throws {
+        let huge = try JSONDecoder().decode(OpenProgress.self, from: Data(#"{"step":"clone","clone":{"phase":"Receiving objects","percent":1e300}}"#.utf8))
+        XCTAssertEqual(N.percent(huge), 30, "the clone band's top")
+        XCTAssertEqual(N.percent(OpenProgress(step: "worktree", git: .init(phase: "x", percent: -1e300))), 5, "the band's bottom")
+        var t = N.Tracker()
+        t.finish(phases: [.init(step: "fetch", startedAt: -1.7e308, endedAt: 1.7e308)])
+        XCTAssertNil(t.time(.repo, at: 0), "1.7e308 − −1.7e308 is not a number of seconds")
+        XCTAssertNil(t.total(at: 0))
+    }
+
     func testStatusTextIsDevdsOwn() {
         XCTAssertEqual(N.status(OpenProgress(step: "clone", clone: .init(phase: "Receiving objects", percent: 45, detail: "3.21 GiB | 30.12 MiB/s"))),
                        "Cloning · Receiving objects · 3.21 GiB | 30.12 MiB/s")

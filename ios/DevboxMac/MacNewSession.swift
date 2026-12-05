@@ -201,12 +201,16 @@ enum MacNewSession {
     static func percent(_ p: OpenProgress) -> Int {
         if p.step == "clone" {
             let (lo, hi) = p.clone.flatMap { clonePhases[$0.phase] } ?? (0, 2)
-            return Int((lo + (hi - lo) * (p.clone?.percent ?? 0) / 100).rounded())
+            return Int((lo + (hi - lo) * gitShare(p.clone?.percent) / 100).rounded())
         }
         if p.step == "container" { return containerSteps[p.detail ?? ""] ?? 85 }
         guard let (lo, hi) = bands[p.step] else { return 0 }
-        return Int((lo + (hi - lo) * (p.git?.percent ?? 0) / 100).rounded())
+        return Int((lo + (hi - lo) * gitShare(p.git?.percent) / 100).rounded())
     }
+
+    /// git's own percent, which it reports within 0–100. One outside that (a devd bug) is held to the band's edge:
+    /// `Int()` traps on a number it cannot hold, and the bar would crash the app instead of showing a wrong step.
+    private static func gitShare(_ percent: Double?) -> Double { min(max(percent ?? 0, 0), 100) }
 
     private static let stepNames = ["clone": "Cloning", "fetch": "Fetching", "worktree": "Checking out", "pull": "Pulling",
                                     "container": "Starting container"]
@@ -283,6 +287,12 @@ enum MacNewSession {
             let seconds: Double
             let running: Bool
             var text: String { MacNewSession.duration(seconds) + (running ? "…" : "") }
+
+            /// nil for a time devd's numbers cannot give (step times summing past Double's range): `duration` would
+            /// trap converting it to Int, and no time is what a step without one shows.
+            static func of(seconds: Double, running: Bool) -> Time? {
+                seconds.isFinite ? Time(seconds: seconds, running: running) : nil
+            }
         }
 
         /// How long devd spent on the stage, counting on while it runs; nil for a stage devd skipped or has not reached.
@@ -299,14 +309,14 @@ enum MacNewSession {
                     running = true
                 }
             }
-            return Time(seconds: ms / 1000, running: running)
+            return Time.of(seconds: ms / 1000, running: running)
         }
 
         /// From devd's first step to its last step's end (or now, while it runs).
         func total(at uptime: TimeInterval) -> Time? {
             guard let first = phases.first, let last = phases.last else { return nil }
-            if let end = last.endedAt { return Time(seconds: (end - first.startedAt) / 1000, running: false) }
-            return live(uptime).map { Time(seconds: max(0, $0 - first.startedAt) / 1000, running: true) }
+            if let end = last.endedAt { return Time.of(seconds: (end - first.startedAt) / 1000, running: false) }
+            return live(uptime).flatMap { Time.of(seconds: max(0, $0 - first.startedAt) / 1000, running: true) }
         }
 
         /// devd's clock now: its last reading plus this Mac's monotonic time since. nil once finished without devd's
