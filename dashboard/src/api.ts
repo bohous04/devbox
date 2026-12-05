@@ -582,7 +582,6 @@ export const api = {
   shares: () => j<ActiveShare[]>("/api/shares"),
   revokeShare: (id: string) => j<void>(`/api/shares/${encodeURIComponent(id)}`, { method: "DELETE" }),
   // Container rebuild (new docker id) — the only thing that lifts the restriction after sharing.
-  recreateSession: (id: string) => j<{ session: unknown }>(`/api/sessions/${encodeURIComponent(id)}/recreate`, post({})),
   /** Starts a rebuild without waiting (it outlasts the tunnel's ~100 s request limit); follow rebuildProgress. */
   startRebuild: (id: string) => j<{ started: true }>(`/api/sessions/${encodeURIComponent(id)}/recreate`, post({ background: true })),
   rebuildProgress: (id: string) => j<{ progress: RebuildProgress | null }>(`/api/sessions/${encodeURIComponent(id)}/rebuild-progress`),
