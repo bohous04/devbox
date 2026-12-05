@@ -466,6 +466,62 @@ final class ThreadStoreLiveTests: XCTestCase {
         XCTAssertEqual(store.thread?.lastSeq, 5, "the screen that left held the stream open")
     }
 
+    /// Two Mac windows opening one thread at once share its first load. Each loading on its own fetched the page
+    /// twice, and the later answer replaced the thread with a snapshot older than the frames the stream had applied.
+    func testTwoScreensOpeningAtOnceLoadTheThreadOnce() async throws {
+        MockURLProtocol.handler = { req in
+            if req.url?.path == "/api/sessions/s1/thread" { return .init(statusCode: 200, data: self.snapshot(lastSeq: 5, seenSeq: 5)) }
+            return .init(statusCode: 204)
+        }
+        var connects = 0
+        let store = ThreadStore(sessionId: "s1", client: client(), connect: { _, _ in
+            connects += 1
+            return AsyncThrowingStream { _ in }
+        })
+        async let first: Void = store.start(viewer: UUID())
+        async let second: Void = store.start(viewer: UUID())
+        _ = await (first, second)
+        XCTAssertEqual(requests.filter { $0.hasPrefix("GET /api/sessions/s1/thread") }, ["GET /api/sessions/s1/thread?limit=200"])
+        XCTAssertEqual(store.thread?.lastSeq, 5)
+        try await waitUntil { connects == 1 }
+        store.stopAll()
+    }
+
+    /// Reopen (a terminal session that became a chat one) while a page of the mirror's older items is on its way:
+    /// that page belongs to the mirror, and must not go in front of the chat thread loaded since.
+    func testAnOlderPageFromBeforeReopenIsDropped() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        var chat = false
+        MockURLProtocol.handler = { req in
+            switch (req.url?.path, req.url?.query) {
+            case ("/api/sessions/s1/mirror", "limit=200"):
+                let snap = String(decoding: self.snapshot(lastSeq: 252, seenSeq: 0, items: self.longThread(52...251)), as: UTF8.self)
+                return .init(statusCode: 200, data: Data(#"{"mirror":{"state":"live","agent":"Claude Code","conversationId":"c1","activity":"idle","terminalPrompt":null,"sendBlock":null},"snapshot":\#(snap)}"#.utf8))
+            case ("/api/sessions/s1/mirror", "beforeSeq=53&limit=200"):
+                let snap = String(decoding: self.snapshot(lastSeq: 252, seenSeq: 0, items: self.longThread(1...52)), as: UTF8.self)
+                return .init(statusCode: 200, data: Data(#"{"mirror":{"state":"live","agent":"Claude Code","conversationId":"c1","activity":"idle","terminalPrompt":null,"sendBlock":null},"snapshot":\#(snap)}"#.utf8),
+                             after: gate)
+            case ("/api/sessions/s1/thread", "limit=200"):
+                let items = #"[{"seq":7,"runId":"r9","itemId":"m1","kind":"assistant","text":"chat now","status":"done","ts":7}]"#
+                return .init(statusCode: 200, data: chat ? self.snapshot(lastSeq: 7, seenSeq: 7, items: items) : Data())
+            default: return .init(statusCode: 204)
+            }
+        }
+        let store = ThreadStore(sessionId: "s1", client: client(), connect: { _, _ in AsyncThrowingStream { _ in } })
+        await store.start(runtime: .tmux)
+        XCTAssertTrue(store.hasOlder)
+        let older = Task { await store.loadOlder() }
+        try await waitUntil { self.requests.contains("GET /api/sessions/s1/mirror?beforeSeq=53&limit=200") }
+        chat = true
+        await store.reopen()
+        XCTAssertEqual(store.thread?.items.map(\.text), ["chat now"])
+        gate.signal()
+        await older.value
+        XCTAssertEqual(store.thread?.items.map(\.text), ["chat now"], "the mirror's page went in front of the chat thread")
+        XCTAssertFalse(store.hasOlder)
+        store.stop()
+    }
+
     func testStopDuringFirstLoadOpensNoStream() async throws {
         let gate = DispatchSemaphore(value: 0)
         MockURLProtocol.handler = { _ in

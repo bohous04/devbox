@@ -8,11 +8,15 @@ final class MockURLProtocol: URLProtocol {
         let statusCode: Int
         let data: Data
         let error: Error?
+        /// Holds the answer until signalled, off the loading thread: a handler that blocks holds back every other
+        /// request too, as URLSession starts them on one thread.
+        let after: DispatchSemaphore?
 
-        init(statusCode: Int, data: Data = Data(), error: Error? = nil) {
+        init(statusCode: Int, data: Data = Data(), error: Error? = nil, after: DispatchSemaphore? = nil) {
             self.statusCode = statusCode
             self.data = data
             self.error = error
+            self.after = after
         }
     }
 
@@ -30,6 +34,24 @@ final class MockURLProtocol: URLProtocol {
             return
         }
         let stub = handler(request)
+        if let after = stub.after {
+            let thread = Thread.current
+            DispatchQueue.global().async {
+                _ = after.wait(timeout: .now() + 10)
+                self.perform(#selector(self.answer(_:)), on: thread, with: StubBox(stub), waitUntilDone: false)
+            }
+            return
+        }
+        answer(StubBox(stub))
+    }
+
+    private final class StubBox: NSObject {
+        let stub: Stub
+        init(_ stub: Stub) { self.stub = stub }
+    }
+
+    @objc private func answer(_ box: StubBox) {
+        let stub = box.stub
         if let error = stub.error {
             client?.urlProtocol(self, didFailWithError: error)
             return

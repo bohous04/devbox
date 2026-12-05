@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 /// The Mac New Session sheet's rules, apart from the view so they are tested on their own. Progress is devd's own:
 /// `GET /api/open-progress`, polled while `POST /api/sessions` runs, exactly as the CLI's spinner does
@@ -201,11 +202,39 @@ enum MacNewSession {
     static func percent(_ p: OpenProgress) -> Int {
         if p.step == "clone" {
             let (lo, hi) = p.clone.flatMap { clonePhases[$0.phase] } ?? (0, 2)
-            return Int((lo + (hi - lo) * (p.clone?.percent ?? 0) / 100).rounded())
+            return Int((lo + (hi - lo) * gitShare(p.clone?.percent) / 100).rounded())
         }
         if p.step == "container" { return containerSteps[p.detail ?? ""] ?? 85 }
         guard let (lo, hi) = bands[p.step] else { return 0 }
-        return Int((lo + (hi - lo) * (p.git?.percent ?? 0) / 100).rounded())
+        return Int((lo + (hi - lo) * gitShare(p.git?.percent) / 100).rounded())
+    }
+
+    /// git's own percent, which it reports within 0–100. One outside that is a devd bug: it is logged (once per value,
+    /// the raw number) and held to the band's edge. The hold is deliberate and approved for display only: `Int()`
+    /// traps on a number it cannot hold, and the bar would crash the app instead of showing a wrong step.
+    private static func gitShare(_ percent: Double?) -> Double {
+        let p = percent ?? 0
+        guard (0...100).contains(p) else {
+            if badNumbers.first("percent \(p)") {
+                logger.error("devd sent git percent \(p, privacy: .public), outside 0–100; the bar holds it to its band")
+            }
+            return min(max(p, 0), 100)
+        }
+        return p
+    }
+
+    private static let logger = Logger(subsystem: "com.example.devbox", category: "NewSession")
+    /// The out-of-range numbers already logged: the sheet reads them on every poll and every redraw.
+    static let badNumbers = OnceSet()
+
+    /// Strings seen once (thread-safe: the sheet's rules are not tied to the main actor).
+    final class OnceSet: @unchecked Sendable {
+        private var seen: Set<String> = []
+        private let lock = NSLock()
+
+        /// True the first time `key` is seen.
+        func first(_ key: String) -> Bool { lock.withLock { seen.insert(key).inserted } }
+        func contains(_ key: String) -> Bool { lock.withLock { seen.contains(key) } }
     }
 
     private static let stepNames = ["clone": "Cloning", "fetch": "Fetching", "worktree": "Checking out", "pull": "Pulling",
@@ -283,6 +312,19 @@ enum MacNewSession {
             let seconds: Double
             let running: Bool
             var text: String { MacNewSession.duration(seconds) + (running ? "…" : "") }
+
+            /// nil for a time devd's numbers cannot give (step times summing past Double's range): `duration` would
+            /// trap converting it to Int, and no time is what a step without one shows.
+            /// The drop is deliberate and approved for display only; it is logged once per value, the raw number.
+            static func of(seconds: Double, running: Bool) -> Time? {
+                guard seconds.isFinite else {
+                    if MacNewSession.badNumbers.first("seconds \(seconds)") {
+                        MacNewSession.logger.error("devd's step times give \(seconds, privacy: .public) s; the sheet shows no time")
+                    }
+                    return nil
+                }
+                return Time(seconds: seconds, running: running)
+            }
         }
 
         /// How long devd spent on the stage, counting on while it runs; nil for a stage devd skipped or has not reached.
@@ -299,14 +341,14 @@ enum MacNewSession {
                     running = true
                 }
             }
-            return Time(seconds: ms / 1000, running: running)
+            return Time.of(seconds: ms / 1000, running: running)
         }
 
         /// From devd's first step to its last step's end (or now, while it runs).
         func total(at uptime: TimeInterval) -> Time? {
             guard let first = phases.first, let last = phases.last else { return nil }
-            if let end = last.endedAt { return Time(seconds: (end - first.startedAt) / 1000, running: false) }
-            return live(uptime).map { Time(seconds: max(0, $0 - first.startedAt) / 1000, running: true) }
+            if let end = last.endedAt { return Time.of(seconds: (end - first.startedAt) / 1000, running: false) }
+            return live(uptime).flatMap { Time.of(seconds: max(0, $0 - first.startedAt) / 1000, running: true) }
         }
 
         /// devd's clock now: its last reading plus this Mac's monotonic time since. nil once finished without devd's
