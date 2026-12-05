@@ -624,8 +624,11 @@ enum MacSidebarLayout {
     }
 
     /// The pinned shelves' height: their content, up to `shelfShare` of the sidebar and never into the room the
-    /// list keeps between the tools and the footer (`chrome`).
+    /// list keeps between the tools and the footer (`chrome`). A sidebar or chrome that is not a real size draws no
+    /// block, as before the first measurement: Swift's `min` passes a NaN bound over, so a NaN cap let the content
+    /// through uncapped, and an infinite one an infinite frame.
     static func shelfHeight(content: CGFloat, sidebar: CGFloat, chrome: CGFloat) -> CGFloat {
+        guard sidebar.isFinite, chrome.isFinite, !content.isNaN else { return 0 }
         let cap = min(sidebar * shelfShare, sidebar - chrome - listMinimum)
         return max(0, min(content, cap)).rounded()
     }
