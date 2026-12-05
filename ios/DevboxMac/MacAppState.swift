@@ -46,11 +46,16 @@ final class MacAppState: ObservableObject {
         loginItem = LoginItem(service: MainAppLoginItem(), defaults: .standard)
         #if DEBUG
         if let look = FixtureMode.appearance { NSApp.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua) }
+        // PROBE ONLY (drop before a PR): `-DevboxOpenShelves Working,Settled` opens those shelves.
+        if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-DevboxOpenShelves"), i + 1 < ProcessInfo.processInfo.arguments.count {
+            MacSidebarLayout.debugOpenShelves = Set(ProcessInfo.processInfo.arguments[i + 1].split(separator: ",").map(String.init))
+        }
         // PROBE ONLY (drop before a PR): `-DevboxLogSidebar` logs the sidebar's measures with the key window's height.
         if ProcessInfo.processInfo.arguments.contains("-DevboxLogSidebar") {
             MacSidebarLayout.debugMeasure = { name, value in
                 let column = MainActor.assumeIsolated { NSApp.keyWindow?.contentLayoutRect.height ?? -1 }
-                NSLog("SIDEBAR %@=%.0f window=%.0f", name, value, column)
+                Logger(subsystem: "com.example.devbox", category: "SidebarProbe")
+                    .notice("SIDEBAR \(name, privacy: .public)=\(Int(value), privacy: .public) window=\(Int(column), privacy: .public)")
             }
         }
         // Fired on the main queue.

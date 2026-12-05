@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import os
 
 /// `-DevboxEvents "<event>@<seconds>,…"`: changes that happen while a fixture run is open, so a UI test can catch
 /// the app in the middle of them. The seconds count from when the inbox's stream first opens (the inbox is loaded
@@ -110,7 +111,10 @@ enum FixtureEvents {
     /// The appearance changes, for the Mac to apply as they come (on the main queue).
     nonisolated(unsafe) static var onAppearance: ((String) -> Void)?
 
+    private static let logger = Logger(subsystem: "com.example.devbox", category: "Fixtures")
+
     private static func fire(_ change: Change) {
+        logger.notice("fixture event: \(String(describing: change), privacy: .public)")
         switch change {
         case .appearance(let look):
             onAppearance?(look)
