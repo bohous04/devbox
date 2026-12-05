@@ -423,6 +423,10 @@ final class MacNewSessionTests: XCTestCase {
         t.finish(phases: [.init(step: "fetch", startedAt: -1.7e308, endedAt: 1.7e308)])
         XCTAssertNil(t.time(.repo, at: 0), "1.7e308 − −1.7e308 is not a number of seconds")
         XCTAssertNil(t.total(at: 0))
+        // Not silent: each bad number is logged, once.
+        XCTAssertTrue(N.badNumbers.contains("percent 1e+300"))
+        XCTAssertTrue(N.badNumbers.contains("seconds inf"))
+        XCTAssertFalse(N.badNumbers.first("percent 1e+300"), "logged already")
     }
 
     func testStatusTextIsDevdsOwn() {

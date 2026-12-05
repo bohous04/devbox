@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 /// The Mac New Session sheet's rules, apart from the view so they are tested on their own. Progress is devd's own:
 /// `GET /api/open-progress`, polled while `POST /api/sessions` runs, exactly as the CLI's spinner does
@@ -208,9 +209,33 @@ enum MacNewSession {
         return Int((lo + (hi - lo) * gitShare(p.git?.percent) / 100).rounded())
     }
 
-    /// git's own percent, which it reports within 0–100. One outside that (a devd bug) is held to the band's edge:
-    /// `Int()` traps on a number it cannot hold, and the bar would crash the app instead of showing a wrong step.
-    private static func gitShare(_ percent: Double?) -> Double { min(max(percent ?? 0, 0), 100) }
+    /// git's own percent, which it reports within 0–100. One outside that is a devd bug: it is logged (once per value,
+    /// the raw number) and held to the band's edge. The hold is deliberate and approved for display only: `Int()`
+    /// traps on a number it cannot hold, and the bar would crash the app instead of showing a wrong step.
+    private static func gitShare(_ percent: Double?) -> Double {
+        let p = percent ?? 0
+        guard (0...100).contains(p) else {
+            if badNumbers.first("percent \(p)") {
+                logger.error("devd sent git percent \(p, privacy: .public), outside 0–100; the bar holds it to its band")
+            }
+            return min(max(p, 0), 100)
+        }
+        return p
+    }
+
+    private static let logger = Logger(subsystem: "com.example.devbox", category: "NewSession")
+    /// The out-of-range numbers already logged: the sheet reads them on every poll and every redraw.
+    static let badNumbers = OnceSet()
+
+    /// Strings seen once (thread-safe: the sheet's rules are not tied to the main actor).
+    final class OnceSet: @unchecked Sendable {
+        private var seen: Set<String> = []
+        private let lock = NSLock()
+
+        /// True the first time `key` is seen.
+        func first(_ key: String) -> Bool { lock.withLock { seen.insert(key).inserted } }
+        func contains(_ key: String) -> Bool { lock.withLock { seen.contains(key) } }
+    }
 
     private static let stepNames = ["clone": "Cloning", "fetch": "Fetching", "worktree": "Checking out", "pull": "Pulling",
                                     "container": "Starting container"]
@@ -290,8 +315,15 @@ enum MacNewSession {
 
             /// nil for a time devd's numbers cannot give (step times summing past Double's range): `duration` would
             /// trap converting it to Int, and no time is what a step without one shows.
+            /// The drop is deliberate and approved for display only; it is logged once per value, the raw number.
             static func of(seconds: Double, running: Bool) -> Time? {
-                seconds.isFinite ? Time(seconds: seconds, running: running) : nil
+                guard seconds.isFinite else {
+                    if MacNewSession.badNumbers.first("seconds \(seconds)") {
+                        MacNewSession.logger.error("devd's step times give \(seconds, privacy: .public) s; the sheet shows no time")
+                    }
+                    return nil
+                }
+                return Time(seconds: seconds, running: running)
             }
         }
 
