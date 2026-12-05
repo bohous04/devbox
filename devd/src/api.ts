@@ -100,7 +100,7 @@ import {
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
 import { isApprovalAllowed, isInstaboxAddress } from "./network";
-import { createShare, isShared, listActiveShares, revokeShare, SHARE_MAX_MINUTES } from "./shares";
+import { createShare, isShared, listActiveShares, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
 import { createRateLimiter } from "./rateLimit";
@@ -2131,7 +2131,7 @@ export function createApp(d: ApiDeps): Hono {
     if (!resolved.ok) return c.json({ error: resolved.error }, 400);
     // A shared/tainted session must not silently use a grant the owner approved earlier
     // for their agent — it asks the owner again, with a label (final review I4). A grant the owner
-    // gave to such a labelled request is theirs to use for its whole duration.
+    // gave to such a labelled request lasts its chosen duration, but only while that share lives.
     if (liveGrant(d.db, session, body.title, resolved.target, Date.now(), fromShared(session))) return await issue("grant", resolved.target);
     // A key granted from the dashboard to many sessions (all, a folder, a project, a repo) —
     // same exception for shared sessions as above.
@@ -2155,15 +2155,13 @@ export function createApp(d: ApiDeps): Hono {
     const id = createApproval(d.db, {
       session, title: body.title, why: body.why.trim(),
       target: resolved.target, server: resolved.server, cwd: body.cwd ?? null,
-      project: row?.project ?? null, repo: row?.repo ?? null, shared: fromShared(session),
+      project: row?.project ?? null, repo: row?.repo ?? null, shareId: fromShared(session) ? liveShareId(d.db, session) : null,
     });
     logEvent(d.db, session, "ssh_key_requested", { id, title: body.title });
     d.notify(sharedTitle("SSH key awaiting approval", session),
       `${body.title} → ${(resolved.server ?? resolved.target ?? "no target").slice(0, 120)} · ${row?.project ?? session}: ${body.why.trim().slice(0, 120)}`,
       { target: { kind: "sshApprovals", id }, blocked: true });
-    // The listener's dialog takes `shared: true` or no key at all (listener/src/sshPrompt.ts), not the 0/1 column.
-    const { shared, ...approval } = getApproval(d.db, id)!;
-    void d.listener.sshApproval({ ...approval, ...(shared ? { shared: true } : {}) }, (ans) => {
+    void d.listener.sshApproval({ ...getApproval(d.db, id)!, ...(fromShared(session) ? { shared: true } : {}) }, (ans) => {
       const now = Date.now();
       const duration = parseGrantDuration(ans, now);
       if (!duration || (ans.decision !== "approve" && ans.decision !== "deny")) return;

@@ -34,7 +34,7 @@ export interface ListenerClient {
   /** Shows a blocking dialog on the Mac and writes the decision straight via `decide`.
    *  Failed delivery is fail-closed: the request simply stays pending. */
   /** `shared` = the request came from a shared/tainted session — the dialog must say so. */
-  sshApproval(row: Omit<SshApprovalRow, "shared"> & { shared?: true }, decide: (d: SshApprovalAnswer) => void): Promise<void>;
+  sshApproval(row: SshApprovalRow & { shared?: boolean }, decide: (d: SshApprovalAnswer) => void): Promise<void>;
   dbRequest(row: { id: number; wanted: string; why: string; project: string | null; session: string | null; shared?: boolean }, decide: (d: { decision: "deny" }) => void): Promise<void>;
 }
 

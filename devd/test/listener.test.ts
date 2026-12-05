@@ -94,7 +94,7 @@ const ROW = {
   id: "abc", session_id: "dev-web-app", title: "shop", why: "restart hermes",
   target: "root@1.2.3.4", server: null, cwd: "/workspace", project: "web", repo: "app",
   status: "pending" as const, decided_by: null, created_at: 0, decided_at: null,
-  expires_at: 0, grant_until: null, grant_permanent: 0 as const,
+  expires_at: 0, grant_until: null, grant_permanent: 0 as const, share_id: null,
 };
 
 test("sshApproval POSTs the request to /ssh-approval and passes the decision to decide", async () => {

@@ -6,7 +6,7 @@ import { OpRateLimited } from "../src/opRateLimit";
 import { fakeDeps } from "./helpers/apiHarness";
 import { insertSession } from "../src/db";
 import { AgentEventHub } from "../src/agentEvents";
-import { APPROVAL_TTL_MS, pendingSshLabel } from "../src/sshApprovals";
+import { APPROVAL_TTL_MS, liveGrant, pendingSshLabel } from "../src/sshApprovals";
 
 function harness(over: Partial<Parameters<typeof fakeDeps>[0]> = {}) {
   const activated: string[] = [];
@@ -775,6 +775,22 @@ test("I4: a grant the owner approved for a request labelled as shared is used fo
   expect(((await again.json()) as { expiresAt: number }).expiresAt).toBeGreaterThan(Date.now() + 59 * 60_000);
   expect(activated).toEqual(["dev-web-app"]); // the second request, served from the grant without a prompt
   expect(notes).toEqual(["SSH key awaiting approval (from a shared session)"]);
+});
+
+test("I4: a grant asked under a share ends with that share — neither a later guest nor the unshared session inherits it", async () => {
+  const { app, db } = harness({ dind: true });
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  const first = await (await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).json() as { id: string };
+  const { id } = await (await app.request("/api/ssh-approvals", json({ title: "shop", why: "guest deploy" }))).json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({ grantPermanent: true }))).status).toBe(200);
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "w" }))).status).toBe(200);
+
+  expect((await app.request(`/api/shares/${first.id}`, { method: "DELETE" })).status).toBe(204);
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "w" }))).status).toBe(202);
+  expect((await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).status).toBe(201);
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "w" }))).status).toBe(202);
+  // Outside any share (e.g. after a rebuild) the session's own requests never use a guest's grant either.
+  expect(liveGrant(db, "dev-web-app", "shop", null, Date.now(), false)).toBeUndefined();
 });
 
 /* ==================== scope grants: one key for many sessions ==================== */
