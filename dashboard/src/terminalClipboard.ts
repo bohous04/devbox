@@ -8,6 +8,20 @@ export function validateFiles(files: readonly File[]): void {
   }
 }
 
+/** devd's cap for an image it stores in a session's own inbox dir (MAX_THREAD_IMAGE_BYTES). */
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/** A share guest may paste only images; checked here so the message is clear before anything is sent. */
+export function validateImages(files: readonly File[]): void {
+  validateFiles(files);
+  for (const file of files) {
+    // An empty type (some drops) is left to devd, which judges the file by its bytes.
+    if (file.type && !IMAGE_TYPES.includes(file.type)) throw new Error(`${file.name}: Only images (PNG, JPEG, WebP, GIF) can be pasted into a shared session.`);
+    if (file.size > MAX_IMAGE_BYTES) throw new Error(`${file.name}: images may be at most 5 MB.`);
+  }
+}
+
 export async function uploadFile(id: string, file: File): Promise<string> {
   validateFiles([file]);
   const r = await fetch(`/api/sessions/${encodeURIComponent(id)}/inbox?name=${encodeURIComponent(file.name)}`, {

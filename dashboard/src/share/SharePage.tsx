@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Terminal } from "../components/Terminal";
-import { countdownLabel, fetchShareInfo, previewUrl, shareTokenFromPath, shareWsUrl, untilLabel, type ShareInfo } from "./guest";
+import { countdownLabel, fetchShareInfo, previewUrl, shareTokenFromPath, shareWsUrl, untilLabel, uploadShareImage, type ShareInfo } from "./guest";
 
 /** WS close code when the share was revoked by the owner or expired (CLOSE_ENDED in devd). */
 const CLOSE_ENDED = 4001;
@@ -74,6 +74,7 @@ export function SharePage() {
         startUnlocked
         title={info.name}
         onSocketClose={onSocketClose}
+        uploadImage={(file) => uploadShareImage(token, file)}
         headerExtra={
           <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#9fb0c3]">
             <span>valid until {untilLabel(info.expiresAt, now)} <span className="tabular-nums">({countdownLabel(info.expiresAt - now)} left)</span></span>

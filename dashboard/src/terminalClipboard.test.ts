@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { readBrowserClipboard, validateFiles, MAX_UPLOAD_BYTES, decodeOsc52, isPasteShortcut } from "./terminalClipboard";
+import { readBrowserClipboard, validateFiles, validateImages, MAX_UPLOAD_BYTES, decodeOsc52, isPasteShortcut } from "./terminalClipboard";
 
 test("browser clipboard prefers a screenshot over its text representation", async () => {
   const clip = { read: async () => [{ types: ["text/plain", "image/png"], getType: async (type: string) => new Blob([type === "image/png" ? "image" : "caption"], { type }) }] };
@@ -31,4 +31,13 @@ test("Windows Ctrl+V and macOS Cmd+V bypass xterm's control-character handling",
   expect(isPasteShortcut({ ...key, ctrlKey: false, metaKey: true })).toBe(true);
   expect(isPasteShortcut({ ...key, altKey: true })).toBe(false);
   expect(isPasteShortcut({ ...key, key: "c" })).toBe(false);
+});
+
+test("image-only uploads (a share guest) refuse non-images and images over 5 MB before sending", () => {
+  const png = (size: number) => new File([new Uint8Array(size)], "a.png", { type: "image/png" });
+  expect(() => validateImages([png(10)])).not.toThrow();
+  expect(() => validateImages([png(5 * 1024 * 1024 + 1)])).toThrow("5 MB");
+  expect(() => validateImages([new File(["x"], "a.txt", { type: "text/plain" })])).toThrow("Only images");
+  expect(() => validateImages([png(0)])).toThrow("empty");
+  expect(() => validateImages([new File(["x"], "drop", { type: "" })])).not.toThrow();
 });

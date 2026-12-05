@@ -44,6 +44,18 @@ export function untilLabel(ts: number, now = Date.now()): string {
   return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
 }
 
+/** POST /s/<token>/image → the image's path inside the session's container (`/inbox/<session>/<uuid>.<ext>`).
+ *  Only a path of that shape is ever returned, because the caller types it into the terminal. */
+export async function uploadShareImage(token: string, file: File, doFetch: (url: string, init: RequestInit) => Promise<Response> = fetch): Promise<string> {
+  const r = await doFetch(`/s/${encodeURIComponent(token)}/image`, {
+    method: "POST", headers: { "content-type": "application/octet-stream" }, body: file,
+  });
+  const body = await r.json().catch(() => ({})) as { error?: string; path?: string };
+  if (!r.ok) throw new Error(body.error ?? `Upload failed (HTTP ${r.status}).`);
+  if (!body.path || !/^\/inbox\/[A-Za-z0-9_-][A-Za-z0-9._-]*\/[0-9a-f-]{36}\.(png|jpg|webp|gif)$/.test(body.path)) throw new Error("Invalid upload response.");
+  return body.path;
+}
+
 export interface ShareInfo { name: string; expiresAt: number; ports: number[] }
 
 /** GET /s/<token>/info → info, `null` = the share ended (404), otherwise throws (network, 429…). */
