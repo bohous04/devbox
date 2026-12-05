@@ -199,9 +199,9 @@ struct MacInboxSidebar: View {
                         .listRowSeparator(.hidden)
                 }
                 if let shown {
-                    if shown.isEmpty, !query.isEmpty {
+                    if shown.isEmpty, filtering {
                         Text("No session matches “\(query)”").font(.callout).foregroundStyle(Theme.C.mutedForeground)
-                    } else if list.isEmpty, query.isEmpty {
+                    } else if list.isEmpty, !filtering {
                         Label { Text("Nothing waiting for you") } icon: { Image(systemName: "checkmark.circle").foregroundStyle(InboxTone.doneIcon) }
                             .font(.callout)
                             .foregroundStyle(Theme.C.mutedForeground)
@@ -420,9 +420,12 @@ struct MacInboxSidebar: View {
         proxy.scrollTo(selection)
     }
 
+    /// The search filters the rows (MacSidebarLayout.filters); a blank one shows the sidebar as it is.
+    private var filtering: Bool { MacSidebarLayout.filters(query) }
+
     /// The rows a shelf shows: none while shut (it is open while searching, so every match shows).
     private func visibleRows(_ group: InboxView.Shelf) -> [InboxView.ShelfRow] {
-        isOpen(group.label) || !query.isEmpty ? group.rows : []
+        isOpen(group.label) || filtering ? group.rows : []
     }
 
     /// A shelf as a disclosure group (MacSidebarLayout leaves out the empty ones); open while searching.
@@ -431,7 +434,7 @@ struct MacInboxSidebar: View {
             if let note = group.note {
                 Text(note).font(Theme.F.meta).foregroundStyle(Theme.C.dangerText).selectionDisabled()
             }
-            if isOpen(group.label) || !query.isEmpty {
+            if isOpen(group.label) || filtering {
                 ForEach(group.rows) { r in
                     switch r {
                     case .session(let item): row(item, now: now, preview: group.preview, inList: false)
@@ -440,7 +443,7 @@ struct MacInboxSidebar: View {
                 }
             }
         } header: {
-            MacGroupHead(label: group.label, count: group.count, open: isOpen(group.label) || !query.isEmpty) { toggle(group.label) }
+            MacGroupHead(label: group.label, count: group.count, open: isOpen(group.label) || filtering) { toggle(group.label) }
         }
     }
 
@@ -624,11 +627,18 @@ enum MacSidebarLayout {
     }
 
     /// The pinned shelves' height: their content, up to `shelfShare` of the sidebar and never into the room the
-    /// list keeps between the tools and the footer (`chrome`).
+    /// list keeps between the tools and the footer (`chrome`). A sidebar or chrome that is not a real size draws no
+    /// block, as before the first measurement: Swift's `min` passes a NaN bound over, so a NaN cap let the content
+    /// through uncapped, and an infinite one an infinite frame.
     static func shelfHeight(content: CGFloat, sidebar: CGFloat, chrome: CGFloat) -> CGFloat {
+        guard sidebar.isFinite, chrome.isFinite, !content.isNaN else { return 0 }
         let cap = min(sidebar * shelfShare, sidebar - chrome - listMinimum)
         return max(0, min(content, cap)).rounded()
     }
+
+    /// Whether the search filters anything: InboxView.matches takes a blank query (spaces only) as no query, so it
+    /// opens no shelf either and the empty inbox still says so, instead of every shelf opening on a typed space.
+    static func filters(_ query: String) -> Bool { query.contains { !$0.isWhitespace } }
 
     /// Whether a shelf is open in a new window: never, except a shelf the screenshot test opens.
     static func startsOpen(_ shelf: String) -> Bool {
