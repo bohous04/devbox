@@ -231,7 +231,7 @@ struct MacInboxSidebar: View {
             .scrollContentBackground(.hidden)
             .background(MacTone.sidebar)
             .safeAreaInset(edge: .top, spacing: 0) {
-                tools.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { toolsHeight = $0 }
+                tools.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { toolsHeight = $0; MacSidebarLayout.debugMeasure?("toolsHeight", $0) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
@@ -240,14 +240,14 @@ struct MacInboxSidebar: View {
                         MacSettleNotice(settler: state.settler) { Task { await state.settler.undo(in: store) } }
                         footer
                     }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0; MacSidebarLayout.debugMeasure?("footerHeight", $0) }
                 }
             }
             .environment(\.inboxShowsAgent, store.items.map(InboxView.mixedAgents) ?? false)
             .environment(\.inboxBadgeSlots, store.badgeSlots)
             .task { await store.loadBadgeSlots() }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sidebarHeight = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sidebarHeight = $0; MacSidebarLayout.debugMeasure?("sidebarHeight", $0) }
         .navigationTitle("Inbox")
         .onChange(of: findPending, initial: true) { _, pending in
             guard pending else { return }
@@ -392,7 +392,7 @@ struct MacInboxSidebar: View {
                 .onChange(of: focusedList) { _, part in reveal(in: part, .shelves, proxy) }
             }
             .scrollContentBackground(.hidden)
-            .modifier(MacListContentHeight { shelfMeasure = MacSidebarLayout.ShelfMeasure(layout: layout, height: $0) })
+            .modifier(MacListContentHeight { shelfMeasure = MacSidebarLayout.ShelfMeasure(layout: layout, height: $0); MacSidebarLayout.debugMeasure?("shelfMeasure", $0) })
             // Measured afresh when shelves come back, not sized by the rows they had before.
             .onDisappear { shelfMeasure = nil }
             .frame(height: MacSidebarLayout.shelfHeight(content: MacSidebarLayout.shelfContent(measured: shelfMeasure, layout: layout),
@@ -640,6 +640,8 @@ enum MacSidebarLayout {
 
     #if DEBUG
     nonisolated(unsafe) static var debugOpenShelves: Set<String> = []
+    /// PROBE ONLY (drop before a PR): the sidebar's measures as they change.
+    nonisolated(unsafe) static var debugMeasure: ((String, CGFloat) -> Void)?
     #endif
 }
 

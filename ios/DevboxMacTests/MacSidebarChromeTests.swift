@@ -23,14 +23,16 @@ final class MacSidebarChromeTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["CHROME_PROBE"] != nil else { throw XCTSkip("probe off") }
         for open in [false, true] {
             MacSidebarLayout.debugOpenShelves = open ? ["Working"] : []
-            for look in ["dark", "light"] {
-                try probe(open: open, look: look)
-            }
+            try probe(open: open)
         }
     }
 
-    private func probe(open: Bool, look: String) throws {
-        var selected: String? = "dev-lumen-onboarding"
+    private func probe(open: Bool) throws {
+        var selected: String? = nil
+        MacSidebarLayout.debugMeasure = { name, value in print("CHROME measure \(name)=\(Int(value))") }
+        defer { MacSidebarLayout.debugMeasure = nil }
+        NSApp.appearance = NSAppearance(named: .aqua)
+        defer { NSApp.appearance = nil }
         let state = MacAppState(isTestRun: false, isFixtureRun: true)
         state.appModel.reloadConfiguration()
         let root = MacWindowContent(thread: Binding(get: { selected }, set: { selected = $0 }), page: .constant(nil),
@@ -39,7 +41,6 @@ final class MacSidebarChromeTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 1000),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua)
         window.contentView = NSHostingView(rootView: root)
         window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
         NSApp.activate(ignoringOtherApps: true)
@@ -49,16 +50,59 @@ final class MacSidebarChromeTests: XCTestCase {
         let deadline = Date().addingTimeInterval(8)
         while state.inbox?.items == nil, Date() < deadline { spin(0.1) }
         spin(1.5)
-        print("CHROME open=\(open) look=\(look) before: \(Self.describe(window))")
+        let tag = "open=\(open)"
+        print("CHROME \(tag) start: \(Self.describe(window))")
+        let lists = Self.lists(window)
+        print("CHROME \(tag) chain: \(Self.chain(from: lists.last!, to: lists.first!))")
+        // The owner's click on a main-list row, as AppKit takes it, then the row turning Working at about once.
+        let target = "dev-lumen-onboarding"
         let store = try XCTUnwrap(state.inbox)
-        store.items = store.items?.map { $0.sessionId == selected ? Self.moved($0, to: .working) : $0 }
+        let row = lists[0].numberOfRows - 1 // the onboarding row: the list's last (the oldest idle one)
+        window.makeFirstResponder(lists[0])
+        lists[0].selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        spin(0.05)
+        print("CHROME \(tag) clicked row \(row): selected=\(selected ?? "nil")")
+        store.items = store.items?.map { $0.sessionId == target ? Self.moved($0, to: .working) : $0 }
         for t in [0.1, 0.5, 1.5] {
             spin(t)
-            print("CHROME open=\(open) look=\(look) after+\(t): \(Self.describe(window))")
+            print("CHROME \(tag) moved+\(t): \(Self.describe(window))")
         }
-        window.appearance = NSAppearance(named: look == "dark" ? .aqua : .darkAqua)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        spin(1.5)
+        print("CHROME \(tag) dark: \(Self.describe(window))")
+        // The mechanism suspect, directly: the shelves' table scrolling its selected row into view.
+        let after = Self.lists(window)
+        if after.count == 2 {
+            let sel = after[1].selectedRow
+            if sel >= 0 { after[1].scrollRowToVisible(sel) } else { after[1].scrollRowToVisible(after[1].numberOfRows - 1) }
+            spin(0.5)
+            print("CHROME \(tag) shelfScroll sel=\(sel): \(Self.describe(window))")
+        }
+        window.setContentSize(NSSize(width: 1400, height: 700))
         spin(1)
-        print("CHROME open=\(open) look=\(look) flipped: \(Self.describe(window))")
+        print("CHROME \(tag) resized: \(Self.describe(window))")
+    }
+
+    static func lists(_ window: NSWindow) -> [NSTableView] {
+        let all = allViews(window.contentView!)
+        func top(_ l: NSView) -> CGFloat { let v = l.enclosingScrollView ?? l; return v.convert(v.bounds, to: nil).maxY }
+        return all.filter { String(describing: type(of: $0)).contains("SwiftUIOutlineListView") }.compactMap { $0 as? NSTableView }
+            .sorted { top($0) > top($1) }
+    }
+
+    /// The superviews from the shelves' table up, marking the main list's scroll and clip views if they are among them.
+    static func chain(from inner: NSView, to outer: NSTableView) -> String {
+        var out: [String] = []
+        var v: NSView? = inner.enclosingScrollView?.superview
+        while let cur = v {
+            var name = String(describing: type(of: cur))
+            if cur === outer.enclosingScrollView { name = "OUTER-SCROLL" }
+            if cur === outer.enclosingScrollView?.contentView { name = "OUTER-CLIP" }
+            if cur === outer { name = "OUTER-TABLE" }
+            out.append(name)
+            v = cur.superview
+        }
+        return out.joined(separator: " > ")
     }
 
     static func moved(_ i: InboxItem, to section: InboxSection) -> InboxItem {
@@ -79,7 +123,7 @@ final class MacSidebarChromeTests: XCTestCase {
         let lists = all.filter { String(describing: type(of: $0)).contains("SwiftUIOutlineListView") }.compactMap { $0 as? NSTableView }
         for (n, l) in lists.enumerated() {
             guard let s = l.enclosingScrollView else { continue }
-            out += " list\(n)=\(r(s.convert(s.bounds, to: nil))) insets=(\(Int(s.contentInsets.top)),\(Int(s.contentInsets.bottom))) clipY=\(Int(s.contentView.bounds.origin.y)) doc=\(Int(l.frame.height)) rows=\(l.numberOfRows)"
+            out += " list\(n)=\(r(s.convert(s.bounds, to: nil))) insets=(\(Int(s.contentInsets.top)),\(Int(s.contentInsets.bottom))) clipY=\(Int(s.contentView.bounds.origin.y)) sel=\(l.selectedRow) doc=\(Int(l.frame.height)) rows=\(l.numberOfRows)"
         }
         return out
     }
