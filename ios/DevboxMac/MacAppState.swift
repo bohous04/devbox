@@ -50,6 +50,16 @@ final class MacAppState: ObservableObject {
         if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-DevboxOpenShelves"), i + 1 < ProcessInfo.processInfo.arguments.count {
             MacSidebarLayout.debugOpenShelves = Set(ProcessInfo.processInfo.arguments[i + 1].split(separator: ",").map(String.init))
         }
+        // PROBE ONLY (drop before a PR): `-DevboxSidebarWidth 255` drags every window's sidebar to that width.
+        if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-DevboxSidebarWidth"), i + 1 < ProcessInfo.processInfo.arguments.count,
+           let width = Double(ProcessInfo.processInfo.arguments[i + 1]) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                MainActor.assumeIsolated {
+                    func splits(_ v: NSView) -> [NSSplitView] { (v as? NSSplitView).map { [$0] } ?? v.subviews.flatMap(splits) }
+                    for w in NSApp.windows { if let s = w.contentView.flatMap({ splits($0).first }) { s.setPosition(width, ofDividerAt: 0) } }
+                }
+            }
+        }
         // PROBE ONLY (drop before a PR): `-DevboxLogSidebar` logs the sidebar's measures with the key window's height.
         if ProcessInfo.processInfo.arguments.contains("-DevboxLogSidebar") {
             MacSidebarLayout.debugMeasure = { name, value in

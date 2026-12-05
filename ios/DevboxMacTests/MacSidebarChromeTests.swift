@@ -102,11 +102,13 @@ final class MacSidebarChromeTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["CHROME_PROBE"] != nil else { throw XCTSkip("probe off") }
         for open in [[], ["Working"], ["Settled"]] as [Set<String>] {
             MacSidebarLayout.debugOpenShelves = open
-            try ownersInbox(open: open)
+            try ownersInbox(open: open, size: NSSize(width: 1400, height: 1000), sidebar: nil)
+            // The owner's window: about 1290x830 with the sidebar dragged to about 255 pt.
+            try ownersInbox(open: open, size: NSSize(width: 1290, height: 830), sidebar: 255)
         }
     }
 
-    private func ownersInbox(open: Set<String>) throws {
+    private func ownersInbox(open: Set<String>, size: NSSize, sidebar: CGFloat?) throws {
         var selected: String? = "dev-acme-billing"
         MacSidebarLayout.debugMeasure = { name, value in print("CHROME measure \(name)=\(Int(value))") }
         defer { MacSidebarLayout.debugMeasure = nil }
@@ -117,7 +119,7 @@ final class MacSidebarChromeTests: XCTestCase {
         let root = MacWindowContent(thread: Binding(get: { selected }, set: { selected = $0 }), page: .constant(nil),
                                     newSession: .constant(false), findPending: .constant(false))
             .environmentObject(state).environmentObject(state.appModel)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 1000),
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: root)
@@ -128,6 +130,10 @@ final class MacSidebarChromeTests: XCTestCase {
         func spin(_ s: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(s)) }
         let deadline = Date().addingTimeInterval(8)
         while state.inbox?.items == nil, Date() < deadline { spin(0.1) }
+        if let sidebar, let split = Self.allViews(window.contentView!).compactMap({ $0 as? NSSplitView }).first {
+            split.setPosition(sidebar, ofDividerAt: 0)
+            spin(0.5)
+        }
         let store = try XCTUnwrap(state.inbox)
         let base = try XCTUnwrap(store.items?.first { $0.sessionId == "dev-orchard-api-3" })
         func extra(_ id: String, _ section: InboxSection, _ reason: AttentionReason?, ago minutes: Int) -> InboxItem {
@@ -139,7 +145,7 @@ final class MacSidebarChromeTests: XCTestCase {
         store.items = (store.items ?? []) + (0..<2).map { extra("dev-work-\($0)", .working, .running, ago: $0 + 1) }
             + (0..<51).map { extra("dev-done-\($0)", .settled, .completed, ago: 600 + $0) }
         spin(1.5)
-        let tag = "owners open=\(open.sorted())"
+        let tag = "owners \(Int(size.width))x\(Int(size.height))/\(Int(sidebar ?? 0)) open=\(open.sorted())"
         print("CHROME \(tag) start: \(Self.describe(window))")
         // The pick and the move in one turn.
         let target = "dev-orchard-api-3"
