@@ -813,6 +813,20 @@ test("I4: when its share ends, a guest's grant (even permanent) is reaped and th
   expect(getApproval(db, id)?.status).toBe("revoked");
 });
 
+test("I4: a one-time approval asked under a share is not a grant — its share ending gives the reaper nothing to do", async () => {
+  const { app, db } = harness({ dind: true });
+  const reaped: string[] = [];
+  const agents = { kill: async (s: string, t?: string) => { reaped.push(`${s}:${t}`); } };
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  const share = await (await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).json() as { id: string };
+  const { id } = await (await app.request("/api/ssh-approvals", json({ title: "shop", why: "once" }))).json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({}))).status).toBe(200);
+  expect((await app.request(`/api/shares/${share.id}`, { method: "DELETE" })).status).toBe(204);
+  await reapExpiredGrants(db, agents);
+  await reapExpiredGrants(db, agents);
+  expect(reaped).toEqual([]);
+});
+
 /* ==================== scope grants: one key for many sessions ==================== */
 
 const SESSION_ROW = { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running" as const, solo: 0 as const, created_at: 0, last_active_at: 0, important: 0 as const };

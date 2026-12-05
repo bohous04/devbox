@@ -166,7 +166,9 @@ export function listGrants(db: Database, now = Date.now()): SshApprovalRow[] {
 /** Permanent grants are only removed by explicit revocation — or, when asked under a share, by that share ending. */
 export function expiredGrants(db: Database, now = Date.now()): SshApprovalRow[] {
   return db.query(`SELECT * FROM ssh_approvals
-    WHERE ((grant_permanent = 0 AND grant_until IS NOT NULL AND grant_until <= $now) OR NOT ${SHARE_LIVE})
+    WHERE ((grant_permanent = 0 AND grant_until IS NOT NULL AND grant_until <= $now)
+        -- Only a real grant (revokeGrant touches nothing else); a one-time approval would be picked every tick.
+        OR ((grant_permanent = 1 OR grant_until IS NOT NULL) AND NOT ${SHARE_LIVE}))
       AND status IN ('approved','activated')`).all({ $now: now }) as SshApprovalRow[];
 }
 
