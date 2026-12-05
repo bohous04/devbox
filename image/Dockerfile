@@ -144,10 +144,11 @@ COPY account-lease.sh /usr/local/bin/account-lease
 COPY link-shared-profile.sh /usr/local/bin/link-shared-profile
 COPY open /usr/local/bin/open
 COPY devbox-pty /usr/local/bin/devbox-pty
+COPY agent-fg /usr/local/bin/agent-fg
 COPY devbox-tmux-status /usr/local/bin/devbox-tmux-status
 COPY playwright-mcp-devbox /usr/local/bin/playwright-mcp-devbox
 COPY --chown=dev:dev tmux.conf /home/dev/.tmux.conf
-RUN chmod 755 /usr/local/bin/devbox-entrypoint /usr/local/bin/claude-launch /usr/local/bin/agent-launch /usr/local/bin/agent-bridge-launch /usr/local/bin/open /usr/local/bin/devbox-pty /usr/local/bin/devbox-tmux-status /usr/local/bin/playwright-mcp-devbox
+RUN chmod 755 /usr/local/bin/devbox-entrypoint /usr/local/bin/claude-launch /usr/local/bin/agent-launch /usr/local/bin/agent-bridge-launch /usr/local/bin/open /usr/local/bin/devbox-pty /usr/local/bin/agent-fg /usr/local/bin/devbox-tmux-status /usr/local/bin/playwright-mcp-devbox
 RUN chmod 755 /usr/local/bin/account-lease
 RUN chmod 755 /usr/local/bin/link-shared-profile
 COPY git-credential-devbox /usr/local/bin/git-credential-devbox

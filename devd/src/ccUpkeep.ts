@@ -144,8 +144,10 @@ export const PANES_CMD = ["tmux", "list-panes", "-a", "-F", "#{session_name}:#{w
 
 // A live cc is looked up in the pane's process tree, NOT via `#{pane_current_command}`:
 // claude-launch.sh starts `cc` as a child (`exec zsh` only after it ends), so a pane
-// with a live cc reports "bash". Verified live on the VPS — the check via that field found
-// claude in 2 containers out of 6, the process tree in all 6.
+// with a live cc reported "bash". Verified live on the VPS — the check via that field found
+// claude in 2 containers out of 6, the process tree in all 6. Since agent-fg makes the agent
+// the terminal's foreground job, a fresh pane reports the agent's name, but panes started by an
+// older image and an agent started by hand from zsh still differ — the tree covers them all.
 //
 // Pane detection and the wait in restartClaudePane must use the SAME signal. If they
 // diverged, the wait after `/exit` would immediately see "bash", conclude cc had ended, and
