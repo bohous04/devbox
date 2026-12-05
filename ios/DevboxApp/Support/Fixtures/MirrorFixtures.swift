@@ -19,8 +19,19 @@ enum MirrorFixtures {
         for (id, body) in [(claudeId, claude), (codexId, codex), (unreadableId, grok), (longId, long)] {
             let base = "/api/sessions/\(id)"
             r["GET \(base)/thread"] = { _ in FixtureResponse(status: 409, body: Data(#"{"error":"not-a-chat-session"}"#.utf8)) }
-            r["GET \(base)/mirror"] = { _ in FixtureResponse(body: Data(body.utf8)) }
-            r["GET \(base)/mirror/stream"] = { _ in .openStream }
+            r["GET \(base)/mirror"] = { _ in
+                guard let activity = FixtureEvents.activities[id] else { return FixtureResponse(body: Data(body.utf8)) }
+                var whole = try! JSONSerialization.jsonObject(with: Data(body.utf8)) as! [String: Any]
+                var mirror = whole["mirror"] as! [String: Any]
+                mirror["activity"] = activity
+                whole["mirror"] = mirror
+                return .json(whole)
+            }
+            r["GET \(base)/mirror/stream"] = { _ in
+                var stream = FixtureResponse.openStream
+                stream.events = .mirror(id)
+                return stream
+            }
             r["GET \(base)/changes"] = { _ in
                 .json(["base": "origin/main", "totals": ["files": 0, "added": 0, "removed": 0], "files": [Any]()])
             }
@@ -37,6 +48,15 @@ enum MirrorFixtures {
         }
         return r
     }()
+
+    /// The session's mirror info as its route serves it now (FixtureEvents' frame); nil for a session without one.
+    static func info(_ id: String) -> [String: Any]? {
+        let bodies = [claudeId: claude, codexId: codex, unreadableId: grok, longId: long]
+        guard let body = bodies[id], let whole = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any],
+              var mirror = whole["mirror"] as? [String: Any] else { return nil }
+        if let activity = FixtureEvents.activities[id] { mirror["activity"] = activity }
+        return mirror
+    }
 
     /// The sessions' rows for the live list (ThreadFixtures serves it), so the header names them.
     static let liveSessions = #"""

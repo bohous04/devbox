@@ -92,13 +92,13 @@ enum FixtureMode {
 }
 
 /// A canned response. `stream` keeps the response open after the body (an SSE stream with no further frames but
-/// FixtureEvents' when `events`).
+/// FixtureEvents' on its `events` channel).
 struct FixtureResponse {
     var status = 200
     var contentType = "application/json"
     var body = Data()
     var stream = false
-    var events = false
+    var events: FixtureEvents.Channel?
 
     static func json(_ value: Any) -> FixtureResponse {
         FixtureResponse(body: try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]))
@@ -128,9 +128,9 @@ final class FixtureURLProtocol: URLProtocol {
         client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: response.body)
         if !response.stream { client?.urlProtocolDidFinishLoading(self) }
-        if response.events {
+        if let channel = response.events {
             thread = Thread.current
-            FixtureEvents.streamOpened(self)
+            FixtureEvents.streamOpened(self, channel: channel)
         }
     }
 

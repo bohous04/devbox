@@ -14,7 +14,7 @@ enum InboxFixtures {
             // The inbox's stream carries FixtureEvents' moves; a thread's (`?session=`) stays quiet.
             "GET /api/stream": { request in
                 var stream = FixtureResponse.openStream
-                stream.events = request.url?.query?.contains("session=") != true
+                stream.events = request.url?.query?.contains("session=") == true ? nil : .inbox
                 return stream
             },
         ]
