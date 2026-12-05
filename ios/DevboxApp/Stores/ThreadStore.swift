@@ -489,8 +489,11 @@ final class ThreadStore: ObservableObject {
     private let endingRetry: Duration
     /// Owned only here: released with the store, it ends its connection (EventStream's deinit).
     private var stream: EventStream?
-    /// The screen wants the stream (between start/resume and stop): an await that ends after stop() opens nothing.
-    private var wantsStream = false
+    /// The screens that want the stream (between their start/resume and stop): an await that ends after the last
+    /// one stopped opens nothing. The Mac shares one store between the windows showing a thread (ThreadWindows), so
+    /// one window leaving must not stop the stream another still reads.
+    private var viewers: Set<UUID> = []
+    private var wantsStream: Bool { !viewers.isEmpty }
     /// The seq last reported seen, so the same seq is not posted again.
     private var postedSeen = 0
     /// The id of the first shown item's row: it goes down as older items go in front (ChatRow.id).
@@ -512,20 +515,41 @@ final class ThreadStore: ObservableObject {
 
     private var base: String { "/api/sessions/\(pathSegment(sessionId))" }
 
+    /// The viewer of a store only one screen shows (the iPhone's, a test's).
+    static let soleViewer = UUID()
+
     /// Loads the thread (once) and opens the stream from its seq. `runtime`: what the session list says the session
-    /// runs, when it is known; a tmux session then goes to its mirror without asking /thread first.
-    func start(runtime: InboxItem.Runtime? = nil) async {
-        guard !ended else { return }
-        wantsStream = true
+    /// runs, when it is known; a tmux session then goes to its mirror without asking /thread first. `viewer`: the
+    /// screen asking, which keeps the stream until its own `stop`. A start whose task is cancelled comes from a screen
+    /// that already left (SwiftUI cancels a `.task` on disappear, and its body may run after): it holds nothing.
+    func start(runtime: InboxItem.Runtime? = nil, viewer: UUID = soleViewer) async {
+        guard !ended, !Task.isCancelled else { return }
+        viewers.insert(viewer)
         if let runtime { self.runtime = runtime }
+        await open()
+    }
+
+    private func open() async {
         if thread == nil { await load() }
         guard thread != nil, wantsStream else { return }
         openStream()
         markSeen(look: true)
     }
 
-    func stop() {
-        wantsStream = false
+    /// `viewer` no longer shows the thread; the stream stops when no screen does.
+    func stop(viewer: UUID = soleViewer) {
+        viewers.remove(viewer)
+        guard viewers.isEmpty else { return }
+        closeStream()
+    }
+
+    /// Nobody shows the thread any more (ThreadWindows let it go): the stream stops whoever had not said so.
+    func stopAll() {
+        viewers = []
+        closeStream()
+    }
+
+    private func closeStream() {
         // Notice, not info: the stream's lifecycle is what explains a thread that stopped updating, after the fact
         // (macOS keeps info lines only while someone streams the log). Ids only, never content.
         if stream != nil { Self.logger.notice("thread stream stopped: \(self.sessionId, privacy: .public)") }
@@ -536,7 +560,7 @@ final class ThreadStore: ObservableObject {
 
     /// The session is no longer a terminal session (`noLongerTmux`): read it again from its start, as a chat thread.
     func reopen() async {
-        stop()
+        closeStream()
         noLongerTmux = false
         isTmux = false
         runtime = nil
@@ -556,16 +580,16 @@ final class ThreadStore: ObservableObject {
         held = ThreadView.Held()
         rowBase = 0
         postedSeen = 0
-        await start()
+        await open()
     }
 
     /// Back from the background: what changed after our seq, then the stream again from the new seq.
     /// `look: false` when the caller marks the look itself (the Mac, on the window becoming key).
-    func resume(look: Bool = true) async {
+    func resume(look: Bool = true, viewer: UUID = soleViewer) async {
         guard !ended else { return }
-        stop()
-        guard let t = thread else { return await start() }
-        wantsStream = true
+        viewers.insert(viewer)
+        closeStream()
+        guard let t = thread else { return await open() }
         do {
             if isTmux {
                 let m: MirrorResponse = try await client.get("\(base)/mirror?afterSeq=\(t.lastSeq)")

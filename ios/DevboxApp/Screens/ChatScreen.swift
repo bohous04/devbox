@@ -25,6 +25,9 @@ struct ChatScreen: View {
     @State private var wentAway = false
     /// On screen (not under a pushed screen or another tab): only then does coming back reopen the stream.
     @State private var visible = false
+    /// This screen to its store: the Mac shares the store between the windows showing the thread, and the stream runs
+    /// while any of them shows it (ThreadStore.stop).
+    @State private var viewer = UUID()
     /// Room under the thread's end that keeps a sliver of a row from showing at the top edge (ThreadEdge, Mac).
     @State private var edgePad: CGFloat = 0
     @State private var rowFrames = ThreadEdge.Frames()
@@ -175,23 +178,23 @@ struct ChatScreen: View {
         }
         .onChange(of: store.isTmux) { storePendingTab() }
         .onChange(of: sessionCreatedAt) { storePendingTab() }
-        .task { await store.start(runtime: live.live?.sessions.first(where: { $0.id == sessionId })?.runtime) }
+        .task { await store.start(runtime: live.live?.sessions.first(where: { $0.id == sessionId })?.runtime, viewer: viewer) }
         .onAppear { visible = true }
         .onDisappear {
             visible = false
-            store.stop()
+            store.stop(viewer: viewer)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 wentAway = true
-                store.stop()
+                store.stop(viewer: viewer)
             } else if phase == .active, wentAway, visible {
                 wentAway = false
                 // On the Mac the window becoming key is the look (below), once.
                 #if os(macOS)
-                Task { await store.resume(look: false) }
+                Task { await store.resume(look: false, viewer: viewer) }
                 #else
-                Task { await store.resume() }
+                Task { await store.resume(viewer: viewer) }
                 #endif
             } else if phase == .active, visible {
                 // Back to the app without it going to the background (Control Center, a call): a look, which restarts

@@ -402,6 +402,70 @@ final class ThreadStoreLiveTests: XCTestCase {
         XCTAssertEqual(connects, 1)
     }
 
+    /// The Mac shares one store between the windows showing a thread (ThreadWindows). One window leaving it (another
+    /// row picked, the window closed) must not stop the stream the other window still reads; the last one leaving does.
+    func testASharedStoreStreamsUntilItsLastScreenLeaves() async throws {
+        MockURLProtocol.handler = { req in
+            if req.url?.path == "/api/sessions/s1/thread" { return .init(statusCode: 200, data: self.snapshot(lastSeq: 5, seenSeq: 5)) }
+            return .init(statusCode: 204)
+        }
+        var feed: AsyncThrowingStream<String, Error>.Continuation?
+        var connects = 0
+        let store = ThreadStore(sessionId: "s1", client: client(), connect: { _, _ in
+            connects += 1
+            return AsyncThrowingStream { feed = $0 }
+        })
+        let first = UUID(), second = UUID()
+        await store.start(viewer: first)
+        await store.start(viewer: second)
+        try await waitUntil { feed != nil }
+        store.stop(viewer: first)
+        let queued = { (seq: Int) in
+            [#"event: thread"#, "id: \(seq)",
+             #"data: {"seq":\#(seq),"ts":1,"event":{"type":"run.queued","runId":"r\#(seq)","text":"m\#(seq)","attachments":[]}}"#, ""]
+        }
+        for l in queued(6) { feed?.yield(l) }
+        try await waitUntil { store.thread?.lastSeq == 6 }
+        XCTAssertEqual(connects, 1, "the stream stayed open for the window still showing the thread")
+        store.stop(viewer: second)
+        for l in queued(7) { feed?.yield(l) }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.thread?.lastSeq, 6, "the last screen left: the stream stopped")
+        // A store nobody shows any more (ThreadWindows dropping it) stops whoever was still on it.
+        await store.start(viewer: first)
+        try await waitUntil { connects == 2 }
+        store.stopAll()
+        await store.start(viewer: second)
+        store.stop(viewer: second)
+        for l in queued(8) { feed?.yield(l) }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.thread?.lastSeq, 6)
+    }
+
+    /// A screen that left before its start ran (SwiftUI cancels its `.task` on disappear, the body still runs) is not
+    /// a viewer: otherwise it would hold the stream open after every screen showing the thread had left.
+    func testAStartFromAScreenThatAlreadyLeftHoldsNothing() async throws {
+        MockURLProtocol.handler = { req in
+            if req.url?.path == "/api/sessions/s1/thread" { return .init(statusCode: 200, data: self.snapshot(lastSeq: 5, seenSeq: 5)) }
+            return .init(statusCode: 204)
+        }
+        var feed: AsyncThrowingStream<String, Error>.Continuation?
+        let store = ThreadStore(sessionId: "s1", client: client(), connect: { _, _ in AsyncThrowingStream { feed = $0 } })
+        let left = UUID(), shown = UUID()
+        let late = Task { await store.start(viewer: left) }
+        late.cancel()
+        store.stop(viewer: left)
+        await late.value
+        await store.start(viewer: shown)
+        try await waitUntil { feed != nil }
+        store.stop(viewer: shown)
+        for l in ["event: thread", "id: 6", #"data: {"seq":6,"ts":1,"event":{"type":"run.queued","runId":"r1","text":"hi","attachments":[]}}"#, ""] {
+            feed?.yield(l)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.thread?.lastSeq, 5, "the screen that left held the stream open")
+    }
+
     func testStopDuringFirstLoadOpensNoStream() async throws {
         let gate = DispatchSemaphore(value: 0)
         MockURLProtocol.handler = { _ in
