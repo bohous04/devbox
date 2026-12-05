@@ -361,6 +361,11 @@ export function openDb(path: string): Database {
   if (!(db.query("PRAGMA table_info(ssh_approvals)").all() as { name: string }[]).some((c) => c.name === "server")) {
     db.run("ALTER TABLE ssh_approvals ADD COLUMN server TEXT");
   }
+  // The share that was live when a shared session asked (terminal_shares.id); NULL = not asked under a share.
+  // Such a grant applies only while that share lives (sshApprovals.ts liveGrant).
+  if (!(db.query("PRAGMA table_info(ssh_approvals)").all() as { name: string }[]).some((c) => c.name === "share_id")) {
+    db.run("ALTER TABLE ssh_approvals ADD COLUMN share_id TEXT");
+  }
   // A key granted to many sessions at once (see sshScopeGrants.ts): every session, a folder, a
   // project or one repo. NULL in folder/project/repo = "any". Rows are never deleted — revoked_at
   // ends one (revocation or the reaper after grant_until), so the audit trail stays.

@@ -100,7 +100,7 @@ import {
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
 import { isApprovalAllowed, isInstaboxAddress } from "./network";
-import { createShare, isShared, listActiveShares, revokeShare, SHARE_MAX_MINUTES } from "./shares";
+import { createShare, isShared, listActiveShares, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
 import { createRateLimiter } from "./rateLimit";
@@ -2107,7 +2107,7 @@ export function createApp(d: ApiDeps): Hono {
       // Recheck the grant for THIS target (or the scope grant); the kill, though, is key-level:
       // the agent holds the key for every target, so it stays while the session is still
       // covered by another grant of the same key (keyCovered, see sshScopeGrants.ts).
-      const grant = why === "grant" ? liveGrant(d.db, session, body.title!, target)
+      const grant = why === "grant" ? liveGrant(d.db, session, body.title!, target, Date.now(), fromShared(session))
         : why === "scope" && row ? liveScopeGrant(d.db, row, body.title!) : undefined;
       if (why !== "bypass" && !grant) {
         if (!keyCovered(d.db, session, body.title!)) await d.sshAgents!.kill(session, body.title!);
@@ -2130,8 +2130,9 @@ export function createApp(d: ApiDeps): Hono {
     });
     if (!resolved.ok) return c.json({ error: resolved.error }, 400);
     // A shared/tainted session must not silently use a grant the owner approved earlier
-    // for their agent — every request goes to the owner again, with a label (final review I4).
-    if (!fromShared(session) && liveGrant(d.db, session, body.title, resolved.target)) return await issue("grant", resolved.target);
+    // for their agent — it asks the owner again, with a label (final review I4). A grant the owner
+    // gave to such a labelled request lasts its chosen duration, but only while that share lives.
+    if (liveGrant(d.db, session, body.title, resolved.target, Date.now(), fromShared(session))) return await issue("grant", resolved.target);
     // A key granted from the dashboard to many sessions (all, a folder, a project, a repo) —
     // same exception for shared sessions as above.
     if (!fromShared(session) && row && liveScopeGrant(d.db, row, body.title)) return await issue("scope");
@@ -2154,7 +2155,7 @@ export function createApp(d: ApiDeps): Hono {
     const id = createApproval(d.db, {
       session, title: body.title, why: body.why.trim(),
       target: resolved.target, server: resolved.server, cwd: body.cwd ?? null,
-      project: row?.project ?? null, repo: row?.repo ?? null,
+      project: row?.project ?? null, repo: row?.repo ?? null, shareId: fromShared(session) ? liveShareId(d.db, session) : null,
     });
     logEvent(d.db, session, "ssh_key_requested", { id, title: body.title });
     d.notify(sharedTitle("SSH key awaiting approval", session),

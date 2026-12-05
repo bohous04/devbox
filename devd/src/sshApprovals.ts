@@ -39,11 +39,14 @@ export interface SshApprovalRow {
   target: string | null; server: string | null; cwd: string | null; project: string | null; repo: string | null;
   status: SshApprovalStatus; decided_by: DecidedBy | null;
   created_at: number; decided_at: number | null; expires_at: number; grant_until: number | null; grant_permanent: 0 | 1;
+  /** The live share (terminal_shares.id) the request was asked under; its prompt was labelled as shared. */
+  share_id: string | null;
 }
 
 export interface NewApproval {
   session: string | null; title: string; why: string;
   target?: string | null; server?: string | null; cwd?: string | null; project?: string | null; repo?: string | null;
+  shareId?: string | null;
 }
 
 /** Expiry is NOT STORED — it is computed on read. Otherwise a request could be approved
@@ -57,10 +60,10 @@ function view(row: SshApprovalRow | undefined, now: number): SshApprovalRow | un
 export function createApproval(db: Database, p: NewApproval, now = Date.now()): string {
   const id = crypto.randomUUID();
   db.query(`INSERT INTO ssh_approvals
-    (id, session_id, title, why, target, server, cwd, project, repo, created_at, expires_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    (id, session_id, title, why, target, server, cwd, project, repo, created_at, expires_at, share_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(id, p.session, p.title, p.why, p.target ?? null, p.server ?? null, p.cwd ?? null,
-         p.project ?? null, p.repo ?? null, now, now + APPROVAL_TTL_MS);
+         p.project ?? null, p.repo ?? null, now, now + APPROVAL_TTL_MS, p.shareId ?? null);
   return id;
 }
 
@@ -122,16 +125,25 @@ export function activateApproval(db: Database, id: string, session: string | nul
  *  (normalized `user@host:port`, see resolveSshTarget). `target IS ?` makes a NULL
  *  target match only NULL: a grant without a target covers only target-less
  *  requests, and a grant for a target never covers a target-less request. Use this
- *  to decide whether a request may skip the human prompt. */
+ *  to decide whether a request may skip the human prompt.
+ *
+ *  `restricted` (a shared/tainted session, final review I4): only a grant asked under a share that
+ *  is still live counts — never one approved earlier for the owner's own agent, and never one
+ *  given to the guest of an earlier share. Otherwise only grants asked outside any share count. */
 export function liveGrant(
-  db: Database, session: string | null, title: string, target: string | null, now = Date.now(),
+  db: Database, session: string | null, title: string, target: string | null, now = Date.now(), restricted = false,
 ): SshApprovalRow | undefined {
+  const scope = restricted ? `share_id IS NOT NULL AND ${SHARE_LIVE}` : `share_id IS NULL`;
   return (db.query(`SELECT * FROM ssh_approvals
-    WHERE session_id IS ? AND title = ? AND target IS ? AND (grant_permanent = 1 OR grant_until > ?)
-      AND status IN ('approved','activated')
+    WHERE session_id IS $session AND title = $title AND target IS $target AND (grant_permanent = 1 OR grant_until > $now)
+      AND status IN ('approved','activated') AND ${scope}
     ORDER BY grant_permanent DESC, grant_until DESC LIMIT 1`)
-    .get(session, title, target, now) as SshApprovalRow | null) ?? undefined;
+    .get({ $session: session, $title: title, $target: target, $now: now }) as SshApprovalRow | null) ?? undefined;
 }
+
+/** A grant asked under a share counts only while that share is live (final review I4); `$now` must be bound. */
+const SHARE_LIVE = `(share_id IS NULL OR share_id IN (SELECT id FROM terminal_shares
+  WHERE session_id = ssh_approvals.session_id AND revoked_at IS NULL AND expires_at > $now))`;
 
 /** Any live grant of the key for the session, regardless of target. Every path
  *  that KILLS the per-session ssh-agent must use this, not liveGrant: the agent
@@ -139,23 +151,25 @@ export function liveGrant(
  *  same key is still live would break that live grant. */
 export function liveKeyGrant(db: Database, session: string | null, title: string, now = Date.now()): SshApprovalRow | undefined {
   return (db.query(`SELECT * FROM ssh_approvals
-    WHERE session_id IS ? AND title = ? AND (grant_permanent = 1 OR grant_until > ?)
-      AND status IN ('approved','activated')
+    WHERE session_id IS $session AND title = $title AND (grant_permanent = 1 OR grant_until > $now)
+      AND status IN ('approved','activated') AND ${SHARE_LIVE}
     ORDER BY grant_permanent DESC, grant_until DESC LIMIT 1`)
-    .get(session, title, now) as SshApprovalRow | null) ?? undefined;
+    .get({ $session: session, $title: title, $now: now }) as SshApprovalRow | null) ?? undefined;
 }
 
 export function listGrants(db: Database, now = Date.now()): SshApprovalRow[] {
   return db.query(`SELECT * FROM ssh_approvals
-    WHERE (grant_permanent = 1 OR grant_until > ?) AND status IN ('approved','activated')
-    ORDER BY grant_permanent DESC, grant_until DESC`).all(now) as SshApprovalRow[];
+    WHERE (grant_permanent = 1 OR grant_until > $now) AND status IN ('approved','activated') AND ${SHARE_LIVE}
+    ORDER BY grant_permanent DESC, grant_until DESC`).all({ $now: now }) as SshApprovalRow[];
 }
 
-/** Permanent grants are only removed by explicit revocation. */
+/** Permanent grants are only removed by explicit revocation — or, when asked under a share, by that share ending. */
 export function expiredGrants(db: Database, now = Date.now()): SshApprovalRow[] {
   return db.query(`SELECT * FROM ssh_approvals
-    WHERE grant_permanent = 0 AND grant_until IS NOT NULL AND grant_until <= ?
-      AND status IN ('approved','activated')`).all(now) as SshApprovalRow[];
+    WHERE ((grant_permanent = 0 AND grant_until IS NOT NULL AND grant_until <= $now)
+        -- Only a real grant (revokeGrant touches nothing else); a one-time approval would be picked every tick.
+        OR ((grant_permanent = 1 OR grant_until IS NOT NULL) AND NOT ${SHARE_LIVE}))
+      AND status IN ('approved','activated')`).all({ $now: now }) as SshApprovalRow[];
 }
 
 /** Revocation is terminal and affects grants only, never pending approvals. */

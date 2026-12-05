@@ -6,7 +6,7 @@ import { OpRateLimited } from "../src/opRateLimit";
 import { fakeDeps } from "./helpers/apiHarness";
 import { insertSession } from "../src/db";
 import { AgentEventHub } from "../src/agentEvents";
-import { APPROVAL_TTL_MS, pendingSshLabel } from "../src/sshApprovals";
+import { APPROVAL_TTL_MS, getApproval, listGrants, liveGrant, pendingSshLabel, reapExpiredGrants } from "../src/sshApprovals";
 
 function harness(over: Partial<Parameters<typeof fakeDeps>[0]> = {}) {
   const activated: string[] = [];
@@ -760,6 +760,71 @@ test("I4: an SSH request from a shared session is labelled in both the notificat
   expect(r.status).toBe(202); // a new request to the owner, not a silent grant
   expect(notes[1]).toBe("SSH key awaiting approval (from a shared session)");
   expect(rows[1]?.shared).toBe(true);
+});
+
+test("I4: a grant the owner approved for a request labelled as shared is used for its whole duration", async () => {
+  const notes: string[] = [];
+  const { app, db, activated } = harness({ dind: true, notify: (title: string) => { notes.push(title); } });
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  expect((await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).status).toBe(201);
+  const { id } = await (await app.request("/api/ssh-approvals", json({ title: "shop", why: "guest deploy" }))).json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({ grantMinutes: 60 }))).status).toBe(200);
+
+  const again = await app.request("/api/ssh-approvals", json({ title: "shop", why: "guest deploy" }));
+  expect(again.status).toBe(200);
+  expect(((await again.json()) as { expiresAt: number }).expiresAt).toBeGreaterThan(Date.now() + 59 * 60_000);
+  expect(activated).toEqual(["dev-web-app"]); // the second request, served from the grant without a prompt
+  expect(notes).toEqual(["SSH key awaiting approval (from a shared session)"]);
+});
+
+test("I4: a grant asked under a share ends with that share — neither a later guest nor the unshared session inherits it", async () => {
+  const { app, db } = harness({ dind: true });
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  const first = await (await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).json() as { id: string };
+  const { id } = await (await app.request("/api/ssh-approvals", json({ title: "shop", why: "guest deploy" }))).json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({ grantPermanent: true }))).status).toBe(200);
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "w" }))).status).toBe(200);
+
+  expect((await app.request(`/api/shares/${first.id}`, { method: "DELETE" })).status).toBe(204);
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "w" }))).status).toBe(202);
+  expect((await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).status).toBe(201);
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "w" }))).status).toBe(202);
+  // Outside any share (e.g. after a rebuild) the session's own requests never use a guest's grant either.
+  expect(liveGrant(db, "dev-web-app", "shop", null, Date.now(), false)).toBeUndefined();
+});
+
+test("I4: when its share ends, a guest's grant (even permanent) is reaped and the key leaves the session's agent", async () => {
+  const { app, db } = harness({ dind: true });
+  const reaped: string[] = [];
+  const agents = { kill: async (s: string, t?: string) => { reaped.push(`${s}:${t}`); } };
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  const share = await (await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).json() as { id: string };
+  const { id } = await (await app.request("/api/ssh-approvals", json({ title: "shop", why: "guest deploy" }))).json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({ grantPermanent: true }))).status).toBe(200);
+  expect(listGrants(db).map((g) => g.id)).toEqual([id]);
+
+  await reapExpiredGrants(db, agents);
+  expect(reaped).toEqual([]); // the share is live: nothing to reap
+
+  expect((await app.request(`/api/shares/${share.id}`, { method: "DELETE" })).status).toBe(204);
+  expect(listGrants(db)).toEqual([]);
+  await reapExpiredGrants(db, agents);
+  expect(reaped).toEqual(["dev-web-app:shop"]);
+  expect(getApproval(db, id)?.status).toBe("revoked");
+});
+
+test("I4: a one-time approval asked under a share is not a grant — its share ending gives the reaper nothing to do", async () => {
+  const { app, db } = harness({ dind: true });
+  const reaped: string[] = [];
+  const agents = { kill: async (s: string, t?: string) => { reaped.push(`${s}:${t}`); } };
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  const share = await (await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).json() as { id: string };
+  const { id } = await (await app.request("/api/ssh-approvals", json({ title: "shop", why: "once" }))).json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({}))).status).toBe(200);
+  expect((await app.request(`/api/shares/${share.id}`, { method: "DELETE" })).status).toBe(204);
+  await reapExpiredGrants(db, agents);
+  await reapExpiredGrants(db, agents);
+  expect(reaped).toEqual([]);
 });
 
 /* ==================== scope grants: one key for many sessions ==================== */
