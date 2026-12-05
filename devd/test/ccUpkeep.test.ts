@@ -113,8 +113,8 @@ test("parsePanes reads `session:window.pane<TAB>pid` and skips garbage", () => {
   ]);
 });
 
-// The live shape on the VPS: the pane holds claude-launch.sh (bash) and claude is only its child —
-// so we must not look at `pane_current_command`, which reports "bash".
+// The live shape on the VPS: the pane holds claude-launch.sh (bash) and claude is only its
+// descendant — so we must not look at `pane_current_command` (it reported "bash" before agent-fg).
 // Sloupce: pid ppid etimes comm.
 const LAUNCHER_PS = "   61     1 900 zsh\n   62    61 900 bash\n   64    62 300 claude\n  120     1 900 zsh\n";
 

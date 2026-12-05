@@ -14,8 +14,14 @@ import sys
 argv = sys.argv[1:]
 if not argv:
     sys.exit("usage: agent-fg CMD [ARG...]")
+# Python ignores these at startup and exec keeps that: the agent and every tool it runs would
+# then get "Broken pipe" errors from `… | head` instead of the usual quiet exit.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
 tty = 0
-if not os.isatty(tty):
+try:
+    os.tcgetpgrp(tty)  # fails unless stdin is our controlling terminal — nothing to hand over then
+except OSError:
     os.execvp(argv[0], argv)
 
 # tcsetpgrp from a background process group raises SIGTTOU; we change groups on purpose.
