@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""agent-fg CMD [ARG...] — run CMD as the terminal's foreground job and resume it whenever it stops.
+
+Claude Code's Ctrl+Z is a hard-coded suspend: it blanks its UI and sends itself SIGTSTP. agent-launch
+is a non-interactive script, so without help the agent shares its orphaned process group and the
+kernel discards the stop: the agent waits forever for a SIGCONT and the pane looks frozen. Bash's own
+job control (`set -m` + `fg`) does not hand the terminal back in a non-interactive shell, so the
+resumed agent then stops on SIGTTOU. This does the handover explicitly: Ctrl+Z becomes a flicker.
+"""
+import os
+import signal
+import sys
+
+argv = sys.argv[1:]
+if not argv:
+    sys.exit("usage: agent-fg CMD [ARG...]")
+tty = 0
+if not os.isatty(tty):
+    os.execvp(argv[0], argv)
+
+# tcsetpgrp from a background process group raises SIGTTOU; we change groups on purpose.
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, 0)
+    os.tcsetpgrp(tty, os.getpgrp())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+    os.execvp(argv[0], argv)
+
+try:
+    os.setpgid(pid, pid)  # same call as the child's; whichever runs first wins, the other may fail
+except OSError:
+    pass
+while True:
+    _, status = os.waitpid(pid, os.WUNTRACED)
+    if os.WIFSTOPPED(status):
+        # A stop does not move the terminal; we never take it back, so this only re-asserts it
+        # (bash's `fg` lost it here and the agent looped on SIGTTOU).
+        os.tcsetpgrp(tty, pid)
+        os.killpg(pid, signal.SIGCONT)
+        continue
+    break
+# Give the terminal back to agent-launch, which goes on to `exec zsh` in the same pane.
+os.tcsetpgrp(tty, os.getpgrp())
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))

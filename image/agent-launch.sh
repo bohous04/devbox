@@ -226,6 +226,11 @@ if [ "${DEVD_RECOVERY_LAUNCH:-0}" != 1 ] && [ -s "$RESUME_FILE" ]; then
   fi
 fi
 
+# The agent runs as the terminal's foreground job, so Ctrl+Z (a hard-coded suspend in Claude Code)
+# is resumed at once instead of freezing the pane — see agent-fg. Next to this script both in the
+# image (/usr/local/bin) and in the repo (tests).
+AGENT_FG="$(dirname "${BASH_SOURCE[0]}")/agent-fg"
+
 # DEVD_PROMPT_FILE is a test escape hatch (production always reads /run/devd/prompt) — tests
 # have no right to write to /run.
 PROMPT_FILE="${DEVD_PROMPT_FILE:-/run/devd/prompt}"
@@ -251,9 +256,9 @@ if [ "${DEVD_RECOVERY_LAUNCH:-0}" != 1 ] && [ -s "$PROMPT_FILE" ]; then
     if [ -t 0 ]; then printf 'devbox: press Enter to continue…\n' >&2; read -r _; fi
     prompt=""; prompt_flag=()
   fi
-  if [ -n "$prompt" ]; then env "${resume_env[@]}" "$bin" "${extra[@]}" "${prompt_flag[@]}" "$prompt"; else env "${resume_env[@]}" "$bin" "${extra[@]}"; fi
+  if [ -n "$prompt" ]; then "$AGENT_FG" env "${resume_env[@]}" "$bin" "${extra[@]}" "${prompt_flag[@]}" "$prompt"; else "$AGENT_FG" env "${resume_env[@]}" "$bin" "${extra[@]}"; fi
 else
-  env "${resume_env[@]}" "$bin" "${extra[@]}"
+  "$AGENT_FG" env "${resume_env[@]}" "$bin" "${extra[@]}"
 fi
 if [ "${DEVD_RECOVERY_LAUNCH:-0}" = 1 ]; then
   unset DEVD_RECOVERY_LAUNCH DEVD_AGENT_AUTO_UPDATE
