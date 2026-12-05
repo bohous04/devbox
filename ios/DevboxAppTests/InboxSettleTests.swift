@@ -350,6 +350,32 @@ final class InboxSettleTests: XCTestCase {
         XCTAssertFalse(SettleConfirmation.shows(settler.confirming, in: ObjectIdentifier(one)))
     }
 
+    /// One question at a time, app-wide: a second window's question takes the first one's place. The first session's
+    /// settle then came to nothing, and that is said, not left as an alert that vanished without an answer (its
+    /// sidebar would keep waiting to move on, MacSettleFollow).
+    func testASecondWindowsQuestionAbandonsTheFirstOnesAloud() async throws {
+        let store = try await fixtureStore()
+        let settler = InboxSettler(lifetime: .seconds(60), voiceOver: { false })
+        let one = NSObject(), two = NSObject()
+        let billing = try row(store, "dev-acme-billing")
+        await settler.settle(billing, in: store, window: ObjectIdentifier(one))
+        await settler.settle(try row(store, "dev-acme-web"), in: store, window: ObjectIdentifier(two))
+
+        XCTAssertTrue(SettleConfirmation.shows(settler.confirming, in: ObjectIdentifier(two)))
+        XCTAssertEqual(settler.confirming?.item.sessionId, "dev-acme-web")
+        XCTAssertEqual(settler.abandoned, "dev-acme-billing")
+        XCTAssertEqual(settler.problem?.contains("“\(InboxView.rowTitle(billing))”"), true, settler.problem ?? "nil")
+        XCTAssertEqual(try row(store, "dev-acme-billing").attention.section, .needsYou, "not settled")
+
+        // The same session asked again from another window moves its question there: nothing came to nothing.
+        let again = InboxSettler(lifetime: .seconds(60), voiceOver: { false })
+        await again.settle(billing, in: store, window: ObjectIdentifier(one))
+        await again.settle(billing, in: store, window: ObjectIdentifier(two))
+        XCTAssertTrue(SettleConfirmation.shows(again.confirming, in: ObjectIdentifier(two)))
+        XCTAssertNil(again.abandoned)
+        XCTAssertNil(again.problem)
+    }
+
     /// Seen posts once per finish of a tmux session. A failed post is shown and tried once more; a failure the owner
     /// dismissed is not raised again.
     func testSeenPostsOncePerFinishAndRetriesOnce() async throws {

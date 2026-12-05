@@ -216,6 +216,12 @@ class InboxSettler: ObservableObject {
             try await store.settle(item.sessionId, confirm: confirmed)
         } catch {
             if !confirmed, let question = InboxView.settleConfirmation(error) {
+                // One question at a time: another session's, still unanswered, came to nothing. Said, so its
+                // window's alert does not just vanish (and its sidebar stops waiting to move on).
+                if let earlier = confirming, earlier.item.sessionId != item.sessionId {
+                    report("Didn't settle “\(InboxView.rowTitle(earlier.item))”: another window asked about “\(title)”")
+                    abandoned = earlier.item.sessionId
+                }
                 confirming = Confirming(item: item, question: question, window: window)
             } else {
                 report("Couldn't settle “\(title)”: \(chatErrorText(error))")
