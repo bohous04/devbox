@@ -128,7 +128,7 @@ def main():
                 # not make devd roll back its DB row and orphan that container.
                 g.audit('new-session-client-install-failed',name=created_session,reason=str(e))
                 g.notify('client-'+created_session,'Nepodařilo se doplnit ochranu nové session '+created_session+'. Inventura instalaci zopakuje.')
-            subprocess.run(['systemctl','start','--no-block','devbox-storage-inventory.service'],capture_output=True)
+            subprocess.run(['systemctl','start','--no-block','devbox-storage-inventory-new.service'],capture_output=True)
         return p.returncode
     os.execv(REAL,['docker',*args])
 

@@ -502,11 +502,12 @@ class Guard:
                          checkout_slots=self.c.get('checkout_slots', 2))
             atomic(Path(control) / 'storage-state.json', value, 0o644)
 
-    def inventory(self):
+    def inventory(self, measure_known=True):
         ids = run([DOCKER, 'ps', '-aq']).decode().split()
         containers = inspect_existing(ids)
         old = read(self.state / 'inventory.json', {})
         rows = []
+        kept = False
         for c in containers:
             name = c['Name'].lstrip('/')
             if not name.startswith('dev-'):
@@ -518,13 +519,20 @@ class Guard:
             dind = next((d for d in containers if d['Name'] == '/dind-' + name), None)
             if dind:
                 paths += [m['Source'] for m in dind['Mounts'] if m['Destination'] == '/var/lib/docker']
+            prev = next((r for r in old.get('sessions', []) if r['name'] == name), None)
+            # Sizes belong to the container they were measured for: a new one under the same
+            # name (a deleted session's name reused) is measured, not handed the old size.
+            known = prev['parts'] if not measure_known and prev and prev.get('id') == c['Id'] else {}
             parts = {'writable_layer': c.get('SizeRw', 0)}
             for p in set(paths):
                 if Path(p).exists():
-                    parts[p] = du(p)
-            row = dict(name=name, running=c['State']['Running'], workspace=workspace,
-                       control=control, bytes=sum(parts.values()), parts=parts, measured_at=time.time())
-            prev = next((r for r in old.get('sessions', []) if r['name'] == name), None)
+                    parts[p] = known[p] if p in known else du(p)
+            # A reused size keeps its age: clients stop trusting one the hourly run did not refresh.
+            reused = any(p in known for p in paths)
+            kept = kept or reused
+            row = dict(name=name, id=c['Id'], running=c['State']['Running'], workspace=workspace,
+                       control=control, bytes=sum(parts.values()), parts=parts,
+                       measured_at=prev['measured_at'] if reused else time.time())
             row['growth_since_last_bytes'] = row['bytes'] - prev['bytes'] if prev else 0
             rows.append(row)
             try:
@@ -550,7 +558,9 @@ class Guard:
             grew=prev and row['bytes']-prev['bytes']>=10*GIB
             if row['bytes']>=warn*GIB and (crossed or grew):
                 self.notify('session-' + name, f"{name}: {row['bytes']/GIB:.1f} GiB. Uložená data přibývají; běžící práce pokračuje. Ochranná mez pro další kopie/buildy je {block} GiB.")
-        data = dict(time=time.time(), sessions=rows)
+        # `time` vouches for every size in the file (host-docker's gate, the sweep), so a run
+        # that kept sizes keeps the time of the full run they come from.
+        data = dict(time=old['time'] if kept else time.time(), sessions=rows)
         atomic(self.state / 'inventory.json', data)
         atomic(self.state / 'containers.json', [{k:c[k] for k in ('Id','Name','Mounts','State')} for c in containers])
         self.collect_events(rows)
@@ -558,6 +568,13 @@ class Guard:
         self.publish(rows, self.disk())
         self.audit('inventory', session_count=len(rows))
         return data
+
+    def inventory_new(self):
+        """Inventory after a container start or stop. Measuring every session again from here put
+        21 du runs over ~5 GB checkouts (4.5-6 min) on the disk exactly while a new session was
+        being checked out, and devd waited minutes for docker and git (5 Dec 2026). Sizes the
+        hourly inventory already has are kept; only a session or path without one is measured."""
+        return self.inventory(measure_known=False)
 
     def install_client(self, c, row):
         if not c['State']['Running']:
@@ -1457,7 +1474,7 @@ class Guard:
 def main():
     a=argparse.ArgumentParser()
     a.add_argument('--config',type=Path,default=DEFAULT_CONFIG)
-    a.add_argument('command',choices=['sample','inventory','sweep','retention','prepare-end','docker-maintenance','cache-maintenance','status'])
+    a.add_argument('command',choices=['sample','inventory','inventory-new','sweep','retention','prepare-end','docker-maintenance','cache-maintenance','status'])
     a.add_argument('name',nargs='?')
     args=a.parse_args()
     g=Guard(read(args.config))
@@ -1466,10 +1483,12 @@ def main():
                               review=read(g.state/'review.json')),indent=2))
         return
     # Separate locks: sampling must continue while a large offsite archive runs.
-    lock_name='archive' if args.command in ('retention','sweep','prepare-end') else args.command
+    lock_name='archive' if args.command in ('retention','sweep','prepare-end') else 'inventory' if args.command=='inventory-new' else args.command
     with (g.state/(lock_name+'.lock')).open('w') as lock:
         try:
-            fcntl.flock(lock,fcntl.LOCK_EX if lock_name=='archive' else fcntl.LOCK_EX|fcntl.LOCK_NB)
+            # The two inventory units write the same files and wait for each other like archive
+            # jobs do; failing instead would report every overlap of the hourly and a lifecycle run.
+            fcntl.flock(lock,fcntl.LOCK_EX if lock_name in ('archive','inventory') else fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('Another '+lock_name+' job is still running; retry later')
         if args.command=='prepare-end':
