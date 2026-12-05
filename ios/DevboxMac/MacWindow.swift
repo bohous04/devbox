@@ -73,6 +73,8 @@ struct MacWindowContent: View {
     @Binding var findPending: Bool
     @EnvironmentObject private var state: MacAppState
     @EnvironmentObject private var appModel: AppModel
+    /// Logs the sidebar's layout when it rests inconsistent, with what happened in the window just before.
+    @State private var diagnostics = MacSidebarDiagnostics()
 
     var body: some View {
         if let client = appModel.client, let inbox = state.inbox, let live = state.live {
@@ -115,6 +117,7 @@ struct MacWindowContent: View {
                 }
             }
             .environmentObject(live)
+            .environment(\.macSidebarDiagnostics, diagnostics)
             .sheet(isPresented: $newSession) {
                 // The iPhone's cascade with the Mac's own layout and devd's progress; the new session opens in this window.
                 MacNewSessionSheet(actions: SessionActions(client: client), onStarted: { await live.refreshNow() },
@@ -180,6 +183,8 @@ struct MacInboxSidebar: View {
     @Environment(\.controlActiveState) private var activeState
     /// This sidebar's window, once it is in one.
     @State private var window: ObjectIdentifier?
+    /// The window's layout diagnostics (MacWindowContent's); nil outside a window that has them.
+    @Environment(\.macSidebarDiagnostics) private var diagnostics
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 15)) { context in
@@ -223,6 +228,9 @@ struct MacInboxSidebar: View {
                 }
             }
             .listStyle(.sidebar)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { diagnostics?.geometry.mainList = $0 }
+            .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { diagnostics?.listSafeArea = $0 }
+            .modifier(MacListScroll { diagnostics?.geometry.scroll = $0 })
             .focused($focusedList, equals: .list)
             .onKeyPress(.downArrow) { cross(down: true, seam) }
             .onChange(of: focusedList) { _, part in reveal(in: part, .list, proxy) }
@@ -231,7 +239,7 @@ struct MacInboxSidebar: View {
             .scrollContentBackground(.hidden)
             .background(MacTone.sidebar)
             .safeAreaInset(edge: .top, spacing: 0) {
-                tools.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { toolsHeight = $0 }
+                tools.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { toolsHeight = $0; diagnostics?.geometry.tools = $0 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
@@ -240,14 +248,18 @@ struct MacInboxSidebar: View {
                         MacSettleNotice(settler: state.settler) { Task { await state.settler.undo(in: store) } }
                         footer
                     }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0; diagnostics?.geometry.footer = $0 }
                 }
             }
             .environment(\.inboxShowsAgent, store.items.map(InboxView.mixedAgents) ?? false)
             .environment(\.inboxBadgeSlots, store.badgeSlots)
             .task { await store.loadBadgeSlots() }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sidebarHeight = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+            if abs($0 - sidebarHeight) > 1, sidebarHeight > 0 { diagnostics?.record("height \(Int($0))") }
+            sidebarHeight = $0
+            diagnostics?.geometry.sidebar = $0
+        }
         .navigationTitle("Inbox")
         .onChange(of: findPending, initial: true) { _, pending in
             guard pending else { return }
@@ -262,18 +274,25 @@ struct MacInboxSidebar: View {
         .focusedSceneValue(\.macSettle, settleAction)
         .modifier(MacSettleFocus(settler: state.settler) { Task { await state.settler.undo(in: store) } })
         // ⌘Z is taken only in a window whose sidebar shows the notice (MacAppState).
-        .background(WindowConfigurator { w in DispatchQueue.main.async { window = ObjectIdentifier(w) } })
+        .background(WindowConfigurator { w in DispatchQueue.main.async { window = ObjectIdentifier(w); diagnostics?.window = w } })
         .onChange(of: window) { old, new in
             if let old { state.settler.leftSidebar(window: old) }
             if let new { state.settler.showingSidebar(window: new) }
         }
-        .onDisappear { if let window { state.settler.leftSidebar(window: window) } }
+        .onDisappear {
+            if let window { state.settler.leftSidebar(window: window) }
+            // Its measures go with it (the dashboard's sidebar, or the column collapsed): nothing stale is judged.
+            diagnostics?.geometry = .init()
+            diagnostics?.record("sessions sidebar hidden")
+        }
         // The selected row settled (now, or after devd's question): the selection moves on as the row leaves.
         .onReceive(state.settler.$notice) { notice in follow.landed(notice?.sessionId, selection: &selection, parts: shownParts) }
         .onReceive(state.settler.$abandoned) { id in follow.abandoned(id) }
         // Seen only in the window the owner is using. The selected row is marked only where that leaves it in place
         // (MacSettler.seenMoves); otherwise when he leaves it, so no row jumps from under the pointer.
         .onChange(of: selection) { old, new in
+            diagnostics?.selection = (new, part(of: new))
+            diagnostics?.record("select \(old ?? "none") -> \(new ?? "none") in \(part(of: new))")
             // The move after a settle is not his: the notice (kept for VoiceOver) and ⌘Z stay, and nothing is seen.
             guard follow.byOwner(new) else { return }
             state.settler.actionTaken()
@@ -285,6 +304,11 @@ struct MacInboxSidebar: View {
         }
         // Not a look: the selected row changed under him (an inbox update), so an idle one is not posted again. A new
         // selection is the handler above's (which a move after a settle skips).
+        .onChange(of: selectedItem?.attention.section) { old, section in
+            guard let selection, old != nil, old != section else { return }
+            diagnostics?.selection = (selection, part(of: selection))
+            diagnostics?.record("\(selection) \(old.map { "\($0)" } ?? "none") -> \(section.map { "\($0)" } ?? "gone") in \(part(of: selection))")
+        }
         .onChange(of: selectedItem) { old, item in
             guard follow.isUpdate(from: old?.sessionId, to: item?.sessionId), activeState == .key else { return }
             markSeen(item?.sessionId, selected: true)
@@ -294,6 +318,13 @@ struct MacInboxSidebar: View {
     }
 
     private var selectedItem: InboxItem? { selection.flatMap { id in store.items?.first { $0.sessionId == id } } }
+
+    /// Which part of the sidebar shows the row `id`, for the diagnostics?.
+    private func part(of id: String?) -> String {
+        guard let id else { return "none" }
+        let parts = shownParts
+        return parts.list.contains(id) ? "list" : parts.shelves.contains(id) ? "shelves" : "none"
+    }
 
     /// ⌘⇧S for the selected row; nil when nothing selected can be settled.
     private var settleAction: MacSettleAction? {
@@ -394,7 +425,8 @@ struct MacInboxSidebar: View {
             .scrollContentBackground(.hidden)
             .modifier(MacListContentHeight { shelfMeasure = MacSidebarLayout.ShelfMeasure(layout: layout, height: $0) })
             // Measured afresh when shelves come back, not sized by the rows they had before.
-            .onDisappear { shelfMeasure = nil }
+            .onDisappear { shelfMeasure = nil; diagnostics?.geometry.shelf = 0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { diagnostics?.geometry.shelf = $0 }
             .frame(height: MacSidebarLayout.shelfHeight(content: MacSidebarLayout.shelfContent(measured: shelfMeasure, layout: layout),
                                                         sidebar: sidebarHeight,
                                                         chrome: toolsHeight + footerHeight))
@@ -471,6 +503,7 @@ struct MacInboxSidebar: View {
     }
 
     private func toggle(_ shelf: String) {
+        diagnostics?.record("\(isOpen(shelf) ? "shut" : "open") \(shelf)")
         switch shelf {
         case "Working": workingOpen.toggle()
         case "Snoozed": snoozedOpen.toggle()
@@ -661,6 +694,22 @@ private struct MacListContentHeight: ViewModifier {
         if #available(macOS 15, *) {
             content.onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height + $0.contentInsets.top + $0.contentInsets.bottom }
                 action: { _, new in measured(new) }
+        } else {
+            content
+        }
+    }
+}
+
+/// Reports the main list's scroll position, content and insets on macOS 15+, for the diagnostics?.
+private struct MacListScroll: ViewModifier {
+    let changed: (MacSidebarDiagnostics.Scroll) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.onScrollGeometryChange(for: MacSidebarDiagnostics.Scroll.self) {
+                .init(offset: $0.contentOffset.y, content: $0.contentSize.height, container: $0.containerSize.height,
+                      insetTop: $0.contentInsets.top, insetBottom: $0.contentInsets.bottom)
+            } action: { _, new in changed(new) }
         } else {
             content
         }
@@ -1023,6 +1072,7 @@ struct MacThreadDetail: View {
     /// The session's created_at, which keys its remembered tab (TmuxTabMemory).
     @EnvironmentObject private var live: LiveStore
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.macSidebarDiagnostics) private var diagnostics
     @State private var tab: Tab?
     @State private var revealChanges = 0
     /// Why Chat cannot show this tmux session (MirrorView.chatUnavailable); the terminal shows it.
@@ -1067,7 +1117,8 @@ struct MacThreadDetail: View {
             // the system title (MacThreadHeading) nothing else pushes them there.
             if #available(macOS 26, *) { ToolbarSpacer(.flexible, placement: .primaryAction) }
             ToolbarItem(placement: .primaryAction) {
-                ChangesChip(store: state.windows.store(for: threadId, client: client), client: client) {
+                ChangesChip(store: state.windows.store(for: threadId, client: client), client: client,
+                            shown: { diagnostics?.chipShown = $0 }) {
                     choose(.chat)
                     revealChanges += 1
                 }
@@ -1161,13 +1212,18 @@ private struct MacThreadHeading: ViewModifier {
     private struct StateLine: View {
         let place: String?
         @ObservedObject var store: ThreadStore
+        @Environment(\.macSidebarDiagnostics) private var diagnostics
 
         var body: some View {
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 let state = MirrorView.headerState(store.mirror, thread: store.thread, now: InboxView.ms(context.date))
                 let text = [place, state].compactMap { $0 }.joined(separator: " · ")
-                if !text.isEmpty { MacThreadHeading.line(text) }
+                VStack(spacing: 0) {
+                    if !text.isEmpty { MacThreadHeading.line(text) }
+                }
+                .onChange(of: MacSidebarDiagnostics.headingKind(state), initial: true) { _, kind in diagnostics?.heading = kind }
             }
+            .onDisappear { diagnostics?.heading = "none" }
         }
     }
 }
