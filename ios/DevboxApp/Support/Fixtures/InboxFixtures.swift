@@ -11,7 +11,12 @@ enum InboxFixtures {
     static let routes: [String: FixtureMode.Responder] = {
         var routes: [String: FixtureMode.Responder] = [
             "GET /api/inbox": { _ in .json(["items": items(now: Date())]) },
-            "GET /api/stream": { _ in .openStream },
+            // The inbox's stream carries FixtureEvents' moves; a thread's (`?session=`) stays quiet.
+            "GET /api/stream": { request in
+                var stream = FixtureResponse.openStream
+                stream.events = request.url?.query?.contains("session=") != true
+                return stream
+            },
         ]
         for row in items(now: Date()) {
             let id = row["sessionId"] as! String
@@ -62,7 +67,7 @@ enum InboxFixtures {
             if let branch { out["branch"] = branch }
             return out
         }
-        return [
+        return movedByEvents([
             item("dev-acme-billing", "Run the invoice table migration", "acme", "billing", branch: "invoice-migration", section: "needs_you", reason: "request",
                  since: ago(14), last: "The migration rewrites 41k rows. May I run it against the staging database?"),
             item("dev-acme-web", "Pick a date library for the calendar", "acme", "web", agent: "codex", branch: "calendar-dates", section: "needs_you",
@@ -98,7 +103,20 @@ enum InboxFixtures {
                  since: ago(2900), last: "Replaced the footer logo with the new SVG."),
             item("dev-orchard-v1", "Retire the v1 endpoints", "orchard", "api", branch: "retire-v1", section: "settled", reason: "failed",
                  since: ago(3100), last: "The v1 contract tests fail: two clients still call /v1/sync."),
-        ]
+        ])
+    }
+
+    /// The rows as FixtureEvents left them: a moved row is in its new section since its move.
+    private static func movedByEvents(_ rows: [[String: Any]]) -> [[String: Any]] {
+        let moved = FixtureEvents.moved
+        return rows.map { row in
+            guard let id = row["sessionId"] as? String, let move = moved[id] else { return row }
+            var out = row
+            var attention: [String: Any] = ["section": move.section, "since": move.since]
+            if let reason = move.reason { attention["reason"] = reason }
+            out["attention"] = attention
+            return out
+        }
     }
 }
 #endif

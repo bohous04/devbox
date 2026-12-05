@@ -91,12 +91,14 @@ enum FixtureMode {
     }
 }
 
-/// A canned response. `stream` keeps the response open after the body (an SSE stream with no further frames).
+/// A canned response. `stream` keeps the response open after the body (an SSE stream with no further frames but
+/// FixtureEvents' when `events`).
 struct FixtureResponse {
     var status = 200
     var contentType = "application/json"
     var body = Data()
     var stream = false
+    var events = false
 
     static func json(_ value: Any) -> FixtureResponse {
         FixtureResponse(body: try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]))
@@ -126,8 +128,26 @@ final class FixtureURLProtocol: URLProtocol {
         client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: response.body)
         if !response.stream { client?.urlProtocolDidFinishLoading(self) }
+        if response.events {
+            thread = Thread.current
+            FixtureEvents.streamOpened(self)
+        }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() { thread = nil }
+
+    /// The loading thread, which the client expects every callback on; nil once stopped.
+    private var thread: Thread?
+
+    /// A frame on this open stream, from any thread.
+    func send(_ frame: Data) {
+        guard let thread else { return }
+        perform(#selector(deliver(_:)), on: thread, with: frame, waitUntilDone: false)
+    }
+
+    @objc private func deliver(_ frame: Data) {
+        guard thread != nil else { return }
+        client?.urlProtocol(self, didLoad: frame)
+    }
 }
 #endif

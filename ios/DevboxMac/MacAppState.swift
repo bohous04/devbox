@@ -46,6 +46,10 @@ final class MacAppState: ObservableObject {
         loginItem = LoginItem(service: MainAppLoginItem(), defaults: .standard)
         #if DEBUG
         if let look = FixtureMode.appearance { NSApp.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua) }
+        // Fired on the main queue.
+        FixtureEvents.onAppearance = { look in
+            MainActor.assumeIsolated { NSApp.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua) }
+        }
         #endif
         if isTestRun || isFixtureRun {
             let scratch = isTestRun ? "DevboxMac-test-host" : "DevboxMac-fixtures"
