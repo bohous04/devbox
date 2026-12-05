@@ -246,6 +246,22 @@ targets:
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Devbox.app/Contents/MacOS/Devbox"
         BUNDLE_LOADER: "$(TEST_HOST)"
 
+  # The Mac app driven through its UI (XCUITest) on the DEBUG fixtures, never a live devd. A scheme of its own
+  # (DevboxMacUI): UI tests take over the screen, so `xcodebuild test -scheme DevboxMac` stays unit tests only.
+  DevboxMacUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: DevboxMacUITests
+    dependencies:
+      - target: DevboxMac
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: DevboxMac
+
 schemes:
   DevboxApp:
     build:
@@ -267,5 +283,15 @@ schemes:
     test:
       targets:
         - DevboxMacTests
+    run:
+      config: Debug
+  DevboxMacUI:
+    build:
+      targets:
+        DevboxMac: all
+        DevboxMacUITests: [test]
+    test:
+      targets:
+        - DevboxMacUITests
     run:
       config: Debug
