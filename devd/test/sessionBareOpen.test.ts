@@ -179,3 +179,47 @@ test("a session adopted just before devd stopped is recorded as such when it is 
   expect(getSession(db, id)?.bare).toBe(`${wt}.git`);
   expect(runOf(log(), id)).not.toContain(`-v ${main}:${main} `);
 });
+
+test("a rebuild reports where it is while it runs", async () => {
+  fakeDocker();
+  const { db, root, origin, main } = setup();
+  let release!: () => void;
+  const backup = new Promise<void>((r) => { release = r; });
+  let backingUp!: () => void;
+  const started = new Promise<void>((r) => { backingUp = r; });
+  const mgr = new SessionManager({ db, cfg: structuredClone(DEFAULT_CONFIG), root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"], controlRoot: join(root, "ctl"), dind: false,
+    preserveForEnd: async () => { backingUp(); await backup; } });
+  const { id } = await olderSession(mgr, db, root, origin, main);
+  expect(mgr.rebuildProgressFor(id)).toBeNull();
+
+  const rebuild = mgr.recreate(id);
+  await started;
+  expect(mgr.rebuildProgressFor(id)?.phases.map((p) => p.step)).toEqual(["backup"]);
+  release();
+  await rebuild;
+
+  expect(mgr.rebuildProgressFor(id)?.outcome).toEqual({ ok: true, bare: `${join(root, "_sessions", id)}.git` });
+  expect(mgr.rebuildProgressFor(id)?.phases.map((p) => p.step)).toEqual(["backup", "adopt", "container"]);
+});
+
+test("a rebuild started in the background reports its outcome, and a second one is refused meanwhile", async () => {
+  fakeDocker();
+  const { db, root, origin, main } = setup();
+  let release!: () => void;
+  const backup = new Promise<void>((r) => { release = r; });
+  const mgr = new SessionManager({ db, cfg: structuredClone(DEFAULT_CONFIG), root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"], controlRoot: join(root, "ctl"), dind: false,
+    preserveForEnd: () => backup });
+  const { id } = await olderSession(mgr, db, root, origin, main);
+  let done!: () => void;
+  const finished = new Promise<void>((r) => { done = r; });
+
+  expect(mgr.startRebuild(id, done)).toBe(true);
+  expect(mgr.startRebuild(id)).toBe(false);
+  expect(mgr.rebuildProgressFor(id)?.outcome).toBeUndefined();
+  release();
+  await finished;
+  expect(mgr.rebuildProgressFor(id)?.outcome?.ok).toBe(true);
+  expect(mgr.startRebuild("dev-nope")).toBe(true);
+  await new Promise((r) => setTimeout(r, 50));
+  expect(mgr.rebuildProgressFor("dev-nope")?.outcome).toEqual({ ok: false, error: "Unknown session dev-nope" });
+});

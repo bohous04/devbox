@@ -290,6 +290,13 @@ import type { FileDiff as SessionFileDiff, SessionChanges, SessionFiles } from "
 // Carries the HTTP status code next to the message — an optional endpoint (503 = "not configured")
 // can thus be told apart from a real error without parsing localized text. `body` is the parsed error
 // body (null when there was none), for endpoints whose errors carry more than `error`.
+/** devd sessions.ts RebuildProgress: steps on devd's monotonic clock (only differences mean anything). */
+export interface RebuildProgress {
+  phases: { step: "backup" | "adopt" | "container"; startedAt: number; endedAt?: number }[];
+  now: number;
+  outcome?: { ok: boolean; error?: string; bare?: string | null };
+}
+
 export class ApiError extends Error {
   constructor(message: string, public readonly status: number, public readonly body: unknown = null) { super(message); }
 }
@@ -576,6 +583,9 @@ export const api = {
   revokeShare: (id: string) => j<void>(`/api/shares/${encodeURIComponent(id)}`, { method: "DELETE" }),
   // Container rebuild (new docker id) — the only thing that lifts the restriction after sharing.
   recreateSession: (id: string) => j<{ session: unknown }>(`/api/sessions/${encodeURIComponent(id)}/recreate`, post({})),
+  /** Starts a rebuild without waiting (it outlasts the tunnel's ~100 s request limit); follow rebuildProgress. */
+  startRebuild: (id: string) => j<{ started: true }>(`/api/sessions/${encodeURIComponent(id)}/recreate`, post({ background: true })),
+  rebuildProgress: (id: string) => j<{ progress: RebuildProgress | null }>(`/api/sessions/${encodeURIComponent(id)}/rebuild-progress`),
   desktopRevoke: (id: string) => j<void>(`/api/sessions/${encodeURIComponent(id)}/desktop-link`, { method: "DELETE" }),
   stop: (id: string) => j<void>(`/api/sessions/${id}/stop`, { method: "POST" }),
   restart: (id: string) => j<void>(`/api/sessions/${id}/restart`, { method: "POST" }),

@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { Check, Copy, TriangleAlert } from "lucide-react";
-import { api, type ActiveShare, type CreatedShare, type SessionLive } from "../api";
-import { REBUILD_NOTE, SHARE_PRESETS, rebuiltMessage, TAINT_ACTION, TAINT_MESSAGE, needsRebuild, shareExpiryLabel, shareWarning, taintedWithoutShare } from "../shareView";
+import { useEffect, useRef, useState } from "react";
+import { Check, Circle, Copy, Loader2, Minus, TriangleAlert } from "lucide-react";
+import { api, type ActiveShare, type CreatedShare, type RebuildProgress, type SessionLive } from "../api";
+import { REBUILD_LOST, REBUILD_NOTE, SHARE_PRESETS, clockLabel, rebuildRunning, rebuildView, rebuiltMessage, TAINT_ACTION, TAINT_MESSAGE, needsRebuild, shareExpiryLabel, shareWarning, taintedWithoutShare } from "../shareView";
 import { useNow } from "../store";
 import { FormDialog } from "./FormDialog";
 import { ActionButton, ConfirmButton, Section } from "./primitives";
@@ -24,11 +24,17 @@ export function ShareTerminalDialog({ sessionId, title, open, onOpenChange, onCr
   const [copied, setCopied] = useState(false);
   const [rebuild, setRebuild] = useState(false);
   const [rebuilt, setRebuilt] = useState<string | null>(null);
+  const [rebuilding, setRebuilding] = useState(false);
 
-  // Each opening starts clean — the old link is not shown again.
+  // Each opening starts clean — the old link is not shown again. A rebuild still running (started from an
+  // earlier opening) is shown again.
   useEffect(() => {
-    if (open) { setCreated(null); setErr(null); setCopied(false); setRebuild(false); setRebuilt(null); setMinutes(SHARE_PRESETS[0].minutes); }
-  }, [open]);
+    if (!open) return;
+    setCreated(null); setErr(null); setCopied(false); setRebuild(false); setRebuilt(null); setRebuilding(false); setMinutes(SHARE_PRESETS[0].minutes);
+    let live = true;
+    api.rebuildProgress(sessionId).then((r) => { if (live && r.progress && !r.progress.outcome) setRebuilding(true); }).catch(() => { /* the panel is optional */ });
+    return () => { live = false; };
+  }, [open, sessionId]);
 
   async function create() {
     setBusy(true); setErr(null); setRebuild(false); setRebuilt(null);
@@ -43,14 +49,17 @@ export function ShareTerminalDialog({ sessionId, title, open, onOpenChange, onCr
     }
   }
 
+  // The rebuild runs in devd's background (it outlasts the tunnel's request limit); RebuildPanel follows it.
   async function rebuildSession() {
-    setBusy(true);
-    try {
-      const { session } = await api.recreateSession(sessionId);
-      setErr(null); setRebuild(false); setRebuilt(rebuiltMessage(session));
-    } finally {
-      setBusy(false);
-    }
+    try { await api.startRebuild(sessionId); }
+    catch (e) { if (!rebuildRunning(e)) throw e; }   // one is already running: follow that one
+    setErr(null); setRebuilt(null); setRebuilding(true);
+  }
+
+  function rebuildFinished(outcome: NonNullable<RebuildProgress["outcome"]>) {
+    setRebuilding(false);
+    if (outcome.ok) { setRebuild(false); setRebuilt(rebuiltMessage({ bare: outcome.bare })); }
+    else setErr(`Rebuild failed: ${outcome.error ?? "unknown error"}`);
   }
 
   async function copy() {
@@ -94,21 +103,92 @@ export function ShareTerminalDialog({ sessionId, title, open, onOpenChange, onCr
         ) : (
           <div className="flex justify-end gap-2">
             <Button type="button" variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button type="button" disabled={busy} onClick={create}>{busy ? "Creating…" : "Create link"}</Button>
+            <Button type="button" disabled={busy || rebuilding} onClick={create}>{busy ? "Creating…" : "Create link"}</Button>
           </div>
         )}
         {err && <p role="alert" className="text-sm text-destructive">{err}</p>}
-        {rebuild && (
+        {rebuilding ? <RebuildPanel sessionId={sessionId} onFinished={rebuildFinished} /> : rebuild && (
           <div className="flex items-center justify-between gap-3">
             <p className="text-xs text-muted-foreground">{REBUILD_NOTE}</p>
             <ConfirmButton variant="outline" confirmLabel={`${TAINT_ACTION}?`} disabled={busy} onConfirm={rebuildSession} onError={setErr}>
-              {busy ? "Rebuilding…" : TAINT_ACTION}
+              {TAINT_ACTION}
             </ConfirmButton>
           </div>
         )}
         {rebuilt && <p role="status" className="text-sm text-muted-foreground">{rebuilt}</p>}
       </div>
     </FormDialog>
+  );
+}
+
+/** A running rebuild: the step it is on, a bar, a ticking clock and every step with its time, from devd's
+ *  GET …/rebuild-progress once a second until it reports how the rebuild ended. */
+function RebuildPanel({ sessionId, onFinished }: { sessionId: string; onFinished: (outcome: NonNullable<RebuildProgress["outcome"]>) => void }) {
+  const [seen, setSeen] = useState<{ progress: RebuildProgress; at: number } | null>(null);
+  const [pollErr, setPollErr] = useState<string | null>(null);
+  const tick = useNow(500);
+  const finished = useRef(onFinished);
+  finished.current = onFinished;
+  useEffect(() => {
+    let stop = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let followed = false;
+    let empty = 0;
+    const poll = async () => {
+      try {
+        const { progress } = await api.rebuildProgress(sessionId);
+        if (stop) return;
+        setPollErr(null);
+        if (progress) {
+          followed = true; empty = 0;
+          setSeen({ progress, at: Date.now() });
+          if (progress.outcome) { finished.current(progress.outcome); return; }
+        } else if (followed || ++empty >= 5) {
+          // devd forgot it (restart, expired outcome) or never had it: say so instead of spinning forever.
+          finished.current({ ok: false, error: REBUILD_LOST });
+          return;
+        }
+      } catch (e) {
+        // A dropped poll (VPN, a devd restart) is not the rebuild failing: say so and keep asking.
+        if (!stop) setPollErr(e instanceof Error ? e.message : String(e));
+      }
+      if (!stop) timer = setTimeout(poll, 1000);
+    };
+    void poll();
+    return () => { stop = true; clearTimeout(timer); };
+  }, [sessionId]);
+
+  const v = seen ? rebuildView(seen.progress, seen.progress.now + (tick - seen.at)) : null;
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border p-3">
+      <div className="flex items-center justify-between gap-3 text-sm">
+        <span className="flex min-w-0 items-center gap-2 font-medium">
+          <Loader2 aria-hidden className="size-4 shrink-0 animate-spin" />
+          {/* Only the step is announced: the clocks re-render twice a second. */}
+          <span role="status" aria-live="polite" className="truncate">{v?.current ?? "Starting the rebuild"}…</span>
+        </span>
+        <span aria-hidden className="shrink-0 font-mono tabular-nums text-muted-foreground">{clockLabel(v?.totalMs ?? 0)}</span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label="Rebuild progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((v?.fraction ?? 0) * 100)}>
+        <div className="h-full rounded-full bg-primary transition-[width] duration-500 ease-linear" style={{ width: `${(v?.fraction ?? 0) * 100}%` }} />
+      </div>
+      {v && (
+        <ol className="flex flex-col gap-1 text-xs">
+          {v.rows.map((r) => (
+            <li key={r.step} className={`flex items-center gap-2 ${r.state === "running" ? "text-foreground" : "text-muted-foreground"}`}>
+              {r.state === "done" ? <Check aria-hidden className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                : r.state === "running" ? <Loader2 aria-hidden className="size-3.5 shrink-0 animate-spin" />
+                : r.state === "skipped" ? <Minus aria-hidden className="size-3.5 shrink-0" />
+                : <Circle aria-hidden className="size-3.5 shrink-0" />}
+              <span className="min-w-0 flex-1 truncate">{r.label}{r.state === "skipped" ? " — not needed" : <span className="sr-only"> — {r.state}</span>}</span>
+              {r.ms !== undefined && <span aria-hidden className="shrink-0 font-mono tabular-nums">{clockLabel(r.ms)}</span>}
+            </li>
+          ))}
+        </ol>
+      )}
+      {pollErr && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">Lost contact with devd ({pollErr}) — retrying; the rebuild itself goes on.</p>}
+      <p className="text-xs text-muted-foreground">You can close this dialog: the rebuild continues, and Share shows it again.</p>
+    </div>
   );
 }
 
@@ -120,6 +200,8 @@ export function ActiveShares({ sessions, version, onChanged }: { sessions: Sessi
   const now = useNow(1000);
   const [shares, setShares] = useState<ActiveShare[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [rebuilding, setRebuilding] = useState<Set<string>>(new Set());
+  const rebuildDone = (id: string) => setRebuilding((cur) => { const next = new Set(cur); next.delete(id); return next; });
 
   const load = () => api.shares().then((r) => { setShares(r); setErr(null); }).catch((e) => setErr(e instanceof Error ? e.message : String(e)));
   useEffect(() => {
@@ -154,9 +236,16 @@ export function ActiveShares({ sessions, version, onChanged }: { sessions: Sessi
               <p className="truncate text-sm font-medium">{s.name?.trim() || s.repo}</p>
               <p className="text-xs text-muted-foreground">{TAINT_MESSAGE}</p>
             </div>
-            <ConfirmButton variant="outline" confirmLabel={`${TAINT_ACTION}?`} onConfirm={async () => { await api.recreateSession(s.id); await onChanged?.(); }} onError={setErr}>
-              {TAINT_ACTION}
-            </ConfirmButton>
+            {rebuilding.has(s.id) ? (
+              <div className="w-80 max-w-[50%]"><RebuildPanel sessionId={s.id} onFinished={(o) => { rebuildDone(s.id); if (!o.ok) setErr(`Rebuild failed: ${o.error ?? "unknown error"}`); void onChanged?.(); }} /></div>
+            ) : (
+              <ConfirmButton variant="outline" confirmLabel={`${TAINT_ACTION}?`} onConfirm={async () => {
+                try { await api.startRebuild(s.id); } catch (e) { if (!rebuildRunning(e)) throw e; }
+                setRebuilding((cur) => new Set(cur).add(s.id));
+              }} onError={setErr}>
+                {TAINT_ACTION}
+              </ConfirmButton>
+            )}
           </div>
         ))}
         {err && <p role="alert" className="flex items-center justify-between gap-3 px-4 py-3 text-sm text-destructive">{err}<ActionButton size="sm" variant="ghost" onAction={load}>Retry</ActionButton></p>}
