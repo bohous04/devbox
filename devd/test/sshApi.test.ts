@@ -762,6 +762,21 @@ test("I4: an SSH request from a shared session is labelled in both the notificat
   expect(rows[1]?.shared).toBe(true);
 });
 
+test("I4: a grant the owner approved for a request labelled as shared is used for its whole duration", async () => {
+  const notes: string[] = [];
+  const { app, db, activated } = harness({ dind: true, notify: (title: string) => { notes.push(title); } });
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  expect((await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).status).toBe(201);
+  const { id } = await (await app.request("/api/ssh-approvals", json({ title: "shop", why: "guest deploy" }))).json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({ grantMinutes: 60 }))).status).toBe(200);
+
+  const again = await app.request("/api/ssh-approvals", json({ title: "shop", why: "guest deploy" }));
+  expect(again.status).toBe(200);
+  expect(((await again.json()) as { expiresAt: number }).expiresAt).toBeGreaterThan(Date.now() + 59 * 60_000);
+  expect(activated).toEqual(["dev-web-app"]); // the second request, served from the grant without a prompt
+  expect(notes).toEqual(["SSH key awaiting approval (from a shared session)"]);
+});
+
 /* ==================== scope grants: one key for many sessions ==================== */
 
 const SESSION_ROW = { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running" as const, solo: 0 as const, created_at: 0, last_active_at: 0, important: 0 as const };

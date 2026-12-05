@@ -39,11 +39,14 @@ export interface SshApprovalRow {
   target: string | null; server: string | null; cwd: string | null; project: string | null; repo: string | null;
   status: SshApprovalStatus; decided_by: DecidedBy | null;
   created_at: number; decided_at: number | null; expires_at: number; grant_until: number | null; grant_permanent: 0 | 1;
+  /** 1 = asked from a shared/tainted session; the owner saw the prompt labelled as such. */
+  shared: 0 | 1;
 }
 
 export interface NewApproval {
   session: string | null; title: string; why: string;
   target?: string | null; server?: string | null; cwd?: string | null; project?: string | null; repo?: string | null;
+  shared?: boolean;
 }
 
 /** Expiry is NOT STORED — it is computed on read. Otherwise a request could be approved
@@ -57,10 +60,10 @@ function view(row: SshApprovalRow | undefined, now: number): SshApprovalRow | un
 export function createApproval(db: Database, p: NewApproval, now = Date.now()): string {
   const id = crypto.randomUUID();
   db.query(`INSERT INTO ssh_approvals
-    (id, session_id, title, why, target, server, cwd, project, repo, created_at, expires_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    (id, session_id, title, why, target, server, cwd, project, repo, created_at, expires_at, shared)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(id, p.session, p.title, p.why, p.target ?? null, p.server ?? null, p.cwd ?? null,
-         p.project ?? null, p.repo ?? null, now, now + APPROVAL_TTL_MS);
+         p.project ?? null, p.repo ?? null, now, now + APPROVAL_TTL_MS, p.shared ? 1 : 0);
   return id;
 }
 
@@ -122,15 +125,17 @@ export function activateApproval(db: Database, id: string, session: string | nul
  *  (normalized `user@host:port`, see resolveSshTarget). `target IS ?` makes a NULL
  *  target match only NULL: a grant without a target covers only target-less
  *  requests, and a grant for a target never covers a target-less request. Use this
- *  to decide whether a request may skip the human prompt. */
+ *  to decide whether a request may skip the human prompt. `sharedOnly` (a shared/tainted
+ *  session): only grants the owner approved for a request already labelled as shared count —
+ *  never one approved earlier for the owner's own agent (final review I4). */
 export function liveGrant(
-  db: Database, session: string | null, title: string, target: string | null, now = Date.now(),
+  db: Database, session: string | null, title: string, target: string | null, now = Date.now(), sharedOnly = false,
 ): SshApprovalRow | undefined {
   return (db.query(`SELECT * FROM ssh_approvals
     WHERE session_id IS ? AND title = ? AND target IS ? AND (grant_permanent = 1 OR grant_until > ?)
-      AND status IN ('approved','activated')
+      AND status IN ('approved','activated') AND (shared = 1 OR ? = 0)
     ORDER BY grant_permanent DESC, grant_until DESC LIMIT 1`)
-    .get(session, title, target, now) as SshApprovalRow | null) ?? undefined;
+    .get(session, title, target, now, sharedOnly ? 1 : 0) as SshApprovalRow | null) ?? undefined;
 }
 
 /** Any live grant of the key for the session, regardless of target. Every path
