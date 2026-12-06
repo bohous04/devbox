@@ -7,6 +7,8 @@ struct MirrorNoticeBar: View {
     let openTerminal: () -> Void
     let dismiss: () -> Void
 
+    static let maxLines = 4
+
     private var prompt: Bool { notice.kind == .prompt }
 
     var body: some View {
@@ -20,6 +22,12 @@ struct MirrorNoticeBar: View {
             }
             .font(Theme.F.body)
             .foregroundStyle(prompt ? Theme.C.warnText : Theme.C.mutedForeground)
+            // devd's text is a hook's reason of any length (a whole plan to approve): uncapped, the bar outgrew the
+            // window and pushed the Mac's sidebar and thread out of view. The full text stays in the terminal and in
+            // the pointer's help.
+            .lineLimit(Self.maxLines)
+            .truncationMode(.tail)
+            .help(notice.text)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             Button("Open terminal", action: openTerminal)
