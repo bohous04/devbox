@@ -117,6 +117,13 @@ export function liveShareId(db: Database, sessionId: string, now = Date.now()): 
   return row?.id ?? null;
 }
 
+/** The session's newest share, live or not, or null. rowid breaks a tie of two shares created in the same ms. */
+export function lastShareId(db: Database, sessionId: string): string | null {
+  const row = db.query(`SELECT id FROM terminal_shares WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1`)
+    .get(sessionId) as { id: string } | null;
+  return row?.id ?? null;
+}
+
 /** Does the session have an active (not revoked, not expired) share right now? For the badge in the UI. */
 export function isShared(db: Database, sessionId: string, now = Date.now()): boolean {
   return db.query(`SELECT 1 FROM terminal_shares WHERE session_id=? AND revoked_at IS NULL AND expires_at>? LIMIT 1`)
