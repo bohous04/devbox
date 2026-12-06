@@ -41,12 +41,14 @@ export interface SshApprovalRow {
   created_at: number; decided_at: number | null; expires_at: number; grant_until: number | null; grant_permanent: 0 | 1;
   /** The live share (terminal_shares.id) the request was asked under; its prompt was labelled as shared. */
   share_id: string | null;
+  /** The session's last share, already ended, when a still-tainted session asked; its prompt was labelled as shared too. */
+  after_share_id: string | null;
 }
 
 export interface NewApproval {
   session: string | null; title: string; why: string;
   target?: string | null; server?: string | null; cwd?: string | null; project?: string | null; repo?: string | null;
-  shareId?: string | null;
+  shareId?: string | null; afterShareId?: string | null;
 }
 
 /** Expiry is NOT STORED — it is computed on read. Otherwise a request could be approved
@@ -60,10 +62,10 @@ function view(row: SshApprovalRow | undefined, now: number): SshApprovalRow | un
 export function createApproval(db: Database, p: NewApproval, now = Date.now()): string {
   const id = crypto.randomUUID();
   db.query(`INSERT INTO ssh_approvals
-    (id, session_id, title, why, target, server, cwd, project, repo, created_at, expires_at, share_id)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+    (id, session_id, title, why, target, server, cwd, project, repo, created_at, expires_at, share_id, after_share_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(id, p.session, p.title, p.why, p.target ?? null, p.server ?? null, p.cwd ?? null,
-         p.project ?? null, p.repo ?? null, now, now + APPROVAL_TTL_MS, p.shareId ?? null);
+         p.project ?? null, p.repo ?? null, now, now + APPROVAL_TTL_MS, p.shareId ?? null, p.afterShareId ?? null);
   return id;
 }
 
@@ -128,12 +130,20 @@ export function activateApproval(db: Database, id: string, session: string | nul
  *  to decide whether a request may skip the human prompt.
  *
  *  `restricted` (a shared/tainted session, final review I4): only a grant asked under a share that
- *  is still live counts — never one approved earlier for the owner's own agent, and never one
- *  given to the guest of an earlier share. Otherwise only grants asked outside any share count. */
+ *  is still live counts, or one asked while the session stayed tainted after its last share ended —
+ *  never one approved earlier for the owner's own agent, and never one given to the guest of an
+ *  earlier share. Otherwise only grants asked outside any share count. */
 export function liveGrant(
   db: Database, session: string | null, title: string, target: string | null, now = Date.now(), restricted = false,
 ): SshApprovalRow | undefined {
-  const scope = restricted ? `share_id IS NOT NULL AND ${SHARE_LIVE}` : `share_id IS NULL`;
+  // Asked while the container stayed tainted by an ended share: it counts until a newer share starts.
+  // The live-share check does not trust created_at order alone — a clock step back could make a new
+  // share look older, and its guest must never get this grant.
+  const askedTainted = `(after_share_id = (SELECT id FROM terminal_shares
+    WHERE session_id = ssh_approvals.session_id ORDER BY created_at DESC, rowid DESC LIMIT 1)
+    AND NOT EXISTS (SELECT 1 FROM terminal_shares WHERE session_id = ssh_approvals.session_id
+      AND revoked_at IS NULL AND expires_at > $now))`;
+  const scope = restricted ? `((share_id IS NOT NULL AND ${SHARE_LIVE}) OR ${askedTainted})` : `share_id IS NULL`;
   return (db.query(`SELECT * FROM ssh_approvals
     WHERE session_id IS $session AND title = $title AND target IS $target AND (grant_permanent = 1 OR grant_until > $now)
       AND status IN ('approved','activated') AND ${scope}

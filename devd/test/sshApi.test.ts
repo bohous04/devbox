@@ -793,6 +793,40 @@ test("I4: a grant asked under a share ends with that share — neither a later g
   expect(liveGrant(db, "dev-web-app", "shop", null, Date.now(), false)).toBeUndefined();
 });
 
+// The container stays tainted after its share ends (shareTaint.ts) and every request is still labelled
+// as shared — but the owner's 60 min must then mean 60 min, not a prompt on every ssh call.
+test("I4: a grant approved after the share ended (container still tainted) lasts its duration — until a new share", async () => {
+  const { app, db, activated } = harness({ dind: true });
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  const share = await (await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).json() as { id: string };
+  expect((await app.request(`/api/shares/${share.id}`, { method: "DELETE" })).status).toBe(204);
+
+  const asked = await app.request("/api/ssh-approvals", json({ title: "shop", why: "after the share" }));
+  expect(asked.status).toBe(202);
+  const { id } = await asked.json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({ grantMinutes: 60 }))).status).toBe(200);
+
+  const again = await app.request("/api/ssh-approvals", json({ title: "shop", why: "after the share" }));
+  expect(again.status).toBe(200);
+  expect(activated).toEqual(["dev-web-app"]);
+
+  // A guest of a later share does not inherit it — nor does the session once that share ends too.
+  const later = await (await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).json() as { id: string };
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "new guest" }))).status).toBe(202);
+  expect((await app.request(`/api/shares/${later.id}`, { method: "DELETE" })).status).toBe(204);
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "after the later share" }))).status).toBe(202);
+});
+
+test("I4: the owner's grant from before the share is not used once the share ended and the container is still tainted", async () => {
+  const { app, db } = harness({ dind: true });
+  insertSession(db, { id: "dev-web-app", folder: "f", project: "web", repo: "app", container: "dev-web-app", port_base: 44100, status: "running", solo: 0, created_at: 0, last_active_at: 0, important: 0 });
+  const { id } = await (await app.request("/api/ssh-approvals", json({ title: "shop", why: "before sharing" }))).json() as { id: string };
+  expect((await app.request(`/api/ssh-approvals/${id}/approve`, json({ grantPermanent: true }))).status).toBe(200);
+  const share = await (await app.request("/api/sessions/dev-web-app/shares", json({ minutes: 30 }))).json() as { id: string };
+  expect((await app.request(`/api/shares/${share.id}`, { method: "DELETE" })).status).toBe(204);
+  expect((await app.request("/api/ssh-approvals", json({ title: "shop", why: "tainted" }))).status).toBe(202);
+});
+
 test("I4: when its share ends, a guest's grant (even permanent) is reaped and the key leaves the session's agent", async () => {
   const { app, db } = harness({ dind: true });
   const reaped: string[] = [];
