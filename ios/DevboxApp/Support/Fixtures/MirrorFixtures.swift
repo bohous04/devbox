@@ -11,12 +11,15 @@ enum MirrorFixtures {
     static let unreadableId = "dev-lumen-sketch"
     /// A long Claude Code conversation for ThreadEdge's test; served, but not in the live list, so no screen lists it.
     static let longId = "dev-orchard-import"
+    /// An agent waiting in the terminal with a very long question (a plan to approve): the notice above the composer
+    /// must not grow the window. Served, but not in the live list.
+    static let waitingId = "dev-orchard-plan"
     /// Every session's here.
     static let createdAt = 1790000000000
 
     static let routes: [String: FixtureMode.Responder] = {
         var r: [String: FixtureMode.Responder] = [:]
-        for (id, body) in [(claudeId, claude), (codexId, codex), (unreadableId, grok), (longId, long)] {
+        for (id, body) in [(claudeId, claude), (codexId, codex), (unreadableId, grok), (longId, long), (waitingId, waiting)] {
             let base = "/api/sessions/\(id)"
             r["GET \(base)/thread"] = { _ in FixtureResponse(status: 409, body: Data(#"{"error":"not-a-chat-session"}"#.utf8)) }
             r["GET \(base)/mirror"] = { _ in FixtureResponse(body: Data(body.utf8)) }
@@ -93,6 +96,17 @@ enum MirrorFixtures {
         {"mirror":{"state":"live","agent":"Claude Code","conversationId":"c-9","activity":"idle","terminalPrompt":null,"sendBlock":null},
          "snapshot":{"lastSeq":\#(seq),"seenSeq":0,"pending":[],"background":[],"native":{"harness":"claude","nativeThreadId":"c-9","account":null,"model":null},
           "runs":[\#(runs.joined(separator: ","))],"items":[\#(items.joined(separator: ","))]}}
+        """#
+    }()
+
+    private static let waiting: String = {
+        let plan = (1...60).map { "\($0). Move the orchard importer's step \($0) behind the new queue" }.joined(separator: "\\n")
+        return #"""
+        {"mirror":{"state":"live","agent":"Claude Code","conversationId":"c-7","activity":"waiting",
+          "terminalPrompt":{"text":"Approve this plan?\n\#(plan)"},
+          "sendBlock":{"code":"agent-waiting-in-terminal","message":"The agent is waiting for an answer in the terminal."}},
+         "snapshot":{"lastSeq":2,"seenSeq":0,"pending":[],"background":[],"native":{"harness":"claude","nativeThreadId":"c-7","account":null,"model":null},
+          "runs":[],"items":[{"seq":2,"runId":null,"itemId":"user:u1","kind":"user","text":"Plan the importer's move to the queue","ts":1790000000000,"status":"done"}]}}
         """#
     }()
 
