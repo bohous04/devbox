@@ -462,11 +462,23 @@ export function openDb(path: string): Database {
     resets_at INTEGER,
     fetched_at INTEGER NOT NULL,
     error TEXT)`);
-  // The one Discord message the usage board keeps editing (discordWebhook.ts). One row at most.
+  // The single board message from before the board was split into sections. Only read to carry
+  // its id over as section 0, so an upgraded devd keeps editing the message already in the channel.
   db.run(`CREATE TABLE IF NOT EXISTS discord_board (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     message_id TEXT NOT NULL,
     updated_at INTEGER NOT NULL)`);
+  // The Discord messages the usage board keeps editing (discordWebhook.ts), one per section, by
+  // posting order.
+  db.run(`CREATE TABLE IF NOT EXISTS discord_board_messages (
+    slot INTEGER PRIMARY KEY,
+    message_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL)`);
+  db.transaction(() => {
+    db.run(`INSERT OR IGNORE INTO discord_board_messages (slot, message_id, updated_at)
+      SELECT 0, message_id, updated_at FROM discord_board WHERE id=1`);
+    db.run(`DELETE FROM discord_board`);
+  })();
   db.run(`CREATE TABLE IF NOT EXISTS account_leases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
@@ -1445,14 +1457,18 @@ export function setAccountOrgId(db: Database, id: string, orgId: string | null):
   db.query(`UPDATE anthropic_accounts SET org_id=? WHERE id=?`).run(orgId, id);
 }
 
-export function getDiscordBoardMessageId(db: Database): string | null {
-  const r = db.query(`SELECT message_id FROM discord_board WHERE id=1`).get() as { message_id: string } | null;
-  return r?.message_id ?? null;
+/** Board message ids by slot (posting order); a slot without a message is undefined. */
+export function getDiscordBoardMessageIds(db: Database): (string | undefined)[] {
+  const ids: (string | undefined)[] = [];
+  for (const r of db.query(`SELECT slot, message_id FROM discord_board_messages`).all() as { slot: number; message_id: string }[]) {
+    ids[r.slot] = r.message_id;
+  }
+  return ids;
 }
 
-export function setDiscordBoardMessageId(db: Database, messageId: string, now: number): void {
-  db.query(`INSERT INTO discord_board (id, message_id, updated_at) VALUES (1, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET message_id=excluded.message_id, updated_at=excluded.updated_at`).run(messageId, now);
+export function setDiscordBoardMessageId(db: Database, slot: number, messageId: string, now: number): void {
+  db.query(`INSERT INTO discord_board_messages (slot, message_id, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(slot) DO UPDATE SET message_id=excluded.message_id, updated_at=excluded.updated_at`).run(slot, messageId, now);
 }
 
 export function setAccountLabel(db: Database, id: string, label: string): void {
