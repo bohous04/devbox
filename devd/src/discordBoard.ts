@@ -22,7 +22,8 @@ export interface BoardMessage { content: string; embeds: Embed[] }
 /** In posting order: Claude, then Codex. */
 export interface Board { messages: BoardMessage[] }
 
-const LEGEND = "-# Procenta = vyčerpaná část limitu (100 % = nic nezbývá)";
+const LEGEND = "-# Procenta = vyčerpaná část limitu (100 % = nic nezbývá)\n"
+  + "-# Nahoře = používat přednostně (má volno a týdenní limit se mu resetuje nejdřív)";
 
 const BAR_SEGMENTS = 10;
 // Discord allows 10 embeds per message; past that the whole message is rejected.

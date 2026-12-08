@@ -33,7 +33,7 @@ const text = (b: Board) => JSON.stringify(b);
 test("title from config heads the Claude message with a legend; Codex is a separate message below", () => {
   const m = renderBoard([acc("admin", 20)], [codex("Team", 5)], { ...S, discordBoardTitle: "Team AI Accounts" }, NOW);
   expect(m.messages.length).toBe(2);
-  expect(m.messages[0].content).toBe("## Team AI Accounts\n-# Procenta = vyčerpaná část limitu (100 % = nic nezbývá)\n### Claude");
+  expect(m.messages[0].content).toBe("## Team AI Accounts\n-# Procenta = vyčerpaná část limitu (100 % = nic nezbývá)\n-# Nahoře = používat přednostně (má volno a týdenní limit se mu resetuje nejdřív)\n### Claude");
   expect(m.messages[1].content).toBe("### Codex");
   expect(m.messages[1].embeds.map((e) => e.title)).toEqual(["🟢 Team"]);
   expect(renderBoard([], [], S, NOW).messages[0].content.startsWith("## AI Accounts\n")).toBe(true);
