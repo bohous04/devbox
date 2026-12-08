@@ -11,7 +11,7 @@ const acc = (id: string, five: number, over: Partial<AccountView> = {}): Account
   id, label: `${id}@x.cz`, disabled: false, quarantined: false,
   fiveHourPct: five, fiveHourResetsAt: NOW + HOUR,
   sevenDayPct: 10, sevenDayResetsAt: NOW + 10 * HOUR,
-  limits: [], fetchedAt: NOW, error: null, errorCount: 0, orgId: null, observedOrgId: null, leases: [], ...over,
+  limits: [], fetchedAt: NOW, error: null, errorCount: 0, orgId: null, observedOrgId: null, leases: [], subscription: null, ...over,
 });
 
 test("devbox session on an exhausted account → message with the dev switch command", () => {

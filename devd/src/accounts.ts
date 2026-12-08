@@ -5,7 +5,7 @@ import type { Database } from "bun:sqlite";
 import type { AccountCandidate } from "./accountPolicy";
 import type { UsageLimit } from "./accountUsage";
 import {
-  activeLeases, listAccountUsage, listAccounts, type AccountUsageRow, type LeaseClient,
+  activeLeases, listAccountSubscriptions, listAccountUsage, listAccounts, type AccountUsageRow, type LeaseClient,
 } from "./db";
 
 export interface AccountLeaseView {
@@ -32,6 +32,8 @@ export interface AccountView {
   // the WHOLE list, not over one row.
   orgId: string | null; observedOrgId: string | null;
   leases: AccountLeaseView[];
+  // From /api/oauth/profile, read once a day (accountSubscription.ts); null = not read yet.
+  subscription: { status: string | null; createdAt: number | null; plan: string | null } | null;
 }
 
 export function parseLimits(json: string | null): UsageLimit[] {
@@ -103,6 +105,7 @@ export function toCandidates(db: Database): AccountCandidate[] {
 /** Account state for the dashboard, including which sessions are currently running on each account. */
 export function buildAccountViews(db: Database, now: number, leaseMaxAgeMs: number): AccountView[] {
   const usage = usageMap(db);
+  const subs = new Map(listAccountSubscriptions(db).map((s) => [s.account_id, s]));
   const byAccount = new Map<string, AccountLeaseView[]>();
   for (const l of activeLeases(db, now, leaseMaxAgeMs)) {
     const arr = byAccount.get(l.account_id) ?? [];
@@ -122,6 +125,10 @@ export function buildAccountViews(db: Database, now: number, leaseMaxAgeMs: numb
       errorCount: u?.error_count ?? 0,
       orgId: a.org_id ?? null, observedOrgId: u?.org_id ?? null,
       leases: byAccount.get(a.id) ?? [],
+      subscription: (() => {
+        const s = subs.get(a.id);
+        return s ? { status: s.status, createdAt: s.created_at, plan: s.plan } : null;
+      })(),
     };
   });
 }

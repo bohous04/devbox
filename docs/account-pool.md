@@ -190,13 +190,23 @@ Keychain.
 
 ## Discord usage board
 
-devd keeps one Discord message (an embed) up to date so the team can see which account has
-room: one tile per Claude account (named by e-mail) and per Codex account, each with a traffic
-light, a bar and a reset time per window. Reset times are Discord timestamps, so every viewer
-sees them in their own timezone and the countdown runs by itself. Sessions and repo names are
-never shown. Code: `devd/src/discordBoard.ts` (embed), `devd/src/discordWebhook.ts` (posting).
-It is re-rendered after every Claude poll round and edited at most once a minute, only when it
-changed. The title comes from `settings.accountPool.discordBoardTitle` (default "AI Accounts").
+devd keeps one Discord message up to date so the team can see which account has room: the
+title as a heading, then one card (embed) per Claude account (named by e-mail) and per Codex
+account, each with a traffic light, a colour bar, a usage bar and a reset time per window.
+Reset times are Discord timestamps, so every viewer sees them in their own timezone and the
+countdown runs by itself. Sessions and repo names are never shown. Code:
+`devd/src/discordBoard.ts` (cards), `devd/src/discordWebhook.ts` (posting). It is re-rendered
+after every Claude poll round and edited at most once a minute, only when it changed. The title
+comes from `settings.accountPool.discordBoardTitle` (default "AI Accounts").
+
+**Order** (same in the dashboard, `shared/accountOrder.ts`): accounts whose weekly window
+still has room first, soonest weekly reset on top — that quota is the one about to be lost;
+then weekly-exhausted accounts, the one coming back first on top; disabled/quarantined last.
+
+**Subscription (dashboard only):** devd reads `/api/oauth/profile` once a day per account and
+the card shows the plan and the *estimated* renewal ("renews ~19 Dec"): the API only reports
+when the subscription started, so a plan change or annual billing moves the real date. A
+non-active subscription is shown in red.
 
 - **Hide an account** (e.g. a personal one): add its id — Claude or Codex — to
   `settings.accountPool.discordExcludeAccountIds`. It then appears nowhere in the message and

@@ -410,6 +410,13 @@ export function openDb(path: string): Database {
   }
   // limits_json is stored RAW so that new window types as they appear (today weekly_scoped for
   // the "Fable" model) do not require a schema migration.
+  // Subscription facts from /api/oauth/profile (accountSubscription.ts), read once a day. On an
+  // error the last values stay and only `error` changes, like account_usage.
+  db.run(`CREATE TABLE IF NOT EXISTS account_subscription (
+    account_id TEXT PRIMARY KEY,
+    status TEXT, created_at INTEGER, plan TEXT, billing_type TEXT,
+    fetched_at INTEGER NOT NULL,
+    error TEXT)`);
   db.run(`CREATE TABLE IF NOT EXISTS account_usage (
     account_id TEXT PRIMARY KEY,
     five_hour_pct REAL, five_hour_resets_at INTEGER,
@@ -1456,6 +1463,7 @@ export function setAccountLabel(db: Database, id: string, label: string): void {
 // that buildAccountViews would never pair with any account.
 export function deleteAccount(db: Database, id: string): void {
   db.query(`DELETE FROM account_usage WHERE account_id=?`).run(id);
+  db.query(`DELETE FROM account_subscription WHERE account_id=?`).run(id);
   db.query(`DELETE FROM account_leases WHERE account_id=?`).run(id);
   db.query(`DELETE FROM anthropic_accounts WHERE id=?`).run(id);
 }
@@ -1471,6 +1479,27 @@ export function upsertAccountUsage(db: Database, r: AccountUsageRow): void {
       error_count=excluded.error_count, org_id=excluded.org_id`)
     .run(r.account_id, r.five_hour_pct, r.five_hour_resets_at, r.seven_day_pct, r.seven_day_resets_at,
          r.limits_json, r.fetched_at, r.error, r.error_count ?? 0, r.org_id ?? null);
+}
+
+export interface AccountSubscriptionRow {
+  account_id: string; status: string | null; created_at: number | null; plan: string | null;
+  billing_type: string | null; fetched_at: number; error: string | null;
+}
+
+export function getAccountSubscription(db: Database, id: string): AccountSubscriptionRow | null {
+  return (db.query(`SELECT * FROM account_subscription WHERE account_id=?`).get(id) as AccountSubscriptionRow | null) ?? null;
+}
+
+export function listAccountSubscriptions(db: Database): AccountSubscriptionRow[] {
+  return db.query(`SELECT * FROM account_subscription`).all() as AccountSubscriptionRow[];
+}
+
+export function upsertAccountSubscription(db: Database, r: AccountSubscriptionRow): void {
+  db.query(`INSERT INTO account_subscription (account_id,status,created_at,plan,billing_type,fetched_at,error)
+      VALUES (?,?,?,?,?,?,?)
+      ON CONFLICT(account_id) DO UPDATE SET status=excluded.status, created_at=excluded.created_at,
+        plan=excluded.plan, billing_type=excluded.billing_type, fetched_at=excluded.fetched_at, error=excluded.error`)
+    .run(r.account_id, r.status, r.created_at, r.plan, r.billing_type, r.fetched_at, r.error);
 }
 
 export function getAccountUsage(db: Database, id: string): AccountUsageRow | null {

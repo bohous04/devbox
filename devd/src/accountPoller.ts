@@ -11,11 +11,12 @@ import {
 } from "./accountTokens";
 import { isExhausted } from "./accountPolicy";
 import { readProfileCredentials, writeProfileCredentials, type ProfileDeps } from "./accountProfiles";
+import { fetchSubscription } from "./accountSubscription";
 import { fetchUsage } from "./accountUsage";
 import type { AccountPoolSettings } from "./config";
 import {
-  activeLeases, getAccount, listAccounts, getAccountUsage, setAccountLabel, setAccountOrgId,
-  setAccountQuarantined, setAccountWeight, upsertAccountUsage, type AccountUsageRow,
+  activeLeases, getAccount, getAccountSubscription, listAccounts, getAccountUsage, setAccountLabel, setAccountOrgId,
+  setAccountQuarantined, setAccountWeight, upsertAccountSubscription, upsertAccountUsage, type AccountUsageRow,
 } from "./db";
 
 export interface PollerDeps {
@@ -205,6 +206,32 @@ export async function pollAccount(d: PollerDeps, id: string): Promise<void> {
   // out of quarantine on its own. (Writing the rotated token may have failed — that does
   // not justify quarantine, only the warning in `error` above remains.)
   setAccountQuarantined(d.db, id, null);
+  // Never lets a subscription problem (even a DB error) turn a successful quota poll into a failure.
+  await refreshSubscription(d, id, blob.claudeAiOauth.accessToken, now)
+    .catch((e) => console.error(`subscription of ${id}:`, (e as Error).message));
+}
+
+// The subscription changes rarely; once a day keeps the extra calls far from the 429s
+// `/usage` is sensitive to.
+const SUBSCRIPTION_MAX_AGE_MS = 24 * 3600_000;
+
+/** Reads the subscription facts with the token the poll already holds. A failure keeps the last
+ *  values and records only the error — it never touches the quota row. */
+async function refreshSubscription(d: PollerDeps, id: string, accessToken: string, now: number): Promise<void> {
+  const prev = getAccountSubscription(d.db, id);
+  if (prev && now - prev.fetched_at < SUBSCRIPTION_MAX_AGE_MS) return;
+  try {
+    const s = await fetchSubscription(accessToken, d.fetch);
+    upsertAccountSubscription(d.db, {
+      account_id: id, status: s.status, created_at: s.createdAt, plan: s.plan, billing_type: s.billingType,
+      fetched_at: now, error: null,
+    });
+  } catch (e) {
+    upsertAccountSubscription(d.db, {
+      account_id: id, status: prev?.status ?? null, created_at: prev?.created_at ?? null, plan: prev?.plan ?? null,
+      billing_type: prev?.billing_type ?? null, fetched_at: now, error: (e as Error).message.slice(0, 300),
+    });
+  }
 }
 
 /** Walks the accounts that are due. Disabled ones are skipped (nobody gets them anyway),

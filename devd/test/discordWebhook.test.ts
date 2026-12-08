@@ -8,7 +8,7 @@ const T0 = 1_800_000_000_000;
 
 interface Call { url: string; method: string; body: { content: string; embeds: BoardMessage["embeds"]; allowed_mentions: unknown } }
 
-const msg = (d: string): BoardMessage => ({ embeds: [{ description: d, color: 0, fields: [] }] });
+const msg = (d: string): BoardMessage => ({ content: "## Board", embeds: [{ description: d, color: 0 }] });
 
 function setup(responses: (Response | Error)[], webhook: string | null = URL) {
   const db = openDb(":memory:");
@@ -34,8 +34,7 @@ test("first publish posts with wait=true and stores the id", async () => {
   expect(calls[0].method).toBe("POST");
   expect(calls[0].url).toBe(`${URL}?wait=true`);
   expect(calls[0].body.embeds[0].description).toBe("a");
-  // An empty content clears the old text board when the message is edited into an embed.
-  expect(calls[0].body.content).toBe("");
+  expect(calls[0].body.content).toBe("## Board");
   expect(getDiscordBoardMessageId(db)).toBe("111");
 });
 

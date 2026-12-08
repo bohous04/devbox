@@ -13,7 +13,7 @@ const acc = (id: string, five: number | null, over: Partial<AccountView> = {}): 
   id, label: `${id}@example.com (${id}@example.com's Organization) (Max 20x)`, disabled: false, quarantined: false,
   fiveHourPct: five, fiveHourResetsAt: NOW + HOUR,
   sevenDayPct: 10, sevenDayResetsAt: NOW + 50 * HOUR,
-  limits: [], fetchedAt: NOW - 60_000, error: null, errorCount: 0, orgId: null, observedOrgId: null, leases: [], ...over,
+  limits: [], fetchedAt: NOW - 60_000, error: null, errorCount: 0, orgId: null, observedOrgId: null, leases: [], subscription: null, ...over,
 });
 
 const codex = (label: string, usedPct: number | null, over: Partial<CodexAccountView> = {}): CodexAccountView => ({
@@ -25,54 +25,61 @@ const codex = (label: string, usedPct: number | null, over: Partial<CodexAccount
   ...over,
 });
 
-const fields = (m: BoardMessage) => m.embeds.flatMap((e) => e.fields);
-const fieldOf = (m: BoardMessage, name: string) => fields(m).find((f) => f.name.includes(name));
+const card = (m: BoardMessage, name: string) => m.embeds.find((e) => e.title?.includes(name));
+const titles = (m: BoardMessage) => m.embeds.map((e) => e.title?.replace(/^\S+ /, ""));
 const text = (m: BoardMessage) => JSON.stringify(m);
 
-test("title from config, Claude accounts named by e-mail, no switch recommendation", () => {
+test("title from config as the message heading, one card per account named by e-mail, no switch line", () => {
   const m = renderBoard([acc("admin", 20)], [], { ...S, discordBoardTitle: "Team AI Accounts" }, NOW);
-  expect(m.embeds[0].title).toBe("Team AI Accounts");
-  expect(renderBoard([], [], S, NOW).embeds[0].title).toBe("AI Accounts");
-  expect(fieldOf(m, "admin@example.com")).toBeDefined();
+  expect(m.content).toBe("## Team AI Accounts");
+  expect(renderBoard([], [], S, NOW).content).toBe("## AI Accounts");
+  expect(card(m, "admin@example.com")!.author).toEqual({ name: "Claude" });
   expect(text(m)).not.toContain("Organization");
   expect(text(m)).not.toContain("Přepni");
 });
 
-test("each window shows its percentage and reset as Discord timestamps", () => {
-  const f = fieldOf(renderBoard([acc("a", 18)], [], S, NOW), "a@example.com")!;
-  expect(f.value).toContain("**5h**");
-  expect(f.value).toContain("18 %");
-  expect(f.value).toContain(`<t:${sec(NOW + HOUR)}:R>`);
-  expect(f.value).toContain("**Týden**");
-  expect(f.value).toContain(`<t:${sec(NOW + 50 * HOUR)}:f>`);
+test("cards are ordered: soonest weekly reset with room first, weekly-exhausted after, Claude before Codex", () => {
+  const m = renderBoard([
+    acc("late", 10, { sevenDayResetsAt: NOW + 100 * HOUR }),
+    acc("full", 10, { sevenDayPct: 95, sevenDayResetsAt: NOW + 10 * HOUR }),
+    acc("soon", 10, { sevenDayResetsAt: NOW + 20 * HOUR }),
+  ], [codex("Team", 5)], S, NOW);
+  expect(titles(m)).toEqual(["soon@example.com", "late@example.com", "full@example.com", "Team"]);
+  expect(m.embeds[3].author).toEqual({ name: "Codex" });
 });
 
-test("excluded accounts appear nowhere (Claude and Codex)", () => {
+test("each window shows its percentage and reset as Discord timestamps", () => {
+  const c = card(renderBoard([acc("a", 18)], [], S, NOW), "a@example.com")!;
+  expect(c.description).toContain("**5h** `▰▰▱▱▱▱▱▱▱▱` 18 %");
+  expect(c.description).toContain(`<t:${sec(NOW + HOUR)}:R>`);
+  expect(c.description).toContain("**Týden**");
+  expect(c.description).toContain(`<t:${sec(NOW + 50 * HOUR)}:f>`);
+});
+
+test("excluded accounts and the Codex host login appear nowhere", () => {
   const s = { ...S, discordExcludeAccountIds: ["personal", "cx-Mine"] };
-  const m = renderBoard([acc("personal", 5), acc("team", 40)], [codex("Mine", 10), codex("Team", 10)], s, NOW);
+  const m = renderBoard([acc("personal", 5), acc("team", 40)],
+    [codex("Mine", 10), codex("Host", 10, { id: "default", isDefault: true }), codex("Team", 10)], s, NOW);
   expect(text(m)).not.toContain("personal");
   expect(text(m)).not.toContain("Mine");
-  expect(fields(m).length).toBe(2);
+  expect(text(m)).not.toContain("Host");
+  expect(m.embeds.length).toBe(2);
 });
 
-test("exhausted window is red with ⛔, past spillover is yellow, otherwise green", () => {
+test("card colour and dot follow the worst window; exhausted shows ⛔", () => {
   const m = renderBoard([acc("full", 95), acc("busy", 70), acc("free", 10)], [], S, NOW);
-  expect(fieldOf(m, "full@")!.name.startsWith("🔴")).toBe(true);
-  expect(fieldOf(m, "full@")!.value).toContain("⛔");
-  expect(fieldOf(m, "busy@")!.name.startsWith("🟡")).toBe(true);
-  expect(fieldOf(m, "free@")!.name.startsWith("🟢")).toBe(true);
+  expect(card(m, "full@")!.title!.startsWith("🔴")).toBe(true);
+  expect(card(m, "full@")!.color).toBe(0xed4245);
+  expect(card(m, "full@")!.description).toContain("⛔");
+  expect(card(m, "busy@")!.title!.startsWith("🟡")).toBe(true);
+  expect(card(m, "free@")!.color).toBe(0x57f287);
 });
 
-test("passed reset shows 0 % and no reset time", () => {
-  const f = fieldOf(renderBoard([acc("a", 95, { fiveHourResetsAt: NOW - 1000 })], [], S, NOW), "a@")!;
-  expect(f.value).toContain("**5h** `▱▱▱▱▱▱▱▱▱▱` 0 %");
-  expect(f.value).not.toContain(`<t:${sec(NOW - 1000)}`);
-  expect(f.name.startsWith("🟢")).toBe(true);
-});
-
-test("unknown values are —, never 0", () => {
-  const f = fieldOf(renderBoard([acc("a", null)], [], S, NOW), "a@")!;
-  expect(f.value).toContain("**5h** —");
+test("passed reset shows 0 % and no reset time; unknown is —, never 0", () => {
+  const c = card(renderBoard([acc("a", 95, { fiveHourResetsAt: NOW - 1000 })], [], S, NOW), "a@")!;
+  expect(c.description).toContain("**5h** `▱▱▱▱▱▱▱▱▱▱` 0 %");
+  expect(c.description).not.toContain(`<t:${sec(NOW - 1000)}`);
+  expect(card(renderBoard([acc("b", null)], [], S, NOW), "b@")!.description).toContain("**5h** —");
 });
 
 test("status notes", () => {
@@ -82,38 +89,28 @@ test("status notes", () => {
     acc("e", null, { sevenDayPct: null, error: "HTTP 401" }),
     acc("n", null, { sevenDayPct: null, fetchedAt: null }),
   ], [codex("Out", null, { usage: { ...codex("x", 1).usage!, state: "signed-out" } })], S, NOW);
-  expect(fieldOf(m, "d@")!.value).toBe("vypnutý");
-  expect(fieldOf(m, "q@")!.value).toBe("karanténa");
-  expect(fieldOf(m, "e@")!.value).toBe("chyba měření");
-  expect(fieldOf(m, "n@")!.value).toBe("zatím neměřeno");
-  expect(fieldOf(m, "Out")!.value).toBe("odhlášený");
-});
-
-test("Codex accounts get their own embed with their windows", () => {
-  const m = renderBoard([acc("a", 10)], [codex("Team", 45)], S, NOW);
-  expect(m.embeds.length).toBe(2);
-  expect(m.embeds[1].description).toBe("**Codex**");
-  const f = fieldOf(m, "Team")!;
-  expect(f.value).toContain("**Týden**");
-  expect(f.value).toContain("45 %");
-  expect(f.value).toContain(`<t:${sec(NOW + 70 * HOUR)}:R>`);
+  expect(card(m, "d@")!.description).toBe("vypnutý");
+  expect(card(m, "q@")!.description).toBe("karanténa");
+  expect(card(m, "e@")!.description).toBe("chyba měření");
+  expect(card(m, "n@")!.description).toBe("zatím neměřeno");
+  expect(card(m, "Out")!.description).toBe("odhlášený");
 });
 
 test("Codex limit reported by the API is red even under our threshold", () => {
   const c = codex("Hit", 40);
-  const f = fieldOf(renderBoard([], [{ ...c, usage: { ...c.usage!, limitReached: "rate_limit" } }], S, NOW), "Hit")!;
-  expect(f.name.startsWith("🔴")).toBe(true);
-  expect(f.value).toContain("limit vyčerpán");
+  const e = card(renderBoard([], [{ ...c, usage: { ...c.usage!, limitReached: "rate_limit" } }], S, NOW), "Hit")!;
+  expect(e.title!.startsWith("🔴")).toBe(true);
+  expect(e.description).toContain("limit vyčerpán");
 });
 
 test("names are markdown-escaped; leases never appear", () => {
   const m = renderBoard([acc("a_b", 10, { label: "a_b*c@example.com", leases: [{ client: "devbox", sessionId: "dev-x", label: "secret/repo", createdAt: NOW }] })], [], S, NOW);
-  expect(fields(m)[0].name).toContain("a\\_b\\*c@example.com");
+  expect(m.embeds[0].title).toContain("a\\_b\\*c@example.com");
   expect(text(m)).not.toContain("secret");
   expect(text(m)).not.toContain("dev-x");
 });
 
-test("footer timestamp is the newest measurement, on the last embed; none measured → none", () => {
+test("footer timestamp is the newest measurement, on the last card; none measured → none", () => {
   const m = renderBoard([acc("a", 10, { fetchedAt: NOW - 120_000 })], [codex("C", 5)], S, NOW);
   expect(m.embeds[0].timestamp).toBeUndefined();
   expect(m.embeds[1].timestamp).toBe(new Date(NOW - 30_000).toISOString());
@@ -121,20 +118,13 @@ test("footer timestamp is the newest measurement, on the last embed; none measur
   expect(renderBoard([acc("n", null, { sevenDayPct: null, fetchedAt: null })], [], S, NOW).embeds[0].timestamp).toBeUndefined();
 });
 
-test("fits Discord's embed limits with 25 accounts", () => {
-  const m = renderBoard(Array.from({ length: 25 }, (_, i) => acc(`account-number-${i}`, 50)), [codex("C", 5)], S, NOW);
-  for (const e of m.embeds) expect(e.fields.length).toBeLessThanOrEqual(25);
+test("more than 10 accounts: 9 cards and a '+N dalších' card, within Discord's limits", () => {
+  const m = renderBoard(Array.from({ length: 14 }, (_, i) => acc(`account-number-${i}`, 50)), [codex("C", 5)], S, NOW);
+  expect(m.embeds.length).toBe(10);
+  // The overflow card names what it hides — including the Codex account pushed past the cap.
+  expect(m.embeds[9].description.startsWith("+6 dalších: ")).toBe(true);
+  expect(m.embeds[9].description.endsWith(", C (Codex)")).toBe(true);
+  expect(m.embeds[9].description.split(", ").length).toBe(6);
+  expect(m.embeds[9].footer?.text).toBe("Aktualizováno");
   expect(text(m).length).toBeLessThan(6000);
-});
-
-test("the Codex default (host) login is never shown — the pool skips it too", () => {
-  const m = renderBoard([], [codex("Host", 10, { id: "default", isDefault: true }), codex("Team", 10)], S, NOW);
-  expect(text(m)).not.toContain("Host");
-  expect(fieldOf(m, "Team")).toBeDefined();
-});
-
-test("more than 25 accounts: 24 tiles and a '+N dalších' tile, so Discord never rejects the board", () => {
-  const m = renderBoard(Array.from({ length: 30 }, (_, i) => acc(`a${i}`, 10)), [], S, NOW);
-  expect(m.embeds[0].fields.length).toBe(25);
-  expect(m.embeds[0].fields[24].value).toContain("+6 dalších");
 });

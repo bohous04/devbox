@@ -158,10 +158,11 @@ async function main(): Promise<void> {
   }
   console.log(`verified: ${to} has valid credentials`);
 
-  // 3) DB in a single transaction — leases and usage reference the id, not a foreign key.
+  // 3) DB in a single transaction — leases, usage and subscription reference the id, not a foreign key.
   db.transaction(() => {
     db.query("UPDATE anthropic_accounts SET id=? WHERE id=?").run(newId, oldId);
     db.query("UPDATE account_usage SET account_id=? WHERE account_id=?").run(newId, oldId);
+    db.query("UPDATE account_subscription SET account_id=? WHERE account_id=?").run(newId, oldId);
     db.query("UPDATE account_leases SET account_id=? WHERE account_id=?").run(newId, oldId);
   })();
   console.log("DB updated");

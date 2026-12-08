@@ -76,9 +76,8 @@ export function createBoardPublisher(d: BoardPublisherDeps): { publish(message: 
       const webhook = d.webhookUrl();
       if (!webhook) return logOnce("discord board: no webhook configured");
       if (!webhook.startsWith(WEBHOOK_PREFIX)) return logOnce("discord board: webhook URL is invalid");
-      // `content: ""` clears the text of a board posted before it became an embed. No pings,
-      // whatever an account name says (`@everyone`).
-      const body = JSON.stringify({ content: "", embeds: message.embeds, allowed_mentions: { parse: [] } });
+      // No pings, whatever an account name or the title says (`@everyone`).
+      const body = JSON.stringify({ content: message.content, embeds: message.embeds, allowed_mentions: { parse: [] } });
       if (inFlight || body === lastSent || now - lastAttemptAt < MIN_INTERVAL_MS) return;
       lastAttemptAt = now;
       inFlight = true;

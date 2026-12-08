@@ -2,31 +2,31 @@
 // when each window resets. A pure function over the account views — the webhook side lives in
 // discordWebhook.ts.
 //
-// It is a Discord embed: one field per account, so it stacks cleanly on phones, and `<t:…>`
-// timestamps render in every viewer's own timezone and count down by themselves. Leases are
+// One embed ("card") per account, stacked: the colour bar shows its state and the gaps between
+// cards separate them. `<t:…>` timestamps render in every viewer's own timezone and count down by
+// themselves. Cards follow the dashboard's order (shared/accountOrder.ts). Leases are
 // deliberately never shown: their labels are `project/repo`.
 
+import { weeklyResetOrder } from "../../shared/accountOrder";
 import { effPct, windowOver } from "./accountPolicy";
 import { permanentlyUnmeasured, type AccountView } from "./accounts";
 import { codexLimitLive, type CodexAccountView } from "./codexAccounts";
 import type { AccountPoolSettings } from "./config";
 
-export interface EmbedField { name: string; value: string; inline: boolean }
 export interface Embed {
-  title?: string; description?: string; color: number; fields: EmbedField[];
+  author?: { name: string }; title?: string; description: string; color: number;
   footer?: { text: string }; timestamp?: string;
 }
-export interface BoardMessage { embeds: Embed[] }
+export interface BoardMessage { content: string; embeds: Embed[] }
 
 const BAR_SEGMENTS = 10;
-// Discord allows 25 fields per embed; past that the whole message is rejected.
-const MAX_FIELDS = 25;
+// Discord allows 10 embeds per message; past that the whole message is rejected.
+const MAX_EMBEDS = 10;
 const COLOR = { ok: 0x57f287, busy: 0xfee75c, full: 0xed4245, none: 0x99aab5 } as const;
 type Tone = keyof typeof COLOR;
 const DOT: Record<Tone, string> = { ok: "🟢", busy: "🟡", full: "🔴", none: "⚪" };
 
 interface Window { name: string; pct: number | null; resetsAt: number | null }
-interface Rendered { field: EmbedField; tone: Tone }
 
 /** Claude labels read `admin@example.com (admin@example.com's Organization) (Max 20x)`:
  *  the e-mail is the part before the first ` (`. */
@@ -61,20 +61,20 @@ function tone(windows: Window[], now: number, s: AccountPoolSettings): Tone {
   return "ok";
 }
 
-function rendered(name: string, t: Tone, value: string): Rendered {
-  return { field: { name: `${DOT[t]} ${escapeMd(name)}`, value, inline: true }, tone: t };
+function card(provider: string, name: string, t: Tone, description: string): Embed {
+  return { author: { name: provider }, title: `${DOT[t]} ${escapeMd(name)}`, description, color: COLOR[t] };
 }
 
-function claudeField(v: AccountView, now: number, s: AccountPoolSettings): Rendered {
+function claudeCard(v: AccountView, now: number, s: AccountPoolSettings): Embed {
   const name = accountName(v.label);
   const note = v.disabled ? "vypnutý" : v.quarantined ? "karanténa"
     : permanentlyUnmeasured(v) ? "chyba měření" : v.fetchedAt === null ? "zatím neměřeno" : null;
-  if (note) return rendered(name, "none", note);
+  if (note) return card("Claude", name, "none", note);
   const windows: Window[] = [
     { name: "5h", pct: v.fiveHourPct, resetsAt: v.fiveHourResetsAt },
     { name: "Týden", pct: v.sevenDayPct, resetsAt: v.sevenDayResetsAt },
   ];
-  return rendered(name, tone(windows, now, s), windows.map((w) => windowLines(w, now, s)).join("\n"));
+  return card("Claude", name, tone(windows, now, s), windows.map((w) => windowLines(w, now, s)).join("\n"));
 }
 
 function windowName(minutes: number | null): string {
@@ -83,56 +83,52 @@ function windowName(minutes: number | null): string {
   return "Okno";
 }
 
-function codexField(a: CodexAccountView, now: number, s: AccountPoolSettings): Rendered {
+function codexCard(a: CodexAccountView, now: number, s: AccountPoolSettings): Embed {
   const u = a.usage;
-  if (a.disabled) return rendered(a.label, "none", "vypnutý");
-  if (u === null) return rendered(a.label, "none", "zatím neměřeno");
-  if (u.state === "signed-out") return rendered(a.label, "none", "odhlášený");
-  if (u.state === "stale-login") return rendered(a.label, "none", "přihlášení vypršelo");
+  if (a.disabled) return card("Codex", a.label, "none", "vypnutý");
+  if (u === null) return card("Codex", a.label, "none", "zatím neměřeno");
+  if (u.state === "signed-out") return card("Codex", a.label, "none", "odhlášený");
+  if (u.state === "stale-login") return card("Codex", a.label, "none", "přihlášení vypršelo");
   const measured = u.windows.filter((w) => w.usedPct !== null);
-  if (u.state === "error" && measured.length === 0) return rendered(a.label, "none", "chyba měření");
+  if (u.state === "error" && measured.length === 0) return card("Codex", a.label, "none", "chyba měření");
 
   const windows: Window[] = u.windows.map((w) => ({ name: windowName(w.windowMinutes), pct: w.usedPct, resetsAt: w.resetsAt }));
   // Codex can report its limit as hit before any window crosses our threshold.
   const limitLive = codexLimitLive(a, now);
   const lines = windows.length ? windows.map((w) => windowLines(w, now, s)).join("\n") : "—";
-  return rendered(a.label, limitLive ? "full" : tone(windows, now, s), limitLive ? `${lines}\n⛔ limit vyčerpán` : lines);
+  return card("Codex", a.label, limitLive ? "full" : tone(windows, now, s), limitLive ? `${lines}\n⛔ limit vyčerpán` : lines);
 }
 
-function capped(fields: EmbedField[]): EmbedField[] {
-  if (fields.length <= MAX_FIELDS) return fields;
-  const rest = fields.length - (MAX_FIELDS - 1);
-  return [...fields.slice(0, MAX_FIELDS - 1), { name: "…", value: `+${rest} dalších`, inline: true }];
-}
-
-/** Embed colour: green while some account is still under the spillover threshold, yellow while
- *  some is merely busy, red when every measured account is exhausted. */
-function embedColor(tones: Tone[]): number {
-  for (const t of ["ok", "busy", "full"] as const) if (tones.includes(t)) return COLOR[t];
-  return COLOR.none;
-}
+const codexWeekly = (a: CodexAccountView) => a.usage?.windows.find((w) => w.windowMinutes === 10080) ?? null;
 
 export function renderBoard(
   claude: AccountView[], codex: CodexAccountView[], s: AccountPoolSettings, now: number,
 ): BoardMessage {
   const excluded = new Set(s.discordExcludeAccountIds);
-  const claudeShown = claude.filter((v) => !excluded.has(v.id));
+  const claudeShown = weeklyResetOrder(claude.filter((v) => !excluded.has(v.id)), (v) => ({
+    id: v.id, weeklyPct: v.sevenDayPct, weeklyResetsAt: v.sevenDayResetsAt, usable: !v.disabled && !v.quarantined,
+  }), now, s.thresholdPct);
   // The default Codex account is the host's own login, which the pool never hands out either.
-  const codexShown = codex.filter((a) => !a.isDefault && !excluded.has(a.id));
-  const c = claudeShown.map((v) => claudeField(v, now, s));
-  const x = codexShown.map((a) => codexField(a, now, s));
+  const codexShown = weeklyResetOrder(codex.filter((a) => !a.isDefault && !excluded.has(a.id)), (a) => ({
+    id: a.id, weeklyPct: codexWeekly(a)?.usedPct ?? null, weeklyResetsAt: codexWeekly(a)?.resetsAt ?? null,
+    usable: !a.disabled && a.usage !== null && a.usage.state === "ok",
+  }), now, s.thresholdPct);
 
-  const embeds: Embed[] = [{
-    title: s.discordBoardTitle, description: "**Claude**", color: embedColor(c.map((r) => r.tone)), fields: capped(c.map((r) => r.field)),
-  }];
-  if (x.length) embeds.push({ description: "**Codex**", color: embedColor(x.map((r) => r.tone)), fields: capped(x.map((r) => r.field)) });
+  let embeds = [...claudeShown.map((v) => claudeCard(v, now, s)), ...codexShown.map((a) => codexCard(a, now, s))];
+  if (embeds.length > MAX_EMBEDS) {
+    // The overflow card names what it hides, so a Codex account pushed past the cap is not lost.
+    const names = [...claudeShown.map((v) => escapeMd(accountName(v.label))), ...codexShown.map((a) => `${escapeMd(a.label)} (Codex)`)];
+    const hidden = names.slice(MAX_EMBEDS - 1);
+    const description = `+${hidden.length} dalších: ${hidden.join(", ")}`.slice(0, 4000);
+    embeds = [...embeds.slice(0, MAX_EMBEDS - 1), { description, color: COLOR.none }];
+  }
 
   const measured = [...claudeShown.map((v) => v.fetchedAt), ...codexShown.map((a) => a.usage?.fetchedAt ?? null)]
     .filter((t): t is number => t !== null);
-  if (measured.length) {
+  if (measured.length && embeds.length) {
     const last = embeds[embeds.length - 1];
     last.footer = { text: "Aktualizováno" };
     last.timestamp = new Date(Math.max(...measured)).toISOString();
   }
-  return { embeds };
+  return { content: `## ${s.discordBoardTitle}`, embeds };
 }
