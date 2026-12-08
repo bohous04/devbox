@@ -588,10 +588,9 @@ const poolAccountIds = () => ({
   claude: listAccounts(db).map((a) => a.id),
   codex: listCodexAccounts(db).filter((a) => a.id !== "default" && a.status === "ready").map((a) => a.id),
 });
-// Session time zone: DEVD_TZ, otherwise the host zone (not UTC — see sessions.ts).
-const devdTz = env("DEVD_TZ", Intl.DateTimeFormat().resolvedOptions().timeZone);
 const mgr = new SessionManager({
-  tz: devdTz,
+  // Session time zone: DEVD_TZ, otherwise the host zone (not UTC — see sessions.ts).
+  tz: env("DEVD_TZ", Intl.DateTimeFormat().resolvedOptions().timeZone),
   dind: dindEnabled,
   preserveForEnd: (container) => preserveForEnd(container),
   // Late-bound: transcriptMirror is created below; end() never runs before startup finishes.
@@ -1496,7 +1495,7 @@ setInterval(() => {
         notify(a.title, a.message, alertNotifyExtra(a));
         logEvent(db, a.sessionId, "account_exhausted", { account: a.accountId });
       }
-      boardPublisher.publish(renderBoard(views, poolCfg, Date.now(), devdTz), Date.now())
+      boardPublisher.publish(renderBoard(views, codexAccounts.list().accounts, poolCfg, Date.now()), Date.now())
         .catch((e) => console.error("discord board:", (e as Error).message));
     })
     .catch((e) => console.error("account poll failed:", e))

@@ -190,15 +190,15 @@ Keychain.
 
 ## Discord usage board
 
-devd keeps one Discord message up to date so the team can see which account to switch to:
-for every account (by id) its 5h and weekly usage, both reset times (absolute, in `DEVD_TZ`),
-and a "Přepni na" line with the least-loaded account that is not exhausted — solo mode, pins
-and the preferred account are ignored there, they route devbox sessions, not people. Labels
-(e-mails), sessions and repo names are never shown. Code: `devd/src/discordBoard.ts` (text), `devd/src/discordWebhook.ts`
-(posting). It is re-rendered after every poll round and edited at most once a minute, only
-when the text changed.
+devd keeps one Discord message (an embed) up to date so the team can see which account has
+room: one tile per Claude account (named by e-mail) and per Codex account, each with a traffic
+light, a bar and a reset time per window. Reset times are Discord timestamps, so every viewer
+sees them in their own timezone and the countdown runs by itself. Sessions and repo names are
+never shown. Code: `devd/src/discordBoard.ts` (embed), `devd/src/discordWebhook.ts` (posting).
+It is re-rendered after every Claude poll round and edited at most once a minute, only when it
+changed. The title comes from `settings.accountPool.discordBoardTitle` (default "AI Accounts").
 
-- **Hide an account** (e.g. a personal one): add its id to
+- **Hide an account** (e.g. a personal one): add its id — Claude or Codex — to
   `settings.accountPool.discordExcludeAccountIds`. It then appears nowhere in the message and
   is never recommended. Applies from the next poll round.
 - **Set the webhook** (Discord: channel settings → Integrations → Webhooks). Lock the vault in
