@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { AccountView } from "../src/accounts";
 import type { CodexAccountView } from "../src/codexAccounts";
 import { ACCOUNT_POOL_DEFAULTS } from "../src/config";
-import { renderBoard, type BoardMessage } from "../src/discordBoard";
+import { renderBoard, type Board } from "../src/discordBoard";
 
 const NOW = Date.UTC(2026, 11, 8, 10, 0);
 const HOUR = 3600_000;
@@ -25,14 +25,18 @@ const codex = (label: string, usedPct: number | null, over: Partial<CodexAccount
   ...over,
 });
 
-const card = (m: BoardMessage, name: string) => m.embeds.find((e) => e.title?.includes(name));
-const titles = (m: BoardMessage) => m.embeds.map((e) => e.title?.replace(/^\S+ /, ""));
-const text = (m: BoardMessage) => JSON.stringify(m);
+const all = (b: Board) => b.messages.flatMap((m) => m.embeds);
+const card = (b: Board, name: string) => all(b).find((e) => e.title?.includes(name));
+const titles = (b: Board) => all(b).map((e) => e.title?.replace(/^\S+ /, ""));
+const text = (b: Board) => JSON.stringify(b);
 
-test("title from config as the message heading, one card per account named by e-mail, no switch line", () => {
-  const m = renderBoard([acc("admin", 20)], [], { ...S, discordBoardTitle: "Team AI Accounts" }, NOW);
-  expect(m.content).toBe("## Team AI Accounts");
-  expect(renderBoard([], [], S, NOW).content).toBe("## AI Accounts");
+test("title from config heads the Claude message with a legend; Codex is a separate message below", () => {
+  const m = renderBoard([acc("admin", 20)], [codex("Team", 5)], { ...S, discordBoardTitle: "Team AI Accounts" }, NOW);
+  expect(m.messages.length).toBe(2);
+  expect(m.messages[0].content).toBe("## Team AI Accounts\n-# Procenta = vyčerpaná část limitu (100 % = nic nezbývá)\n### Claude");
+  expect(m.messages[1].content).toBe("### Codex");
+  expect(m.messages[1].embeds.map((e) => e.title)).toEqual(["🟢 Team"]);
+  expect(renderBoard([], [], S, NOW).messages[0].content.startsWith("## AI Accounts\n")).toBe(true);
   expect(card(m, "admin@example.com")!.author).toEqual({ name: "Claude" });
   expect(text(m)).not.toContain("Organization");
   expect(text(m)).not.toContain("Přepni");
@@ -45,7 +49,7 @@ test("cards are ordered: soonest weekly reset with room first, weekly-exhausted 
     acc("soon", 10, { sevenDayResetsAt: NOW + 20 * HOUR }),
   ], [codex("Team", 5)], S, NOW);
   expect(titles(m)).toEqual(["soon@example.com", "late@example.com", "full@example.com", "Team"]);
-  expect(m.embeds[3].author).toEqual({ name: "Codex" });
+  expect(m.messages[1].embeds[0].author).toEqual({ name: "Codex" });
 });
 
 test("each window shows its percentage and reset as Discord timestamps", () => {
@@ -63,7 +67,7 @@ test("excluded accounts and the Codex host login appear nowhere", () => {
   expect(text(m)).not.toContain("personal");
   expect(text(m)).not.toContain("Mine");
   expect(text(m)).not.toContain("Host");
-  expect(m.embeds.length).toBe(2);
+  expect(all(m).length).toBe(2);
 });
 
 test("card colour and dot follow the worst window; exhausted shows ⛔", () => {
@@ -105,26 +109,32 @@ test("Codex limit reported by the API is red even under our threshold", () => {
 
 test("names are markdown-escaped; leases never appear", () => {
   const m = renderBoard([acc("a_b", 10, { label: "a_b*c@example.com", leases: [{ client: "devbox", sessionId: "dev-x", label: "secret/repo", createdAt: NOW }] })], [], S, NOW);
-  expect(m.embeds[0].title).toContain("a\\_b\\*c@example.com");
+  expect(m.messages[0].embeds[0].title).toContain("a\\_b\\*c@example.com");
   expect(text(m)).not.toContain("secret");
   expect(text(m)).not.toContain("dev-x");
 });
 
-test("footer timestamp is the newest measurement, on the last card; none measured → none", () => {
-  const m = renderBoard([acc("a", 10, { fetchedAt: NOW - 120_000 })], [codex("C", 5)], S, NOW);
-  expect(m.embeds[0].timestamp).toBeUndefined();
-  expect(m.embeds[1].timestamp).toBe(new Date(NOW - 30_000).toISOString());
-  expect(m.embeds[1].footer?.text).toBe("Aktualizováno");
-  expect(renderBoard([acc("n", null, { sevenDayPct: null, fetchedAt: null })], [], S, NOW).embeds[0].timestamp).toBeUndefined();
+test("each section's last card carries its newest measurement; none measured → none", () => {
+  const m = renderBoard([acc("a", 10, { fetchedAt: NOW - 120_000 }), acc("b", 10, { fetchedAt: NOW - 200_000 })], [codex("C", 5)], S, NOW);
+  expect(m.messages[0].embeds[0].timestamp).toBeUndefined();
+  expect(m.messages[0].embeds[1].footer?.text).toBe("Aktualizováno");
+  expect(m.messages[0].embeds[1].timestamp).toBe(new Date(NOW - 120_000).toISOString());
+  expect(m.messages[1].embeds[0].timestamp).toBe(new Date(NOW - 30_000).toISOString());
+  expect(renderBoard([acc("n", null, { sevenDayPct: null, fetchedAt: null })], [], S, NOW).messages[0].embeds[0].timestamp).toBeUndefined();
 });
 
-test("more than 10 accounts: 9 cards and a '+N dalších' card, within Discord's limits", () => {
+test("a section with no account says so instead of an empty message", () => {
+  const m = renderBoard([acc("a", 10)], [], S, NOW);
+  expect(m.messages[1]).toEqual({ content: "### Codex\n-# žádný účet", embeds: [] });
+});
+
+test("more than 10 accounts in a section: 9 cards and a '+N dalších' card naming the rest, within Discord's limits", () => {
   const m = renderBoard(Array.from({ length: 14 }, (_, i) => acc(`account-number-${i}`, 50)), [codex("C", 5)], S, NOW);
-  expect(m.embeds.length).toBe(10);
-  // The overflow card names what it hides — including the Codex account pushed past the cap.
-  expect(m.embeds[9].description.startsWith("+6 dalších: ")).toBe(true);
-  expect(m.embeds[9].description.endsWith(", C (Codex)")).toBe(true);
-  expect(m.embeds[9].description.split(", ").length).toBe(6);
-  expect(m.embeds[9].footer?.text).toBe("Aktualizováno");
-  expect(text(m).length).toBeLessThan(6000);
+  const claude = m.messages[0].embeds;
+  expect(claude.length).toBe(10);
+  expect(claude[9].description.startsWith("+5 dalších: ")).toBe(true);
+  expect(claude[9].description.split(", ").length).toBe(5);
+  expect(claude[9].footer?.text).toBe("Aktualizováno");
+  expect(m.messages[1].embeds.length).toBe(1);
+  for (const msg of m.messages) expect(JSON.stringify(msg).length).toBeLessThan(6000);
 });

@@ -3,7 +3,8 @@
 // discordWebhook.ts.
 //
 // One embed ("card") per account, stacked: the colour bar shows its state and the gaps between
-// cards separate them. `<t:…>` timestamps render in every viewer's own timezone and count down by
+// cards separate them. Claude and Codex are two messages, so the sections get a real gap and a
+// heading between them (embeds inside one message cannot be spaced apart). `<t:…>` timestamps render in every viewer's own timezone and count down by
 // themselves. Cards follow the dashboard's order (shared/accountOrder.ts). Leases are
 // deliberately never shown: their labels are `project/repo`.
 
@@ -18,6 +19,10 @@ export interface Embed {
   footer?: { text: string }; timestamp?: string;
 }
 export interface BoardMessage { content: string; embeds: Embed[] }
+/** In posting order: Claude, then Codex. */
+export interface Board { messages: BoardMessage[] }
+
+const LEGEND = "-# Procenta = vyčerpaná část limitu (100 % = nic nezbývá)";
 
 const BAR_SEGMENTS = 10;
 // Discord allows 10 embeds per message; past that the whole message is rejected.
@@ -101,9 +106,28 @@ function codexCard(a: CodexAccountView, now: number, s: AccountPoolSettings): Em
 
 const codexWeekly = (a: CodexAccountView) => a.usage?.windows.find((w) => w.windowMinutes === 10080) ?? null;
 
+/** One section's message: capped cards and the newest measurement on the last card. */
+function section(heading: string, cards: Embed[], names: string[], fetchedAt: (number | null)[]): BoardMessage {
+  if (cards.length === 0) return { content: `${heading}\n-# žádný účet`, embeds: [] };
+  let embeds = cards;
+  if (embeds.length > MAX_EMBEDS) {
+    // The overflow card names what it hides, so no account silently disappears.
+    const hidden = names.slice(MAX_EMBEDS - 1);
+    const description = `+${hidden.length} dalších: ${hidden.join(", ")}`.slice(0, 4000);
+    embeds = [...embeds.slice(0, MAX_EMBEDS - 1), { description, color: COLOR.none }];
+  }
+  const measured = fetchedAt.filter((t): t is number => t !== null);
+  if (measured.length) {
+    const last = embeds[embeds.length - 1];
+    last.footer = { text: "Aktualizováno" };
+    last.timestamp = new Date(Math.max(...measured)).toISOString();
+  }
+  return { content: heading, embeds };
+}
+
 export function renderBoard(
   claude: AccountView[], codex: CodexAccountView[], s: AccountPoolSettings, now: number,
-): BoardMessage {
+): Board {
   const excluded = new Set(s.discordExcludeAccountIds);
   const claudeShown = weeklyResetOrder(claude.filter((v) => !excluded.has(v.id)), (v) => ({
     id: v.id, weeklyPct: v.sevenDayPct, weeklyResetsAt: v.sevenDayResetsAt, usable: !v.disabled && !v.quarantined,
@@ -114,21 +138,16 @@ export function renderBoard(
     usable: !a.disabled && a.usage !== null && a.usage.state === "ok",
   }), now, s.thresholdPct);
 
-  let embeds = [...claudeShown.map((v) => claudeCard(v, now, s)), ...codexShown.map((a) => codexCard(a, now, s))];
-  if (embeds.length > MAX_EMBEDS) {
-    // The overflow card names what it hides, so a Codex account pushed past the cap is not lost.
-    const names = [...claudeShown.map((v) => escapeMd(accountName(v.label))), ...codexShown.map((a) => `${escapeMd(a.label)} (Codex)`)];
-    const hidden = names.slice(MAX_EMBEDS - 1);
-    const description = `+${hidden.length} dalších: ${hidden.join(", ")}`.slice(0, 4000);
-    embeds = [...embeds.slice(0, MAX_EMBEDS - 1), { description, color: COLOR.none }];
-  }
-
-  const measured = [...claudeShown.map((v) => v.fetchedAt), ...codexShown.map((a) => a.usage?.fetchedAt ?? null)]
-    .filter((t): t is number => t !== null);
-  if (measured.length && embeds.length) {
-    const last = embeds[embeds.length - 1];
-    last.footer = { text: "Aktualizováno" };
-    last.timestamp = new Date(Math.max(...measured)).toISOString();
-  }
-  return { content: `## ${s.discordBoardTitle}`, embeds };
+  return {
+    messages: [
+      section(`## ${s.discordBoardTitle}\n${LEGEND}\n### Claude`,
+        claudeShown.map((v) => claudeCard(v, now, s)),
+        claudeShown.map((v) => escapeMd(accountName(v.label))),
+        claudeShown.map((v) => v.fetchedAt)),
+      section("### Codex",
+        codexShown.map((a) => codexCard(a, now, s)),
+        codexShown.map((a) => escapeMd(a.label)),
+        codexShown.map((a) => a.usage?.fetchedAt ?? null)),
+    ],
+  };
 }

@@ -190,9 +190,12 @@ Keychain.
 
 ## Discord usage board
 
-devd keeps one Discord message up to date so the team can see which account has room: the
-title as a heading, then one card (embed) per Claude account (named by e-mail) and per Codex
-account, each with a traffic light, a colour bar, a usage bar and a reset time per window.
+devd keeps two Discord messages up to date so the team can see which account has room: the
+title, a legend (the percentages are the used part of the limit) and the Claude section, then a
+separate Codex message — two messages because embeds inside one cannot be spaced apart. Each
+account is one card (embed; Claude named by e-mail) with a traffic light, a colour bar, a usage
+bar and a reset time per window. If the first message is deleted, both are posted again so
+Codex stays below.
 Reset times are Discord timestamps, so every viewer sees them in their own timezone and the
 countdown runs by itself. Sessions and repo names are never shown. Code:
 `devd/src/discordBoard.ts` (cards), `devd/src/discordWebhook.ts` (posting). It is re-rendered
