@@ -455,6 +455,11 @@ export function openDb(path: string): Database {
     resets_at INTEGER,
     fetched_at INTEGER NOT NULL,
     error TEXT)`);
+  // The one Discord message the usage board keeps editing (discordWebhook.ts). One row at most.
+  db.run(`CREATE TABLE IF NOT EXISTS discord_board (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    message_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS account_leases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
@@ -1431,6 +1436,16 @@ export function setAccountWeight(db: Database, id: string, weight: number | null
  *  (old row), never overwrite it: self-overwriting would turn "the profile is elsewhere" into "it was always so". */
 export function setAccountOrgId(db: Database, id: string, orgId: string | null): void {
   db.query(`UPDATE anthropic_accounts SET org_id=? WHERE id=?`).run(orgId, id);
+}
+
+export function getDiscordBoardMessageId(db: Database): string | null {
+  const r = db.query(`SELECT message_id FROM discord_board WHERE id=1`).get() as { message_id: string } | null;
+  return r?.message_id ?? null;
+}
+
+export function setDiscordBoardMessageId(db: Database, messageId: string, now: number): void {
+  db.query(`INSERT INTO discord_board (id, message_id, updated_at) VALUES (1, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET message_id=excluded.message_id, updated_at=excluded.updated_at`).run(messageId, now);
 }
 
 export function setAccountLabel(db: Database, id: string, label: string): void {

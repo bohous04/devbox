@@ -10,7 +10,7 @@ export interface RepoRef { name: string; provider: Provider; repo?: string; clon
 export interface ProjectCfg { sources?: Source[]; repos?: RepoRef[] }
 export interface FolderCfg extends ProjectCfg { projects?: Record<string, ProjectCfg> }
 export interface CriticSettings { provider: "claude" | "codex" | "antigravity"; model: string; rounds: number; timeoutSec: number }
-export interface AccountPoolSettings { thresholdPct: number; hysteresisPct: number; cooldownMinutes: number; activePollSec: number; idlePollSec: number; preferredAccountId: string | null; spilloverPct: number; projectAccounts: Record<string, string>; soloAccountId: string | null }
+export interface AccountPoolSettings { thresholdPct: number; hysteresisPct: number; cooldownMinutes: number; activePollSec: number; idlePollSec: number; preferredAccountId: string | null; spilloverPct: number; projectAccounts: Record<string, string>; soloAccountId: string | null; discordExcludeAccountIds: string[] }
 export interface Settings {
   autoStopHours: number; portRangeStart: number; portsPerSession: number; diskWarnPercent: number;
   critic?: Partial<CriticSettings>; ccUpkeep?: Partial<CcUpkeepSettings>; accountPool?: Partial<AccountPoolSettings>;
@@ -67,6 +67,8 @@ export interface DevConfig {
 export interface Secrets {
   giteaTokens?: Record<string, string>; listenerToken?: string; mcpServers?: Record<string, unknown>;
   pushover?: { token: string; user: string }; opServiceAccountToken?: string;
+  /** Discord webhook the usage board posts to (discordWebhook.ts). Unset = board off. */
+  discordUsageWebhook?: string;
   // Monitoring (Hardware tab). None of this may leave the server — the API returns only
   // measured numbers, not credentials.
   beszel?: { url: string; email: string; password: string };
@@ -97,6 +99,8 @@ export const ACCOUNT_POOL_DEFAULTS: AccountPoolSettings = {
   // Empty map = no pinning, i.e. the existing behaviour. `soloAccountId`
   // is a MANUAL override of the whole policy (see allowedAccounts) — hence null, not "".
   projectAccounts: {}, soloAccountId: null,
+  // Accounts kept off the Discord usage board (discordBoard.ts) — e.g. a personal account.
+  discordExcludeAccountIds: [],
 };
 
 /** Missing fields get defaults — old configs without `accountPool` remain valid. */
@@ -144,6 +148,11 @@ export function validateConfig(value: unknown): DevConfig {
   const id = s.hostGitIdentity;
   if (id !== undefined && (typeof id?.name !== "string" || !id.name.trim() || typeof id.email !== "string" || !id.email.includes("@")))
     throw new ConfigError("config.settings.hostGitIdentity must be { name, email } with a non-empty name and an email");
+  // This list is what keeps an account off the Discord board. A string would become a Set of
+  // characters and silently publish the account, so a wrong shape is refused.
+  const exclude = s.accountPool?.discordExcludeAccountIds;
+  if (exclude !== undefined && (!Array.isArray(exclude) || exclude.some((x) => typeof x !== "string")))
+    throw new ConfigError("config.settings.accountPool.discordExcludeAccountIds must be an array of account ids");
   if (!cfg.folders || typeof cfg.folders !== "object") throw new ConfigError("config.folders must be an object");
   const sshIssues = sshServerIssues(cfg.sshServers);
   if (sshIssues.length > 0) throw new ConfigError(sshIssues[0]);

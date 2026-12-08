@@ -188,6 +188,32 @@ is not in the Keychain reports `loggedIn: true` if `.credentials.json` lies in t
 That is why renaming a profile is a plain `mv` and there is no need to re-key the
 Keychain.
 
+## Discord usage board
+
+devd keeps one Discord message up to date so the team can see which account to switch to:
+for every account its 5h and weekly usage, both reset times (absolute, in `DEVD_TZ`), and a
+"Přepni na" line with the account a fresh unpinned session would get. Sessions and repo
+names are never shown. Code: `devd/src/discordBoard.ts` (text), `devd/src/discordWebhook.ts`
+(posting). It is re-rendered after every poll round and edited at most once a minute, only
+when the text changed.
+
+- **Hide an account** (e.g. a personal one): add its id to
+  `settings.accountPool.discordExcludeAccountIds`. It then appears nowhere in the message and
+  is never recommended. Applies from the next poll round.
+- **Set the webhook** (Discord: channel settings → Integrations → Webhooks). Lock the vault in
+  the dashboard first, otherwise devd's in-memory copy can overwrite the change; then:
+
+  ```bash
+  { read -rs FRAZE; read -rs URL; printf '%s\n%s\n' "$FRAZE" "$URL"; } | bun tools/vault-set-discord-webhook.ts
+  ```
+
+  and unlock the vault in the dashboard — unlocking re-reads the file, no restart needed.
+  `--clear` (passphrase only) removes the webhook; devd keeps using the old one until it is
+  **restarted** (unlocking merges vault keys into memory, it never drops one).
+- **Start over**: delete the message in Discord. The next edit gets a 404 and devd posts a
+  new message (log: `discord board: message … is gone`). Pin the new one.
+- Without a webhook devd logs `discord board: no webhook configured` once and does nothing.
+
 ## Deploy
 
 Restarting devd **does not take down** running session containers.

@@ -8,7 +8,7 @@ test("resolveAccountPool: missing block → all defaults", () => {
     preferredAccountId: null, spilloverPct: 60,
     // An empty map and solo mode off: deploying the code on its own must not change
     // the behaviour of the live pool.
-    projectAccounts: {}, soloAccountId: null,
+    projectAccounts: {}, soloAccountId: null, discordExcludeAccountIds: [],
   });
 });
 
@@ -23,4 +23,12 @@ test("a config with accountPool passes validation (does not break old configs)",
   const cfg = { ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool: { cooldownMinutes: 1 } } };
   expect(validateConfig(cfg).settings.accountPool!.cooldownMinutes).toBe(1);
   expect(validateConfig(DEFAULT_CONFIG).settings.accountPool).toBe(undefined);
+});
+
+test("validateConfig: discordExcludeAccountIds must be a string array — it hides accounts, so fail closed", () => {
+  const withPool = (accountPool: unknown) => ({ ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool } });
+  expect(() => validateConfig(withPool({ discordExcludeAccountIds: "misa" }))).toThrow("discordExcludeAccountIds");
+  expect(() => validateConfig(withPool({ discordExcludeAccountIds: [1] }))).toThrow("discordExcludeAccountIds");
+  expect(() => validateConfig(withPool({ discordExcludeAccountIds: ["misa"] }))).not.toThrow();
+  expect(() => validateConfig(withPool({}))).not.toThrow();
 });
