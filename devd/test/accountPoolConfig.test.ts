@@ -8,7 +8,7 @@ test("resolveAccountPool: missing block → all defaults", () => {
     preferredAccountId: null, spilloverPct: 60,
     // An empty map and solo mode off: deploying the code on its own must not change
     // the behaviour of the live pool.
-    projectAccounts: {}, soloAccountId: null,
+    projectAccounts: {}, soloAccountId: null, discordExcludeAccountIds: [],
   });
 });
 

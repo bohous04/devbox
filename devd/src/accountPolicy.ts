@@ -44,7 +44,7 @@ function noneDecision(): PolicyDecision {
 /** Is the given window over the threshold on its own, with its reset not yet passed? The
  *  shared core for isExhausted and for estimating when an account frees up (timeToClear) —
  *  both questions ask the same thing, just from a different angle. */
-function windowOver(pct: number | null, resetsAt: number | null, now: number, thresholdPct: number): boolean {
+export function windowOver(pct: number | null, resetsAt: number | null, now: number, thresholdPct: number): boolean {
   return pct !== null && pct >= thresholdPct && (resetsAt === null || resetsAt > now);
 }
 
@@ -59,7 +59,7 @@ export function isExhausted(a: AccountCandidate, now: number, thresholdPct: numb
 /** Effective percentage for sorting and comparison: after the reset passes, the stored
  *  number is invalid — the window started again from zero. Without this correction a freshly
  *  reset account would keep looking (and sorting) as full until someone measured it again. */
-function effPct(pct: number | null, resetsAt: number | null, now: number): number {
+export function effPct(pct: number | null, resetsAt: number | null, now: number): number {
   return pct === null || (resetsAt !== null && resetsAt <= now) ? 0 : pct;
 }
 

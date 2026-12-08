@@ -10,7 +10,7 @@ export interface RepoRef { name: string; provider: Provider; repo?: string; clon
 export interface ProjectCfg { sources?: Source[]; repos?: RepoRef[] }
 export interface FolderCfg extends ProjectCfg { projects?: Record<string, ProjectCfg> }
 export interface CriticSettings { provider: "claude" | "codex" | "antigravity"; model: string; rounds: number; timeoutSec: number }
-export interface AccountPoolSettings { thresholdPct: number; hysteresisPct: number; cooldownMinutes: number; activePollSec: number; idlePollSec: number; preferredAccountId: string | null; spilloverPct: number; projectAccounts: Record<string, string>; soloAccountId: string | null }
+export interface AccountPoolSettings { thresholdPct: number; hysteresisPct: number; cooldownMinutes: number; activePollSec: number; idlePollSec: number; preferredAccountId: string | null; spilloverPct: number; projectAccounts: Record<string, string>; soloAccountId: string | null; discordExcludeAccountIds: string[] }
 export interface Settings {
   autoStopHours: number; portRangeStart: number; portsPerSession: number; diskWarnPercent: number;
   critic?: Partial<CriticSettings>; ccUpkeep?: Partial<CcUpkeepSettings>; accountPool?: Partial<AccountPoolSettings>;
@@ -97,6 +97,8 @@ export const ACCOUNT_POOL_DEFAULTS: AccountPoolSettings = {
   // Empty map = no pinning, i.e. the existing behaviour. `soloAccountId`
   // is a MANUAL override of the whole policy (see allowedAccounts) — hence null, not "".
   projectAccounts: {}, soloAccountId: null,
+  // Accounts kept off the Discord usage board (discordBoard.ts) — e.g. a personal account.
+  discordExcludeAccountIds: [],
 };
 
 /** Missing fields get defaults — old configs without `accountPool` remain valid. */
