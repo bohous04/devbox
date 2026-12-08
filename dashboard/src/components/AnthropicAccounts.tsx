@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
 import {
   accountStatus, identityIssues, leaseSummary, measuredLabel, modelRows, pinnedProjects, poolRole,
-  POOL_ROLE_LABEL, resetCountdown, splitTierLabel, usageErrorView, usageSeverity,
+  orderAccounts, POOL_ROLE_LABEL, resetCountdown, splitTierLabel, subscriptionLine, usageErrorView, usageSeverity,
 } from "../accountsView";
 
 /* ============================== Anthropic accounts (pool) ============================== */
@@ -210,7 +210,7 @@ export function AnthropicAccounts() {
         <p className="text-sm text-muted-foreground">No accounts yet — sessions use the shared profile.</p>
       ) : (
         <div className="grid gap-3 lg:grid-cols-2">
-          {accounts.map((a) => {
+          {orderAccounts(accounts, now, pool?.thresholdPct).map((a) => {
             const st = accountStatus(a, pool?.thresholdPct);
             const issue = issues.get(a.id) ?? null;
             const models = modelRows({ ...a, limits: a.limits.filter((l) => l.kind === "weekly_scoped") });
@@ -259,6 +259,11 @@ export function AnthropicAccounts() {
                 )}
 
                 <QuotaBar percent={a.sevenDayPct} resetsAt={a.sevenDayResetsAt} now={now} />
+                {(() => {
+                  const sub = subscriptionLine(a, now);
+                  if (!sub) return null;
+                  return <div className={`text-xs ${sub.tone === "danger" ? "text-destructive" : "text-muted-foreground"}`}>{sub.text}</div>;
+                })()}
 
                 {models.length > 0 && (
                   <div className="space-y-1 text-xs">

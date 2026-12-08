@@ -170,6 +170,8 @@ export interface AccountView {
   // a match between TWO accounts means the pool runs on one. See accountsView.identityIssues.
   orgId: string | null; observedOrgId: string | null;
   leases: AccountLeaseView[];
+  // From /api/oauth/profile, read once a day; null = not read yet. Older devd does not send it.
+  subscription?: { status: string | null; createdAt: number | null; plan: string | null } | null;
 }
 /** Effective pool settings from devd — the dashboard must not guess them (it used to have the threshold
  *  hardwired to 90 and it diverged from the config). */

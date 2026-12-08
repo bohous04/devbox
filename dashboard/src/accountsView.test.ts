@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import {
-  accountStatus, identityIssues, leaseSummary, measuredLabel, modelRows, pinnedProjects, poolRole,
-  POOL_ROLE_LABEL, resetCountdown, splitTierLabel, usageErrorView, usageSeverity,
+  accountStatus, identityIssues, leaseSummary, measuredLabel, modelRows, orderAccounts, pinnedProjects, poolRole,
+  POOL_ROLE_LABEL, resetCountdown, splitTierLabel, subscriptionLine, usageErrorView, usageSeverity,
 } from "./accountsView";
 import type { AccountPoolView, AccountView } from "./api";
 
@@ -12,7 +12,7 @@ const acc = (over: Partial<AccountView> = {}): AccountView => ({
   id: "primary", label: "a@x.cz", disabled: false, quarantined: false,
   fiveHourPct: 20, fiveHourResetsAt: NOW + 30 * MIN,
   sevenDayPct: 30, sevenDayResetsAt: NOW + 2000 * MIN,
-  limits: [], fetchedAt: NOW - MIN, error: null, errorCount: 0, orgId: null, observedOrgId: null, leases: [], ...over,
+  limits: [], fetchedAt: NOW - MIN, error: null, errorCount: 0, orgId: null, observedOrgId: null, leases: [], subscription: null, ...over,
 });
 
 test("usageSeverity: threshold = danger, 20 pp below it = warn", () => {
@@ -212,4 +212,28 @@ test("identityIssues: unmeasured accounts are not grouped", () => {
 
 test("identityIssues: a missing registered organization alone is not an error", () => {
   expect(identityIssues([idAcc("a", null, "org-A"), idAcc("b", "org-B", "org-B")]).size).toBe(0);
+});
+
+test("orderAccounts: soonest weekly reset with room on top, weekly-exhausted below, disabled last", () => {
+  const order = orderAccounts([
+    acc({ id: "off", disabled: true, sevenDayResetsAt: NOW + MIN }),
+    acc({ id: "full", sevenDayPct: 95, sevenDayResetsAt: NOW + 100 * MIN }),
+    acc({ id: "late", sevenDayResetsAt: NOW + 5000 * MIN }),
+    acc({ id: "soon", sevenDayResetsAt: NOW + 1000 * MIN }),
+  ], NOW, 90).map((a) => a.id);
+  expect(order).toEqual(["soon", "late", "full", "off"]);
+});
+
+test("subscriptionLine: estimated next renewal from the subscription start", () => {
+  const createdAt = Date.UTC(2026, 10, 19, 22, 30);
+  const now = Date.UTC(2026, 11, 8, 10, 0);
+  expect(subscriptionLine(acc({ subscription: { status: "active", createdAt, plan: "Ultra" } }), now))
+    .toEqual({ text: "Ultra · renews ~19 Dec (in 11d)", tone: "muted" });
+});
+
+test("subscriptionLine: a non-active subscription is shown as a problem; nothing read yet → null", () => {
+  expect(subscriptionLine(acc({ subscription: { status: "past_due", createdAt: 0, plan: "Ultra" } }), NOW))
+    .toEqual({ text: "Ultra · subscription past_due", tone: "danger" });
+  expect(subscriptionLine(acc({ subscription: { status: "active", createdAt: null, plan: null } }), NOW)).toBe(null);
+  expect(subscriptionLine(acc(), NOW)).toBe(null);
 });

@@ -8,6 +8,7 @@
 import type { Severity } from "./components/Gauge";
 import type { AccountPoolView, AccountView } from "./api";
 import { agoLabel } from "./format";
+import { nextMonthlyRenewal, weeklyResetOrder } from "../../shared/accountOrder";
 
 const DEFAULT_THRESHOLD = 90;   // fallback until `pool` arrives from the API; devd is the source of truth
 const WARN_BAND = 20;           // how many pct points below the threshold orange starts
@@ -200,4 +201,25 @@ export function identityIssues(accounts: AccountView[]): Map<string, IdentityIss
     }
   }
   return out;
+}
+
+/** Card order: the account whose weekly window resets soonest while it still has room first —
+ *  its remaining quota is the one about to be lost. Same order as the Discord board. */
+export function orderAccounts(accounts: AccountView[], now: number, thresholdPct = DEFAULT_THRESHOLD): AccountView[] {
+  return weeklyResetOrder(accounts, (a) => ({
+    id: a.id, weeklyPct: a.sevenDayPct, weeklyResetsAt: a.sevenDayResetsAt, usable: !a.disabled && !a.quarantined,
+  }), now, thresholdPct);
+}
+
+/** Plan and the ESTIMATED next renewal ("~"): the API only says when the subscription started. */
+export function subscriptionLine(a: AccountView, now: number): { text: string; tone: "muted" | "danger" } | null {
+  const s = a.subscription;
+  if (!s || s.status === null) return null;
+  const plan = s.plan ? `${s.plan} · ` : "";
+  if (s.status !== "active") return { text: `${plan}subscription ${s.status}`, tone: "danger" };
+  if (s.createdAt === null) return null;
+  const renew = nextMonthlyRenewal(s.createdAt, now);
+  const date = new Date(renew).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+  const days = Math.floor((renew - now) / 86_400_000);
+  return { text: `${plan}renews ~${date} (${days < 1 ? "within a day" : `in ${days}d`})`, tone: "muted" };
 }
