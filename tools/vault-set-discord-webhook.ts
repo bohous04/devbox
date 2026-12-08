@@ -11,7 +11,7 @@
 //
 // Usage:
 //   { printf '%s\n' "$FRAZE"; printf '%s\n' "$URL"; } | bun tools/vault-set-discord-webhook.ts
-//   printf '%s\n' "$FRAZE" | bun tools/vault-set-discord-webhook.ts --clear
+//   printf '%s\n' "$FRAZE" | bun tools/vault-set-discord-webhook.ts --clear   # then restart devd
 import { createVault } from "../devd/src/vault";
 
 const vaultPath = process.env.DEVD_VAULT ?? "/etc/devd/vault.age";
@@ -34,4 +34,6 @@ vault.update((s) => {
   if (clear) delete s.discordUsageWebhook;
   else s.discordUsageWebhook = url;
 });
-console.error(`✓ discordUsageWebhook ${clear ? "cleared" : "set"} in ${vaultPath} — now unlock the vault in the dashboard`);
+console.error(clear
+  ? `✓ discordUsageWebhook cleared in ${vaultPath} — restart devd (and unlock the vault) to stop the board`
+  : `✓ discordUsageWebhook set in ${vaultPath} — now unlock the vault in the dashboard`);

@@ -208,7 +208,8 @@ when the text changed.
   ```
 
   and unlock the vault in the dashboard — unlocking re-reads the file, no restart needed.
-  `--clear` (passphrase only) turns the board off.
+  `--clear` (passphrase only) removes the webhook; devd keeps using the old one until it is
+  **restarted** (unlocking merges vault keys into memory, it never drops one).
 - **Start over**: delete the message in Discord. The next edit gets a 404 and devd posts a
   new message (log: `discord board: message … is gone`). Pin the new one.
 - Without a webhook devd logs `discord board: no webhook configured` once and does nothing.

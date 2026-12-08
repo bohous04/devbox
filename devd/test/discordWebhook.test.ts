@@ -100,3 +100,17 @@ test("no or invalid webhook does nothing and logs once", async () => {
     expect(logs).toEqual([`discord board: ${msg}`]);
   }
 });
+
+test("a request still in flight blocks the next one (no duplicate board) and has a timeout", async () => {
+  const db = openDb(":memory:");
+  const inits: RequestInit[] = [];
+  const hanging = (async (_url: string, init: RequestInit) => {
+    inits.push(init);
+    return new Promise<Response>(() => {});
+  }) as unknown as typeof fetch;
+  const pub = createBoardPublisher({ db, fetch: hanging, webhookUrl: () => URL, log: () => {} });
+  void pub.publish("a", T0);
+  await pub.publish("b", T0 + 61_000);
+  expect(inits.length).toBe(1);
+  expect(inits[0].signal).toBeInstanceOf(AbortSignal);
+});
