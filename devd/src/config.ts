@@ -155,8 +155,9 @@ export function validateConfig(value: unknown): DevConfig {
   if (exclude !== undefined && (!Array.isArray(exclude) || exclude.some((x) => typeof x !== "string")))
     throw new ConfigError("config.settings.accountPool.discordExcludeAccountIds must be an array of account ids");
   const title = s.accountPool?.discordBoardTitle;
-  if (title !== undefined && (typeof title !== "string" || !title.trim()))
-    throw new ConfigError("config.settings.accountPool.discordBoardTitle must be a non-empty string");
+  // Discord rejects an embed title over 256 characters, and with it the whole board.
+  if (title !== undefined && (typeof title !== "string" || !title.trim() || title.length > 256))
+    throw new ConfigError("config.settings.accountPool.discordBoardTitle must be a non-empty string of at most 256 characters");
   if (!cfg.folders || typeof cfg.folders !== "object") throw new ConfigError("config.folders must be an object");
   const sshIssues = sshServerIssues(cfg.sshServers);
   if (sshIssues.length > 0) throw new ConfigError(sshIssues[0]);

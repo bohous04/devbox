@@ -126,3 +126,15 @@ test("fits Discord's embed limits with 25 accounts", () => {
   for (const e of m.embeds) expect(e.fields.length).toBeLessThanOrEqual(25);
   expect(text(m).length).toBeLessThan(6000);
 });
+
+test("the Codex default (host) login is never shown — the pool skips it too", () => {
+  const m = renderBoard([], [codex("Host", 10, { id: "default", isDefault: true }), codex("Team", 10)], S, NOW);
+  expect(text(m)).not.toContain("Host");
+  expect(fieldOf(m, "Team")).toBeDefined();
+});
+
+test("more than 25 accounts: 24 tiles and a '+N dalších' tile, so Discord never rejects the board", () => {
+  const m = renderBoard(Array.from({ length: 30 }, (_, i) => acc(`a${i}`, 10)), [], S, NOW);
+  expect(m.embeds[0].fields.length).toBe(25);
+  expect(m.embeds[0].fields[24].value).toContain("+6 dalších");
+});

@@ -39,3 +39,8 @@ test("validateConfig: discordBoardTitle must be a non-empty string", () => {
   expect(() => validateConfig(withPool({ discordBoardTitle: " " }))).toThrow("discordBoardTitle");
   expect(() => validateConfig(withPool({ discordBoardTitle: "Team AI Accounts" }))).not.toThrow();
 });
+
+test("validateConfig: discordBoardTitle fits Discord's 256-char title limit", () => {
+  const withPool = (accountPool: unknown) => ({ ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool } });
+  expect(() => validateConfig(withPool({ discordBoardTitle: "x".repeat(257) }))).toThrow("discordBoardTitle");
+});

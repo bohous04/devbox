@@ -8,7 +8,7 @@
 
 import { effPct, windowOver } from "./accountPolicy";
 import { permanentlyUnmeasured, type AccountView } from "./accounts";
-import type { CodexAccountView } from "./codexAccounts";
+import { codexLimitLive, type CodexAccountView } from "./codexAccounts";
 import type { AccountPoolSettings } from "./config";
 
 export interface EmbedField { name: string; value: string; inline: boolean }
@@ -19,6 +19,8 @@ export interface Embed {
 export interface BoardMessage { embeds: Embed[] }
 
 const BAR_SEGMENTS = 10;
+// Discord allows 25 fields per embed; past that the whole message is rejected.
+const MAX_FIELDS = 25;
 const COLOR = { ok: 0x57f287, busy: 0xfee75c, full: 0xed4245, none: 0x99aab5 } as const;
 type Tone = keyof typeof COLOR;
 const DOT: Record<Tone, string> = { ok: "🟢", busy: "🟡", full: "🔴", none: "⚪" };
@@ -91,11 +93,16 @@ function codexField(a: CodexAccountView, now: number, s: AccountPoolSettings): R
   if (u.state === "error" && measured.length === 0) return rendered(a.label, "none", "chyba měření");
 
   const windows: Window[] = u.windows.map((w) => ({ name: windowName(w.windowMinutes), pct: w.usedPct, resetsAt: w.resetsAt }));
-  // Codex can report its limit as hit before any window crosses our threshold (same rule as
-  // codexLimitLive in codexAccounts.ts).
-  const limitLive = !!u.limitReached && (measured.length === 0 || measured.some((w) => w.resetsAt === null || w.resetsAt > now));
+  // Codex can report its limit as hit before any window crosses our threshold.
+  const limitLive = codexLimitLive(a, now);
   const lines = windows.length ? windows.map((w) => windowLines(w, now, s)).join("\n") : "—";
   return rendered(a.label, limitLive ? "full" : tone(windows, now, s), limitLive ? `${lines}\n⛔ limit vyčerpán` : lines);
+}
+
+function capped(fields: EmbedField[]): EmbedField[] {
+  if (fields.length <= MAX_FIELDS) return fields;
+  const rest = fields.length - (MAX_FIELDS - 1);
+  return [...fields.slice(0, MAX_FIELDS - 1), { name: "…", value: `+${rest} dalších`, inline: true }];
 }
 
 /** Embed colour: green while some account is still under the spillover threshold, yellow while
@@ -110,14 +117,15 @@ export function renderBoard(
 ): BoardMessage {
   const excluded = new Set(s.discordExcludeAccountIds);
   const claudeShown = claude.filter((v) => !excluded.has(v.id));
-  const codexShown = codex.filter((a) => !excluded.has(a.id));
+  // The default Codex account is the host's own login, which the pool never hands out either.
+  const codexShown = codex.filter((a) => !a.isDefault && !excluded.has(a.id));
   const c = claudeShown.map((v) => claudeField(v, now, s));
   const x = codexShown.map((a) => codexField(a, now, s));
 
   const embeds: Embed[] = [{
-    title: s.discordBoardTitle, description: "**Claude**", color: embedColor(c.map((r) => r.tone)), fields: c.map((r) => r.field),
+    title: s.discordBoardTitle, description: "**Claude**", color: embedColor(c.map((r) => r.tone)), fields: capped(c.map((r) => r.field)),
   }];
-  if (x.length) embeds.push({ description: "**Codex**", color: embedColor(x.map((r) => r.tone)), fields: x.map((r) => r.field) });
+  if (x.length) embeds.push({ description: "**Codex**", color: embedColor(x.map((r) => r.tone)), fields: capped(x.map((r) => r.field)) });
 
   const measured = [...claudeShown.map((v) => v.fetchedAt), ...codexShown.map((a) => a.usage?.fetchedAt ?? null)]
     .filter((t): t is number => t !== null);

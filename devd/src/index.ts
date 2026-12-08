@@ -1471,7 +1471,7 @@ setInterval(() => {
 // disappears once the condition passes (session ended / quota reset), so the
 // same situation is reported again if it happens a second time.
 const accountAlertsSent = new Set<string>();
-// Discord usage board: one message the team checks to see which account to switch to.
+// Discord usage board: one message the team checks to see which AI account still has room.
 const boardPublisher = createBoardPublisher({
   db, fetch, webhookUrl: () => secrets.discordUsageWebhook, log: (m) => console.log(m),
 });
