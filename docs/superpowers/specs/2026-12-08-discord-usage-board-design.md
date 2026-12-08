@@ -10,7 +10,9 @@ and when each of the busy ones frees up. devd already measures every pooled acco
 
 - One pinned Discord message that devd keeps editing in place (not a stream of new messages).
 - For every account: 5h %, 5h reset, weekly %, weekly reset. Every account shows both resets.
-- A "Switch to: X" line naming the account devd itself would pick.
+- A "Switch to: X" line naming the least-loaded account that is not exhausted (pool ranking,
+  ignoring solo mode, pins and the preferred account — those route devbox sessions, not people).
+- Accounts are named by id; labels (e-mail + organization) never reach Discord.
 - Selected accounts (the owner's personal account) never appear in the message.
 
 ## Non-goals
@@ -43,12 +45,12 @@ but Discord timestamps (`<t:…>`) don't render inside it, so times are absolute
 
 ```
 Claude účty · aktualizováno <t:…:R>        ← outside the code block, so it renders
-➡️ Přepni na: pohodari-2
+➡️ Přepni na: team-b
 
 Účet         5h    reset       týden  reset
-pohodari-2   18%   16:20        41%   čt 09:00
-lnrt-team    82%   14:05        63%   po 11:00
-pohodari-1  100%!  16:20        97%   so 08:00
+team-b       18%   16:20        41%   čt 09:00
+team-c       82%   14:05        63%   po 11:00
+team-a      100%!  16:20        97%   so 08:00
 backup        —    —             —    —        (chyba měření)
 ```
 

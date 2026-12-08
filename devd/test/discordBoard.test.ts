@@ -18,11 +18,11 @@ const acc = (id: string, five: number | null, over: Partial<AccountView> = {}): 
 
 const row = (out: string, label: string) => out.split("\n").find((l) => l.startsWith(label + " ")) ?? "";
 
-test("excluded account appears nowhere, even when it is preferred", () => {
-  const s = { ...S, preferredAccountId: "misa", discordExcludeAccountIds: ["misa"] };
-  const views = [acc("misa", 5, { label: "misa@gmail.com" }), acc("team", 40)];
+test("excluded account appears nowhere, even when it is preferred or solo", () => {
+  const s = { ...S, preferredAccountId: "personal", soloAccountId: "personal", discordExcludeAccountIds: ["personal"] };
+  const views = [acc("personal", 5, { label: "me@example.com" }), acc("team", 40)];
   const out = renderBoard(views, s, NOW, TZ);
-  expect(out).not.toContain("misa");
+  expect(out).not.toContain("personal");
   expect(out).toContain("➡️ Přepni na: **team**");
   expect(boardPick(views, s, NOW).accountId).toBe("team");
 });
@@ -83,10 +83,18 @@ test("status notes", () => {
   expect(row(out, "n")).toContain("zatím neměřeno");
 });
 
-test("labels lose backticks and the domain", () => {
-  const out = renderBoard([acc("w", 10, { label: "we`ird@x.cz" })], S, NOW, TZ);
+test("accounts are shown by id (labels are e-mails and never leave the server), without backticks", () => {
+  const out = renderBoard([acc("we`ird", 10, { label: "admin@example.com (Org) (Max 20x)" })], S, NOW, TZ);
   expect(row(out, "weird")).not.toBe("");
+  expect(out).not.toContain("admin");
+  expect(out).not.toContain("@");
   expect(out.split("`").length - 1).toBe(6);
+});
+
+test("solo mode, pins and the preferred account don't steer the pick — they route devbox sessions, not people", () => {
+  const s = { ...S, soloAccountId: "a", preferredAccountId: "a", projectAccounts: { games: "c" } };
+  const out = renderBoard([acc("a", 80), acc("b", 30), acc("c", 10)], s, NOW, TZ);
+  expect(out).toContain("➡️ Přepni na: **c**");
 });
 
 test("no leases in the output", () => {

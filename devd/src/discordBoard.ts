@@ -17,8 +17,10 @@ function shown(views: AccountView[], s: AccountPoolSettings): AccountView[] {
   return views.filter((v) => !excluded.has(v.id));
 }
 
-/** The account a fresh, unpinned session would get — the same policy as a lease, run only over
- *  the accounts the board shows, so an excluded account can never be recommended. */
+/** The account a person should switch to: the pool's own ranking (threshold, effective %,
+ *  soonest reset when all are spent), run only over the accounts the board shows, so an
+ *  excluded account can never be recommended. Solo mode, project pins and the preferred account
+ *  are dropped: they route devbox sessions, and the board answers people, not leases. */
 export function boardPick(views: AccountView[], s: AccountPoolSettings, now: number): PolicyDecision {
   const candidates: AccountCandidate[] = shown(views, s)
     .filter((v) => !permanentlyUnmeasured(v))
@@ -28,15 +30,15 @@ export function boardPick(views: AccountView[], s: AccountPoolSettings, now: num
       sevenDayPct: v.sevenDayPct, sevenDayResetsAt: v.sevenDayResetsAt,
     }));
   return chooseAccount({
-    candidates, current: null, lastSwitchAt: null, now, force: false, project: null, repo: null, settings: s,
+    candidates, current: null, lastSwitchAt: null, now, force: false, project: null, repo: null,
+    settings: { ...s, soloAccountId: null, projectAccounts: {}, preferredAccountId: null },
   });
 }
 
-/** Labels are usually e-mails: keep the part before `@` (shorter, and full addresses stay off
- *  Discord). Backticks would close the code block early. */
-function shortLabel(label: string): string {
-  const at = label.indexOf("@");
-  return (at > 0 ? label.slice(0, at) : label).replaceAll("`", "").slice(0, LABEL_WIDTH);
+/** Accounts are named by id (e.g. `team-3`), the name `dev switch` uses too. Labels are e-mails
+ *  plus organization and must not reach Discord. Backticks would close the code block early. */
+function shortName(id: string): string {
+  return id.replaceAll("`", "").slice(0, LABEL_WIDTH);
 }
 
 function formatReset(resetsAt: number | null, now: number, tz: string): string {
@@ -70,9 +72,9 @@ function statusNote(v: AccountView): string | null {
 }
 
 function pickLine(d: PolicyDecision): string {
-  if (d.accountId === null || d.label === null) return "⛔ Žádný účet k dispozici";
-  if (d.reason === "all-exhausted") return `⛔ Všechny účty jsou vyčerpané – nejdřív se uvolní **${shortLabel(d.label)}**`;
-  return `➡️ Přepni na: **${shortLabel(d.label)}**`;
+  if (d.accountId === null) return "⛔ Žádný účet k dispozici";
+  if (d.reason === "all-exhausted") return `⛔ Všechny účty jsou vyčerpané – nejdřív se uvolní **${shortName(d.accountId)}**`;
+  return `➡️ Přepni na: **${shortName(d.accountId)}**`;
 }
 
 export function renderBoard(views: AccountView[], s: AccountPoolSettings, now: number, tz: string): string {
@@ -85,7 +87,7 @@ export function renderBoard(views: AccountView[], s: AccountPoolSettings, now: n
   const cols = (label: string, p5: string, r5: string, p7: string, r7: string) =>
     `${label.padEnd(LABEL_WIDTH)} ${p5}  ${r5.padEnd(8)}  ${p7}  ${r7}`.trimEnd();
   const rows = accounts.map((v) => {
-    const label = shortLabel(v.label);
+    const label = shortName(v.id);
     const note = statusNote(v);
     if (note) return `${label.padEnd(LABEL_WIDTH)} ${note}`;
     return cols(

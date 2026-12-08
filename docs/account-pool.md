@@ -191,9 +191,10 @@ Keychain.
 ## Discord usage board
 
 devd keeps one Discord message up to date so the team can see which account to switch to:
-for every account its 5h and weekly usage, both reset times (absolute, in `DEVD_TZ`), and a
-"Přepni na" line with the account a fresh unpinned session would get. Sessions and repo
-names are never shown. Code: `devd/src/discordBoard.ts` (text), `devd/src/discordWebhook.ts`
+for every account (by id) its 5h and weekly usage, both reset times (absolute, in `DEVD_TZ`),
+and a "Přepni na" line with the least-loaded account that is not exhausted — solo mode, pins
+and the preferred account are ignored there, they route devbox sessions, not people. Labels
+(e-mails), sessions and repo names are never shown. Code: `devd/src/discordBoard.ts` (text), `devd/src/discordWebhook.ts`
 (posting). It is re-rendered after every poll round and edited at most once a minute, only
 when the text changed.
 
