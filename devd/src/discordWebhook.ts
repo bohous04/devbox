@@ -66,13 +66,15 @@ export function createBoardPublisher(d: BoardPublisherDeps): { publish(board: Bo
       const id = ids[slot];
       if (id === undefined) { repostFrom = slot; break; }
       if (bodies[slot] === lastSent[slot]) continue;
+      // Unknown until this PATCH succeeds: a 404 or a failure must not let a later round skip it.
+      lastSent[slot] = null;
       const res = await send(`${webhook}/messages/${id}`, "PATCH", bodies[slot]);
       if (res.status === 404) {
         d.log(`discord board: message ${id} is gone, posting it again`);
         repostFrom = slot;
         break;
       }
-      if (!res.ok) { lastSent[slot] = null; throw new Error(`Discord HTTP ${res.status}`); }
+      if (!res.ok) throw new Error(`Discord HTTP ${res.status}`);
       lastSent[slot] = bodies[slot];
     }
     for (let slot = repostFrom + 1; slot < ids.length; slot++) {

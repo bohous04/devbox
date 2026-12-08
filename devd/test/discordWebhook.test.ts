@@ -57,7 +57,6 @@ test("a board posted before the split keeps its message and gets the Codex one b
   const dir = mkdtempSync(join(tmpdir(), "board-"));
   try {
     const before = openDb(join(dir, "devd.db"));
-    before.run("DELETE FROM discord_board_messages");
     before.run(`INSERT INTO discord_board (id, message_id, updated_at) VALUES (1, 'old', 0)`);
     before.close();
     const { db, calls, pub } = setup([ok("old"), ok("new")], URL, openDb(join(dir, "devd.db")));
@@ -149,4 +148,13 @@ test("a request still in flight blocks the next one (no duplicate board) and has
   await pub.publish(board("b"), T0 + 61_000);
   expect(inits.length).toBe(1);
   expect(inits[0].signal).toBeInstanceOf(AbortSignal);
+});
+
+test("a repost that fails half-way is finished next round, even when the content is back to what was sent before", async () => {
+  const { db, calls, pub } = setup([ok("111"), ok("222"), gone(), new Response("", { status: 500 }), gone(), gone(), ok("333"), ok("444")]);
+  await pub.publish(board("a"), T0);
+  await expect(pub.publish(board("b"), T0 + 61_000)).rejects.toThrow("Discord HTTP 500");
+  await pub.publish(board("a"), T0 + 122_000);
+  expect(steps(calls).slice(4)).toEqual(["PATCH /messages/111", "DELETE /messages/222", "POST ?wait=true", "POST ?wait=true"]);
+  expect(getDiscordBoardMessageIds(db)).toEqual(["333", "444"]);
 });
