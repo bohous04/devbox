@@ -66,7 +66,7 @@ Rules the implementation follows:
   Pick line: reason `current|preferred|best|cooldown|hysteresis` → `➡️ Přepni na: **{label}**`; `all-exhausted` → `⛔ Všechny účty jsou vyčerpané – nejdřív se uvolní **{label}**`; `none` → `⛔ Žádný účet k dispozici`. With no shown account measured yet, the header omits the `· měřeno …` part.
 
 - [ ] **Step 1: Write the failing tests** in `devd/test/discordBoard.test.ts` (reuse the `acc()` helper shape from `devd/test/accountAlerts.test.ts`, `tz = "Europe/Prague"`, fixed `NOW` at a known Prague wall-clock time):
-  - `"excluded account appears nowhere, even when it is preferred"`: views `me@gmail.com` (5%) + `team@x.cz` (40%), settings `{ ...S, preferredAccountId: "me", discordExcludeAccountIds: ["me"] }` → output does not contain `"me"` row label and pick line names `team`.
+  - `"excluded account appears nowhere, even when it is preferred"`: views `me@example.com` (5%) + `team@x.cz` (40%), settings `{ ...S, preferredAccountId: "me", discordExcludeAccountIds: ["me"] }` → output does not contain `"me"` row label and pick line names `team`.
   - `"pick is the policy's pick"`: `a` 95% (exhausted), `b` 30%, `c` 10% → `**c**`.
   - `"all exhausted names the soonest-clearing account"`: both ≥ 90% with different resets → line starts `⛔ Všechny účty jsou vyčerpané` and names the earlier one.
   - `"exhausted window is marked with !"`: 5h 95% → row contains `95%!`.

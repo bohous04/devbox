@@ -27,8 +27,8 @@ test("a config with accountPool passes validation (does not break old configs)",
 
 test("validateConfig: discordExcludeAccountIds must be a string array — it hides accounts, so fail closed", () => {
   const withPool = (accountPool: unknown) => ({ ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool } });
-  expect(() => validateConfig(withPool({ discordExcludeAccountIds: "misa" }))).toThrow("discordExcludeAccountIds");
+  expect(() => validateConfig(withPool({ discordExcludeAccountIds: "personal" }))).toThrow("discordExcludeAccountIds");
   expect(() => validateConfig(withPool({ discordExcludeAccountIds: [1] }))).toThrow("discordExcludeAccountIds");
-  expect(() => validateConfig(withPool({ discordExcludeAccountIds: ["misa"] }))).not.toThrow();
+  expect(() => validateConfig(withPool({ discordExcludeAccountIds: ["personal"] }))).not.toThrow();
   expect(() => validateConfig(withPool({}))).not.toThrow();
 });
