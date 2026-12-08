@@ -26,7 +26,11 @@ export function parseSubscription(raw: unknown): Subscription {
 }
 
 export async function fetchSubscription(accessToken: string, f: typeof fetch): Promise<Subscription> {
-  const res = await f(PROFILE_URL, { headers: { Authorization: `Bearer ${accessToken}`, "anthropic-beta": OAUTH_BETA } });
+  // A timeout: the poll loop is serial, so one hung request would stop quota polling for everyone.
+  const res = await f(PROFILE_URL, {
+    headers: { Authorization: `Bearer ${accessToken}`, "anthropic-beta": OAUTH_BETA },
+    signal: AbortSignal.timeout(15_000),
+  });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return parseSubscription(await res.json());
 }

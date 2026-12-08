@@ -116,8 +116,11 @@ export function renderBoard(
 
   let embeds = [...claudeShown.map((v) => claudeCard(v, now, s)), ...codexShown.map((a) => codexCard(a, now, s))];
   if (embeds.length > MAX_EMBEDS) {
-    const rest = embeds.length - (MAX_EMBEDS - 1);
-    embeds = [...embeds.slice(0, MAX_EMBEDS - 1), { description: `+${rest} dalších`, color: COLOR.none }];
+    // The overflow card names what it hides, so a Codex account pushed past the cap is not lost.
+    const names = [...claudeShown.map((v) => escapeMd(accountName(v.label))), ...codexShown.map((a) => `${escapeMd(a.label)} (Codex)`)];
+    const hidden = names.slice(MAX_EMBEDS - 1);
+    const description = `+${hidden.length} dalších: ${hidden.join(", ")}`.slice(0, 4000);
+    embeds = [...embeds.slice(0, MAX_EMBEDS - 1), { description, color: COLOR.none }];
   }
 
   const measured = [...claudeShown.map((v) => v.fetchedAt), ...codexShown.map((a) => a.usage?.fetchedAt ?? null)]

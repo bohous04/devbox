@@ -83,3 +83,12 @@ test("no subscription read yet → view says null", () => {
   insertAccount(db, { id: "primary", label: "a", disabled: 0, quarantined_at: null, added_at: 0 });
   expect(buildAccountViews(db, NOW, HOUR)[0].subscription).toBe(null);
 });
+
+test("the profile request has a timeout, so a hung call cannot stall quota polling", async () => {
+  const db = openDb(":memory:");
+  insertAccount(db, { id: "primary", label: "a", disabled: 0, quarantined_at: null, added_at: 0 });
+  let signal: AbortSignal | undefined;
+  const { fetchSubscription } = await import("../src/accountSubscription");
+  await fetchSubscription("t", (async (_u: string, init: RequestInit) => { signal = init.signal ?? undefined; return Response.json(PROFILE); }) as unknown as typeof fetch);
+  expect(signal).toBeInstanceOf(AbortSignal);
+});

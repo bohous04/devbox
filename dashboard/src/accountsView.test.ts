@@ -225,7 +225,8 @@ test("orderAccounts: soonest weekly reset with room on top, weekly-exhausted bel
 });
 
 test("subscriptionLine: estimated next renewal from the subscription start", () => {
-  const createdAt = Date.UTC(2026, 10, 19, 22, 30);
+  // Midday UTC, so the date is the same in every timezone the test may run in.
+  const createdAt = Date.UTC(2026, 10, 19, 12, 0);
   const now = Date.UTC(2026, 11, 8, 10, 0);
   expect(subscriptionLine(acc({ subscription: { status: "active", createdAt, plan: "Ultra" } }), now))
     .toEqual({ text: "Ultra · renews ~19 Dec (in 11d)", tone: "muted" });
@@ -235,5 +236,7 @@ test("subscriptionLine: a non-active subscription is shown as a problem; nothing
   expect(subscriptionLine(acc({ subscription: { status: "past_due", createdAt: 0, plan: "Ultra" } }), NOW))
     .toEqual({ text: "Ultra · subscription past_due", tone: "danger" });
   expect(subscriptionLine(acc({ subscription: { status: "active", createdAt: null, plan: null } }), NOW)).toBe(null);
+  expect(subscriptionLine(acc({ subscription: { status: "trialing", createdAt: Date.UTC(2026, 10, 19, 12), plan: null } }), Date.UTC(2026, 11, 8))!.tone)
+    .toBe("muted");
   expect(subscriptionLine(acc(), NOW)).toBe(null);
 });

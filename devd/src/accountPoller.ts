@@ -206,7 +206,9 @@ export async function pollAccount(d: PollerDeps, id: string): Promise<void> {
   // out of quarantine on its own. (Writing the rotated token may have failed — that does
   // not justify quarantine, only the warning in `error` above remains.)
   setAccountQuarantined(d.db, id, null);
-  await refreshSubscription(d, id, blob.claudeAiOauth.accessToken, now);
+  // Never lets a subscription problem (even a DB error) turn a successful quota poll into a failure.
+  await refreshSubscription(d, id, blob.claudeAiOauth.accessToken, now)
+    .catch((e) => console.error(`subscription of ${id}:`, (e as Error).message));
 }
 
 // The subscription changes rarely; once a day keeps the extra calls far from the 429s

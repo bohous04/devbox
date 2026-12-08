@@ -121,7 +121,10 @@ test("footer timestamp is the newest measurement, on the last card; none measure
 test("more than 10 accounts: 9 cards and a '+N dalších' card, within Discord's limits", () => {
   const m = renderBoard(Array.from({ length: 14 }, (_, i) => acc(`account-number-${i}`, 50)), [codex("C", 5)], S, NOW);
   expect(m.embeds.length).toBe(10);
-  expect(m.embeds[9].description).toBe("+6 dalších");
+  // The overflow card names what it hides — including the Codex account pushed past the cap.
+  expect(m.embeds[9].description.startsWith("+6 dalších: ")).toBe(true);
+  expect(m.embeds[9].description.endsWith(", C (Codex)")).toBe(true);
+  expect(m.embeds[9].description.split(", ").length).toBe(6);
   expect(m.embeds[9].footer?.text).toBe("Aktualizováno");
   expect(text(m).length).toBeLessThan(6000);
 });

@@ -216,7 +216,7 @@ export function subscriptionLine(a: AccountView, now: number): { text: string; t
   const s = a.subscription;
   if (!s || s.status === null) return null;
   const plan = s.plan ? `${s.plan} · ` : "";
-  if (s.status !== "active") return { text: `${plan}subscription ${s.status}`, tone: "danger" };
+  if (s.status !== "active" && s.status !== "trialing") return { text: `${plan}subscription ${s.status}`, tone: "danger" };
   if (s.createdAt === null) return null;
   const renew = nextMonthlyRenewal(s.createdAt, now);
   const date = new Date(renew).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
