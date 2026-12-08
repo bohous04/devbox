@@ -67,6 +67,8 @@ export interface DevConfig {
 export interface Secrets {
   giteaTokens?: Record<string, string>; listenerToken?: string; mcpServers?: Record<string, unknown>;
   pushover?: { token: string; user: string }; opServiceAccountToken?: string;
+  /** Discord webhook the usage board posts to (discordWebhook.ts). Unset = board off. */
+  discordUsageWebhook?: string;
   // Monitoring (Hardware tab). None of this may leave the server — the API returns only
   // measured numbers, not credentials.
   beszel?: { url: string; email: string; password: string };

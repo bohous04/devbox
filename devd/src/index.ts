@@ -51,6 +51,8 @@ import { createCriticGate } from "./criticGate";
 import type { CodexAuthDeps } from "./agentAuth";
 import { accountMountList, type ProfileDeps } from "./accountProfiles";
 import { pollAccount, pollAllDue, type PollerDeps } from "./accountPoller";
+import { renderBoard } from "./discordBoard";
+import { createBoardPublisher } from "./discordWebhook";
 import { buildCodexView, type CodexPollerDeps } from "./codexPoller";
 import { CodexAccounts } from "./codexAccounts";
 import { readCodexServerAuth } from "./codexServerAuth";
@@ -586,9 +588,10 @@ const poolAccountIds = () => ({
   claude: listAccounts(db).map((a) => a.id),
   codex: listCodexAccounts(db).filter((a) => a.id !== "default" && a.status === "ready").map((a) => a.id),
 });
+// Session time zone: DEVD_TZ, otherwise the host zone (not UTC — see sessions.ts).
+const devdTz = env("DEVD_TZ", Intl.DateTimeFormat().resolvedOptions().timeZone);
 const mgr = new SessionManager({
-  // Session time zone: DEVD_TZ, otherwise the host zone (not UTC — see sessions.ts).
-  tz: env("DEVD_TZ", Intl.DateTimeFormat().resolvedOptions().timeZone),
+  tz: devdTz,
   dind: dindEnabled,
   preserveForEnd: (container) => preserveForEnd(container),
   // Late-bound: transcriptMirror is created below; end() never runs before startup finishes.
@@ -1469,6 +1472,10 @@ setInterval(() => {
 // disappears once the condition passes (session ended / quota reset), so the
 // same situation is reported again if it happens a second time.
 const accountAlertsSent = new Set<string>();
+// Discord usage board: one message the team checks to see which account to switch to.
+const boardPublisher = createBoardPublisher({
+  db, fetch, webhookUrl: () => secrets.discordUsageWebhook, log: (m) => console.log(m),
+});
 setInterval(() => {
   if (accountPollRunning) return;
   accountPollRunning = true;
@@ -1489,6 +1496,8 @@ setInterval(() => {
         notify(a.title, a.message, alertNotifyExtra(a));
         logEvent(db, a.sessionId, "account_exhausted", { account: a.accountId });
       }
+      boardPublisher.publish(renderBoard(views, poolCfg, Date.now(), devdTz), Date.now())
+        .catch((e) => console.error("discord board:", (e as Error).message));
     })
     .catch((e) => console.error("account poll failed:", e))
     .finally(() => { accountPollRunning = false; });
