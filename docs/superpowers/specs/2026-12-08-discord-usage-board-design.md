@@ -1,5 +1,9 @@
 # Discord usage board — design
 
+> **Revised 2026-12-08 (owner):** the board is an embed, not a code-block table; accounts are
+> named by e-mail; Codex accounts are included; the "switch to" line is gone; the title is
+> configurable (`accountPool.discordBoardTitle`). The sections below describe the first version.
+
 ## Intent
 
 The team wants one place in Discord to see which Claude account they can switch to right now,

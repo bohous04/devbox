@@ -8,7 +8,7 @@ test("resolveAccountPool: missing block → all defaults", () => {
     preferredAccountId: null, spilloverPct: 60,
     // An empty map and solo mode off: deploying the code on its own must not change
     // the behaviour of the live pool.
-    projectAccounts: {}, soloAccountId: null, discordExcludeAccountIds: [],
+    projectAccounts: {}, soloAccountId: null, discordExcludeAccountIds: [], discordBoardTitle: "AI Accounts",
   });
 });
 
@@ -31,4 +31,16 @@ test("validateConfig: discordExcludeAccountIds must be a string array — it hid
   expect(() => validateConfig(withPool({ discordExcludeAccountIds: [1] }))).toThrow("discordExcludeAccountIds");
   expect(() => validateConfig(withPool({ discordExcludeAccountIds: ["personal"] }))).not.toThrow();
   expect(() => validateConfig(withPool({}))).not.toThrow();
+});
+
+test("validateConfig: discordBoardTitle must be a non-empty string", () => {
+  const withPool = (accountPool: unknown) => ({ ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool } });
+  expect(() => validateConfig(withPool({ discordBoardTitle: 5 }))).toThrow("discordBoardTitle");
+  expect(() => validateConfig(withPool({ discordBoardTitle: " " }))).toThrow("discordBoardTitle");
+  expect(() => validateConfig(withPool({ discordBoardTitle: "Team AI Accounts" }))).not.toThrow();
+});
+
+test("validateConfig: discordBoardTitle fits Discord's 256-char title limit", () => {
+  const withPool = (accountPool: unknown) => ({ ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool } });
+  expect(() => validateConfig(withPool({ discordBoardTitle: "x".repeat(257) }))).toThrow("discordBoardTitle");
 });
