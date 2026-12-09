@@ -7,9 +7,9 @@ import {
 } from "../src/db";
 import { resetApnsJwtCache, resetApnsWarnings, type ApnsConfig } from "../src/apns";
 import { EMERGENCY } from "../src/pushover";
-import { createApnsChannel, tickPushAlerts, type RunFn } from "../src/pushChannel";
+import { createApnsChannel, resetNoDeviceWarning, tickPushAlerts, type RunFn } from "../src/pushChannel";
 
-beforeEach(() => { resetApnsJwtCache(); resetApnsWarnings(); });
+beforeEach(() => { resetApnsJwtCache(); resetApnsWarnings(); resetNoDeviceWarning(); });
 
 // The fire-and-forget work in `send()` goes through a real disk read of the key and
 // a WebCrypto signature (no timer) — one macrotask tick is enough for it to finish
@@ -249,4 +249,40 @@ test("category: blocked: true → blocked even without \"is waiting for\"; targe
   expect(b).toMatchObject({ target: "prodWrites", targetId: "7" });
   expect(c.aps.category).toBe("done");
   expect(c.target).toBe("schedules");
+});
+
+/** Runs `fn` with console.warn captured. */
+async function captureWarn(fn: () => Promise<void>): Promise<string[]> {
+  const seen: string[] = [];
+  const orig = console.warn;
+  console.warn = (...a: unknown[]) => { seen.push(a.join(" ")); };
+  try { await fn(); return seen; } finally { console.warn = orig; }
+}
+
+test("a push with no registered device is logged once per episode, not dropped silently", async () => {
+  const db = openDb(":memory:");
+  const path = await makeKeyFile();
+  const calls: string[][] = [];
+  const channel = createApnsChannel({ db, run: okRun(calls), now: () => Date.now() }, cfg(path));
+
+  const first = await captureWarn(async () => {
+    channel.send("devbox", "one");
+    await flush();
+    channel.send("devbox", "two");
+    await flush();
+  });
+  expect(calls).toHaveLength(0);
+  expect(first.filter((m) => m.includes("no registered device"))).toHaveLength(1);
+
+  // A device registers → the episode ends; losing it again warns again.
+  upsertPushDevice(db, { token: "tok1", platform: "ios" });
+  const second = await captureWarn(async () => {
+    channel.send("devbox", "three");
+    await flush();
+    db.run("DELETE FROM push_devices");
+    channel.send("devbox", "four");
+    await flush();
+  });
+  expect(calls).toHaveLength(1);
+  expect(second.filter((m) => m.includes("no registered device"))).toHaveLength(1);
 });
