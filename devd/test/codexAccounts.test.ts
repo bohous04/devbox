@@ -189,13 +189,25 @@ test("selection uses every quota window and ignores windows whose reset has pass
       windows: [{ kind: "primary", usedPct: five, windowMinutes: 300, resetsAt: reset }, { kind: "secondary", usedPct: week, windowMinutes: 10080, resetsAt: reset }] },
   });
   expect(chooseCodexAccount([account("default", 10, 99), account("work", 40, 50)], null, NOW)?.id).toBe("work");
-  expect(chooseCodexAccount([account("default", 100, 100, NOW - 1), account("work", 40, 50)], null, NOW)?.id).toBe("default");
+  expect(chooseCodexAccount([account("default", 100, 100, NOW - 1), account("work", 40, 50, NOW - 2)], null, NOW)?.id).toBe("default");
   const blocked = account("default", 0, 0);
   blocked.usage!.limitReached = "limit_reached";
   expect(chooseCodexAccount([blocked, account("work", 40, 50)], null, NOW)?.id).toBe("work");
   blocked.usage!.state = "error";
   blocked.usage!.error = "deactivated_workspace (HTTP 402)";
   expect(chooseCodexAccount([blocked], "default", NOW)).toBe(null);
+});
+
+test("selection prefers the soonest weekly reset; an account at its limit goes last", () => {
+  const account = (id: string, week: number, weekReset: number | null, limitReached: string | null = null): CodexAccountView => ({
+    id, label: id, isDefault: false, disabled: false, sharedUsageWith: [],
+    usage: { state: "ok", planType: null, credits: null, error: null, limitReached, fetchedAt: NOW,
+      windows: [{ kind: "primary", usedPct: 0, windowMinutes: 300, resetsAt: NOW + 60_000 }, { kind: "secondary", usedPct: week, windowMinutes: 10080, resetsAt: weekReset }] },
+  });
+  const DAY = 86_400_000;
+  expect(chooseCodexAccount([account("late", 5, NOW + 6 * DAY), account("soon", 80, NOW + DAY)], null, NOW)?.id).toBe("soon");
+  expect(chooseCodexAccount([account("unknown", 0, null), account("known", 60, NOW + 5 * DAY)], null, NOW)?.id).toBe("known");
+  expect(chooseCodexAccount([account("soon", 100, NOW + DAY, "limit_reached"), account("late", 50, NOW + 6 * DAY)], null, NOW)?.id).toBe("late");
 });
 
 

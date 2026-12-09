@@ -43,6 +43,39 @@ test("picks the lowest 5h, tie-break 7d", () => {
   expect(decide([acc("a", 10)]).exhausted).toBe(false);
 });
 
+// Use it or lose it: the quota of the account whose weekly window resets soonest is the one
+// about to be lost, so it goes first, however loaded it is. Same order as the dashboard and
+// the Discord board (shared/accountOrder.ts).
+test("picks the soonest weekly reset, even when that account is more loaded", () => {
+  const late = acc("late", 5, 10, { sevenDayResetsAt: NOW + 6 * 1440 * MIN });
+  const soon = acc("soon", 60, 70, { sevenDayResetsAt: NOW + 1440 * MIN });
+  expect(decide([late, soon]).accountId).toBe("soon");
+});
+
+test("an unknown or already passed weekly reset goes after every known one", () => {
+  const known = acc("known", 50, 50, { sevenDayResetsAt: NOW + 5 * 1440 * MIN });
+  const fresh = acc("fresh", null, 0, { sevenDayPct: null, sevenDayResetsAt: null });
+  const passed = acc("passed", 0, 80, { sevenDayResetsAt: NOW - 1 });
+  expect(decide([fresh, passed, known]).accountId).toBe("known");
+});
+
+test("the soonest reset over the threshold is skipped, the next soonest takes over", () => {
+  const full = acc("full", 10, 95, { sevenDayResetsAt: NOW + 1440 * MIN });
+  const fiveFull = acc("fiveFull", 92, 30, { sevenDayResetsAt: NOW + 2 * 1440 * MIN });
+  const next = acc("next", 50, 50, { sevenDayResetsAt: NOW + 3 * 1440 * MIN });
+  expect(decide([full, fiveFull, next]).accountId).toBe("next");
+});
+
+test("a sooner weekly reset switches the current account even under the hysteresis margin", () => {
+  const cur = acc("cur", 10, 10, { sevenDayResetsAt: NOW + 6 * 1440 * MIN });
+  const soon = acc("soon", 15, 15, { sevenDayResetsAt: NOW + 1440 * MIN });
+  const d = decide([cur, soon], { current: "cur", lastSwitchAt: NOW - 30 * MIN });
+  expect(d.accountId).toBe("soon");
+  expect(d.reason).toBe("best");
+  // the cooldown still holds
+  expect(decide([cur, soon], { current: "cur", lastSwitchAt: NOW - MIN }).reason).toBe("cooldown");
+});
+
 test("an unmeasured account counts as empty (a freshly added one should get work)", () => {
   const d = decide([acc("a", 30), acc("fresh", null, 0, { sevenDayPct: null })]);
   expect(d.accountId).toBe("fresh");
@@ -224,7 +257,9 @@ test("hysteresis: the weekly fallback uses effPct too — an expired reset count
   // irrelevant, sevenDayResetsAt is in the past) → effectively 0, not 95. With the raw
   // value the diff would be 20 - 95 = -75 < margin → stay (wrong: "b" is actually
   // almost empty). With effPct: diff 20 - 0 = 20 ≥ margin → switch.
-  const a = acc("a", 30, 20);
+  // "a" has an unknown weekly reset so that both rank the same by the soonest weekly reset
+  // (passed and unknown both sort last) and the hysteresis is what decides.
+  const a = acc("a", 30, 20, { sevenDayResetsAt: null });
   const b = acc("b", 25, 95, { sevenDayResetsAt: NOW - 1 });
   const d = decide([a, b], { current: "a" });
   expect(d.accountId).toBe("b");

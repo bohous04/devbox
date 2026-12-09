@@ -150,16 +150,21 @@ export function chooseAccount(input: PolicyInput): PolicyDecision {
   const allowed = allowedAccounts(usable, project, repo, settings);
   if (allowed.length === 0) return noneDecision();
 
-  // Sorted ASCENDING by effPct — the least loaded wins. Shared functions, so that sorting
-  // and the hysteresis below always read the SAME number; that is exactly where previous
-  // rounds of this feature kept failing (sorting used one indicator, hysteresis decided
-  // by another).
+  // Use it or lose it (operator's decision): the soonest upcoming WEEKLY reset first, because
+  // that account's remaining quota is the one about to be lost. Same rule as the order on the
+  // dashboard and the Discord board (shared/accountOrder.ts). An unknown or already passed
+  // reset means the week has not started yet, so nothing is about to be lost: it goes last.
+  // Only within the same reset does the load decide, the least loaded first; score5h/score7d
+  // are shared with the hysteresis below, so both read the SAME number.
+  const weeklyReset = (a: AccountCandidate) =>
+    a.sevenDayResetsAt !== null && a.sevenDayResetsAt > now ? a.sevenDayResetsAt : Number.POSITIVE_INFINITY;
   const score5h = (a: AccountCandidate) => effPct(a.fiveHourPct, a.fiveHourResetsAt, now);
   const score7d = (a: AccountCandidate) => effPct(a.sevenDayPct, a.sevenDayResetsAt, now);
 
   const available = allowed
     .filter((a) => !isExhausted(a, now, settings.thresholdPct))
-    .sort((x, y) => score5h(x) - score5h(y)
+    .sort((x, y) => weeklyReset(x) - weeklyReset(y)
+      || score5h(x) - score5h(y)
       || score7d(x) - score7d(y)
       || x.id.localeCompare(y.id));   // determinism on a complete tie
 
@@ -210,6 +215,11 @@ export function chooseAccount(input: PolicyInput): PolicyDecision {
   if (lastSwitchAt !== null && now - lastSwitchAt < settings.cooldownMinutes * 60_000) {
     return decision(cur, "cooldown");
   }
+
+  // A sooner weekly reset wins outright: the margin below is about load, and a less loaded
+  // current account must not hold back the one whose quota is about to expire. No ping-pong:
+  // reset times only move when a window resets.
+  if (weeklyReset(best) < weeklyReset(cur)) return decision(best, "best");
 
   // Hysteresis: the candidate must be better by a margin, otherwise the current one stays.
   // Without it the pool would ping-pong between two almost equally loaded accounts. effPct,
