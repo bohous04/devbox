@@ -68,12 +68,14 @@ struct DevboxAppApp: App {
                     guard !offline else { return }
                     appModel.liveActivityManager.setForeground(phase == .active)
                 }
-                .task(id: appModel.configured) {
+                .task(id: appModel.configured && scenePhase == .active) {
                     // Ask for push notification permission only after onboarding — an app without a
                     // configured path has nowhere to register the token. `task(id:)` runs again
-                    // as soon as `configured` flips to `true` (and also right at launch when the app
-                    // was already configured).
-                    guard !offline, appModel.configured else { return }
+                    // as soon as `configured` flips to `true` and on EVERY return to the foreground:
+                    // devd drops a token Apple calls dead, and an app that only ever resumes from the
+                    // background would otherwise never register again (notifications silently stop).
+                    // Once permission is decided, this asks nothing and only re-sends the token.
+                    guard !offline, appModel.configured, scenePhase == .active else { return }
                     await appModel.pushManager.requestAuthorization()
                 }
                 .onOpenURL { appModel.handleDeepLinkURL($0) }
