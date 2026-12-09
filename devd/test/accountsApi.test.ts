@@ -52,9 +52,12 @@ function app(profileRun?: ProfileDeps["run"], poolOver: Partial<ReturnType<typeo
   return { a: createApp(deps), db, calls, refreshed };
 }
 
+// One shared weekly reset: the pool ranks by the soonest weekly reset first, so per-call
+// Date.now() values a few ms apart would decide these tests instead of the load.
+const WEEKLY_RESET = Date.now() + 10 * HOUR;
 const usage = (id: string, five: number, over: Partial<AccountUsageRow> = {}): AccountUsageRow => ({
   account_id: id, five_hour_pct: five, five_hour_resets_at: Date.now() + HOUR,
-  seven_day_pct: 10, seven_day_resets_at: Date.now() + 10 * HOUR,
+  seven_day_pct: 10, seven_day_resets_at: WEEKLY_RESET,
   limits_json: '[{"kind":"session","percent":' + five + ',"severity":"ok","resetsAt":null,"modelName":null,"isActive":true}]',
   fetched_at: Date.now(), error: null, ...over,
 });

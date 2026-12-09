@@ -43,7 +43,14 @@ export function chooseCodexAccount(accounts: CodexAccountView[], preferred: stri
     const score = measured.length ? Math.max(...measured.map(w => w.resetsAt !== null && w.resetsAt <= now ? 0 : w.usedPct!)) : 50;
     return codexLimitLive(a, now) ? Math.max(100, score) : score;
   };
-  return usable.sort((a, b) => score(a) - score(b) || Number(b.isDefault) - Number(a.isDefault) || a.id.localeCompare(b.id))[0] ?? null;
+  // Use it or lose it, as the Anthropic pool (accountPolicy.ts): the soonest upcoming weekly reset first,
+  // an account at its limit last; the load only breaks ties.
+  const weeklyReset = (a: CodexAccountView): number => {
+    if (codexLimitLive(a, now)) return Number.POSITIVE_INFINITY;
+    const resetsAt = a.usage?.windows.find(w => w.windowMinutes === 10080)?.resetsAt ?? null;
+    return resetsAt !== null && resetsAt > now ? resetsAt : Number.MAX_VALUE;
+  };
+  return usable.sort((a, b) => weeklyReset(a) - weeklyReset(b) || score(a) - score(b) || Number(b.isDefault) - Number(a.isDefault) || a.id.localeCompare(b.id))[0] ?? null;
 }
 
 export class CodexAccounts {
