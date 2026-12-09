@@ -49,8 +49,10 @@ export function errorBackoffMs(errorCount: number, s: AccountPoolSettings): numb
   return Math.min(ERROR_RETRY_BASE_MS * 2 ** n, cap);
 }
 
-/** Is the account due? An exhausted one is not polled until reset — the numbers will not
- *  change anyway and it saves calls. */
+/** Is the account due? An exhausted one is polled only at the idle cadence, lease or not. It is
+ *  NOT skipped until its reset: the threshold sits below 100 %, so a pinned or all-exhausted
+ *  account keeps being used and its numbers keep climbing — skipping it froze the Discord board
+ *  on 90 % for hours. */
 export function pollDue(
   usage: AccountUsageRow | null, hasActiveLease: boolean, now: number, s: AccountPoolSettings,
 ): boolean {
@@ -62,17 +64,7 @@ export function pollDue(
     fiveHourPct: usage.five_hour_pct, fiveHourResetsAt: usage.five_hour_resets_at,
     sevenDayPct: usage.seven_day_pct, sevenDayResetsAt: usage.seven_day_resets_at,
   }, now, s.thresholdPct);
-  if (spent) {
-    const resets = [usage.five_hour_resets_at, usage.seven_day_resets_at].filter((t): t is number => t !== null);
-    // An unknown reset (the API omitted/mangled resets_at → parseUsage gives null) MUST
-    // NOT be read as "never" — the only thing that can bring such an account back into
-    // play is a new measurement. Without this branch the row would freeze in
-    // `account_usage` forever and could only be fixed by editing SQLite by hand.
-    if (resets.length === 0) return now - usage.fetched_at >= s.idlePollSec * 1000;
-    return now >= Math.min(...resets);
-  }
-
-  const interval = (hasActiveLease ? s.activePollSec : s.idlePollSec) * 1000;
+  const interval = (hasActiveLease && !spent ? s.activePollSec : s.idlePollSec) * 1000;
   return now - usage.fetched_at >= interval;
 }
 
