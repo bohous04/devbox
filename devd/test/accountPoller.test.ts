@@ -28,11 +28,13 @@ test("pollDue: active lease ~60 s, idle ~5 min", () => {
   expect(pollDue(usage({ fetched_at: NOW - 301_000 }), false, NOW, S)).toBe(true);
 });
 
-test("pollDue: an exhausted account is not polled until resets_at", () => {
-  const spent = usage({ five_hour_pct: 95, five_hour_resets_at: NOW + HOUR, fetched_at: NOW - HOUR });
-  expect(pollDue(spent, true, NOW, S)).toBe(false);
-  // after the reset it is measured right away
-  expect(pollDue(spent, true, NOW + HOUR + 1, S)).toBe(true);
+// The threshold (90 %) is not the limit (100 %): an exhausted account keeps being used (pinned,
+// all-exhausted branch) and its numbers keep climbing. Waiting for the reset froze the Discord board
+// on 90 % for hours and on 99 % for two days.
+test("pollDue: an exhausted account is still measured, at the idle cadence even with a lease", () => {
+  const spent = usage({ seven_day_pct: 95, seven_day_resets_at: NOW + 48 * HOUR, fetched_at: NOW - 301_000 });
+  expect(pollDue(spent, true, NOW, S)).toBe(true);
+  expect(pollDue({ ...spent, fetched_at: NOW - 100_000 }, true, NOW, S)).toBe(false);
 });
 
 // The backoff after an error ESCALATES. It used to be fixed (4× idle = 20 min) right from the first error,

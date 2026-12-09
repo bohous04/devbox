@@ -1464,7 +1464,7 @@ setInterval(() => {
   })();
 }, 10 * 60_000);
 // Account quotas: tick every 30 s, but only what is due is actually measured (pollDue —
-// active account ~60 s, idle ~5 min, exhausted until reset). Without accounts it is a no-op.
+// active account ~60 s, idle ~5 min, exhausted ~5 min). Without accounts it is a no-op.
 // Alerts are computed RIGHT after the poll finishes, not in a separate tick — otherwise they would
 // look at half-written (currently being overwritten) account_usage rows. Sent messages are
 // remembered by key so the same warning is not sent every half minute; the key
