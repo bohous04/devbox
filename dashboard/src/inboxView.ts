@@ -136,12 +136,6 @@ export function shortAgo(ms: number): string {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
-/** A project's badge letters: up to two from its name's words. */
-export function projectBadge(project: string): string {
-  const words = project.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-  return (words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? "?").slice(0, 2)).toUpperCase();
-}
-
 /** The badge colours there are (Inbox.tsx BADGE, the Apple apps' InboxTone.badge). */
 export const BADGE_SLOTS = 8;
 
