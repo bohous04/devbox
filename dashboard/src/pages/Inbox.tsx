@@ -10,6 +10,7 @@ import { api } from "../api";
 import { AgentLogo, logoForAgent } from "../components/agentLogos";
 import { AppPage, Chevron, Collapse, RowsSkeleton } from "../components/primitives";
 import { SettleProblem } from "../components/SettleProblem";
+import { UsageBars } from "../components/UsageBars";
 import { agoLabel } from "../format";
 import { profileFor } from "../newSession";
 import { endedHref, endedMetaTail, endedSecondLine, endedTitle, settledShelf, upsertEnded } from "../endedView";
@@ -490,6 +491,7 @@ export function Inbox() {
                 </Shelf>
               </div>
             ) : null}
+            <UsageBars />
             <div className="sticky bottom-20 z-10 mt-3 flex flex-col gap-2 px-3 lg:bottom-4">
               <SettleProblem />
               <SettleNotice onUndo={undo} />
