@@ -57,7 +57,8 @@ const AS_ROOT = ["-u", "0"];
  *  seed (a fresh devbox before the first agent-sync, or a deleted claude-home) the profile
  *  is created with `{}` — fine, the container has a single project `/workspace`, so the
  *  trust dialog appears at most once, just without MCP servers. On the mac, with 100+ projects,
- *  seeding is done by hand (runbook).
+ *  seeding is done by hand (runbook). Later MCP changes reach existing profiles through
+ *  agent-sync and `syncProfileMcpScript` below.
  *
  *  chown stays HERE, not in the linker: on the mac uid 1000 would be nonsense. */
 export function provisionScript(): string {
@@ -69,6 +70,51 @@ ${LINKER} /profile /shared /home/dev/.claude /shared/.claude.json
 chown -R 1000:1000 /profile
 chmod 700 /profile
 chmod 600 /profile/.credentials.json`;
+}
+
+/** Copies `mcpServers` from claude-home's `.claude.json` into a profile's `.claude.json`
+ *  (DEVBOX-208). The seed above runs only once, at provisioning, so without this a server
+ *  removed from the vault stayed in every profile forever and a changed definition never
+ *  arrived. Without `prune` it adds and updates and only lists the profile's extra servers;
+ *  with `prune` the profile ends up an exact copy, matching `agent-sync --prune`.
+ *
+ *  Runs as uid 1000 with jq inside the container, so definitions (they carry tokens) never
+ *  pass through the host or a log: stdout is a JSON summary of server names only, and jq's
+ *  own errors (they quote values) are replaced by fixed messages.
+ *
+ *  Both files are snapshotted once and every check reads the snapshots. The new file replaces
+ *  the old one with `mv` (sessions read `.claude.json` all the time and must never see it half
+ *  written), and only if the profile is still byte-identical to the snapshot: a session that
+ *  saved meanwhile would otherwise lose that save. Then the run fails and is simply repeated.
+ *  A profile that is not one JSON object, and empty claude-home servers, are errors: never
+ *  "write an empty file" or "remove everything". */
+export function syncProfileMcpScript(prune: boolean, profile = "/profile", shared = "/shared"): string {
+  return `set -eu
+umask 077
+f='${profile}/.claude.json'
+[ -f "$f" ] || { echo '{"skipped":"no .claude.json"}'; exit 0; }
+fail() { echo "$1" >&2; exit 1; }
+w=$(mktemp -d "$f.mcp-sync.XXXXXX")
+trap 'rm -rf "$w"' EXIT
+cp "$f" "$w/profile"; cp '${shared}/.claude.json' "$w/shared"
+jq -e '(.mcpServers // {}) | type == "object" and length > 0' "$w/shared" >/dev/null 2>&1 \\
+  || fail "claude-home has no MCP servers, profile left alone"
+jq -se 'length == 1 and (.[0] | type == "object") and ((.[0].mcpServers // {}) | type == "object")' "$w/profile" >/dev/null 2>&1 \\
+  || fail "profile .claude.json is not one JSON object with an mcpServers object, left alone"
+jq -nc --argjson prune ${prune} --slurpfile a "$w/profile" --slurpfile s "$w/shared" \\
+  '($a[0].mcpServers // {}) as $h | $s[0].mcpServers as $w
+   | {added: [$w | keys[] | select(. as $k | $h | has($k) | not)],
+      changed: [$w | keys[] | select(. as $k | ($h | has($k)) and $h[$k] != $w[$k])],
+      (if $prune then "removed" else "extra" end): [$h | keys[] | select(. as $k | $w | has($k) | not)]}' \\
+  > "$w/summary" 2>/dev/null || fail "comparing MCP servers failed"
+cat "$w/summary"
+jq -e '.added + .changed + (.removed // []) | length == 0' "$w/summary" >/dev/null && exit 0
+jq --argjson prune ${prune} --slurpfile s "$w/shared" \\
+  '.mcpServers = (if $prune then $s[0].mcpServers else (.mcpServers // {}) + $s[0].mcpServers end)' \\
+  "$w/profile" > "$w/new" 2>/dev/null || fail "building the new .claude.json failed"
+[ -s "$w/new" ] || fail "building the new .claude.json produced nothing"
+cmp -s "$f" "$w/profile" || fail "a session changed .claude.json meanwhile, run agent-sync again"
+mv "$w/new" "$f"`;
 }
 
 export async function provisionProfile(d: ProfileDeps, id: string, credentials: string): Promise<void> {

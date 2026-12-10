@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   accountMountList, isValidAccountId, parseAuthStatus, profileIdentity, profileMount,
   profilePath, profileVolume, provisionProfile, provisionScript, readProfileCredentials,
-  removeProfile, writeProfileCredentials, type ProfileDeps,
+  removeProfile, syncProfileMcpScript, writeProfileCredentials, type ProfileDeps,
 } from "../src/accountProfiles";
 
 const LINKER = join(import.meta.dir, "..", "..", "image", "link-shared-profile.sh");
@@ -368,4 +368,94 @@ test("removeProfile throws on an error other than 'in use' and does not touch th
   const { d, calls } = fake([{ code: 1, stderr: "Cannot connect to the Docker daemon" }]);
   await expect(removeProfile(d, "primary")).rejects.toThrow(/primary/);
   expect(calls).toHaveLength(1);
+});
+
+// syncProfileMcpScript runs with real jq/sh against temp dirs — the script is the whole logic.
+function mcpDirs(profileServers: Record<string, unknown> | null, sharedServers: Record<string, unknown>) {
+  const profile = mkdtempSync(join(tmpdir(), "acct-profile-"));
+  const shared = mkdtempSync(join(tmpdir(), "acct-shared-"));
+  if (profileServers) writeFileSync(join(profile, ".claude.json"), JSON.stringify({ numStartups: 7, mcpServers: profileServers }));
+  writeFileSync(join(shared, ".claude.json"), JSON.stringify({ numStartups: 1, mcpServers: sharedServers }));
+  return { profile, shared };
+}
+function runMcpSync(prune: boolean, profile: string, shared: string) {
+  const p = Bun.spawnSync(["sh", "-c", syncProfileMcpScript(prune, profile, shared)], { stdout: "pipe", stderr: "pipe" });
+  return { code: p.exitCode, out: p.stdout.toString().trim(), err: p.stderr.toString() };
+}
+const readProfile = (dir: string) => JSON.parse(readFileSync(join(dir, ".claude.json"), "utf8"));
+
+test("syncProfileMcpScript: adds and updates from claude-home, keeps extras and other keys without --prune", () => {
+  const { profile, shared } = mcpDirs(
+    { old: { command: "old" }, same: { command: "s" }, coolify: { command: "npx", env: { T: "stale" } } },
+    { same: { command: "s" }, coolify: { command: "npx", env: { T: "fresh" } }, docs: { command: "d" } });
+  const r = runMcpSync(false, profile, shared);
+  expect(r.code).toBe(0);
+  expect(JSON.parse(r.out)).toEqual({ added: ["docs"], changed: ["coolify"], extra: ["old"] });
+  const j = readProfile(profile);
+  expect(j.numStartups).toBe(7);   // only mcpServers is touched
+  expect(Object.keys(j.mcpServers).sort()).toEqual(["coolify", "docs", "old", "same"]);
+  expect(j.mcpServers.coolify.env.T).toBe("fresh");
+  // the summary carries names only, never definitions (they hold tokens)
+  expect(r.out).not.toContain("fresh");
+});
+
+test("syncProfileMcpScript: --prune makes the profile an exact copy of claude-home", () => {
+  const { profile, shared } = mcpDirs({ old: { command: "old" }, same: { command: "s" } }, { same: { command: "s" }, docs: { command: "d" } });
+  const r = runMcpSync(true, profile, shared);
+  expect(JSON.parse(r.out)).toEqual({ added: ["docs"], changed: [], removed: ["old"] });
+  expect(readProfile(profile).mcpServers).toEqual({ same: { command: "s" }, docs: { command: "d" } });
+  expect((statSync(join(profile, ".claude.json")).mode & 0o777)).toBe(0o600);
+});
+
+test("syncProfileMcpScript: an unchanged profile is not rewritten", () => {
+  const { profile, shared } = mcpDirs({ same: { command: "s" } }, { same: { command: "s" } });
+  const before = statSync(join(profile, ".claude.json")).mtimeMs;
+  const r = runMcpSync(true, profile, shared);
+  expect(JSON.parse(r.out)).toEqual({ added: [], changed: [], removed: [] });
+  expect(statSync(join(profile, ".claude.json")).mtimeMs).toBe(before);
+});
+
+test("syncProfileMcpScript: a profile without .claude.json is skipped, not created", () => {
+  const { profile, shared } = mcpDirs(null, { same: { command: "s" } });
+  const r = runMcpSync(true, profile, shared);
+  expect(r.code).toBe(0);
+  expect(JSON.parse(r.out)).toEqual({ skipped: "no .claude.json" });
+  expect(existsSync(join(profile, ".claude.json"))).toBe(false);
+});
+
+test("syncProfileMcpScript: empty claude-home servers never wipe a profile", () => {
+  const { profile, shared } = mcpDirs({ keep: { command: "k" } }, {});
+  const r = runMcpSync(true, profile, shared);
+  expect(r.code).not.toBe(0);
+  expect(readProfile(profile).mcpServers).toEqual({ keep: { command: "k" } });
+});
+
+test("syncProfileMcpScript: an empty, null or multi-document profile is left alone", () => {
+  for (const body of ["", "null", '{"a":1}{"b":2}', '{"mcpServers":["x"]}']) {
+    const { profile, shared } = mcpDirs(null, { same: { command: "secret-token-value" } });
+    writeFileSync(join(profile, ".claude.json"), body);
+    const r = runMcpSync(true, profile, shared);
+    expect(r.code).not.toBe(0);
+    expect(readFileSync(join(profile, ".claude.json"), "utf8")).toBe(body);
+    expect(r.err).not.toContain("secret-token");   // jq's own messages quote values
+  }
+});
+
+test("syncProfileMcpScript: a missing claude-home config fails and leaves no temp files", () => {
+  const { profile, shared } = mcpDirs({ keep: { command: "k" } }, {});
+  rmSync(join(shared, ".claude.json"));
+  expect(runMcpSync(true, profile, shared).code).not.toBe(0);
+  expect(readdirSync(profile)).toEqual([".claude.json"]);
+});
+
+test("syncProfileMcpScript: a save by a session during the sync is not overwritten", () => {
+  const { profile, shared } = mcpDirs({ old: { command: "old" } }, { docs: { command: "d" } });
+  // A cp that lets a "session" save the profile right after the snapshot is taken.
+  const bin = mkdtempSync(join(tmpdir(), "acct-bin-"));
+  writeFileSync(join(bin, "cp"), `#!/bin/sh\n/bin/cp "$@"\ncase "$1" in */acct-profile-*/.claude.json) printf ' ' >> "$1" ;; esac\n`, { mode: 0o755 });
+  const p = Bun.spawnSync(["sh", "-c", syncProfileMcpScript(true, profile, shared)],
+    { stdout: "pipe", stderr: "pipe", env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  expect(p.exitCode).not.toBe(0);
+  expect(p.stderr.toString()).toContain("changed .claude.json meanwhile");
+  expect(readProfile(profile).mcpServers).toEqual({ old: { command: "old" } });
 });

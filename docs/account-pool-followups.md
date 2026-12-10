@@ -20,9 +20,6 @@ marked ⚑ have a real impact; the rest is cosmetic, which the final review asse
   the turn of a healthy neighbour. Same cause: a split session whose **both** leases are older than
   `leaseMaxAgeMs` can mask a needed switch. Both are solved by reading the pane's actual
   `CLAUDE_CONFIG_DIR` (e.g. from `/proc/<pid>/environ`).
-- **MCP servers registered after the profile was provisioned do not get into it.** `.claude.json` is
-  intentionally per profile and `agent-sync` writes only into `claude-home`. A session on such a profile then
-  silently lacks the new server.
 
 ## Minor items
 

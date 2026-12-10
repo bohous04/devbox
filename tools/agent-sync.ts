@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { alreadyConfigured, buildAgySyncCommands, buildCodexSyncCommands, buildGrokSyncCommands, buildPruneCommands, buildSyncCommands, describeCommand, desiredMcpNames, isSecretBearingCommand, parseAgyMcpNames, parseClaudeMcpNames, parseTomlMcpNames, type ClaudeSetup } from "../devd/src/claudeSetup";
 import { loadSecrets, readMcpServers } from "../devd/src/config";
+import { isValidAccountId, profileVolume, syncProfileMcpScript } from "../devd/src/accountProfiles";
 import { sh } from "../cli/src/sh";
 
 const configDir = process.env.DEVD_CONFIG_DIR ?? "/etc/devd/config";
@@ -71,6 +72,8 @@ const wrap = (cmd: string[]) =>
 const mounts = ["-v", "claude-home:/home/dev/.claude", "-v", "codex-home:/home/dev/.codex", "-v", "grok-home:/home/dev/.grok", "-v", "antigravity-home:/home/dev/.gemini"];
 const all = [...cmds, ...codex.cmds, ...grok.cmds, ...agy.cmds];
 let failed = 0;
+// Failures that leave claude-home incomplete; the account profiles copy from it (see below).
+let claudeFailed = 0;
 let already = 0;
 for (const cmd of all) {
   const r = sh(process.cwd(), "docker", "run", "--rm", ...mounts, ...ghMount, image, ...wrap(cmd));
@@ -85,6 +88,7 @@ for (const cmd of all) {
   }
   else {
     failed++;
+    if (cmd[0] === "claude") claudeFailed++;
     // A secret-bearing command (http_headers append, mcp add-json, mcp add --env/-e/-H) must
     // not be printed even via stderr/stdout — they could contain the command text (and thus the
     // token) back if the CLI echoed its arguments on error; shortening the label
@@ -130,9 +134,36 @@ if (dump.code !== 0) {
       for (const r of removals) {
         const res = sh(process.cwd(), "docker", "run", "--rm", ...mounts, image, ...r.cmd);
         if (res.code === 0) console.log(`ok:   ${r.agent} mcp remove ${r.name}`);
-        else { failed++; console.error(`FAIL: ${r.agent} mcp remove ${r.name}\n${(res.stderr || res.stdout).trim().slice(0, 400)}`); }
+        else { failed++; if (r.agent === "claude") claudeFailed++; console.error(`FAIL: ${r.agent} mcp remove ${r.name}\n${(res.stderr || res.stdout).trim().slice(0, 400)}`); }
       }
     }
+  }
+}
+
+// --- Account profiles ------------------------------------------------------------------
+// Each account profile (`claude-acct-<id>`, CLAUDE_CONFIG_DIR of its sessions) has its own
+// `.claude.json`, seeded from claude-home only when the profile was created. Copy the result
+// of the sync above into every profile, or removed servers stay there forever (DEVBOX-208).
+// Not after a Claude failure: a failed add-json right after its remove leaves that server
+// missing in claude-home, and --prune would then remove it from every profile too. Codex, Grok
+// and Antigravity failures do not touch claude-home, so they do not block this.
+if (claudeFailed > 0) {
+  console.error("WARNING: account profiles not synced — fix the Claude errors above and run again.");
+} else if (Object.keys(mcpServers).length > 0) {
+  const volumes = sh(process.cwd(), "docker", "volume", "ls", "--format", "{{.Name}}");
+  if (volumes.code !== 0) { failed++; console.error(`FAIL: listing account profiles: ${volumes.stderr.trim()}`); }
+  const ids = volumes.stdout.split("\n").filter((v) => v.startsWith("claude-acct-"))
+    .map((v) => v.slice("claude-acct-".length)).filter(isValidAccountId);
+  for (const id of ids) {
+    const r = sh(process.cwd(), "docker", "run", "--rm", "-u", "1000", "-v", `${profileVolume(id)}:/profile`,
+      "-v", "claude-home:/shared:ro", image, "sh", "-c", syncProfileMcpScript(prune));
+    if (r.code !== 0) { failed++; console.error(`FAIL: profile ${id} MCP: ${r.stderr.trim().slice(0, 400)}`); continue; }
+    let s: Record<string, string | string[]>;
+    try { s = JSON.parse(r.stdout.trim()) as Record<string, string | string[]>; }
+    catch { failed++; console.error(`FAIL: profile ${id} MCP: unexpected output`); continue; }
+    const parts = Object.entries(s).filter(([, v]) => v.length).map(([k, v]) => `${k} ${[v].flat().join(", ")}`);
+    console.log(`ok:   profile ${id} MCP: ${parts.length ? parts.join("; ") : "up to date"}`);
+    if (!prune && s.extra?.length) console.log(`      (run with --prune to remove the extra servers from profile ${id})`);
   }
 }
 
