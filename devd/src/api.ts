@@ -1183,9 +1183,15 @@ export function createApp(d: ApiDeps): Hono {
     if (!row) return c.json({ error: "unknown ended session" }, 404);
     // The new session starts with instructions, so the same rule as a first prompt (POST /api/sessions).
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "an ended session can only be continued from the dashboard or a trusted device, not from a container" }, 403);
-    // Clients from before `agent` send no body.
-    const body = (await c.req.json().catch(() => null)) as { agent?: unknown } | null;
-    const requested = typeof body === "object" && body !== null ? body.agent : undefined;
+    // Clients from before `agent` send no body; anything else must be a JSON object, so a mangled request for another
+    // agent is refused instead of continuing on the ended session's own.
+    const raw = await c.req.text();
+    let body: unknown = {};
+    if (raw.trim() !== "") {
+      try { body = JSON.parse(raw); } catch { body = undefined; }
+      if (typeof body !== "object" || body === null || Array.isArray(body)) return c.json({ error: "the body must be a JSON object ({ agent }) or empty" }, 400);
+    }
+    const requested = (body as { agent?: unknown }).agent;
     if (requested !== undefined && !isAgentName(requested)) return c.json({ error: `unknown agent ${String(requested)} (${AGENT_IDS.join("|")})` }, 400);
     const agent = requested ?? row.agent;
     if (!isAgentName(agent)) return c.json({ error: `the ended session's agent ${row.agent} is no longer known` }, 409);
@@ -1236,7 +1242,7 @@ export function createApp(d: ApiDeps): Hono {
         ...(row.runtime === "tmux" && prompt !== undefined ? { firstPrompt: prompt } : {}),
       });
       linkOpenedChat(r, row.runtime === "chat" ? prompt : undefined);
-      const out: ContinueResult = { mode: plan.mode, sessionId: r.session.id, runtime: row.runtime, reason: plan.mode === "handoff" ? plan.reason : null };
+      const out: ContinueResult = { mode: plan.mode, sessionId: r.session.id, runtime: row.runtime, reason: plan.mode === "handoff" ? plan.reason : null, agent };
       return c.json(out, 201);
     } catch (e) {
       if (e instanceof FirstPromptRefused) return c.json({ error: e.message }, 409);

@@ -309,7 +309,11 @@ final class EndedSessionTests: XCTestCase {
     }
 
     func testContinueInAnotherAgentSendsItsNameAndThePlainOneNoBody() async throws {
-        MockURLProtocol.handler = { _ in .init(statusCode: 201, data: Data(#"{"mode":"handoff","sessionId":"dev-new","runtime":"chat","reason":null}"#.utf8)) }
+        MockURLProtocol.handler = { req in
+            // The plain continue from an older devd: no `agent` in the answer, which is fine when none was asked for.
+            let agent = req.url?.path == "/api/ended/e1/continue" ? #","agent":"codex""# : ""
+            return .init(statusCode: 201, data: Data(#"{"mode":"handoff","sessionId":"dev-new","runtime":"chat","reason":null\#(agent)}"#.utf8))
+        }
         let continues = EndedContinues()
         _ = try await continues.start("e1", client: client(), agent: "codex")
         _ = try await continues.start("e2", client: client())
@@ -325,6 +329,20 @@ final class EndedSessionTests: XCTestCase {
         }
         XCTAssertEqual(MockURLProtocol.capturedRequests.map { $0.url?.path }, ["/api/ended/e1/continue", "/api/ended/e2/continue"])
         XCTAssertEqual(bodies, [#"{"agent":"codex"}"#, ""])
+    }
+
+    func testContinueInAnotherAgentOnAnOlderDevdIsAnErrorNotASuccess() async throws {
+        // An older devd ignores the body and continues on the ended session's own agent: its answer names no agent,
+        // or another one than asked for.
+        for answer in [#""#, #","agent":"claude""#] {
+            MockURLProtocol.handler = { _ in .init(statusCode: 201, data: Data(#"{"mode":"resume","sessionId":"dev-new","runtime":"chat","reason":null\#(answer)}"#.utf8)) }
+            do {
+                _ = try await EndedContinues().start("e1", client: client(), agent: "codex")
+                XCTFail("a continue in another agent that devd did not do must not count as done")
+            } catch {
+                XCTAssertEqual(chatErrorText(error), "devd is too old to continue in another agent (it started dev-new on the ended session's agent): update devd")
+            }
+        }
     }
 
     func testASecondContinueOfTheSameTranscriptJoinsTheFirst() async throws {

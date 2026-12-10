@@ -129,7 +129,7 @@ test("continue opens a new chat session in the same repo with the handoff as its
   const t = setup();
   const r = await t.a.fetch(post(`/api/ended/${ID}/continue`));
   expect(r.status).toBe(201);
-  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "chat", reason: null });
+  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "chat", reason: null, agent: "claude" });
   expect(t.opened).toEqual([{ folder: "acme", project: "acme", repo: "app", agent: "claude", runtime: "chat", fresh: true, handoff: expect.stringContaining("Make the header sticky") }]);
   expect(t.firstTurns.length).toBe(1);
   expect(t.firstTurns[0]![1]).toContain("/run/devd/ended-transcript.md");
@@ -185,7 +185,7 @@ test("continue resumes the Claude conversation: the new session gets its jsonl a
     expect(((await (await t.a.fetch(new Request("http://x/api/ended"))).json()) as { items: EndedSession[] }).items[0]!.continueMode).toBe("resume");
     const r = await t.a.fetch(post(`/api/ended/${ID}/continue`));
     expect(r.status).toBe(201);
-    expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime, reason: null });
+    expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime, reason: null, agent: "claude" });
     expect(t.opened).toEqual([{ folder: "acme", project: "acme", repo: "app", agent: "claude", runtime, fresh: true,
       resume: { harness: "claude", thread: THREAD, jsonl: Buffer.from('{"type":"user"}\n') } }]);
     expect(t.firstTurns).toEqual([]);
@@ -196,7 +196,7 @@ test("continue resumes the Claude conversation: the new session gets its jsonl a
 test("continue resumes a Codex chat thread by its id alone; a tmux Codex session hands off", async () => {
   const t = setup({ codex: true });
   const r = await t.a.fetch(post(`/api/ended/${ID}/continue`));
-  expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime: "chat", reason: null });
+  expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime: "chat", reason: null, agent: "codex" });
   expect(t.opened).toEqual([{ folder: "acme", project: "acme", repo: "app", agent: "codex", runtime: "chat", fresh: true,
     resume: { harness: "codex", thread: THREAD } }]);
   expect(t.firstTurns).toEqual([]);
@@ -210,7 +210,7 @@ const ACCOUNT_B = "0c0c0c0c-0000-4000-8000-00000000000b";
 test("continue copies a tmux Codex conversation into the account the new session gets and resumes it there (DEVBOX-100)", async () => {
   const t = setup({ codex: true, runtime: "tmux", codexAccount: ACCOUNT_A, resumeCopy: async () => ({ account: ACCOUNT_B }) });
   const r = await t.a.fetch(post(`/api/ended/${ID}/continue`));
-  expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime: "tmux", reason: null });
+  expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime: "tmux", reason: null, agent: "codex" });
   expect(t.copies).toEqual([[ACCOUNT_A, THREAD]]);
   // Its conversation is in the account's home, not the chat sessions' shared one.
   expect(t.looked).toEqual([]);
@@ -222,7 +222,7 @@ test("a tmux Codex conversation that cannot be copied, or whose account was neve
   const reason = "the Codex conversation could not be copied to the account Work: The selected account already has a different copy of this conversation; both were left unchanged";
   const t = setup({ codex: true, runtime: "tmux", codexAccount: ACCOUNT_A, resumeCopy: async () => ({ reason }) });
   const r = await t.a.fetch(post(`/api/ended/${ID}/continue`));
-  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "tmux", reason });
+  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "tmux", reason, agent: "codex" });
   expect(t.opened[0]!.resume).toBeUndefined();
   expect(t.opened[0]!.handoff).toContain("Make the header sticky");
   expect(t.opened[0]!.firstPrompt).toContain(reason);
@@ -241,7 +241,7 @@ test("a Codex conversation gone from the shared home hands off the ended transcr
   const reason = `the Codex conversation ${THREAD} is no longer in the shared Codex home`;
   const t = setup({ codex: true, sharedRollout: reason });
   const r = await t.a.fetch(post(`/api/ended/${ID}/continue`));
-  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "chat", reason });
+  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "chat", reason, agent: "codex" });
   expect(t.opened[0]!.resume).toBeUndefined();
   expect(t.opened[0]!.handoff).toContain("Make the header sticky");
   expect(t.firstTurns[0]![1]).toContain(reason);
@@ -251,7 +251,7 @@ test("a resume the image cannot take, or a conversation gone since the list, han
   const t = setup({ claude: true, imageBlock: "the session image predates resume support (rebuild it with devbox-update)" });
   const r = await t.a.fetch(post(`/api/ended/${ID}/continue`));
   expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "chat",
-    reason: "the session image predates resume support (rebuild it with devbox-update)" });
+    reason: "the session image predates resume support (rebuild it with devbox-update)", agent: "claude" });
   expect(t.opened[0]!.resume).toBeUndefined();
   // The new session's first message says it too, where the user reads it.
   expect(t.firstTurns[0]![1]).toContain("could not be resumed: the session image predates resume support");
@@ -270,7 +270,7 @@ test("continue in another agent hands the transcript to a new session of that ag
   const t = setup({ claude: true });
   const r = await t.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent: "codex" }));
   expect(r.status).toBe(201);
-  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "chat", reason: null });
+  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "chat", reason: null, agent: "codex" });
   expect(t.opened).toEqual([{ folder: "acme", project: "acme", repo: "app", agent: "codex", runtime: "chat", fresh: true, handoff: expect.stringContaining("Make the header sticky") }]);
   expect(t.firstTurns[0]![1]).toContain("It ran on Claude Code, not on you");
   expect(t.firstTurns[0]![1]).toContain("/run/devd/ended-transcript.md");
@@ -281,12 +281,24 @@ test("continue in another agent hands the transcript to a new session of that ag
   expect(String(tmux.opened[0]!.firstPrompt)).toContain("It ran on Claude Code, not on you");
 });
 
-test("continue naming the ended session's own agent, or a body without one, is the plain continue", async () => {
-  for (const body of [{ agent: "claude" }, {}, null]) {
+const postRaw = (path: string, body: string) => new Request(`http://x${path}`, { method: "POST", headers: { "content-type": "application/json" }, body });
+
+test("continue naming the ended session's own agent, an object without one, or no body at all is the plain continue", async () => {
+  for (const body of [JSON.stringify({ agent: "claude" }), "{}", "", " \n"]) {
     const t = setup({ claude: true });
-    const r = await t.a.fetch(postJson(`/api/ended/${ID}/continue`, body));
-    expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime: "chat", reason: null });
+    const r = await t.a.fetch(postRaw(`/api/ended/${ID}/continue`, body));
+    expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime: "chat", reason: null, agent: "claude" });
     expect(t.opened[0]).toMatchObject({ agent: "claude", resume: { harness: "claude", thread: THREAD } });
+  }
+});
+
+test("a body that is not a JSON object is refused, never read as no body; nothing is opened", async () => {
+  for (const body of ['{"agent":"codex"', '"codex"', "[]", "null", "codex"]) {
+    const t = setup({ claude: true });
+    const r = await t.a.fetch(postRaw(`/api/ended/${ID}/continue`, body));
+    expect(r.status).toBe(400);
+    expect(await error(r)).toContain("a JSON object");
+    expect(t.opened).toEqual([]);
   }
 });
 

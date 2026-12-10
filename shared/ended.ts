@@ -60,4 +60,7 @@ export interface ContinueResult {
   /** Why a conversation that should have resumed was handed off instead (no jsonl, an image that predates resume);
    *  null when it resumed, or when resume does not exist for its agent. The new session's first message says it too. */
   reason: string | null;
+  /** The agent the new session runs. A client that asked for another agent checks it: a devd that predates
+   *  ContinueRequest ignores the body and sends none. */
+  agent: string;
 }

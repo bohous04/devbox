@@ -70,7 +70,7 @@ test("Continue in… offers the other agents, the ones the runtime cannot run di
 test("a second continue of the same transcript joins the one in flight", async () => {
   let calls = 0;
   let finish!: () => void;
-  const start = (id: string) => { calls++; return new Promise<{ mode: "handoff"; sessionId: string; runtime: "chat"; reason: null }>((r) => { finish = () => r({ mode: "handoff", sessionId: `${id}-new`, runtime: "chat", reason: null }); }); };
+  const start = (id: string) => { calls++; return new Promise<{ mode: "handoff"; sessionId: string; runtime: "chat"; reason: null; agent: string }>((r) => { finish = () => r({ mode: "handoff", sessionId: `${id}-new`, runtime: "chat", reason: null, agent: "claude" }); }); };
   const a = continueOnce("e1", start);
   const b = continueOnce("e1", start);
   expect(calls).toBe(1);
