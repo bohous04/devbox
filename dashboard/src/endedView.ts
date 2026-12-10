@@ -1,7 +1,8 @@
 import type { ContinueMode, ContinueResult, EndedRemoved, EndedSession } from "../../shared/ended";
 import type { InboxItem } from "../../shared/thread";
 import { sessionTitle } from "./inboxView";
-import { profileFor } from "./newSession";
+import { AGENT_IDS, AGENT_PROFILES, chatRuntimeBlock, profileFor, tmuxRuntimeBlock } from "./newSession";
+import type { SwitchOption } from "./switchView";
 
 /** An SSE `inbox-ended` event: a transcript that was just kept replaces its row, a hidden or purged one leaves. */
 export function upsertEnded(list: EndedSession[], next: EndedSession | EndedRemoved): EndedSession[] {
@@ -54,6 +55,17 @@ export function keptWorktreeNote(e: Pick<EndedSession, "keptWorktree" | "keptWor
 /** Continue on the transcript page: a handoff needs the transcript; a resume does not. */
 export function canContinue(e: Pick<EndedSession, "transcript" | "continueMode">): boolean {
   return e.transcript !== "missing" || e.continueMode === "resume";
+}
+
+/** "Continue in…" on the transcript page: every agent but the ended session's own (that one is the Continue button).
+ *  Another agent cannot take the conversation, so devd hands it the transcript (POST /api/ended/:id/continue with
+ *  `agent`): none without one. The ones the session's runtime cannot run are disabled with devd's reason. */
+export function continueAgentOptions(e: Pick<EndedSession, "agent" | "runtime" | "transcript">): SwitchOption[] {
+  if (e.transcript === "missing") return [];
+  return AGENT_IDS.filter((id) => id !== e.agent).map((id) => ({
+    value: id, label: AGENT_PROFILES[id].label, detail: null, current: false, warning: null,
+    disabled: e.runtime === "chat" ? chatRuntimeBlock(id, "vps") : tmuxRuntimeBlock(id),
+  }));
 }
 
 const continuing = new Map<string, Promise<ContinueResult>>();

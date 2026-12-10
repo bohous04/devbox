@@ -9,7 +9,7 @@ import { join } from "node:path";
 import type { ContinueMode, EndedSession, TranscriptState } from "../../shared/ended";
 import type { ThreadItem } from "../../shared/thread";
 import { threadTitle } from "../../shared/threadTitle";
-import { chatHarness, isAgentName } from "./agents";
+import { AGENTS, chatHarness, isAgentName } from "./agents";
 import type { SessionRow } from "./db";
 import { ThreadStore } from "./threadStore";
 
@@ -82,8 +82,11 @@ export function continueMode(row: EndedRow): ContinueMode {
 }
 
 /** The plan continue carries out. `imageBlock`: why the session image cannot take a resume (an image built before
- *  it could), null when it can. The conversation is read here, once, without following a link, off the event loop. */
-export async function continuePlan(row: EndedRow, imageBlock: string | null): Promise<ContinuePlan> {
+ *  it could), null when it can. `agent`: the agent the new session runs; another than the ended session's always
+ *  hands off, without a reason (nothing failed: a native conversation is only its own agent's to resume). The
+ *  conversation is read here, once, without following a link, off the event loop. */
+export async function continuePlan(row: EndedRow, imageBlock: string | null, agent: string = row.agent): Promise<ContinuePlan> {
+  if (agent !== row.agent) return { mode: "handoff", reason: null };
   const block = resumeBlock(row);
   if (block !== null) return { mode: "handoff", reason: block.wired ? block.reason : null };
   if (imageBlock !== null) return { mode: "handoff", reason: imageBlock };
@@ -247,15 +250,19 @@ export function handoffTranscript(row: EndedRow): string {
 }
 
 /** The new session's first message: what the ended session was about, its last message and where the rest is. */
-/** `notResumed`: why the ended Claude conversation itself could not be resumed (continuePlan), said first. */
-export function handoffPrompt(row: EndedRow, notResumed: string | null = null): string {
+/** `notResumed`: why the ended Claude conversation itself could not be resumed (continuePlan), said first. `agent`:
+ *  the agent the new session runs; another one is told whose the transcript's assistant messages are, so it does not
+ *  take them for its own. */
+export function handoffPrompt(row: EndedRow, notResumed: string | null = null, agent: string = row.agent): string {
   // What reaches the agent is devd's own text; the quoted parts came from the agent and may carry control characters.
   // eslint-disable-next-line no-control-regex -- the point of the replace
   const plain = (t: string) => t.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
   const where = `${row.project}/${row.repo}${row.branch ? `, branch ${row.branch}` : ""}`;
+  const ranOn = isAgentName(row.agent) ? AGENTS[row.agent].label : plain(row.agent);
   return [
     ...(notResumed ? [`(The earlier conversation could not be resumed: ${plain(notResumed)}. This is a handoff instead.)`] : []),
     `This session continues an earlier one that has ended: "${plain(row.title)}" (${where}).`,
+    ...(agent !== row.agent ? [`It ran on ${ranOn}, not on you: its assistant messages are ${ranOn}'s.`] : []),
     ...(row.topic ? [`It started with: ${plain(row.topic)}`] : []),
     ...(row.last_text ? [`Its last message was: ${plain(row.last_text)}`] : []),
     `The whole earlier conversation is in ${HANDOFF_TRANSCRIPT}. Read it, then say in a few sentences where it left off and wait for what I want next.`,

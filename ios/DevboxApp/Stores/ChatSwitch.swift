@@ -78,6 +78,12 @@ enum ChatSwitch {
         return nil
     }
 
+    /// `tmuxRuntimeBlock(agent)`: a chat-only profile has no tmux launcher.
+    static func tmuxRuntimeBlock(_ agent: String) -> String? {
+        let p = profile(agent)
+        return p.chatOnly ? "\(p.label) runs only in chat sessions" : nil
+    }
+
     /// devd refuses a switch with 409 run-active while a run is active or a message is queued; not while the bridge
     /// awaits its target (the queued messages wait for exactly that).
     static func blocked(runs: [RunRow], target: ChatTarget) -> String? {

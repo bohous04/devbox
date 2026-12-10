@@ -287,6 +287,17 @@ enum InboxView {
     /// A handoff needs the transcript; a resume does not.
     static func canContinue(_ e: EndedSession) -> Bool { e.transcript != .missing || e.continueMode == .resume }
 
+    /// "Continue in…" (endedView.ts continueAgentOptions): every agent but the ended session's own (that one is the
+    /// Continue button). Another agent cannot take the conversation, so devd hands it the transcript: none without one.
+    /// The ones the session's runtime cannot run are disabled with devd's reason.
+    static func continueAgentOptions(_ e: EndedSession) -> [ChatSwitch.Option] {
+        guard e.transcript != .missing else { return [] }
+        return ChatSwitch.agentIds.filter { $0 != e.agent }.map { id in
+            ChatSwitch.Option(value: id, label: ChatSwitch.profile(id).label, current: false,
+                              disabled: e.runtime == .chat ? ChatSwitch.chatRuntimeBlock(id) : ChatSwitch.tmuxRuntimeBlock(id))
+        }
+    }
+
     /// A request the conversation still had open: in an ended session's transcript it will never be answered.
     static func openRequestLabel(inTranscript: Bool) -> String { inTranscript ? "No answer, session ended" : "waiting for an answer" }
 

@@ -1507,6 +1507,8 @@ struct EndedList: Decodable {
 struct ContinueResult: Decodable, Equatable {
     let mode: EndedSession.ContinueMode
     let sessionId: String
+    /// The agent the new session runs; nil from a devd that predates continuing in another agent.
+    let agent: String?
 }
 
 /// `GET /api/sessions/:id/snooze-reset`: when the active usage limit resets, or why "until reset" is not possible.

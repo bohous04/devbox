@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, ChevronDown } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import type { EndedSession } from "../../../shared/ended";
 import { isHousekeepingNotice, type ThreadSnapshot } from "../../../shared/thread";
 import { Button } from "@/components/ui/button";
-import { api } from "../api";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { api, type AgentName } from "../api";
 import { MessageList } from "../components/chat/MessageList";
 import { OlderItems } from "../components/chat/OlderItems";
+import { AgentGlyph, Section } from "../components/chat/Switchers";
 import { EmptyState, RowsSkeleton } from "../components/primitives";
-import { canContinue, continueInFlight, continueLabel, continueOnce, endedTitle, keptWorktreeNote, transcriptNote } from "../endedView";
+import { canContinue, continueAgentOptions, continueInFlight, continueLabel, continueOnce, endedTitle, keptWorktreeNote, transcriptNote } from "../endedView";
 import { criticRunIds, emptyHeld, hasOlderThan, olderBeforeSeq, prependOlder, tailView, THREAD_PAGE } from "../threadView";
 
 const NOTHING_QUEUED = new Set<string>();
@@ -64,12 +66,14 @@ function Transcript({ id }: { id: string }) {
   const view = thread ? tailView(thread.items.filter((i) => !isHousekeepingNotice(i)), more, thread.runs, thread.pending) : null;
 
   const title = ended ? endedTitle(ended) : null;
+  const otherAgents = ended ? continueAgentOptions(ended) : [];
   useEffect(() => { document.title = `devbox · ${title ?? id}`; }, [id, title]);
 
-  const start = () => {
+  /** `agent`: continue in another agent ("Continue in…"); none: the ended session's own. */
+  const start = (agent?: AgentName) => {
     setStarting(true);
     setStartErr(null);
-    continueOnce(id, api.continueEnded).then(
+    continueOnce(id, (x) => api.continueEnded(x, agent)).then(
       (r) => navigate(`/s/${encodeURIComponent(r.sessionId)}`),
       (e) => { setStarting(false); setStartErr((e as Error).message); },
     );
@@ -118,10 +122,31 @@ function Transcript({ id }: { id: string }) {
           <div className="sticky bottom-16 z-10 -mx-4 -mb-8 mt-8 bg-[var(--dock)] px-4 pb-3 pt-3 [--dock:var(--background)] before:pointer-events-none before:absolute before:inset-x-0 before:-top-8 before:h-8 before:bg-gradient-to-t before:from-[var(--dock)] before:to-transparent sm:-mx-6 sm:px-6 lg:bottom-0 lg:-mx-10 lg:-mb-10 lg:px-10 lg:pb-5 dark:[--dock:color-mix(in_oklab,var(--muted)_35%,var(--background))]">
             <div className="mx-auto flex w-full max-w-[42rem] flex-col gap-2 rounded-xl border border-border bg-card/60 px-4 py-3 sm:flex-row sm:items-center">
               <p className="min-w-0 flex-1 text-sm text-muted-foreground">This is only a transcript.</p>
-              {canContinue(ended) && (
-                <Button type="button" className="flex-none" disabled={starting} onClick={start}>
-                  {starting ? "Starting…" : continueLabel(ended.continueMode)}
-                </Button>
+              {(canContinue(ended) || otherAgents.length > 0) && (
+                <div className="flex flex-none flex-wrap gap-2">
+                  {canContinue(ended) && (
+                    <Button type="button" className="flex-none" disabled={starting} onClick={() => start()}>
+                      {starting ? "Starting…" : continueLabel(ended.continueMode)}
+                    </Button>
+                  )}
+                  {otherAgents.length > 0 && (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild disabled={starting}>
+                        <Button type="button" variant="outline" className="flex-none gap-1.5">
+                          Continue in…<ChevronDown aria-hidden="true" className="size-3.5 opacity-50" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" side="top" sideOffset={8} collisionPadding={16} className="w-72 max-w-[calc(100vw-2rem)]">
+                        {/* Another agent cannot resume this conversation: it starts with the transcript. */}
+                        <Section
+                          title="Hand this chat to a new session on" nameTooltip blocked={null} options={otherAgents}
+                          render={(o) => <span className="flex items-center gap-2"><AgentGlyph agent={o.value as AgentName} />{o.label}</span>}
+                          onPick={(o) => start(o.value as AgentName)}
+                        />
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  )}
+                </div>
               )}
             </div>
             {startErr && <p role="alert" className="mx-auto mt-2 w-full max-w-[42rem] text-sm text-destructive">Could not start the new session: {startErr}</p>}
