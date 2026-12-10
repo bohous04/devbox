@@ -250,7 +250,6 @@ struct MacInboxSidebar: View {
                 VStack(spacing: 0) {
                     shelves(pinned, now: now, seam: seam)
                     VStack(spacing: 0) {
-                        usageBars(now: now)
                         MacSettleNotice(settler: state.settler) { Task { await state.settler.undo(in: store) } }
                         footer
                     }
@@ -399,18 +398,6 @@ struct MacInboxSidebar: View {
         .background(MacTone.sidebar)
     }
 
-    /// Each account's weekly usage, under the shelves and over the footer, under a rule of its own (nothing while no
-    /// account is known). Counted with the footer, so the shelves leave it room.
-    @ViewBuilder
-    private func usageBars(now: Int) -> some View {
-        if !usage.rows(now: now).isEmpty {
-            UsageBarsBlock(store: usage, now: now, background: MacTone.sidebar, open: openLimits)
-                .padding(.horizontal, 12)
-                .background(MacTone.sidebar)
-                .overlay(alignment: .top) { Rectangle().fill(Theme.C.border).frame(height: 1 / 3).accessibilityHidden(true) }
-        }
-    }
-
     /// The Dashboard button and Settings (⌘,), anchored under the list; the connection only when it has a problem.
     private var footer: some View {
         MacSidebarFooter(store: store, showsConnection: false) { MacDashboardButton(action: openDashboard) }
@@ -426,14 +413,23 @@ struct MacInboxSidebar: View {
 
     /// The shelves, pinned under the list and over the footer, under a rule: what runs on its own, and
     /// what was put aside. A list of their own, sharing the selection, as tall as its rows up to `shelfShare` of the
-    /// sidebar and scrolling inside beyond that. Nothing, rule included, while every shelf is empty.
+    /// sidebar and scrolling inside beyond that. Each account's weekly usage is its last section: inside the list, the
+    /// bars count in its measured height and scroll with it, instead of growing the footer after the main list has
+    /// taken its insets. Nothing, rule included, while every shelf is empty and no account is known.
     @ViewBuilder
     private func shelves(_ pinned: [InboxView.Shelf], now: Int, seam: (list: [String], shelves: [String])) -> some View {
-        if !pinned.isEmpty {
-            let layout = MacSidebarLayout.ShelfLayout(shelves: pinned.map(\.label), rows: seam.shelves)
+        let usageRows = usage.rows(now: now).count
+        if !pinned.isEmpty || usageRows > 0 {
+            let layout = MacSidebarLayout.ShelfLayout(shelves: pinned.map(\.label), rows: seam.shelves, usageRows: usageRows)
             ScrollViewReader { proxy in
                 List(selection: $selection) {
                     ForEach(pinned, id: \.label) { group($0, now: now) }
+                    if usageRows > 0 {
+                        Section {
+                            UsageBarsBlock(store: usage, now: now, background: MacTone.sidebar, open: openLimits)
+                                .selectionDisabled()
+                        }
+                    }
                 }
                 .listStyle(.sidebar)
                 .focused($focusedList, equals: .shelves)
@@ -654,6 +650,9 @@ enum MacSidebarLayout {
     struct ShelfLayout: Equatable {
         let shelves: [String]
         let rows: [String]
+        /// The usage bars' rows under the shelves: a change re-measures the list from the estimate, which leaves the
+        /// bars out so it stays under the real height (a measurement can grow the block, never shrink it).
+        var usageRows = 0
     }
 
     /// The shelves' list height as measured, and for which layout.
