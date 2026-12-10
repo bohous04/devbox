@@ -292,6 +292,41 @@ final class EndedSessionTests: XCTestCase {
         XCTAssertEqual(InboxView.shelves(InboxView.group([]), ended: [try ended("e", endedAt: 1)])[0].rows.map(\.id), ["ended:e"])
     }
 
+    func testContinueInOffersTheOtherAgentsWithTheRuntimesBlocks() throws {
+        let edit = { (pairs: [(String, String)]) throws -> EndedSession in
+            let json = pairs.reduce(self.endedJSON("e", endedAt: 1)) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+            return try JSONDecoder().decode(EndedSession.self, from: Data(json.utf8))
+        }
+        let chat = InboxView.continueAgentOptions(try ended("e", endedAt: 1))
+        XCTAssertEqual(chat.map(\.value), ["claude-gemini", "claude-openrouter", "codex", "grok", "antigravity", "vibe"])
+        XCTAssertEqual(chat.filter { $0.disabled != nil }.map { [$0.value, $0.disabled!] }, [["antigravity", "Antigravity is not available in chat sessions yet"]])
+        XCTAssertEqual(chat.first { $0.value == "codex" }, ChatSwitch.Option(value: "codex", label: "Codex", current: false))
+        let tmux = InboxView.continueAgentOptions(try edit([(#""runtime":"chat""#, #""runtime":"tmux""#), (#""agent":"claude""#, #""agent":"codex""#)]))
+        XCTAssertEqual(tmux.map(\.value), ["claude", "claude-gemini", "claude-openrouter", "grok", "antigravity", "vibe"])
+        XCTAssertEqual(tmux.filter { $0.disabled != nil }.map { [$0.value, $0.disabled!] }, [["vibe", "Mistral Vibe runs only in chat sessions"]])
+        // Another agent always gets the handoff, which needs the transcript.
+        XCTAssertEqual(InboxView.continueAgentOptions(try edit([(#""continueMode":"handoff""#, #""continueMode":"resume","transcript":"missing""#)])), [])
+    }
+
+    func testContinueInAnotherAgentSendsItsNameAndThePlainOneNoBody() async throws {
+        MockURLProtocol.handler = { _ in .init(statusCode: 201, data: Data(#"{"mode":"handoff","sessionId":"dev-new","runtime":"chat","reason":null}"#.utf8)) }
+        let continues = EndedContinues()
+        _ = try await continues.start("e1", client: client(), agent: "codex")
+        _ = try await continues.start("e2", client: client())
+        let bodies = MockURLProtocol.capturedRequests.map { req -> String in
+            if let data = req.httpBody { return String(decoding: data, as: UTF8.self) }
+            guard let stream = req.httpBodyStream else { return "" }
+            stream.open()
+            defer { stream.close() }
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while stream.hasBytesAvailable { let n = stream.read(&buffer, maxLength: buffer.count); if n <= 0 { break }; data.append(buffer, count: n) }
+            return String(decoding: data, as: UTF8.self)
+        }
+        XCTAssertEqual(MockURLProtocol.capturedRequests.map { $0.url?.path }, ["/api/ended/e1/continue", "/api/ended/e2/continue"])
+        XCTAssertEqual(bodies, [#"{"agent":"codex"}"#, ""])
+    }
+
     func testASecondContinueOfTheSameTranscriptJoinsTheFirst() async throws {
         let continues = EndedContinues()
         var calls = 0

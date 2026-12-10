@@ -84,10 +84,11 @@ struct EndedTranscriptScreen: View {
         }
     }
 
-    private func startContinue() async {
+    /// `agent`: continue in another agent ("Continue in…"); nil: the ended session's own.
+    private func startContinue(agent: String? = nil) async {
         startError = nil
         do {
-            let r = try await continues.start(endedId, client: client)
+            let r = try await continues.start(endedId, client: client, agent: agent)
             onContinued(r.sessionId)
         } catch {
             startError = chatErrorText(error)
@@ -145,10 +146,19 @@ struct EndedTranscriptScreen: View {
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: 6) {
                 Group {
-                    if InboxView.canContinue(e) {
+                    let others = InboxView.continueAgentOptions(e)
+                    if InboxView.canContinue(e) || !others.isEmpty {
                         ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 12) { line; Spacer(minLength: 0); button(e) }
-                            VStack(alignment: .leading, spacing: 10) { line; button(e).frame(maxWidth: .infinity) }
+                            HStack(spacing: 12) {
+                                line; Spacer(minLength: 0)
+                                if InboxView.canContinue(e) { button(e) }
+                                if !others.isEmpty { continueIn(others) }
+                            }
+                            VStack(alignment: .leading, spacing: 10) {
+                                line
+                                if InboxView.canContinue(e) { button(e).frame(maxWidth: .infinity) }
+                                if !others.isEmpty { continueIn(others).frame(maxWidth: .infinity) }
+                            }
                         }
                     } else {
                         line.frame(maxWidth: .infinity, alignment: .leading)
@@ -181,6 +191,30 @@ struct EndedTranscriptScreen: View {
             Text(starting ? "Starting…" : InboxView.continueLabel(e.continueMode))
         }
         .buttonStyle(.borderedProminent)
+        .disabled(starting)
+    }
+
+    /// The other agents (InboxView.continueAgentOptions): another agent cannot resume this conversation, so it starts
+    /// with the transcript. A disabled one says why in its second line, as the chat's agent menu does.
+    private func continueIn(_ options: [ChatSwitch.Option]) -> some View {
+        Menu {
+            Section("Hand this chat to a new session on") {
+                ForEach(options) { o in
+                    Button {
+                        Task { await startContinue(agent: o.value) }
+                    } label: {
+                        Text(o.label)
+                        if let why = o.disabled { Text(why) }
+                    }
+                    .disabled(o.disabled != nil)
+                }
+            }
+        } label: {
+            Text("Continue in…")
+        }
+        .menuStyle(.button)
+        .buttonStyle(.bordered)
+        .fixedSize()
         .disabled(starting)
     }
 }
