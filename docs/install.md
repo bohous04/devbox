@@ -157,6 +157,10 @@ as a password, and remove the temporary profile after importing it.
 `claude-setup.json` is optional: without it, agent-sync installs no extra marketplaces or
 plugins but still syncs MCP servers. Invalid JSON remains an error.
 
+agent-sync also copies the MCP servers into every account profile (`claude-acct-<id>`), which
+otherwise keep the set they were created with. Servers a profile has beyond `claude-home` are only
+listed; `--prune` removes them, together with the extras in the shared homes.
+
 `AGENTS.md` next to it is optional too: your own global instructions for every agent. agent-sync
 copies it into the shared Claude home, and each container start puts it as a `user-agents` block
 into Claude's `CLAUDE.md` and the Codex, Grok and Antigravity `AGENTS.md`, next to the devbox
