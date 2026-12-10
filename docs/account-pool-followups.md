@@ -37,5 +37,6 @@ marked ⚑ have a real impact; the rest is cosmetic, which the final review asse
 ## What was deliberately NOT done
 
 - **The mac shim is not installed.** It sits in front of every `claude` launch, so it is enabled only deliberately.
-- **Automatic switching of a running session.** It stays manual via `dev switch`, because a restart
-  in the middle of a turn destroys that turn.
+- **Automatic switching of a running tmux session.** It stays manual via `dev switch`, because a
+  restart in the middle of a turn destroys that turn. Chat sessions do switch automatically, between
+  turns (account-pool.md, "Chat sessions switch accounts on their own").

@@ -78,6 +78,7 @@ import { BridgeLinks, LEGACY_BRIDGE_UNTIL, legacyBridgeStartupLine, USER_FIRST_P
 import { ThreadStore } from "./threadStore";
 import { TranscriptMirror } from "./transcriptMirror";
 import { ChatHub } from "./chatHub";
+import { ChatAutoSwitch } from "./chatAutoSwitch";
 import { ChatSwitch } from "./chatSwitch";
 import { EventBus } from "./eventBus";
 import { Inbox } from "./sessionInbox";
@@ -503,6 +504,7 @@ const bridgeLinks = new BridgeLinks({
     bus.publish(`thread:${id}`, e);
     chatHub.onEvent(id, e, () => chatSnapshot(id));
     chatSwitch.onEvent(id, e);
+    chatAutoSwitch.onEvent(id, e);
     inbox.changed(id);
   },
   onStatus: (id, s) => {
@@ -547,6 +549,7 @@ const releaseThread = (id: string, ended = false) => {
   if (ended) bridgeLinks.forget(id);
   chatHub.drop(id);
   chatSwitch.drop(id);
+  chatAutoSwitch.drop(id);
   threadStores.get(id)?.close();
   threadStores.delete(id);
   // Dropping a link fires no status callback: the inbox learns of the stop here (an ending session is removed).
@@ -988,6 +991,14 @@ const chatSwitch = new ChatSwitch({
     return codexAccountMounted(JSON.parse(r.stdout) as { Name?: string; Destination: string }[], accountId);
   },
   proxyInputs: (a) => mgr.proxyEnvFor(a),
+  now: () => Date.now(),
+});
+// Chat sessions leave an exhausted pool account on their own, between turns (late-bound like chatSwitch).
+const chatAutoSwitch = new ChatAutoSwitch({
+  db, switcher: chatSwitch, threads: threadStore,
+  claudePool: () => resolveAccountPool(freshCfg().settings),
+  codexAccounts,
+  connected: (id) => bridgeLinks.handshaken(id),
   now: () => Date.now(),
 });
 
@@ -1479,6 +1490,10 @@ setInterval(() => {
   if (accountPollRunning) return;
   accountPollRunning = true;
   pollAllDue(accountPollerDeps())
+    // Idle chat sessions leave an account that crossed the threshold before the alerts are computed, so a session
+    // that moved gets no "switch it" alert. The Codex accounts' numbers come from their own poll (startUsagePoll).
+    .then(() => chatAutoSwitch.sweep(listSessions(db)
+      .filter((x) => x.status === "running" && storedRuntime(x) === "chat" && !mgr.isEnding(x.id)).map((x) => x.id)))
     .then(() => {
       // Running sessions only: stop() does not release the lease (only end() does), so a
       // stopped session would otherwise get a message with `dev switch`, which would
