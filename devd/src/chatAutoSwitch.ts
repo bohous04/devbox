@@ -13,7 +13,7 @@ import type { LoggedEvent } from "../../shared/thread";
 import { currentAccount as leaseAccount, lastSwitchAt as leaseSwitchAt } from "./accountLease";
 import { allowedAccounts, chooseAccount, isExhausted, timeToClear, windowOver, type AccountCandidate } from "./accountPolicy";
 import { toCandidates } from "./accounts";
-import { AgentDisconnected } from "./bridgeLink";
+import { AgentDisconnected, CommandFailed } from "./bridgeLink";
 import { SwitchRefused, type ChatSwitch } from "./chatSwitch";
 import { chooseCodexAccount, codexAccountUsable, codexLimitLive, type CodexAccountView } from "./codexAccounts";
 import type { AccountPoolSettings } from "./config";
@@ -143,6 +143,9 @@ interface Episode { key: string; stuckNoticed: boolean; failNoticed: boolean; fa
  *  tries again, nothing to tell the user. */
 function transient(e: unknown): boolean {
   if (e instanceof AgentDisconnected) return true;
+  // The bridge's own refusal (serve.ts refuseWhileRunning / refuseWhileSwitching): a message the user sent while devd
+  // attached the profile, or a switch of the user's, got there first.
+  if (e instanceof CommandFailed && /a run is active or queued|a switch is in progress/.test(e.message)) return true;
   return e instanceof SwitchRefused && ["run-active", "switch-in-progress", "switch-unconfirmed"].includes(e.code);
 }
 

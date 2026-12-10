@@ -6,10 +6,10 @@ import type { BridgeCommand } from "../../image/agent-bridge/src/protocol";
 import type { BridgeEvent, Capabilities } from "../../shared/thread";
 import { AgentNotConnected, CommandFailed } from "../src/bridgeLink";
 import { ChatAutoSwitch } from "../src/chatAutoSwitch";
-import { ChatSwitch } from "../src/chatSwitch";
+import { ChatSwitch, UNCONFIRMED_HOLD_MS } from "../src/chatSwitch";
 import type { CodexAccountView } from "../src/codexAccounts";
 import { ACCOUNT_POOL_DEFAULTS, type AccountPoolSettings } from "../src/config";
-import { insertAccount, insertLease, insertSession, leaseHistory, openDb, upsertAccountUsage, type AccountUsageRow, type SessionRow } from "../src/db";
+import { insertAccount, insertLease, insertSession, leaseHistory, openDb, saveUnconfirmedSwitch, upsertAccountUsage, type AccountUsageRow, type SessionRow } from "../src/db";
 import { ThreadStore } from "../src/threadStore";
 
 const NOW = 1_800_000_000_000;
@@ -273,6 +273,32 @@ test("a link that is down or drops is no failure: nothing told, the next trigger
   await t.auto.sweep([CHAT.id]);
   expect(switchedTo(t)).toEqual(["backup", "backup"]);
   expect(t.activeLease()).toEqual(["backup"]);
+});
+
+test("the bridge refusing because the user's message started meanwhile is no failure: nothing told, no cooldown", async () => {
+  const t = setup();
+  claudeTurn(t);
+  upsertAccountUsage(t.db, usage("primary", 95));
+  t.setOnSend(() => { throw new CommandFailed("switch refused: a run is active or queued"); });
+  await t.auto.sweep([CHAT.id]);
+  expect(t.notices()).toEqual([]);
+  t.setOnSend(() => {});
+  await t.auto.sweep([CHAT.id]);
+  expect(t.activeLease()).toEqual(["backup"]);
+});
+
+test("an unconfirmed switch holds the automatic one only while it may still be confirmed", async () => {
+  const t = setup();
+  claudeTurn(t);
+  saveUnconfirmedSwitch(t.db, CHAT.id, "sw-lost", { from: "claude", profile: "claude", kind: "restart-resume", current: { harness: "claude", account: "primary", model: null }, target: { harness: "claude", account: "full", model: null }, window: 200_000, resume: null }, NOW);
+  upsertAccountUsage(t.db, usage("primary", 95));
+  await t.auto.sweep([CHAT.id]);
+  expect(t.sent).toEqual([]);
+  // Past the hold the next switch gives it up (said in the thread) and goes through.
+  t.setNow(NOW + UNCONFIRMED_HOLD_MS);
+  await t.auto.sweep([CHAT.id]);
+  expect(switchedTo(t)).toEqual(["backup"]);
+  expect(t.notices()[0]).toBe("The switch to account full did not go through: the agent never confirmed it.");
 });
 
 test("Codex: a session whose account reported its limit moves to another Codex account", async () => {

@@ -222,9 +222,11 @@ export class ChatSwitch {
   }
 
   /** A switch is being sent or awaits the bridge's confirmation, or the bridge awaits its target: an automatic switch
-   *  waits until that settled. */
+   *  waits until that settled. An unconfirmed switch past UNCONFIRMED_HOLD_MS no longer holds it: the next switch
+   *  gives it up (run), and nothing else may ever clear it. */
   switchPending(sessionId: string): boolean {
-    return this.inFlight.has(sessionId) || this.awaiting.has(sessionId) || getUnconfirmedSwitch(this.d.db, sessionId) !== null;
+    const held = getUnconfirmedSwitch(this.d.db, sessionId);
+    return this.inFlight.has(sessionId) || this.awaiting.has(sessionId) || (held !== null && this.d.now() - held.createdAt < UNCONFIRMED_HOLD_MS);
   }
 
   private async run(s: SessionRow, req: SwitchRequest, lead?: string): Promise<SwitchResult> {
