@@ -35,6 +35,8 @@ struct ComposerView: View {
     #if DEBUG
     /// Tests see what was attached (the previews are drawn, not views a test can find): the number now attached.
     static var debugAttached: ((Int) -> Void)?
+    /// Tests see what a send sent (the fixture thread takes no messages): the text.
+    static var debugSent: ((String) -> Void)?
     #endif
 
     @State private var text = ""
@@ -52,6 +54,10 @@ struct ComposerView: View {
     @State private var twoTier = ChatLayout.composerTwoRows
     /// The field's height with one line, measured while it is empty.
     @State private var oneLine: CGFloat = 0
+    #if os(macOS)
+    /// The field's window, whose field editor Shift-Return types the new line into (the key window can be another).
+    @State private var fieldWindow = CaretField.WeakWindow()
+    #endif
     // The `/` and `@` menu: what is at the caret while the field has focus, unless Escape closed it for that word.
     @FocusState private var focused: Bool
     /// The caret (UTF-16 offset; a selection's start, as the web's selectionStart); nil while not known (no menu).
@@ -228,6 +234,7 @@ struct ComposerView: View {
             }
             .onChange(of: text) { _, t in if t.isEmpty, twoTier, !ChatLayout.composerTwoRows { withAnimation(.snappy) { twoTier = false } } }
             #if os(macOS)
+            .background(WindowConfigurator { w in fieldWindow.window = w })
             .onAppear { links.text = text; links.install() }
             .onDisappear { links.remove() }
             .onChange(of: text) { _, t in
@@ -239,8 +246,9 @@ struct ComposerView: View {
             #endif
     }
 
-    /// The keys of the open menu (ComposerTriggers.keyAction, the web's). Return keeps its own behaviour here when no
-    /// option is to be picked: the field's, as before the menu (the send button sends).
+    /// The keys of the open menu (ComposerTriggers.keyAction, the web's). With no option to pick, Return sends on the
+    /// Mac (the web's with a keyboard; the field's own Return only ended editing and selected the whole text) and
+    /// Shift-Return is a new line; on iOS Return keeps the field's own new line and the send button sends.
     private func onKey(_ press: KeyPress) -> KeyPress.Result {
         let name: String
         switch press.key {
@@ -258,8 +266,18 @@ struct ComposerView: View {
         }
         let key = TriggerKey(key: name, shift: press.modifiers.contains(.shift), alt: press.modifiers.contains(.option),
                              ctrl: press.modifiers.contains(.control), meta: press.modifiers.contains(.command), composing: Self.composing)
-        switch ComposerTriggers.keyAction(state, key, enterSends: false) {
-        case .fieldDefault, .send: return .ignored
+        switch ComposerTriggers.keyAction(state, key, enterSends: Self.enterSends) {
+        case .send:
+            send()
+            return .handled
+        case .fieldDefault:
+            #if os(macOS)
+            if press.key == .return, !key.composing, let editor = fieldWindow.window?.firstResponder as? NSTextView {
+                editor.insertNewlineIgnoringFieldEditor(nil)
+                return .handled
+            }
+            #endif
+            return .ignored
         case .hold: return .handled
         case .dismiss: dismissed = trigger.map(Self.key); return .handled
         case .next, .prev:
@@ -274,6 +292,14 @@ struct ComposerView: View {
             pick(m.options[clamped(m)].value)
             return .handled
         }
+    }
+
+    private static var enterSends: Bool {
+        #if os(macOS)
+        true
+        #else
+        false
+        #endif
     }
 
     /// An input method is composing in the focused field (marked text): its keys are its own.
@@ -354,6 +380,9 @@ struct ComposerView: View {
         error = nil
         let sent = text
         let sentImages = images
+        #if DEBUG
+        Self.debugSent?(sent)
+        #endif
         Task {
             do {
                 if try await onSend(sent, sentImages.map(\.data)) {

@@ -160,6 +160,39 @@ final class ComposerKeysTests: XCTestCase {
         return (attached, editor)
     }
 
+    /// Return sends, as on the web with a keyboard; the field's own Return only ended editing and selected all.
+    func testReturnSends() throws {
+        let editor = try type("hello")
+        var sent: [String] = []
+        ComposerView.debugSent = { sent.append($0) }
+        defer { ComposerView.debugSent = nil }
+        try press("\r", 36)
+        XCTAssertEqual(sent, ["hello"])
+        XCTAssertEqual(editor.selectedRange().length, 0, "nothing selected")
+    }
+
+    /// Shift-Return is a new line in the message, sending nothing.
+    func testShiftReturnIsANewLine() throws {
+        let editor = try type("hello")
+        var sent: [String] = []
+        ComposerView.debugSent = { sent.append($0) }
+        defer { ComposerView.debugSent = nil }
+        try press("\r", 36, flags: .shift)
+        XCTAssertEqual(sent, [])
+        XCTAssertEqual(editor.string, "hello\n")
+    }
+
+    /// Return in an empty field sends nothing and selects nothing.
+    func testReturnInAnEmptyFieldDoesNothing() throws {
+        let editor = try type("")
+        var sent: [String] = []
+        ComposerView.debugSent = { sent.append($0) }
+        defer { ComposerView.debugSent = nil }
+        try press("\r", 36)
+        XCTAssertEqual(sent, [])
+        XCTAssertEqual(editor.string, "")
+    }
+
     func testReturnPicksTheHighlightedCommand() throws {
         let editor = try type("/rev")
         try press("\r", 36)
