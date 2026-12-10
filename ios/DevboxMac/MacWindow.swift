@@ -83,8 +83,9 @@ struct MacWindowContent: View {
                     if page != nil {
                         MacDashboardSidebar(store: inbox, page: $page, back: { page = nil })
                     } else {
-                        MacInboxSidebar(store: inbox, selection: $thread, findPending: $findPending, newSession: { newSession = true },
-                                        openDashboard: { page = .initial })
+                        MacInboxSidebar(store: inbox, client: client, selection: $thread, findPending: $findPending,
+                                        newSession: { newSession = true }, openDashboard: { page = .initial },
+                                        openLimits: { page = .subscriptions })
                     }
                 }
                 .navigationSplitViewColumnWidth(min: 260, ideal: 300)
@@ -154,12 +155,17 @@ struct MacWindowContent: View {
 /// "Open in New Window". A tmux session's finish clears when it is looked at (`markSeen`).
 struct MacInboxSidebar: View {
     @ObservedObject var store: InboxStore
+    /// For the usage bars under the shelves, which poll devd's account lists themselves.
+    let client: DevdClient
     @Binding var selection: String?
     /// ⌘F was pressed in this window: focus the search field, then clear it.
     @Binding var findPending: Bool
     let newSession: () -> Void
     let openDashboard: () -> Void
+    /// The dashboard's AI limits page, from the usage bars.
+    let openLimits: () -> Void
     @EnvironmentObject private var state: MacAppState
+    @StateObject private var usage = UsageBarsStore()
     /// The shelves' open state, kept per window; they start shut.
     @SceneStorage("macShelfWorkingOpen") private var workingOpen = MacSidebarLayout.startsOpen("Working")
     @SceneStorage("macShelfSnoozedOpen") private var snoozedOpen = MacSidebarLayout.startsOpen("Snoozed")
@@ -245,6 +251,7 @@ struct MacInboxSidebar: View {
                 VStack(spacing: 0) {
                     shelves(pinned, now: now, seam: seam)
                     VStack(spacing: 0) {
+                        usageBars(now: now)
                         MacSettleNotice(settler: state.settler) { Task { await state.settler.undo(in: store) } }
                         footer
                     }
@@ -254,6 +261,7 @@ struct MacInboxSidebar: View {
             .environment(\.inboxShowsAgent, store.items.map(InboxView.mixedAgents) ?? false)
             .environment(\.inboxBadgeSlots, store.badgeSlots)
             .task { await store.loadBadgeSlots() }
+            .task { await usage.poll(client) }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
             if abs($0 - sidebarHeight) > 1, sidebarHeight > 0 { diagnostics?.record("height \(Int($0))") }
@@ -391,6 +399,18 @@ struct MacInboxSidebar: View {
         }
         .padding(.horizontal, 12).padding(.bottom, 8)
         .background(MacTone.sidebar)
+    }
+
+    /// Each account's weekly usage, under the shelves and over the footer, under a rule of its own (nothing while no
+    /// account is known). Counted with the footer, so the shelves leave it room.
+    @ViewBuilder
+    private func usageBars(now: Int) -> some View {
+        if !usage.rows(now: now).isEmpty {
+            UsageBarsBlock(store: usage, now: now, background: MacTone.sidebar, open: openLimits)
+                .padding(.horizontal, 12)
+                .background(MacTone.sidebar)
+                .overlay(alignment: .top) { Rectangle().fill(Theme.C.border).frame(height: 1 / 3).accessibilityHidden(true) }
+        }
     }
 
     /// The Dashboard button and Settings (⌘,), anchored under the list; the connection only when it has a problem.

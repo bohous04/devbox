@@ -272,7 +272,8 @@ private struct SessionsContainer: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             NavigationStack(path: $inboxPath) {
-                withVaultBanner(InboxScreen(client: client, opened: InboxRoute.opened(path: inboxPath, onInboxTab: selectedTab == .inbox)).id(appModel.clientIdentity))
+                withVaultBanner(InboxScreen(client: client, opened: InboxRoute.opened(path: inboxPath, onInboxTab: selectedTab == .inbox),
+                                            openLimits: { inboxPath.append(.subscriptions) }).id(appModel.clientIdentity))
                     .navigationDestination(for: InboxRoute.self) { route in
                         switch route {
                         case .thread(let id): ChatScreen(sessionId: id, client: client).id(appModel.clientIdentity)
@@ -286,6 +287,7 @@ private struct SessionsContainer: View {
                                 inboxPath.append(.thread(sessionId))
                             }
                             .id(appModel.clientIdentity)
+                        case .subscriptions: SubscriptionsScreen(client: client)
                         }
                     }
             }
