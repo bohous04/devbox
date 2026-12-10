@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AccountCandidate } from "../src/accountPolicy";
-import { decideClaude, decideCodex, type ClaudeInput, type CodexInput } from "../src/chatAutoSwitch";
+import { decideClaude, decideCodex, LIMIT_HOLD_MS, limitHolds, type ClaudeInput, type CodexInput } from "../src/chatAutoSwitch";
 import type { CodexAccountView } from "../src/codexAccounts";
 import { ACCOUNT_POOL_DEFAULTS } from "../src/config";
 
@@ -20,7 +20,7 @@ const POOL = [acc("max20", 50, 93), acc("pro2", 10, 20), acc("max5", 30, 40)];
 
 function claude(over: Partial<ClaudeInput> = {}) {
   return decideClaude({
-    enabled: true, runActive: false, switchPending: false, rateLimited: false, current: "max20", now: NOW,
+    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), current: "max20", now: NOW,
     candidates: POOL, project: "a", repo: "chat", lastSwitchAt: null, settings: ACCOUNT_POOL_DEFAULTS, ...over,
   });
 }
@@ -113,7 +113,7 @@ function codexAcc(id: string, over: { usedPct?: number; limitReached?: string | 
 
 function codex(over: Partial<CodexInput> = {}) {
   return decideCodex({
-    enabled: true, runActive: false, switchPending: false, rateLimited: false, current: "default", now: NOW,
+    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), current: "default", now: NOW,
     accounts: [codexAcc("default", { usedPct: 100, limitReached: "primary" }), codexAcc("c-two")], preferred: null, ...over,
   });
 }
@@ -136,4 +136,43 @@ test("Codex: the preferred account holds the session like a pin; every account a
   expect(codex({ accounts: all })).toEqual({ kind: "stuck", from: "default", why: "all-exhausted", resetsAt: NOW + 30 * MIN });
   expect(codex({ accounts: [codexAcc("default", { limitReached: "primary" }), codexAcc("c-two", { disabled: true })] }))
     .toMatchObject({ kind: "stuck", why: "no-other-account" });
+});
+
+// --- accounts that refused a turn (rate-limited, remembered) ---
+
+test("a remembered rate-limited account is out for the decision, whatever its numbers say", () => {
+  const fine = [acc("max20", 40, 40), acc("pro2", 10, 20), acc("max5", 20, 20)];
+  // The session's own account refused a turn earlier: it moves, without waiting the cooldown.
+  expect(claude({ candidates: fine, limited: new Set(["max20"]), lastSwitchAt: NOW - MIN }))
+    .toEqual({ kind: "switch", from: "max20", to: "pro2", cause: "max20 hit its usage limit" });
+  // No bounce: a target that refused a turn is skipped.
+  expect(claude({ candidates: fine, rateLimited: true, limited: new Set(["max20", "pro2"]) })).toMatchObject({ kind: "switch", to: "max5" });
+  // Every other account refused a turn: stuck as all-exhausted, not "no other account".
+  expect(claude({ candidates: fine, rateLimited: true, limited: new Set(["max20", "pro2", "max5"]) }))
+    .toMatchObject({ kind: "stuck", from: "max20", why: "all-exhausted" });
+  // A pinned session with its account refused is still "no other account".
+  const pinned = { ...ACCOUNT_POOL_DEFAULTS, projectAccounts: { "a/chat": "max20" } };
+  expect(claude({ candidates: fine, limited: new Set(["max20"]), settings: pinned })).toMatchObject({ kind: "stuck", why: "no-other-account" });
+});
+
+test("Codex: a remembered rate-limited account is out too", () => {
+  const fine = [codexAcc("default"), codexAcc("c-two"), codexAcc("c-three")];
+  expect(codex({ accounts: fine, limited: new Set(["default"]) })).toEqual({ kind: "switch", from: "default", to: "c-three", cause: "default hit its usage limit" });
+  expect(codex({ accounts: fine, limited: new Set(["default", "c-three"]) })).toMatchObject({ kind: "switch", to: "c-two" });
+  expect(codex({ accounts: fine, limited: new Set(["default", "c-two", "c-three"]) })).toMatchObject({ kind: "stuck", why: "all-exhausted" });
+});
+
+test("limitHolds: until the measured limit resets, else until 30 min passed and a newer measurement shows it under", () => {
+  const since = NOW;
+  const later = since + LIMIT_HOLD_MS;
+  expect(LIMIT_HOLD_MS).toBe(30 * MIN);
+  // Measured over the threshold (its reset not passed): holds, however long ago the hit was.
+  expect(limitHolds(since, { over: true, measuredAt: later }, later + 10 * LIMIT_HOLD_MS)).toBe(true);
+  // Under the threshold, but within the 30 minutes: holds.
+  expect(limitHolds(since, { over: false, measuredAt: since + MIN }, since + 29 * MIN)).toBe(true);
+  // 30 minutes passed, but no measurement since the hit (or none that succeeded): holds.
+  expect(limitHolds(since, { over: false, measuredAt: since }, later)).toBe(true);
+  expect(limitHolds(since, { over: false, measuredAt: null }, later)).toBe(true);
+  // 30 minutes passed and a measurement after the hit shows it under the threshold: released.
+  expect(limitHolds(since, { over: false, measuredAt: since + 20 * MIN }, later)).toBe(false);
 });

@@ -1490,15 +1490,17 @@ setInterval(() => {
   if (accountPollRunning) return;
   accountPollRunning = true;
   pollAllDue(accountPollerDeps())
-    // Idle chat sessions leave an account that crossed the threshold before the alerts are computed, so a session
-    // that moved gets no "switch it" alert. The Codex accounts' numbers come from their own poll (startUsagePoll).
-    .then(() => chatAutoSwitch.sweep(listSessions(db)
-      .filter((x) => x.status === "running" && storedRuntime(x) === "chat" && !mgr.isEnding(x.id)).map((x) => x.id)))
     .then(() => {
+      // Idle chat sessions leave an account that crossed the threshold. Not awaited: a switch can take up to
+      // SWITCH_TIMEOUT_MS and must not hold up polls, alerts or the board. The sessions it is moving are known as soon
+      // as it started (`moving`), so they get no "switch it" alert below. The Codex accounts' numbers come from their
+      // own poll (startUsagePoll).
+      void chatAutoSwitch.sweep(listSessions(db)
+        .filter((x) => x.status === "running" && storedRuntime(x) === "chat" && !mgr.isEnding(x.id)).map((x) => x.id));
       // Running sessions only: stop() does not release the lease (only end() does), so a
       // stopped session would otherwise get a message with `dev switch`, which would
       // just answer "isn't running." for it anyway (review round 1, I7).
-      const running = new Set(listSessions(db).filter((x) => x.status === "running").map((x) => x.id));
+      const running = new Set(listSessions(db).filter((x) => x.status === "running" && !chatAutoSwitch.moving(x.id)).map((x) => x.id));
       const poolCfg = resolveAccountPool(freshCfg().settings);
       const views = buildAccountViews(db, Date.now(), leaseMaxAgeMs());
       const alerts = [...switchAlerts(views, poolCfg, running), ...pinAlerts(views, poolCfg)];

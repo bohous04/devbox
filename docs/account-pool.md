@@ -78,6 +78,13 @@ picker (`chatSwitch.ts`): the bridge applies it between turns and the DB follows
 - **No flip-flop:** only an account over the threshold is left, and only for one under it. The
   threshold path also waits `cooldownMinutes` after the session's last move; a rate-limited run does
   not wait (its account just refused a turn).
+- **Accounts that refused a turn are remembered** (in devd's memory, for all sessions): they count as
+  exhausted until their measured limit resets, or, when the numbers lag behind, until 30 minutes have
+  passed **and** a successful measurement taken after the refusal shows them under the threshold. So
+  a session does not bounce A → B → A, and the "nowhere to go" notice stays one per episode. A devd
+  restart forgets them (the next refusal records them again).
+- **The poller does not wait** for a switch: the sweep runs alongside, and a session it is moving is
+  left out of that tick's "switch it" alert. One session is never checked twice at once.
 - **Visible:** one thread notice per switch, e.g. `Account switched automatically: max20 → pro2
   (max20 at 93% of the weekly limit) · resumed`, plus a `chat-auto-switch` devd event. After a
   rate-limited run the notice says the message was **not** resent — the user sends it again.

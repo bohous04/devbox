@@ -50,7 +50,7 @@ function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[] } = 
   cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const sent: BridgeCommand[] = [];
-  let onSend: (cmd: BridgeCommand) => void = () => {};
+  let onSend: (cmd: BridgeCommand) => void | Promise<void> = () => {};
   let connected = true;
   let now = NOW;
   let pool: AccountPoolSettings = ACCOUNT_POOL_DEFAULTS;
@@ -61,7 +61,7 @@ function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[] } = 
       send: async (_id, cmd) => {
         if (cmd.kind === "switchTarget") delete cmd.switchId;
         sent.push(cmd);
-        onSend(cmd);
+        await onSend(cmd);
       },
       handshaken: () => connected,
     },
@@ -91,7 +91,7 @@ function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[] } = 
   const events = () => (db.query("SELECT data FROM events WHERE type='chat-auto-switch' ORDER BY id").all() as { data: string }[]).map((r) => JSON.parse(r.data));
   return {
     db, store, sent, feed, auto, notices, activeLease, events, logs, codex,
-    setOnSend: (f: (cmd: BridgeCommand) => void) => { onSend = f; },
+    setOnSend: (f: (cmd: BridgeCommand) => void | Promise<void>) => { onSend = f; },
     setConnected: (c: boolean) => { connected = c; },
     setNow: (t: number) => { now = t; },
     setPool: (p: Partial<AccountPoolSettings>) => { pool = { ...ACCOUNT_POOL_DEFAULTS, ...p }; },
@@ -299,6 +299,58 @@ test("an unconfirmed switch holds the automatic one only while it may still be c
   await t.auto.sweep([CHAT.id]);
   expect(switchedTo(t)).toEqual(["backup"]);
   expect(t.notices()[0]).toBe("The switch to account full did not go through: the agent never confirmed it.");
+});
+
+/** A user's turn that fails on the usage limit. */
+async function limitRun(t: ReturnType<typeof setup>, runId: string) {
+  t.feed([
+    { type: "run.queued", runId, text: "Next step", attachments: [] },
+    { type: "run.started", runId, origin: "user", nativeThreadId: "t-claude", model: null },
+    { type: "run.failed", runId, error: "You've hit your limit · resets 3pm", reason: "rate-limited" },
+  ]);
+  await flush();
+  await flush();
+}
+
+test("no bounce: an account that refused a turn is not a target again until it is measured fine after 30 min", async () => {
+  const t = setup();
+  claudeTurn(t);
+  await limitRun(t, "r2");
+  expect(switchedTo(t)).toEqual(["backup"]);
+  // backup refuses too; primary still measures 30 %, but it refused a turn: nowhere to go (full is at 99 %).
+  await limitRun(t, "r3");
+  expect(switchedTo(t)).toEqual(["backup"]);
+  // The measurements lag behind (backup shows 10 %): still one notice for the episode, also over poller ticks.
+  await limitRun(t, "r4");
+  await t.auto.sweep([CHAT.id]);
+  expect(t.notices().filter((n) => n.startsWith("Every account this session may use is at its limit")).length).toBe(1);
+  // 30 minutes later a fresh measurement shows primary under the threshold: it is a target again.
+  t.setNow(NOW + 31 * MIN);
+  upsertAccountUsage(t.db, usage("primary", 30, { fetched_at: NOW + 31 * MIN }));
+  await limitRun(t, "r5");
+  expect(switchedTo(t)).toEqual(["backup", "primary"]);
+});
+
+test("the poller does not wait for a switch: the session counts as moving meanwhile, and a second sweep starts no second switch", async () => {
+  const t = setup();
+  claudeTurn(t);
+  upsertAccountUsage(t.db, usage("primary", 95));
+  let release = () => {};
+  t.setOnSend(() => new Promise<void>((r) => { release = r; }));
+  expect(t.auto.moving(CHAT.id)).toBe(false);
+  const first = t.auto.sweep([CHAT.id]);
+  // Known as soon as the sweep started, before the bridge answered: the alerts computed right after leave it out.
+  expect(t.auto.moving(CHAT.id)).toBe(true);
+  await flush();
+  void t.auto.sweep([CHAT.id]);
+  await flush();
+  expect(t.sent.length).toBe(1);
+  release();
+  await first;
+  await flush();
+  expect(t.auto.moving(CHAT.id)).toBe(false);
+  expect(t.activeLease()).toEqual(["backup"]);
+  expect(t.sent.length).toBe(1);
 });
 
 test("Codex: a session whose account reported its limit moves to another Codex account", async () => {
