@@ -45,9 +45,9 @@ final class MacSidebarDiagnostics {
             if s.insetTop < g.tools - slack { out.append("top inset \(Int(s.insetTop)) < tools \(Int(g.tools))") }
             // The scroll geometry's bottom inset can be stale: content that grows the shelves late (the usage bars
             // arriving after the inbox) changes only the inset, and SwiftUI does not call onScrollGeometryChange again
-            // until the list itself changes. The safe area follows at once, and AppKit insets by it, so the inset is
-            // short only when the safe area is short too.
-            let bottom = max(s.insetBottom, g.safeBottom ?? 0)
+            // until the list itself changes. The safe area follows at once, and AppKit insets by it, so it is the one
+            // judged when known.
+            let bottom = g.safeBottom ?? s.insetBottom
             if bottom < g.shelf + g.footer - slack {
                 out.append("bottom inset \(Int(bottom)) < shelves+footer \(Int(g.shelf + g.footer))")
             }

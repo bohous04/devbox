@@ -33,6 +33,8 @@ final class MacSidebarDiagnosticsTests: XCTestCase {
         XCTAssertTrue(found { $0.scroll?.insetBottom = 0 }.contains { $0.hasPrefix("bottom inset") }, "the shelves' inset is gone")
         XCTAssertTrue(found { $0.scroll?.insetBottom = 140; $0.safeBottom = 140 }.contains { $0.hasPrefix("bottom inset 140") },
                       "the safe area is short as well: a real gap under the list")
+        XCTAssertTrue(found { $0.safeBottom = 140 }.contains { $0.hasPrefix("bottom inset 140") },
+                      "the safe area AppKit insets by is short, whatever the scroll geometry says")
         XCTAssertTrue(found { $0.scroll?.offset = 900 }.contains { $0.hasPrefix("scrolled to") }, "past the end")
         XCTAssertTrue(found { $0.scroll?.offset = -300 }.contains { $0.hasPrefix("scrolled to") }, "above the top")
     }
