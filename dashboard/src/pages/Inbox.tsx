@@ -15,7 +15,7 @@ import { profileFor } from "../newSession";
 import { endedHref, endedMetaTail, endedSecondLine, endedTitle, settledShelf, upsertEnded } from "../endedView";
 import { applyHold, onHoldEvent, type Hold, type HoldEvent } from "../inboxHold";
 import { claimsUndo, failureText, focusOwnsUndo, settleKey, settleShortcut } from "../inboxSettle";
-import { badgeSlots, canEnd, groupInbox, inboxHref, inboxList, metaTail, mixedAgents, projectBadge, reasonLabel, rowStatus, rowTitle, secondLine, shelfBlock, shortAgo, snoozeEnd, snoozeTimes, statusParts, upsertInbox, type StatusTone } from "../inboxView";
+import { badgeSlots, canEnd, groupInbox, inboxHref, inboxList, metaTail, mixedAgents, reasonLabel, rowStatus, rowTitle, secondLine, shelfBlock, shortAgo, snoozeEnd, snoozeTimes, statusParts, upsertInbox, type StatusTone } from "../inboxView";
 import { cn } from "@/lib/utils";
 import { useNow } from "../store";
 import { useEventStream } from "../useEventStream";
@@ -156,13 +156,13 @@ const BadgeSlots = createContext<Map<string, number> | null>(null);
 /** A badge without its colour yet: the project list has not arrived (or failed, logged), or the project is not in it. */
 const BADGE_NEUTRAL = "bg-muted text-muted-foreground";
 
-/** The project as two letters on its colour, in front of the second line; the name itself is in the row's label. */
+/** The project's name on its colour, in front of the second line. */
 function ProjectBadge({ project }: { project: string }) {
   const slot = useContext(BadgeSlots)?.get(project);
   return (
     <span aria-hidden="true" title={project}
       className={cn("grid h-3.5 min-w-[18px] flex-none place-items-center rounded px-0.5 text-[9px] font-semibold leading-none tracking-wide", slot === undefined ? BADGE_NEUTRAL : BADGE[slot])}>
-      {projectBadge(project)}
+      {project}
     </span>
   );
 }
