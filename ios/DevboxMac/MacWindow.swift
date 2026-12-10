@@ -418,15 +418,17 @@ struct MacInboxSidebar: View {
     /// taken its insets. Nothing, rule included, while every shelf is empty and no account is known.
     @ViewBuilder
     private func shelves(_ pinned: [InboxView.Shelf], now: Int, seam: (list: [String], shelves: [String])) -> some View {
-        let usageRows = usage.rows(now: now).count
-        if !pinned.isEmpty || usageRows > 0 {
-            let layout = MacSidebarLayout.ShelfLayout(shelves: pinned.map(\.label), rows: seam.shelves, usageRows: usageRows)
+        let usageHeight = UsageBarsBlock.height(rows: usage.rows(now: now), stale: usage.stale)
+        if !pinned.isEmpty || usageHeight > 0 {
+            let layout = MacSidebarLayout.ShelfLayout(shelves: pinned.map(\.label), rows: seam.shelves, usageHeight: usageHeight)
             ScrollViewReader { proxy in
                 List(selection: $selection) {
                     ForEach(pinned, id: \.label) { group($0, now: now) }
-                    if usageRows > 0 {
+                    if usageHeight > 0 {
                         Section {
-                            UsageBarsBlock(store: usage, now: now, background: MacTone.sidebar, open: openLimits)
+                            // Insets of its own, so the row is as tall as the block says (the estimate counts on it).
+                            UsageBarsBlock(store: usage, now: now, open: openLimits)
+                                .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
                                 .selectionDisabled()
                         }
                     }
@@ -650,9 +652,9 @@ enum MacSidebarLayout {
     struct ShelfLayout: Equatable {
         let shelves: [String]
         let rows: [String]
-        /// The usage bars' rows under the shelves: a change re-measures the list from the estimate, which leaves the
-        /// bars out so it stays under the real height (a measurement can grow the block, never shrink it).
-        var usageRows = 0
+        /// The usage bars' block under the shelves (UsageBarsBlock.height, 0 without it): counted in the estimate,
+        /// which is all macOS 14 has, and a change re-measures the list from it.
+        var usageHeight: CGFloat = 0
     }
 
     /// The shelves' list height as measured, and for which layout.
@@ -667,7 +669,7 @@ enum MacSidebarLayout {
     /// the estimate the list measures itself again, and grows if its rows are taller than estimated.
     static func shelfContent(measured: ShelfMeasure?, layout: ShelfLayout) -> CGFloat {
         if let measured, measured.layout == layout { return measured.height }
-        return estimatedContent(headers: layout.shelves.count, rows: layout.rows.count)
+        return estimatedContent(headers: layout.shelves.count, rows: layout.rows.count) + layout.usageHeight
     }
 
     /// The shelves' list height from its headers and visible rows, for before it has measured itself (its first

@@ -163,7 +163,7 @@ struct InboxScreen: View {
                     }
                     if !usage.rows(now: now).isEmpty {
                         Rectangle().fill(Theme.C.border).frame(height: 1).padding(.vertical, 8).plainRow().accessibilityHidden(true)
-                        UsageBarsBlock(store: usage, now: now, background: Theme.C.background, open: openLimits).plainRow()
+                        UsageBarsBlock(store: usage, now: now, open: openLimits).plainRow()
                     }
                     Color.clear.frame(height: 1).plainRow().id(Self.bottomId)
                 }
