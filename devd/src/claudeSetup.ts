@@ -90,15 +90,38 @@ function withBuiltins<T>(builtin: T[], fromMac: T[], keyOf: (v: T) => string): T
   return [...builtin.filter((b) => !macKeys.has(keyOf(b))), ...fromMac];
 }
 
+/** The coolify-mcp version installed in the session image (ARG COOLIFY_MCP_VERSION in
+ *  image/Dockerfile; a test keeps the two equal). */
+export const COOLIFY_MCP_VERSION = "2.12.0";
+export const COOLIFY_MCP_BIN = `/opt/coolify-mcp/${COOLIFY_MCP_VERSION}/bin/coolify-mcp`;
+
+/** `npx <pkg>` of exactly the image's version → the binary installed in the image (DEVBOX-269).
+ *  npx unpacks into the npm cache every session shares; sessions starting together unpacked
+ *  into the same directory at once, and the half-extracted copy broke every coolify MCP in
+ *  every session for weeks, because npx never reinstalls a directory that exists.
+ *
+ *  `sh -c` with the original npx command after `$0`, for the same reason as `playwright` below:
+ *  agent-sync writes this into the shared volumes, and a running session on an older image
+ *  has no such binary. There it keeps running exactly the npx command it ran before. `$0` is the
+ *  binary's path, which carries the version, so an image with another version never stands in.
+ *  Another version stays on npx untouched: the image does not have it. */
+function withInstalledCoolifyMcp(def: { command?: string; args?: unknown }): Record<string, unknown> | null {
+  const pkg = `@masonator/coolify-mcp@${COOLIFY_MCP_VERSION}`;
+  const args = Array.isArray(def.args) ? def.args : [];
+  const matches = def.command === "npx" && args.at(-1) === pkg && (args.length === 1 || (args.length === 2 && args[0] === "-y"));
+  if (!matches) return null;
+  return { ...def, command: "sh", args: ["-c", 'if [ -x "$0" ]; then exec "$0"; else exec npx "$@"; fi', COOLIFY_MCP_BIN, ...args] };
+}
+
 /** Runtime shim fixes the installed v2.12 Coolify deploy method for every agent.
  *  Preserve user Node flags; do not touch remote HTTP connectors or unrelated MCPs. */
 export function withCoolifyCompatibility(servers: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(servers).map(([name, raw]) => {
-    const def = raw as { command?: string; env?: Record<string, string> } | undefined;
+    const def = raw as { command?: string; args?: unknown; env?: Record<string, string> } | undefined;
     if (!name.endsWith("-coolify") || !def?.command || !def.env?.COOLIFY_BASE_URL) return [name, raw];
     const previous = def.env.NODE_OPTIONS ?? "";
     const shim = "/opt/coolify-cf-shim.cjs";
-    return [name, { ...def, env: { ...def.env, NODE_OPTIONS: previous.includes(shim) ? previous : `${previous} --require ${shim}`.trim() } }];
+    return [name, { ...(withInstalledCoolifyMcp(def) ?? def), env: { ...def.env, NODE_OPTIONS: previous.includes(shim) ? previous : `${previous} --require ${shim}`.trim() } }];
   }));
 }
 

@@ -94,6 +94,16 @@ RUN npm install -g @playwright/mcp@latest \
 # repo that has no typescript of its own in node_modules (seen 2026-11-16 with 7.0.2).
 RUN npm install -g typescript@6 typescript-language-server
 
+# coolify-mcp, installed once here instead of by npx at every session start: npx unpacks into
+# the npm cache all sessions share, and concurrent starts left a half-extracted copy there that
+# broke every coolify MCP until someone deleted it (DEVBOX-269). The prefix carries the version,
+# so a session on an older image never runs a different version than the config asks for; it
+# falls back to that npx command instead. Must match COOLIFY_MCP_VERSION in
+# devd/src/claudeSetup.ts, which points the MCP definitions at this path.
+ARG COOLIFY_MCP_VERSION=2.12.0
+RUN npm install -g --prefix /opt/coolify-mcp/${COOLIFY_MCP_VERSION} @masonator/coolify-mcp@${COOLIFY_MCP_VERSION} \
+    && test -x /opt/coolify-mcp/${COOLIFY_MCP_VERSION}/bin/coolify-mcp
+
 # LSP for Lua: the lua-lsp plugin declares `command: lua-language-server`. Pinned release +
 # checksum; the launcher (image/lua-language-server) explains why it is a wrapper.
 ARG LUALS_VERSION=3.19.2
