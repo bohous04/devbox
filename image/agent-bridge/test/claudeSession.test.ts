@@ -421,9 +421,18 @@ describe("openClaudeSession", () => {
     const sdk = fakeSdk();
     const { session, events } = open(sdk);
     await session.startTurn("run-1", "x", "user");
+    sdk.push(init(), result(usage(1, 1), 0, { is_error: true, result: "API Error: 500 Internal server error" }));
+    await flush();
+    expect(events.at(-1)).toEqual({ type: "run.failed", runId: "run-1", error: "API Error: 500 Internal server error" });
+  });
+
+  test("a usage-limit result fails the run as rate-limited, so devd can move the session to another account", async () => {
+    const sdk = fakeSdk();
+    const { session, events } = open(sdk);
+    await session.startTurn("run-1", "x", "user");
     sdk.push(init(), result(usage(1, 1), 0, { is_error: true, result: "You've hit your weekly limit" }));
     await flush();
-    expect(events.at(-1)).toEqual({ type: "run.failed", runId: "run-1", error: "You've hit your weekly limit" });
+    expect(events.at(-1)).toEqual({ type: "run.failed", runId: "run-1", error: "You've hit your weekly limit", reason: "rate-limited" });
   });
 
   test("the SDK stream ending fails the active and queued runs and refuses new turns", async () => {

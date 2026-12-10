@@ -469,6 +469,25 @@ describe("openCodexSession", () => {
     expect(events.at(-1)).toEqual({ type: "run.failed", runId: "run-1", error: "usage limit reached" });
   });
 
+  test("a turn failed on the account's usage limit is run.failed rate-limited; a transient rate limit is not", async () => {
+    const fake = fakeCodex();
+    const { session, events } = open(fake);
+    const failWith = (turnId: string, codexErrorInfo: string) => {
+      const t = turn(turnId, "failed", "You've hit your usage limit.");
+      fake.push({ method: "turn/completed", params: { threadId: THREAD_ID, turn: { ...t, error: { ...t.error!, codexErrorInfo } } } });
+    };
+    await session.startTurn("run-1", "x", "user");
+    await until(() => fake.requests("turn/start").length === 1);
+    failWith("turn-1", "usageLimitExceeded");
+    await until(() => events.some((e) => e.type === "run.failed"));
+    expect(events.at(-1)).toEqual({ type: "run.failed", runId: "run-1", error: "You've hit your usage limit.", reason: "rate-limited" });
+    await session.startTurn("run-2", "x", "user");
+    await until(() => fake.requests("turn/start").length === 2);
+    failWith("turn-2", "rateLimitExceeded");
+    await until(() => events.filter((e) => e.type === "run.failed").length === 2);
+    expect(events.at(-1)).toEqual({ type: "run.failed", runId: "run-2", error: "You've hit your usage limit." });
+  });
+
   test("process exit mid-run is run.failed; open requests expire and queued runs fail", async () => {
     const fake = fakeCodex();
     const { session, events } = open(fake);

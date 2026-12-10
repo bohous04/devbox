@@ -371,7 +371,9 @@ export function openCodexSession(o: CodexSessionOptions, spawn: CodexSpawn = spa
       if (usage === null) logError(`codex turn ${n.turn.id} completed without a token usage update; usage is null`);
       emit({ type: "run.completed", runId: run.runId, nativeThreadId: threadId!, usage, costUsd: null });
     } else {
-      emit({ type: "run.failed", runId: run.runId, error: n.turn.error?.message ?? `turn ended with status ${n.turn.status} and no error message` });
+      const error = n.turn.error?.message ?? `turn ended with status ${n.turn.status} and no error message`;
+      // Only the account's usage limit: rateLimitExceeded is a request rate that passes, not an account that ran out.
+      emit(n.turn.error?.codexErrorInfo === "usageLimitExceeded" ? { type: "run.failed", runId: run.runId, error, reason: "rate-limited" } : { type: "run.failed", runId: run.runId, error });
     }
     startNext();
   }
