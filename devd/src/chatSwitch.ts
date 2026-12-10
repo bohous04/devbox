@@ -107,6 +107,8 @@ export interface ChatSwitchDeps {
   proxyInputs: (agent: AgentName) => Promise<Record<string, string>>;
   now: () => number;
   log?: (msg: string) => void;
+  /** A user's account switch the bridge confirmed (not an automatic one): chatAutoSwitch leaves their choice alone. */
+  onUserAccount?: (sessionId: string, harness: string, account: string) => void;
   /** RESEND_DELAYS_MS; tests shorten them. */
   resendDelaysMs?: readonly number[];
 }
@@ -148,6 +150,8 @@ interface Unconfirmed {
   from: AgentName; profile: AgentName; kind: Transition["kind"]; current: Target; target: Target;
   /** For devd's memory of the target once confirmed late (LastSwitch). */
   window: number; resume: string | null;
+  /** The user's own account switch (not an automatic one): onUserAccount once confirmed. Absent in older rows. */
+  user?: boolean;
 }
 
 const handoffDelivery = (h: Handoff): HandoffDelivery | null => (h.preamble === null ? null : { preamble: h.preamble });
@@ -207,19 +211,29 @@ export class ChatSwitch {
     };
   }
 
-  async switch(sessionId: string, req: SwitchRequest): Promise<SwitchResult> {
+  /** `opts.notice` replaces the lead of the thread's switch notice ("Switched account to …"): an automatic switch
+   *  (chatAutoSwitch.ts) says why it moved, in that one notice. */
+  async switch(sessionId: string, req: SwitchRequest, opts: { notice?: string } = {}): Promise<SwitchResult> {
     const s = getSession(this.d.db, sessionId);
     if (!s) throw new Error(`unknown session ${sessionId}`);
     if (this.inFlight.has(sessionId)) throw new SwitchRefused(409, "switch-in-progress");
     this.inFlight.add(sessionId);
     try {
-      return await this.run(s, req);
+      return await this.run(s, req, opts.notice);
     } finally {
       this.inFlight.delete(sessionId);
     }
   }
 
-  private async run(s: SessionRow, req: SwitchRequest): Promise<SwitchResult> {
+  /** A switch is being sent or awaits the bridge's confirmation, or the bridge awaits its target: an automatic switch
+   *  waits until that settled. An unconfirmed switch past UNCONFIRMED_HOLD_MS no longer holds it: the next switch
+   *  gives it up (run), and nothing else may ever clear it. */
+  switchPending(sessionId: string): boolean {
+    const held = getUnconfirmedSwitch(this.d.db, sessionId);
+    return this.inFlight.has(sessionId) || this.awaiting.has(sessionId) || (held !== null && this.d.now() - held.createdAt < UNCONFIRMED_HOLD_MS);
+  }
+
+  private async run(s: SessionRow, req: SwitchRequest, lead?: string): Promise<SwitchResult> {
     const store = this.d.threads(s.id);
     const from = agentNameFor(s.agent);
     const profile = this.requestedProfile(from, req);
@@ -264,6 +278,7 @@ export class ChatSwitch {
     // A bridge awaiting its target has no harness to set a model on: it gets the target.
     const viaSetModel = plan.kind === "set-model" && !awaiting;
     const switchId = viaSetModel ? null : crypto.randomUUID();
+    const userAccount = req.kind === "account" && lead === undefined;
     const next: LastSwitch = {
       profile, target: r.target, window: r.window, resumeFailed: false, switchId,
       resume: plan.kind === "restart-resume" || plan.kind === "resume-with-delta" ? plan.nativeThreadId : plan.kind === "set-model" ? current.nativeThreadId : null,
@@ -274,7 +289,7 @@ export class ChatSwitch {
     this.pending.set(s.id, next);
     if (switchId !== null) {
       const t = (x: Target): Target => ({ harness: x.harness, account: x.account, model: x.model });
-      const u: Unconfirmed = { from, profile, kind: plan.kind, current: t(current), target: t(r.target), window: r.window, resume: next.resume };
+      const u: Unconfirmed = { from, profile, kind: plan.kind, current: t(current), target: t(r.target), window: r.window, resume: next.resume, user: userAccount };
       saveUnconfirmedSwitch(this.d.db, s.id, switchId, u, this.d.now());
     }
     try {
@@ -305,14 +320,15 @@ export class ChatSwitch {
     this.last.set(s.id, next);
     // Already confirmed when the bridge's target.applied came before its answer.
     if (switchId === null || takeUnconfirmedSwitch(this.d.db, s.id, switchId) !== null) this.confirmed(s, from, profile, current, r.target, plan.kind);
+    if (userAccount && r.target.account !== null) this.d.onUserAccount?.(s.id, r.target.harness, r.target.account);
     const exhausted = r.exhausted ? { exhausted: true as const } : {};
     if (done === null) {
       this.settled(s.id);
-      store.addNotice(switchNotice(req, profile, r.target, plan), this.d.now());
+      store.addNotice(switchNotice(req, profile, r.target, plan, false, lead), this.d.now());
       this.noticeOmitted(store, plan);
       return { kind: plan.kind, ...exhausted };
     }
-    store.addNotice(switchNotice(req, profile, r.target, done, true), this.d.now());
+    store.addNotice(switchNotice(req, profile, r.target, done, true, lead), this.d.now());
     try {
       await this.sendTarget(s.id, next);
     } catch (e) {
@@ -485,6 +501,8 @@ export class ChatSwitch {
     const s = getSession(this.d.db, sessionId);
     if (!s) return;
     this.confirmed(s, u.from, u.profile, u.current, u.target, u.kind);
+    // Also when run() never saw the bridge's answer (a timeout): the confirmation came only here.
+    if (u.user && u.target.account !== null) this.d.onUserAccount?.(sessionId, u.target.harness, u.target.account);
     const p = this.pending.get(sessionId);
     if (p?.switchId === switchId) {
       p.applied = true;
@@ -691,9 +709,9 @@ export class ChatSwitch {
 /** The thread's record of a confirmed switch: what it switched to and how the conversation came along. Counts are
  *  handoff items (messages, commands, file changes, plans); a handoff with no room for history says so here and in
  *  the P5 notice that follows. */
-function switchNotice(req: SwitchRequest, profile: AgentName, t: SwitchTarget, plan: Transition, resumeFailed = false): string {
-  const what = req.kind === "harness" ? `Switched to ${AGENTS[profile].label}`
-    : req.kind === "account" ? `Switched account to ${t.account}` : `Switched model to ${t.model}`;
+function switchNotice(req: SwitchRequest, profile: AgentName, t: SwitchTarget, plan: Transition, resumeFailed = false, lead?: string): string {
+  const what = lead ?? (req.kind === "harness" ? `Switched to ${AGENTS[profile].label}`
+    : req.kind === "account" ? `Switched account to ${t.account}` : `Switched model to ${t.model}`);
   if (resumeFailed) return [what, "resume failed, started a fresh thread", freshHandoffText(plan)].filter((p) => p !== null).join(" · ");
   const resumed = plan.kind === "restart-resume" || plan.kind === "resume-with-delta" ? "resumed" : null;
   return [what, resumed, handedOver(plan)].filter((p) => p !== null).join(" · ");

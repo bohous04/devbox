@@ -9,6 +9,7 @@ test("resolveAccountPool: missing block → all defaults", () => {
     // An empty map and solo mode off: deploying the code on its own must not change
     // the behaviour of the live pool.
     projectAccounts: {}, soloAccountId: null, discordExcludeAccountIds: [], discordBoardTitle: "AI Accounts",
+    autoSwitchChats: true,
   });
 });
 
@@ -43,4 +44,11 @@ test("validateConfig: discordBoardTitle must be a non-empty string", () => {
 test("validateConfig: discordBoardTitle fits Discord's 256-char title limit", () => {
   const withPool = (accountPool: unknown) => ({ ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool } });
   expect(() => validateConfig(withPool({ discordBoardTitle: "x".repeat(257) }))).toThrow("discordBoardTitle");
+});
+
+test("validateConfig: autoSwitchChats must be a boolean — a string \"false\" would read as on", () => {
+  const withPool = (accountPool: unknown) => ({ ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool } });
+  expect(() => validateConfig(withPool({ autoSwitchChats: "false" }))).toThrow("autoSwitchChats");
+  expect(() => validateConfig(withPool({ autoSwitchChats: false }))).not.toThrow();
+  expect(resolveAccountPool({ ...DEFAULT_CONFIG.settings, accountPool: { autoSwitchChats: false } }).autoSwitchChats).toBe(false);
 });

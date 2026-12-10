@@ -1,4 +1,4 @@
-import { query, type SDKMessage, type SDKResultMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query, USAGE_LIMIT_ERROR_PREFIXES, type SDKMessage, type SDKResultMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { BridgeEvent, TokenUsage } from "./events.ts";
 
 export interface ClaudeTurnOptions {
@@ -89,6 +89,20 @@ export function resultError(msg: SDKResultMessage): string | null {
   return errors.join("; ") || `run ended with ${msg.subtype}`;
 }
 
+// A failed run's reason: "rate-limited" only for the CLI's own usage-limit texts (the SDK's list of them), which come as
+// an error "success" result; devd then moves a chat session to another account. Anything else (an overload, a
+// warning, a server error) another account would not fix.
+export function limitReason(msg: SDKResultMessage): "rate-limited" | undefined {
+  if (msg.subtype !== "success" || !msg.is_error) return undefined;
+  return USAGE_LIMIT_ERROR_PREFIXES.some((p) => msg.result.startsWith(p)) ? "rate-limited" : undefined;
+}
+
+// The terminal event of a failed run.
+export function runFailed(runId: string, msg: SDKResultMessage, error: string): BridgeEvent {
+  const reason = limitReason(msg);
+  return reason ? { type: "run.failed", runId, error, reason } : { type: "run.failed", runId, error };
+}
+
 // Content frames of a run (text deltas, final text, tool calls and results). Run boundaries
 // (init, result) differ between the one-shot turn and the session and are handled by the callers.
 export function mapSdkMessage(msg: SDKMessage, runId: string, cursor: { messageId: string }): BridgeEvent[] {
@@ -140,7 +154,7 @@ export async function* runClaudeTurn(o: ClaudeTurnOptions, queryFn: QueryFn = qu
           // the long-lived session (claudeSession.ts) reports per-run deltas instead.
           yield { type: "run.completed", runId: o.runId, nativeThreadId: msg.session_id, usage: sumModelUsage(msg.modelUsage), costUsd: msg.total_cost_usd };
         } else {
-          yield { type: "run.failed", runId: o.runId, error };
+          yield runFailed(o.runId, msg, error);
         }
       } else {
         yield* mapSdkMessage(msg, o.runId, cursor);

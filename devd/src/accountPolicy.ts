@@ -85,7 +85,7 @@ function spilledOver(a: AccountCandidate, now: number, spilloverPct: number): bo
  *  LONGEST-running of the exhausted limits ends, not the first one that happens to land in
  *  the ordering. Unknown reset on an exhausted window = never (Infinity); better put it at
  *  the end than let it look like "right away". */
-function timeToClear(a: AccountCandidate, now: number, thresholdPct: number): number {
+export function timeToClear(a: AccountCandidate, now: number, thresholdPct: number): number {
   const resets: number[] = [];
   if (windowOver(a.fiveHourPct, a.fiveHourResetsAt, now, thresholdPct))
     resets.push(a.fiveHourResetsAt ?? Number.POSITIVE_INFINITY);

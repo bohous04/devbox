@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { query, type CanUseTool, type EffortLevel, type HookCallback, type ModelInfo, type PermissionResult, type Query, type SDKMessage, type SDKUserMessage, type SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import { BackgroundTracker, WAKEUP_ID } from "./background.ts";
 import { EffortState } from "./effort.ts";
-import { claudeQueryOptions, mapSdkMessage, resultError, sumModelUsage, type ClaudeSdkOptions, type QueryFn } from "./claude.ts";
+import { claudeQueryOptions, mapSdkMessage, resultError, runFailed, sumModelUsage, type ClaudeSdkOptions, type QueryFn } from "./claude.ts";
 import type { AgentCommand, BridgeEvent, Capabilities, RunOrigin, TokenUsage, UsageBaseline } from "./events.ts";
 import { readImageBase64 } from "./images.ts";
 
@@ -245,7 +245,7 @@ export function openClaudeSession(o: ClaudeSessionOptions, queryFn: QueryFn = qu
     else {
       const error = resultError(msg);
       if (error === null) emit({ type: "run.completed", runId: run.runId, nativeThreadId: msg.session_id, usage, costUsd: cost });
-      else emit({ type: "run.failed", runId: run.runId, error });
+      else emit(runFailed(run.runId, msg, error));
     }
     const next = waiting.shift();
     if (next) writeTurn(next);
