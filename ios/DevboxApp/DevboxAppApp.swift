@@ -287,7 +287,7 @@ private struct SessionsContainer: View {
                                 inboxPath.append(.thread(sessionId))
                             }
                             .id(appModel.clientIdentity)
-                        case .subscriptions: SubscriptionsScreen(client: client)
+                        case .subscriptions: SubscriptionsScreen(client: client).id(appModel.clientIdentity)
                         }
                     }
             }

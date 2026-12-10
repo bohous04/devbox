@@ -77,13 +77,13 @@ struct MacWindowContent: View {
     @State private var diagnostics = MacSidebarDiagnostics()
 
     var body: some View {
-        if let client = appModel.client, let inbox = state.inbox, let live = state.live {
+        if let client = appModel.client, let inbox = state.inbox, let live = state.live, let usage = state.usage {
             NavigationSplitView {
                 Group {
                     if page != nil {
                         MacDashboardSidebar(store: inbox, page: $page, back: { page = nil })
                     } else {
-                        MacInboxSidebar(store: inbox, client: client, selection: $thread, findPending: $findPending,
+                        MacInboxSidebar(store: inbox, usage: usage, selection: $thread, findPending: $findPending,
                                         newSession: { newSession = true }, openDashboard: { page = .initial },
                                         openLimits: { page = .subscriptions })
                     }
@@ -155,8 +155,8 @@ struct MacWindowContent: View {
 /// "Open in New Window". A tmux session's finish clears when it is looked at (`markSeen`).
 struct MacInboxSidebar: View {
     @ObservedObject var store: InboxStore
-    /// For the usage bars under the shelves, which poll devd's account lists themselves.
-    let client: DevdClient
+    /// The usage bars under the shelves (MacAppState polls it).
+    @ObservedObject var usage: UsageBarsStore
     @Binding var selection: String?
     /// ⌘F was pressed in this window: focus the search field, then clear it.
     @Binding var findPending: Bool
@@ -165,7 +165,6 @@ struct MacInboxSidebar: View {
     /// The dashboard's AI limits page, from the usage bars.
     let openLimits: () -> Void
     @EnvironmentObject private var state: MacAppState
-    @StateObject private var usage = UsageBarsStore()
     /// The shelves' open state, kept per window; they start shut.
     @SceneStorage("macShelfWorkingOpen") private var workingOpen = MacSidebarLayout.startsOpen("Working")
     @SceneStorage("macShelfSnoozedOpen") private var snoozedOpen = MacSidebarLayout.startsOpen("Snoozed")
@@ -261,7 +260,6 @@ struct MacInboxSidebar: View {
             .environment(\.inboxShowsAgent, store.items.map(InboxView.mixedAgents) ?? false)
             .environment(\.inboxBadgeSlots, store.badgeSlots)
             .task { await store.loadBadgeSlots() }
-            .task { await usage.poll(client) }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
             if abs($0 - sidebarHeight) > 1, sidebarHeight > 0 { diagnostics?.record("height \(Int($0))") }

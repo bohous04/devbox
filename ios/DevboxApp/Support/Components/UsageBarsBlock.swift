@@ -36,6 +36,7 @@ struct UsageBarsBlock: View {
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
             .accessibilityLabel((pooled.map(UsageBars.pooledLabel) + rows.map { UsageBars.title($0, now: now) }).joined(separator: ". "))
             .accessibilityHint("Opens AI limits & accounts")
         }

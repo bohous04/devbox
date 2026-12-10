@@ -84,8 +84,8 @@ enum UsageBars {
         }
     }
 
-    /// `Math.round` (half up), not Swift's default half-away-from-zero: the same number as the dashboard's.
-    static func round(_ pct: Double) -> Int { Int((pct + 0.5).rounded(.down)) }
+    /// A whole percent. Percentages are never negative, where `rounded()` and the dashboard's `Math.round` agree.
+    static func round(_ pct: Double) -> Int { Int(pct.rounded()) }
 
     static func pooledLabel(_ p: Pooled) -> String {
         let base = "\(p.provider.label) \(round(p.usedPct))% of \(p.budgetPct)%"
