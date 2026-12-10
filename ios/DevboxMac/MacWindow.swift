@@ -77,14 +77,15 @@ struct MacWindowContent: View {
     @State private var diagnostics = MacSidebarDiagnostics()
 
     var body: some View {
-        if let client = appModel.client, let inbox = state.inbox, let live = state.live {
+        if let client = appModel.client, let inbox = state.inbox, let live = state.live, let usage = state.usage {
             NavigationSplitView {
                 Group {
                     if page != nil {
                         MacDashboardSidebar(store: inbox, page: $page, back: { page = nil })
                     } else {
-                        MacInboxSidebar(store: inbox, selection: $thread, findPending: $findPending, newSession: { newSession = true },
-                                        openDashboard: { page = .initial })
+                        MacInboxSidebar(store: inbox, usage: usage, selection: $thread, findPending: $findPending,
+                                        newSession: { newSession = true }, openDashboard: { page = .initial },
+                                        openLimits: { page = .subscriptions })
                     }
                 }
                 .navigationSplitViewColumnWidth(min: 260, ideal: 300)
@@ -154,11 +155,15 @@ struct MacWindowContent: View {
 /// "Open in New Window". A tmux session's finish clears when it is looked at (`markSeen`).
 struct MacInboxSidebar: View {
     @ObservedObject var store: InboxStore
+    /// The usage bars under the shelves (MacAppState polls it).
+    @ObservedObject var usage: UsageBarsStore
     @Binding var selection: String?
     /// ⌘F was pressed in this window: focus the search field, then clear it.
     @Binding var findPending: Bool
     let newSession: () -> Void
     let openDashboard: () -> Void
+    /// The dashboard's AI limits page, from the usage bars.
+    let openLimits: () -> Void
     @EnvironmentObject private var state: MacAppState
     /// The shelves' open state, kept per window; they start shut.
     @SceneStorage("macShelfWorkingOpen") private var workingOpen = MacSidebarLayout.startsOpen("Working")
@@ -408,14 +413,25 @@ struct MacInboxSidebar: View {
 
     /// The shelves, pinned under the list and over the footer, under a rule: what runs on its own, and
     /// what was put aside. A list of their own, sharing the selection, as tall as its rows up to `shelfShare` of the
-    /// sidebar and scrolling inside beyond that. Nothing, rule included, while every shelf is empty.
+    /// sidebar and scrolling inside beyond that. Each account's weekly usage is its last section: inside the list, the
+    /// bars count in its measured height and scroll with it, instead of growing the footer after the main list has
+    /// taken its insets. Nothing, rule included, while every shelf is empty and no account is known.
     @ViewBuilder
     private func shelves(_ pinned: [InboxView.Shelf], now: Int, seam: (list: [String], shelves: [String])) -> some View {
-        if !pinned.isEmpty {
-            let layout = MacSidebarLayout.ShelfLayout(shelves: pinned.map(\.label), rows: seam.shelves)
+        let usageHeight = UsageBarsBlock.height(rows: usage.rows(now: now), stale: usage.stale)
+        if !pinned.isEmpty || usageHeight > 0 {
+            let layout = MacSidebarLayout.ShelfLayout(shelves: pinned.map(\.label), rows: seam.shelves, usageHeight: usageHeight)
             ScrollViewReader { proxy in
                 List(selection: $selection) {
                     ForEach(pinned, id: \.label) { group($0, now: now) }
+                    if usageHeight > 0 {
+                        Section {
+                            // Insets of its own, so the row is as tall as the block says (the estimate counts on it).
+                            UsageBarsBlock(store: usage, now: now, open: openLimits)
+                                .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
+                                .selectionDisabled()
+                        }
+                    }
                 }
                 .listStyle(.sidebar)
                 .focused($focusedList, equals: .shelves)
@@ -636,6 +652,9 @@ enum MacSidebarLayout {
     struct ShelfLayout: Equatable {
         let shelves: [String]
         let rows: [String]
+        /// The usage bars' block under the shelves (UsageBarsBlock.height, 0 without it): counted in the estimate,
+        /// which is all macOS 14 has, and a change re-measures the list from it.
+        var usageHeight: CGFloat = 0
     }
 
     /// The shelves' list height as measured, and for which layout.
@@ -650,7 +669,7 @@ enum MacSidebarLayout {
     /// the estimate the list measures itself again, and grows if its rows are taller than estimated.
     static func shelfContent(measured: ShelfMeasure?, layout: ShelfLayout) -> CGFloat {
         if let measured, measured.layout == layout { return measured.height }
-        return estimatedContent(headers: layout.shelves.count, rows: layout.rows.count)
+        return estimatedContent(headers: layout.shelves.count, rows: layout.rows.count) + layout.usageHeight
     }
 
     /// The shelves' list height from its headers and visible rows, for before it has measured itself (its first

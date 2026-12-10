@@ -7,12 +7,16 @@ enum InboxRoute: Hashable {
     case session(String)
     /// An ended session's read-only transcript, by its transcript id (EndedTranscriptScreen).
     case ended(String)
+    /// AI limits & accounts, from the usage bars under the shelves.
+    case subscriptions
 
     /// The id the inbox looks the opened row up by; a transcript's matches no session, so nothing is marked seen.
-    var sessionId: String {
+    /// None for a screen that is no session's.
+    var sessionId: String? {
         switch self {
         case .thread(let id), .session(let id): return id
         case .ended(let id): return InboxView.endedTag(id)
+        case .subscriptions: return nil
         }
     }
 
@@ -40,6 +44,7 @@ enum InboxRoute: Hashable {
 struct InboxScreen: View {
     @StateObject private var store: InboxStore
     @StateObject private var settler = InboxSettler()
+    @StateObject private var usage = UsageBarsStore()
     /// For each session's created_at, which keys its remembered view (InboxRoute.row).
     @EnvironmentObject private var live: LiveStore
     /// Watched, so a row leads to the view chosen a moment ago in the session's detail.
@@ -52,10 +57,13 @@ struct InboxScreen: View {
     private let client: DevdClient
     /// The session on screen over the inbox (InboxRoute.opened), or nil.
     private let opened: String?
+    /// Pushes AI limits (InboxRoute.subscriptions) onto the Inbox tab's stack.
+    private let openLimits: () -> Void
 
-    init(client: DevdClient, opened: String? = nil) {
+    init(client: DevdClient, opened: String? = nil, openLimits: @escaping () -> Void) {
         self.client = client
         self.opened = opened
+        self.openLimits = openLimits
         _store = StateObject(wrappedValue: InboxStore(client: client))
     }
 
@@ -76,6 +84,7 @@ struct InboxScreen: View {
         .navigationTitle("Inbox")
         .task { store.start() }
         .task { await store.loadBadgeSlots() }
+        .task { await usage.poll(client) }
         .onAppear { visible = true }
         .onDisappear {
             visible = false
@@ -151,6 +160,10 @@ struct InboxScreen: View {
                                 }
                             }
                         }
+                    }
+                    if !usage.rows(now: now).isEmpty {
+                        Rectangle().fill(Theme.C.border).frame(height: 1).padding(.vertical, 8).plainRow().accessibilityHidden(true)
+                        UsageBarsBlock(store: usage, now: now, open: openLimits).plainRow()
                     }
                     Color.clear.frame(height: 1).plainRow().id(Self.bottomId)
                 }

@@ -31,8 +31,25 @@ final class MacSidebarDiagnosticsTests: XCTestCase {
         XCTAssertTrue(found { $0.shelf = 600; $0.mainList = 218 }.contains { $0.hasPrefix("shelf 600 > cap") })
         XCTAssertTrue(found { $0.scroll?.insetTop = 0 }.contains { $0.hasPrefix("top inset") }, "the search's inset is gone")
         XCTAssertTrue(found { $0.scroll?.insetBottom = 0 }.contains { $0.hasPrefix("bottom inset") }, "the shelves' inset is gone")
+        XCTAssertTrue(found { $0.scroll?.insetBottom = 140; $0.safeBottom = 140 }.contains { $0.hasPrefix("bottom inset 140") },
+                      "the safe area is short as well: a real gap under the list")
+        XCTAssertTrue(found { $0.safeBottom = 140 }.contains { $0.hasPrefix("bottom inset 140") },
+                      "the safe area AppKit insets by is short, whatever the scroll geometry says")
         XCTAssertTrue(found { $0.scroll?.offset = 900 }.contains { $0.hasPrefix("scrolled to") }, "past the end")
         XCTAssertTrue(found { $0.scroll?.offset = -300 }.contains { $0.hasPrefix("scrolled to") }, "above the top")
+    }
+
+    /// The scroll geometry's bottom inset lags when only the shelves grew (the usage bars arriving late); the safe area
+    /// AppKit insets by has the new height, so that alone is no problem, nor is a scroll position within the real end.
+    func testAStaleScrollInsetWithAWholeSafeAreaIsNoProblem() {
+        var g = whole
+        g.scroll?.insetBottom = 140
+        g.safeBottom = 186
+        XCTAssertEqual(MacSidebarDiagnostics.problems(g), [])
+        g.scroll = .init(offset: 1594, content: 2352, container: 944, insetTop: 80, insetBottom: 140) // at the real end
+        XCTAssertEqual(MacSidebarDiagnostics.problems(g), [], "46 pt past the stale end, at the real one")
+        g.safeBottom = nil
+        XCTAssertTrue(MacSidebarDiagnostics.problems(g).contains { $0.hasPrefix("scrolled to") }, "without the safe area, as before")
     }
 
     /// One snapshot per gap, with the recent events, and only when the layout is inconsistent.

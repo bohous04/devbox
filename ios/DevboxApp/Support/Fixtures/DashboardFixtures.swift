@@ -11,7 +11,46 @@ enum DashboardFixtures {
         "GET /api/agent-upkeep": { _ in .json(upkeep) },
         "GET /api/operations": { _ in .json(operations(now: Date())) },
         "GET /api/prod-db/writes": { _ in .json(prodWrites(now: Date())) },
+        "GET /api/accounts": { _ in .json(accounts(now: Date())) },
+        "GET /api/codex-accounts": { _ in .json(codexAccounts(now: Date())) },
     ]
+
+    /// The usage bars under the sidebar's shelves (and AI limits): three Claude accounts, one never measured, and
+    /// two Codex ones; one Claude account runs ahead of the week's pace.
+    static func accounts(now: Date) -> [String: Any] {
+        let ms = Int(now.timeIntervalSince1970 * 1000), day = 86_400_000
+        func a(_ id: String, _ label: String, weekly: Double?, resetsInDays: Double?, fiveHour: Double?) -> [String: Any] {
+            ["id": id, "label": label, "disabled": false, "quarantined": false,
+             "fiveHourPct": fiveHour.map { $0 as Any } ?? NSNull(),
+             "fiveHourResetsAt": fiveHour.map { _ in ms + 2 * 3_600_000 as Any } ?? NSNull(),
+             "sevenDayPct": weekly.map { $0 as Any } ?? NSNull(),
+             "sevenDayResetsAt": resetsInDays.map { ms + Int($0 * Double(day)) as Any } ?? NSNull(),
+             "limits": [Any](), "fetchedAt": weekly.map { _ in ms - 60_000 as Any } ?? NSNull(), "error": NSNull(), "errorCount": 0,
+             "orgId": NSNull(), "observedOrgId": NSNull(), "leases": [Any]()]
+        }
+        return [
+            "accounts": [
+                a("max1", "owner@example.com (Max 20x)", weekly: 78, resetsInDays: 1.5, fiveHour: 22),
+                a("max2", "team@example.com (Max 5x)", weekly: 31, resetsInDays: 4, fiveHour: 5),
+                a("max3", "new@example.com", weekly: nil, resetsInDays: nil, fiveHour: nil),
+            ],
+            "pool": ["thresholdPct": 90, "spilloverPct": 80, "preferredAccountId": NSNull(), "projectAccounts": [String: Any](),
+                     "soloAccountId": NSNull()],
+        ]
+    }
+
+    static func codexAccounts(now: Date) -> [String: Any] {
+        let ms = Int(now.timeIntervalSince1970 * 1000), day = 86_400_000
+        func c(_ id: String, weekly: Double, resetsInDays: Int) -> [String: Any] {
+            ["id": id, "label": id, "isDefault": id == "Personal", "disabled": false,
+             "usage": ["state": "ok", "planType": "plus", "credits": NSNull(), "limitReached": NSNull(), "fetchedAt": ms - 60_000,
+                       "error": NSNull(), "windows": [
+                        ["kind": "primary", "usedPct": 14, "windowMinutes": 300, "resetsAt": ms + 3_600_000],
+                        ["kind": "secondary", "usedPct": weekly, "windowMinutes": 10080, "resetsAt": ms + resetsInDays * day],
+                       ]]]
+        }
+        return ["accounts": [c("Personal", weekly: 46, resetsInDays: 3), c("Work", weekly: 9, resetsInDays: 6)], "preferredAccountId": NSNull()]
+    }
 
     private static func repo(_ name: String, cloned: Bool = true, agent: String? = nil) -> [String: Any] {
         var r: [String: Any] = ["name": name, "cloneUrl": "https://git.example.com/\(name).git", "provider": "github", "cloned": cloned]
