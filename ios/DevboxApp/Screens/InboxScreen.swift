@@ -435,8 +435,7 @@ enum InboxTone {
     static let badgeNeutral = (fill: Color(light: 0x71717A, dark: 0xA1A1AA), text: Theme.C.mutedForeground)
 }
 
-/// A project as two letters on its colour (InboxView.projectBadge), in front of a row's second line. The name itself is
-/// in the row's spoken label and tooltip.
+/// A project's name on its colour, in front of a row's second line.
 struct ProjectBadge: View {
     let project: String
     var size: CGFloat = 9
@@ -445,7 +444,7 @@ struct ProjectBadge: View {
     var body: some View {
         // Neutral until devd's project list has arrived (or for a project not in it): no colour is guessed.
         let tint = slots?[project].map { InboxTone.badge[$0] } ?? InboxTone.badgeNeutral
-        return Text(InboxView.projectBadge(project))
+        return Text(project)
             .font(.system(size: size, weight: .semibold))
             .tracking(0.3)
             .foregroundStyle(tint.text)

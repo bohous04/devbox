@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Attention, InboxItem } from "../../shared/thread";
-import { asks, badgeSlots, branchLabel, canEnd, groupInbox, snoozeEnd, inboxHref, inboxList, metaTail, secondLine, mixedAgents, plainPreview, projectBadge, reasonLabel, reasonStatus, rowStatus, rowTitle, statusParts, shelfBlock, shortAgo, snoozeTimes, splitNeedsYou, threadHeading, upsertInbox } from "./inboxView";
+import { asks, badgeSlots, branchLabel, canEnd, groupInbox, snoozeEnd, inboxHref, inboxList, metaTail, secondLine, mixedAgents, plainPreview, reasonLabel, reasonStatus, rowStatus, rowTitle, statusParts, shelfBlock, shortAgo, snoozeTimes, splitNeedsYou, threadHeading, upsertInbox } from "./inboxView";
 
 const item = (sessionId: string, attention: Attention, runtime: InboxItem["runtime"] = "chat"): InboxItem => ({
   sessionId, runtime, title: sessionId, project: "p", repo: "r", agent: "claude", attention, lastText: null,
@@ -125,13 +125,6 @@ test("shortAgo: now, minutes, hours, days", () => {
   expect(shortAgo(7 * 60_000)).toBe("7m");
   expect(shortAgo(3 * 3_600_000 + 59 * 60_000)).toBe("3h");
   expect(shortAgo(50 * 3_600_000)).toBe("2d");
-});
-
-test("projectBadge: two initials from words, two letters from one word", () => {
-  expect(projectBadge("games/harbor_api")).toBe("GH");
-  expect(projectBadge("acme")).toBe("AC");
-  expect(projectBadge("Údržba města")).toBe("ÚM");
-  expect(projectBadge("")).toBe("?");
 });
 
 test("badgeSlots: a project's place in devd's project list (/api/tree) in code-point order, mod 8; the Apple apps' badgeSlots", () => {

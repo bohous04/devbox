@@ -58,13 +58,6 @@ final class InboxRowTests: XCTestCase {
         XCTAssertEqual(InboxView.shortAgo(50 * 3_600_000), "2d")
     }
 
-    func testProjectBadge() {
-        XCTAssertEqual(InboxView.projectBadge("games/harbor_api"), "GH")
-        XCTAssertEqual(InboxView.projectBadge("acme"), "AC")
-        XCTAssertEqual(InboxView.projectBadge("Údržba města"), "ÚM")
-        XCTAssertEqual(InboxView.projectBadge(""), "?")
-    }
-
     /// inboxView.test.ts badgeSlots: a project's place in devd's project list in code-point order, mod 8.
     func testBadgeSlots() {
         XCTAssertEqual(InboxView.badgeSlots(["orchard", "acme", "lumen", "acme", "Zeta", "údržba"]),

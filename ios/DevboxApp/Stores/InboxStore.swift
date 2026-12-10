@@ -94,7 +94,7 @@ enum InboxView {
 
     static func ms(_ d: Date) -> Int { Int((d.timeIntervalSince1970 * 1000).rounded()) }
 
-    // MARK: - Row presentation (inboxView.ts: splitNeedsYou, rowStatus, statusParts, projectBadge, badgeSlots, rowTitle)
+    // MARK: - Row presentation (inboxView.ts: splitNeedsYou, rowStatus, statusParts, badgeSlots, rowTitle)
 
     /// "Needs you" holds two asks: something to act on, and a run that merely finished unseen (`completed`). The
     /// screen shows them as separate groups; finished reads newest first, the rest keeps devd's order.
@@ -192,12 +192,6 @@ enum InboxView {
         if min < 60 { return "\(min)m" }
         let h = min / 60
         return h < 24 ? "\(h)h" : "\(h / 24)d"
-    }
-
-    /// A project's badge letters: up to two from its name's words.
-    static func projectBadge(_ project: String) -> String {
-        let words = project.split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
-        return (words.count > 1 ? String(words[0].prefix(1)) + String(words[1].prefix(1)) : String((words.first ?? "?").prefix(2))).uppercased()
     }
 
     /// The badge colours there are (InboxTone.badge, the dashboard's Inbox.tsx BADGE).
