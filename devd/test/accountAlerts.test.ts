@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { alertNotifyExtra, pinAlerts, switchAlerts } from "../src/accountAlerts";
+import { alertedSessions, alertNotifyExtra, pinAlerts, switchAlerts } from "../src/accountAlerts";
 import type { AccountView } from "../src/accounts";
 import { ACCOUNT_POOL_DEFAULTS } from "../src/config";
 
@@ -267,4 +267,14 @@ test("alertNotifyExtra: with a session → session (click = attach), without a s
     .toEqual({ session: { id: "dev-x-y", project: "x", repo: "y" } });
   expect(alertNotifyExtra({ ...base, sessionId: null, project: null, repo: null }))
     .toEqual({ target: { kind: "subscriptions" } });
+});
+
+test("alerted sessions: running ones; chat sessions only when the automation does not switch them", () => {
+  const rows = [
+    { id: "dev-tmux", status: "running", runtime: "tmux" as const },
+    { id: "dev-chat", status: "running", runtime: "chat" as const },
+    { id: "dev-stopped", status: "stopped", runtime: "tmux" as const },
+  ];
+  expect([...alertedSessions(rows, S)]).toEqual(["dev-tmux"]);
+  expect([...alertedSessions(rows, { ...S, autoSwitchChats: false })]).toEqual(["dev-tmux", "dev-chat"]);
 });

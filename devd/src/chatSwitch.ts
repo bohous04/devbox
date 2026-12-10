@@ -107,6 +107,8 @@ export interface ChatSwitchDeps {
   proxyInputs: (agent: AgentName) => Promise<Record<string, string>>;
   now: () => number;
   log?: (msg: string) => void;
+  /** A user's account switch the bridge confirmed (not an automatic one): chatAutoSwitch leaves their choice alone. */
+  onUserAccount?: (sessionId: string, harness: string, account: string) => void;
   /** RESEND_DELAYS_MS; tests shorten them. */
   resendDelaysMs?: readonly number[];
 }
@@ -315,6 +317,7 @@ export class ChatSwitch {
     this.last.set(s.id, next);
     // Already confirmed when the bridge's target.applied came before its answer.
     if (switchId === null || takeUnconfirmedSwitch(this.d.db, s.id, switchId) !== null) this.confirmed(s, from, profile, current, r.target, plan.kind);
+    if (req.kind === "account" && lead === undefined && r.target.account !== null) this.d.onUserAccount?.(s.id, r.target.harness, r.target.account);
     const exhausted = r.exhausted ? { exhausted: true as const } : {};
     if (done === null) {
       this.settled(s.id);

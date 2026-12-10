@@ -20,7 +20,7 @@ import type { AccountPoolSettings } from "./config";
 import { getAccountUsage, getSession, leaseHistory, logEvent } from "./db";
 import type { ThreadStore } from "./threadStore";
 
-export type StayReason = "disabled" | "no-account" | "not-exhausted" | "run-active" | "switch-pending" | "cooldown";
+export type StayReason = "disabled" | "no-account" | "not-exhausted" | "user-choice" | "run-active" | "switch-pending" | "cooldown";
 export type AutoSwitchDecision =
   | { kind: "stay"; why: StayReason }
   | { kind: "switch"; from: string; to: string; cause: string }
@@ -30,8 +30,12 @@ export type AutoSwitchDecision =
 
 interface Common {
   enabled: boolean;
-  /** A run is going or queued: a switch now would wait for it anyway, and the next run end checks again. */
+  /** A run is going or queued, or background work holds the session (a wakeup, a monitor, a background agent): the
+   *  switch would close the harness under it. The next run end or tick checks again. */
   runActive: boolean;
+  /** The user picked the current account by hand (the composer) in this exhaustion episode: the automation leaves it
+   *  there until it refuses a turn again or its window resets. */
+  userChoice: boolean;
   /** A switch is being sent or awaits the bridge's confirmation, or the bridge awaits its target. */
   switchPending: boolean;
   /** The run that just ended failed on the usage limit: the account is out whatever the measured numbers say. */
@@ -61,6 +65,7 @@ function gate(i: Common, exhausted: boolean): AutoSwitchDecision | null {
   if (!i.enabled) return { kind: "stay", why: "disabled" };
   if (i.current === null) return { kind: "stay", why: "no-account" };
   if (!exhausted) return { kind: "stay", why: "not-exhausted" };
+  if (i.userChoice) return { kind: "stay", why: "user-choice" };
   if (i.runActive) return { kind: "stay", why: "run-active" };
   if (i.switchPending) return { kind: "stay", why: "switch-pending" };
   return null;
@@ -143,8 +148,13 @@ export function decideCodex(i: CodexInput): AutoSwitchDecision {
 
 /** codexLimitLive holds while any measured window has not reset: the account is back once the last of them does. */
 function codexClearsAt(a: CodexAccountView, now: number): number {
-  const pending = (a.usage?.windows ?? []).filter((w) => w.usedPct !== null).map((w) => w.resetsAt ?? Number.POSITIVE_INFINITY).filter((t) => t > now);
-  return pending.length ? Math.max(...pending) : Number.POSITIVE_INFINITY;
+  const live = (a.usage?.windows ?? []).filter((w) => w.usedPct !== null && (w.resetsAt === null || w.resetsAt > now));
+  const reset = (w: { resetsAt: number | null }) => w.resetsAt ?? Number.POSITIVE_INFINITY;
+  // The window(s) at the limit decide: a weekly window at 40 % does not keep an account whose 5-hour one is full out.
+  const atLimit = live.filter((w) => w.usedPct! >= 100);
+  if (atLimit.length) return Math.max(...atLimit.map(reset));
+  // The limit was reported, but no window shows it: the last measured window that has not reset (codexLimitLive's rule).
+  return live.length ? Math.max(...live.map(reset)) : Number.POSITIVE_INFINITY;
 }
 
 export interface ChatAutoSwitchDeps {
@@ -174,29 +184,38 @@ function transient(e: unknown): boolean {
 
 export class ChatAutoSwitch {
   private checking = new Set<string>();
-  /** A trigger that came while the session was being checked: checked again right after, with the account a
-   *  rate-limited run named (null = none). */
-  private again = new Map<string, string | null>();
+  /** Sessions a trigger came for while they were being checked: checked again right after. */
+  private again = new Set<string>();
   private episodes = new Map<string, Episode>();
   /** Accounts that refused a turn ("harness:account" → when), across sessions: one account's limit is every session's. */
   private limits = new Map<string, number>();
-  /** Sessions whose automatic switch is being sent. */
-  private switching = new Set<string>();
+  /** The session's latest rate-limited run not checked yet: the account it ran on, and whether a user's message failed. */
+  private limitTriggers = new Map<string, { account: string; user: boolean }>();
+  /** The account ("harness:account") the user picked by hand for the session (userChose). */
+  private chosen = new Map<string, string>();
+  /** Codex accounts the session's container does not mount (fixed at its creation): no target for it. */
+  private unmounted = new Map<string, Set<string>>();
   private log: (msg: string) => void;
 
   constructor(private d: ChatAutoSwitchDeps) {
     this.log = d.log ?? ((msg) => console.error(msg));
   }
 
-  /** An automatic switch of the session is under way: the poller's "switch it" alert leaves the session out. */
-  moving(sessionId: string): boolean {
-    return this.switching.has(sessionId);
-  }
-
-  /** The session ended or stopped. */
+  /** The session ended or stopped (a recreated container mounts anew). */
   drop(sessionId: string): void {
     this.episodes.delete(sessionId);
     this.again.delete(sessionId);
+    this.limitTriggers.delete(sessionId);
+    this.chosen.delete(sessionId);
+    this.unmounted.delete(sessionId);
+  }
+
+  /** A confirmed manual account switch (the composer): the user's choice is not overridden for this episode, and an
+   *  account they pick is no longer held out for an earlier refusal. */
+  userChose(sessionId: string, harness: string, account: string): void {
+    const key = `${harness}:${account}`;
+    this.limits.delete(key);
+    this.chosen.set(sessionId, key);
   }
 
   /** Bridge events: a run's end is a trigger. resume-failed/open-failed are no run (chatSwitch handles them). */
@@ -204,48 +223,50 @@ export class ChatAutoSwitch {
     const ev = e.event;
     if (ev.type !== "run.completed" && ev.type !== "run.failed" && ev.type !== "run.interrupted") return;
     if (ev.type === "run.failed" && (ev.error === "resume-failed" || ev.error === "open-failed")) return;
-    // The limit belongs to the account the run ran on, the current one now: a check that only runs after a switch
-    // must not take it for the new account's.
-    let limited: string | null = null;
     if (ev.type === "run.failed" && ev.reason === "rate-limited") {
+      // The limit belongs to the account the run ran on, the current one now: a check that only runs after a switch
+      // must not take it for the new account's.
       try {
         const t = this.d.switcher.target(sessionId);
-        limited = t.account;
-        if (t.account !== null) this.limits.set(`${t.harness}:${t.account}`, this.d.now());
+        if (t.account !== null) {
+          const key = `${t.harness}:${t.account}`;
+          this.limits.set(key, this.d.now());
+          // The account refused a turn again: no one's earlier choice of it holds the automation back any more.
+          for (const [id, k] of this.chosen) if (k === key) this.chosen.delete(id);
+          const run = this.d.threads(sessionId).snapshot({ limit: 0 }).runs.find((r) => r.runId === ev.runId);
+          this.limitTriggers.set(sessionId, { account: t.account, user: run?.origin === "user" });
+        }
       } catch (err) { this.log(`chat auto-switch ${sessionId}: ${err instanceof Error ? err.message : String(err)}`); }
     }
     // After the frame that carried it is applied: a queued run that starts right behind it is then visible as running.
-    queueMicrotask(() => void this.check(sessionId, limited));
+    queueMicrotask(() => void this.check(sessionId));
   }
 
   /** The account poller's tick: the running chat sessions. The poller does not wait for it (a switch may take up to
-   *  SWITCH_TIMEOUT_MS); the sessions it moves are `moving` as soon as it returns its promise. */
+   *  SWITCH_TIMEOUT_MS). */
   async sweep(sessionIds: string[]): Promise<void> {
-    await Promise.all(sessionIds.map((id) => this.check(id, null)));
+    await Promise.all(sessionIds.map((id) => this.check(id)));
   }
 
-  /** `limited`: the account a rate-limited run ran on, null for any other trigger. */
-  async check(sessionId: string, limited: string | null): Promise<void> {
+  async check(sessionId: string): Promise<void> {
     if (this.checking.has(sessionId)) {
-      this.again.set(sessionId, limited ?? this.again.get(sessionId) ?? null);
+      this.again.add(sessionId);
       return;
     }
     this.checking.add(sessionId);
     try {
-      await this.evaluate(sessionId, limited);
+      await this.evaluate(sessionId);
     } catch (e) {
       this.log(`chat auto-switch ${sessionId}: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       this.checking.delete(sessionId);
     }
-    const next = this.again.get(sessionId);
-    if (next !== undefined) {
-      this.again.delete(sessionId);
-      await this.check(sessionId, next);
-    }
+    if (this.again.delete(sessionId)) await this.check(sessionId);
   }
 
-  private async evaluate(sessionId: string, limited: string | null): Promise<void> {
+  private async evaluate(sessionId: string): Promise<void> {
+    const trigger = this.limitTriggers.get(sessionId);
+    this.limitTriggers.delete(sessionId);
     if (!this.d.connected(sessionId)) return;
     const s = getSession(this.d.db, sessionId);
     if (!s) return;
@@ -255,80 +276,98 @@ export class ChatAutoSwitch {
     const store = this.d.threads(sessionId);
     const settings = this.d.claudePool();
     const now = this.d.now();
-    const rateLimited = limited !== null && limited === target.account;
+    const rateLimited = trigger !== undefined && trigger.account === target.account;
+    const snap = store.snapshot({ limit: 0 });
     const common = {
       enabled: settings.autoSwitchChats, now, rateLimited, current: target.account,
-      runActive: store.snapshot({ limit: 0 }).runs.some((r) => r.endedSeq === null),
+      userChoice: this.chosen.get(sessionId) === `${target.harness}:${target.account}`,
+      runActive: snap.runs.some((r) => r.endedSeq === null) || snap.background.some((w) => w.holding),
       switchPending: this.d.switcher.switchPending(sessionId),
     };
-    let d: AutoSwitchDecision;
-    if (target.harness === "claude") {
-      const history = leaseHistory(this.d.db, "devbox", sessionId);
-      // The cooldown counts from the move to the account the session runs on; the lease follows a confirmed switch.
-      const lastSwitchAt = leaseAccount(history) === target.account ? leaseSwitchAt(history) : null;
-      const candidates = toCandidates(this.d.db);
-      const limited = this.heldLimits("claude", now, (id) => {
-        const c = candidates.find((a) => a.id === id);
-        const row = getAccountUsage(this.d.db, id);
-        // A failed poll rewrites fetched_at over the old numbers: only a successful one is a measurement.
-        return { over: c !== undefined && isExhausted(c, now, settings.thresholdPct), measuredAt: row && row.error === null ? row.fetched_at : null };
-      });
-      d = decideClaude({ ...common, limited, candidates, project: s.project, repo: s.repo, lastSwitchAt, settings });
-    } else {
+    const decide = (): AutoSwitchDecision => {
+      if (target.harness === "claude") {
+        const history = leaseHistory(this.d.db, "devbox", sessionId);
+        // The cooldown counts from the move to the account the session runs on; the lease follows a confirmed switch.
+        const lastSwitchAt = leaseAccount(history) === target.account ? leaseSwitchAt(history) : null;
+        const candidates = toCandidates(this.d.db);
+        const limited = this.heldLimits("claude", now, (id) => {
+          const c = candidates.find((a) => a.id === id);
+          const row = getAccountUsage(this.d.db, id);
+          // A failed poll rewrites fetched_at over the old numbers: only a successful one is a measurement.
+          return { over: c !== undefined && isExhausted(c, now, settings.thresholdPct), measuredAt: row && row.error === null ? row.fetched_at : null };
+        });
+        return decideClaude({ ...common, limited, candidates, project: s.project, repo: s.repo, lastSwitchAt, settings });
+      }
       const { accounts, preferredAccountId } = this.d.codexAccounts.list();
       const limited = this.heldLimits("codex", now, (id) => {
         const a = accounts.find((x) => x.id === id);
         return { over: a !== undefined && codexLimitLive(a, now), measuredAt: a?.usage && a.usage.error === null ? a.usage.fetchedAt : null };
       });
-      d = decideCodex({ ...common, limited, accounts, preferred: preferredAccountId });
-    }
+      const unmounted = this.unmounted.get(sessionId);
+      const mounted = accounts.filter((a) => a.id === target.account || !unmounted?.has(a.id));
+      return decideCodex({ ...common, limited, accounts: mounted, preferred: preferredAccountId });
+    };
 
-    if (d.kind === "stay") {
-      // The account is fine again (or the session left the pool): a later exhaustion is a new episode.
-      if (d.why === "not-exhausted" || d.why === "no-account" || d.why === "disabled") this.episodes.delete(sessionId);
-      return;
-    }
-    const key = `${target.harness}:${d.from}`;
-    let ep = this.episodes.get(sessionId);
-    if (ep?.key !== key) {
-      ep = { key, stuckNoticed: false, failNoticed: false, failedAt: null };
-      this.episodes.set(sessionId, ep);
-    }
-    if (d.kind === "stuck") {
-      if (ep.stuckNoticed) return;
-      ep.stuckNoticed = true;
-      store.addNotice(stuckNotice(d), now, "warn");
-      logEvent(this.d.db, sessionId, "chat-auto-switch", { outcome: "stuck", harness: target.harness, from: d.from, why: d.why, resetsAt: d.resetsAt, rateLimited });
-      return;
-    }
-    // A switch that failed is not retried in a loop: the next attempt waits the pool's cooldown.
-    if (ep.failedAt !== null && now - ep.failedAt < settings.cooldownMinutes * 60_000) return;
-    // This session's own last turn failed on the limit (not only another session's on the same account).
-    const lastFailed = store.snapshot({ limit: 0 }).runs.at(-1)?.failureReason === "rate-limited";
-    const notice = `Account switched automatically: ${d.from} → ${d.to} (${d.cause}${lastFailed ? "; your last message was not resent, send it again" : ""})`;
-    this.switching.add(sessionId);
-    try {
-      await this.d.switcher.switch(sessionId, { kind: "account", accountId: d.to }, { notice });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (transient(e)) {
-        this.log(`chat auto-switch ${sessionId}: ${d.from} → ${d.to} not now: ${msg}`);
+    for (;;) {
+      const d = decide();
+      if (d.kind === "stay") {
+        // The account is fine again (or the session left the pool): a later exhaustion is a new episode, and a choice
+        // the user made for this one is spent.
+        if (d.why === "not-exhausted" || d.why === "no-account" || d.why === "disabled") {
+          this.episodes.delete(sessionId);
+          this.chosen.delete(sessionId);
+        }
         return;
       }
-      ep.failedAt = now;
-      this.log(`chat auto-switch ${sessionId}: ${d.from} → ${d.to} failed: ${msg}`);
-      logEvent(this.d.db, sessionId, "chat-auto-switch", { outcome: "failed", harness: target.harness, from: d.from, to: d.to, cause: d.cause, rateLimited, error: msg });
-      if (!ep.failNoticed) {
-        ep.failNoticed = true;
-        store.addNotice(`Automatic account switch ${d.from} → ${d.to} failed: ${msg}. The session stays on ${d.from}; switch the account in the composer.`, now, "warn");
+      const key = `${target.harness}:${d.from}`;
+      let ep = this.episodes.get(sessionId);
+      if (ep?.key !== key) {
+        ep = { key, stuckNoticed: false, failNoticed: false, failedAt: null };
+        this.episodes.set(sessionId, ep);
       }
+      if (d.kind === "stuck") {
+        if (ep.stuckNoticed) return;
+        ep.stuckNoticed = true;
+        store.addNotice(stuckNotice(d), now, "warn");
+        logEvent(this.d.db, sessionId, "chat-auto-switch", { outcome: "stuck", harness: target.harness, from: d.from, why: d.why, resetsAt: d.resetsAt, rateLimited });
+        return;
+      }
+      // A switch that failed is not retried in a loop: the next attempt waits the pool's cooldown.
+      if (ep.failedAt !== null && now - ep.failedAt < settings.cooldownMinutes * 60_000) return;
+      // Only for the switch a user's own rate-limited message caused: a wakeup's or critic's run lost no message.
+      const hint = rateLimited && trigger?.user ? "; your last message was not resent, send it again" : "";
+      const notice = `Account switched automatically: ${d.from} → ${d.to} (${d.cause}${hint})`;
+      try {
+        await this.d.switcher.switch(sessionId, { kind: "account", accountId: d.to }, { notice });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (e instanceof SwitchRefused && e.code === "account-not-mounted") {
+          // Mounts are fixed for the container's life: decide again without that account.
+          this.log(`chat auto-switch ${sessionId}: ${d.to} is not mounted, choosing again without it`);
+          const set = this.unmounted.get(sessionId) ?? new Set<string>();
+          set.add(d.to);
+          this.unmounted.set(sessionId, set);
+          continue;
+        }
+        if (transient(e)) {
+          this.log(`chat auto-switch ${sessionId}: ${d.from} → ${d.to} not now: ${msg}`);
+          return;
+        }
+        ep.failedAt = now;
+        this.log(`chat auto-switch ${sessionId}: ${d.from} → ${d.to} failed: ${msg}`);
+        // Said and recorded once per episode; the retries after each cooldown only reach the log.
+        if (!ep.failNoticed) {
+          ep.failNoticed = true;
+          logEvent(this.d.db, sessionId, "chat-auto-switch", { outcome: "failed", harness: target.harness, from: d.from, to: d.to, cause: d.cause, rateLimited, error: msg });
+          store.addNotice(`Automatic account switch ${d.from} → ${d.to} failed: ${msg}. The session stays on ${d.from}; switch the account in the composer.`, now, "warn");
+        }
+        return;
+      }
+      this.episodes.delete(sessionId);
+      this.log(`chat auto-switch ${sessionId}: ${d.from} → ${d.to} (${d.cause})`);
+      logEvent(this.d.db, sessionId, "chat-auto-switch", { outcome: "switched", harness: target.harness, from: d.from, to: d.to, cause: d.cause, rateLimited });
       return;
-    } finally {
-      this.switching.delete(sessionId);
     }
-    this.episodes.delete(sessionId);
-    this.log(`chat auto-switch ${sessionId}: ${d.from} → ${d.to} (${d.cause})`);
-    logEvent(this.d.db, sessionId, "chat-auto-switch", { outcome: "switched", harness: target.harness, from: d.from, to: d.to, cause: d.cause, rateLimited });
   }
 
   /** The accounts of `harness`'s pool still held out after refusing a turn; released ones are forgotten. */

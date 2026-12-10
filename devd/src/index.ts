@@ -29,7 +29,7 @@ import { createProdKeyPath } from "./prodKeys";
 import { executeWrite } from "./prodWrites";
 import { buildBackupTar, restoreBackup } from "./backup";
 import { CloneQueue } from "./clone";
-import { alertNotifyExtra, pinAlerts, switchAlerts } from "./accountAlerts";
+import { alertedSessions, alertNotifyExtra, pinAlerts, switchAlerts } from "./accountAlerts";
 import { accountsBySession } from "./accountLease";
 import { buildAccountViews } from "./accounts";
 import { switchAccount } from "./accountSwitch";
@@ -991,6 +991,8 @@ const chatSwitch = new ChatSwitch({
     return codexAccountMounted(JSON.parse(r.stdout) as { Name?: string; Destination: string }[], accountId);
   },
   proxyInputs: (a) => mgr.proxyEnvFor(a),
+  // The user's own choice in the composer: the automation does not move the session off it.
+  onUserAccount: (id, harness, account) => chatAutoSwitch.userChose(id, harness, account),
   now: () => Date.now(),
 });
 // Chat sessions leave an exhausted pool account on their own, between turns (late-bound like chatSwitch).
@@ -1492,16 +1494,12 @@ setInterval(() => {
   pollAllDue(accountPollerDeps())
     .then(() => {
       // Idle chat sessions leave an account that crossed the threshold. Not awaited: a switch can take up to
-      // SWITCH_TIMEOUT_MS and must not hold up polls, alerts or the board. The sessions it is moving are known as soon
-      // as it started (`moving`), so they get no "switch it" alert below. The Codex accounts' numbers come from their
+      // SWITCH_TIMEOUT_MS and must not hold up polls, alerts or the board. The Codex accounts' numbers come from their
       // own poll (startUsagePoll).
       void chatAutoSwitch.sweep(listSessions(db)
         .filter((x) => x.status === "running" && storedRuntime(x) === "chat" && !mgr.isEnding(x.id)).map((x) => x.id));
-      // Running sessions only: stop() does not release the lease (only end() does), so a
-      // stopped session would otherwise get a message with `dev switch`, which would
-      // just answer "isn't running." for it anyway (review round 1, I7).
-      const running = new Set(listSessions(db).filter((x) => x.status === "running" && !chatAutoSwitch.moving(x.id)).map((x) => x.id));
       const poolCfg = resolveAccountPool(freshCfg().settings);
+      const running = alertedSessions(listSessions(db).map((x) => ({ id: x.id, status: x.status, runtime: storedRuntime(x) })), poolCfg);
       const views = buildAccountViews(db, Date.now(), leaseMaxAgeMs());
       const alerts = [...switchAlerts(views, poolCfg, running), ...pinAlerts(views, poolCfg)];
       const live = new Set(alerts.map((a) => a.key));

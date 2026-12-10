@@ -36,7 +36,7 @@ const codexAccount = (id: string, limitReached: string | null = null): CodexAcco
   usage: { state: "ok", planType: "pro", windows: [{ usedPct: limitReached ? 100 : 10, resetsAt: NOW + HOUR } as never], credits: null, limitReached, fetchedAt: NOW, error: null },
 });
 
-function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[] } = {}) {
+function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[]; codexMounted?: (container: string, accountId: string) => Promise<boolean> } = {}) {
   const db = openDb(":memory:");
   insertSession(db, { ...CHAT, agent: o.agent ?? "claude" });
   for (const [i, id] of ["primary", "backup", "full"].entries()) insertAccount(db, { id, label: id, disabled: 0, quarantined_at: null, added_at: i });
@@ -69,6 +69,9 @@ function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[] } = 
     claudePool: () => pool,
     codexAccounts: { list: () => ({ accounts: codex }), select: () => ({ accountId: "c-two", label: "c-two" }) },
     proxyInputs: async () => ({}),
+    codexAccountMounted: o.codexMounted,
+    // A confirmed manual account switch (the composer), as index.ts wires it.
+    onUserAccount: (id, harness, account) => auto.userChose(id, harness, account),
     now: () => now,
     log: () => {},
   });
@@ -90,7 +93,7 @@ function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[] } = 
   const activeLease = () => leaseHistory(db, "devbox", CHAT.id).filter((l) => l.released_at === null).map((l) => l.account_id);
   const events = () => (db.query("SELECT data FROM events WHERE type='chat-auto-switch' ORDER BY id").all() as { data: string }[]).map((r) => JSON.parse(r.data));
   return {
-    db, store, sent, feed, auto, notices, activeLease, events, logs, codex,
+    db, store, sent, feed, auto, sw, notices, activeLease, events, logs, codex,
     setOnSend: (f: (cmd: BridgeCommand) => void | Promise<void>) => { onSend = f; },
     setConnected: (c: boolean) => { connected = c; },
     setNow: (t: number) => { now = t; },
@@ -179,9 +182,17 @@ test("a rate-limit checked only after the session left that account does not mov
   const t = setup();
   claudeTurn(t);
   upsertAccountUsage(t.db, usage("primary", 95));
-  await t.auto.sweep([CHAT.id]);
+  let release = () => {};
+  t.setOnSend(() => new Promise<void>((r) => { release = r; }));
+  const sweep = t.auto.sweep([CHAT.id]);
+  await flush();
+  // A rate-limited failure of primary comes in while the switch to backup is being sent.
+  t.feed([{ type: "run.failed", runId: "r1", error: "You've hit your limit", reason: "rate-limited" }]);
+  await flush();
+  release();
+  await sweep;
+  await flush();
   expect(t.activeLease()).toEqual(["backup"]);
-  await t.auto.check(CHAT.id, "primary");
   expect(switchedTo(t)).toEqual(["backup"]);
 });
 
@@ -331,16 +342,13 @@ test("no bounce: an account that refused a turn is not a target again until it i
   expect(switchedTo(t)).toEqual(["backup", "primary"]);
 });
 
-test("the poller does not wait for a switch: the session counts as moving meanwhile, and a second sweep starts no second switch", async () => {
+test("a sweep while the session's switch is still being sent starts no second switch", async () => {
   const t = setup();
   claudeTurn(t);
   upsertAccountUsage(t.db, usage("primary", 95));
   let release = () => {};
   t.setOnSend(() => new Promise<void>((r) => { release = r; }));
-  expect(t.auto.moving(CHAT.id)).toBe(false);
   const first = t.auto.sweep([CHAT.id]);
-  // Known as soon as the sweep started, before the bridge answered: the alerts computed right after leave it out.
-  expect(t.auto.moving(CHAT.id)).toBe(true);
   await flush();
   void t.auto.sweep([CHAT.id]);
   await flush();
@@ -348,9 +356,105 @@ test("the poller does not wait for a switch: the session counts as moving meanwh
   release();
   await first;
   await flush();
-  expect(t.auto.moving(CHAT.id)).toBe(false);
   expect(t.activeLease()).toEqual(["backup"]);
   expect(t.sent.length).toBe(1);
+});
+
+// --- review round 2 ---
+
+test("holding background work (a wakeup, a monitor, a background agent) holds the switch like a run, on both paths", async () => {
+  const t = setup();
+  claudeTurn(t);
+  t.feed([{ type: "background.changed", work: [{ id: "wakeup", kind: "wakeup", label: "Check CI", holding: true, until: NOW + HOUR }] }]);
+  upsertAccountUsage(t.db, usage("primary", 95));
+  await t.auto.sweep([CHAT.id]);
+  await limitRun(t, "r2");
+  expect(t.sent).toEqual([]);
+  // Done: the next trigger moves it.
+  t.feed([{ type: "background.changed", work: [] }]);
+  await t.auto.sweep([CHAT.id]);
+  expect(switchedTo(t)).toEqual(["backup"]);
+});
+
+test("the user's manual account choice is not overridden: not after a limit hold, not on an over-threshold account", async () => {
+  const t = setup();
+  claudeTurn(t);
+  await limitRun(t, "r2");
+  expect(switchedTo(t)).toEqual(["backup"]);
+  // The user picks primary again in the composer: its hold is cleared and the ticks leave it there.
+  expect((await t.auto.sweep([CHAT.id]), t.sent.length)).toBe(1);
+  await t.sw.switch(CHAT.id, { kind: "account", accountId: "primary" });
+  await t.auto.sweep([CHAT.id]);
+  expect(switchedTo(t)).toEqual(["backup", "primary"]);
+  // A deliberately chosen account over the threshold: left there, also after the cooldown, while its window lasts.
+  await t.sw.switch(CHAT.id, { kind: "account", accountId: "full" });
+  t.setNow(NOW + 10 * MIN);
+  await t.auto.sweep([CHAT.id]);
+  expect(switchedTo(t)).toEqual(["backup", "primary", "full"]);
+  expect(t.notices().filter((n) => n.startsWith("Account switched automatically")).length).toBe(1);
+  // It refuses a turn: now the automation may act again.
+  await limitRun(t, "r3");
+  expect(switchedTo(t)).toEqual(["backup", "primary", "full", "backup"]);
+});
+
+test("the user's choice lasts for the episode: once the chosen account is fine again, a later exhaustion is automatic again", async () => {
+  const t = setup();
+  claudeTurn(t);
+  await t.sw.switch(CHAT.id, { kind: "account", accountId: "full" });
+  t.setNow(NOW + 10 * MIN);
+  await t.auto.sweep([CHAT.id]);
+  expect(switchedTo(t)).toEqual(["full"]);
+  // Its window reset; later it crosses the threshold again.
+  upsertAccountUsage(t.db, usage("full", 20));
+  await t.auto.sweep([CHAT.id]);
+  upsertAccountUsage(t.db, usage("full", 95));
+  await t.auto.sweep([CHAT.id]);
+  expect(switchedTo(t)).toEqual(["full", "backup"]);
+});
+
+test("the resend hint belongs to the switch a user's rate-limited run caused, not to later switches or agent-started runs", async () => {
+  const t = setup();
+  claudeTurn(t);
+  // An agent-started run (a wakeup) fails on the limit: no message of the user's was lost.
+  t.feed([
+    { type: "run.started", runId: "w1", origin: "agent", nativeThreadId: "t-claude", model: null },
+    { type: "run.failed", runId: "w1", error: "You've hit your limit", reason: "rate-limited" },
+  ]);
+  await flush();
+  await flush();
+  expect(t.notices().at(-1)).toBe("Account switched automatically: primary → backup (primary hit its usage limit) · resumed");
+  // A later threshold switch does not repeat a hint of an older failure.
+  await limitRun(t, "r2");
+  t.setNow(NOW + 31 * MIN);
+  upsertAccountUsage(t.db, usage("primary", 20, { fetched_at: NOW + 31 * MIN }));
+  upsertAccountUsage(t.db, usage("backup", 96));
+  await t.auto.sweep([CHAT.id]);
+  expect(t.notices().filter((n) => n.includes("not resent")).length).toBe(0);
+});
+
+test("Codex: an account not mounted in the container is no target; the next mounted one is taken", async () => {
+  const t = setup({
+    agent: "codex", codex: [codexAccount("default", "primary"), codexAccount("c-new"), codexAccount("c-two")],
+    codexMounted: async (_c, id) => id !== "c-new",
+  });
+  t.feed([{ type: "thread.native", harness: "codex", nativeThreadId: "t-codex", account: "default", model: "gpt-5.6-sol", caps: CODEX_CAPS }]);
+  await t.auto.sweep([CHAT.id]);
+  expect(switchedTo(t)).toEqual(["c-two"]);
+  expect(t.notices().filter((n) => n.includes("failed")).length).toBe(0);
+});
+
+test("a refusal that will not pass by itself is one failed event per episode, not one per cooldown", async () => {
+  const t = setup();
+  claudeTurn(t);
+  upsertAccountUsage(t.db, usage("primary", 95));
+  t.setOnSend(() => { throw new CommandFailed("switch target: Claude account backup has no credentials"); });
+  await t.auto.sweep([CHAT.id]);
+  t.setNow(NOW + 6 * MIN);
+  await t.auto.sweep([CHAT.id]);
+  t.setNow(NOW + 12 * MIN);
+  await t.auto.sweep([CHAT.id]);
+  expect(t.sent.length).toBe(3);
+  expect(t.events().filter((e) => e.outcome === "failed").length).toBe(1);
 });
 
 test("Codex: a session whose account reported its limit moves to another Codex account", async () => {

@@ -6,6 +6,7 @@ import { isExhausted } from "./accountPolicy";
 import { permanentlyUnmeasured, type AccountView } from "./accounts";
 import type { NotifyExtra } from "./agentEvents";
 import type { AccountPoolSettings } from "./config";
+import type { SessionRuntime } from "./db";
 
 export interface SwitchAlert {
   key: string;          // stable key against sending the same alert repeatedly
@@ -32,6 +33,14 @@ function projectRepo(label: string | null): { project: string | null; repo: stri
   if (!label) return { project: null, repo: null };
   const i = label.indexOf("/");
   return i < 0 ? { project: null, repo: null } : { project: label.slice(0, i), repo: label.slice(i + 1) };
+}
+
+/** The sessions a "switch it" alert may name (switchAlerts' `runningSessionIds`). Running only: stop() does not release
+ *  the lease (only end() does), so a stopped session would get a `dev switch` that only answers "isn't running."
+ *  (review round 1, I7). Chat sessions only when autoSwitchChats is off: otherwise chatAutoSwitch moves them itself, or
+ *  tells their thread why it cannot. */
+export function alertedSessions(sessions: { id: string; status: string; runtime: SessionRuntime }[], s: AccountPoolSettings): Set<string> {
+  return new Set(sessions.filter((x) => x.status === "running" && !(s.autoSwitchChats && x.runtime === "chat")).map((x) => x.id));
 }
 
 // `runningSessionIds`: optional (default = no filtering, so old calls pass unchanged).

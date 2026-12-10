@@ -20,7 +20,7 @@ const POOL = [acc("max20", 50, 93), acc("pro2", 10, 20), acc("max5", 30, 40)];
 
 function claude(over: Partial<ClaudeInput> = {}) {
   return decideClaude({
-    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), current: "max20", now: NOW,
+    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), userChoice: false, current: "max20", now: NOW,
     candidates: POOL, project: "a", repo: "chat", lastSwitchAt: null, settings: ACCOUNT_POOL_DEFAULTS, ...over,
   });
 }
@@ -113,7 +113,7 @@ function codexAcc(id: string, over: { usedPct?: number; limitReached?: string | 
 
 function codex(over: Partial<CodexInput> = {}) {
   return decideCodex({
-    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), current: "default", now: NOW,
+    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), userChoice: false, current: "default", now: NOW,
     accounts: [codexAcc("default", { usedPct: 100, limitReached: "primary" }), codexAcc("c-two")], preferred: null, ...over,
   });
 }
@@ -160,6 +160,29 @@ test("Codex: a remembered rate-limited account is out too", () => {
   expect(codex({ accounts: fine, limited: new Set(["default"]) })).toEqual({ kind: "switch", from: "default", to: "c-three", cause: "default hit its usage limit" });
   expect(codex({ accounts: fine, limited: new Set(["default", "c-three"]) })).toMatchObject({ kind: "switch", to: "c-two" });
   expect(codex({ accounts: fine, limited: new Set(["default", "c-two", "c-three"]) })).toMatchObject({ kind: "stuck", why: "all-exhausted" });
+});
+
+test("the user's own choice of the current account holds it, also over the threshold or held out", () => {
+  expect(claude({ userChoice: true })).toEqual({ kind: "stay", why: "user-choice" });
+  expect(claude({ userChoice: true, limited: new Set(["max20"]), lastSwitchAt: NOW - 60 * MIN })).toEqual({ kind: "stay", why: "user-choice" });
+  expect(codex({ userChoice: true })).toEqual({ kind: "stay", why: "user-choice" });
+  // Not when the account is fine: there is nothing to hold.
+  expect(claude({ userChoice: true, current: "pro2" })).toEqual({ kind: "stay", why: "not-exhausted" });
+});
+
+test("Codex: the next reset is the one of the window at the limit, not the longest window", () => {
+  const at5h = (id: string, resets5h: number): CodexAccountView => ({
+    ...codexAcc(id),
+    usage: {
+      ...codexAcc(id).usage!, limitReached: "primary",
+      windows: [
+        { kind: "primary", windowMinutes: 300, usedPct: 100, resetsAt: resets5h },
+        { kind: "secondary", windowMinutes: 10080, usedPct: 40, resetsAt: NOW + 5000 * MIN },
+      ],
+    },
+  });
+  expect(codex({ accounts: [at5h("default", NOW + 90 * MIN), at5h("c-two", NOW + 30 * MIN)] }))
+    .toEqual({ kind: "stuck", from: "default", why: "all-exhausted", resetsAt: NOW + 30 * MIN });
 });
 
 test("limitHolds: until the measured limit resets, else until 30 min passed and a newer measurement shows it under", () => {
