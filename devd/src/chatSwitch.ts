@@ -150,6 +150,8 @@ interface Unconfirmed {
   from: AgentName; profile: AgentName; kind: Transition["kind"]; current: Target; target: Target;
   /** For devd's memory of the target once confirmed late (LastSwitch). */
   window: number; resume: string | null;
+  /** The user's own account switch (not an automatic one): onUserAccount once confirmed. Absent in older rows. */
+  user?: boolean;
 }
 
 const handoffDelivery = (h: Handoff): HandoffDelivery | null => (h.preamble === null ? null : { preamble: h.preamble });
@@ -276,6 +278,7 @@ export class ChatSwitch {
     // A bridge awaiting its target has no harness to set a model on: it gets the target.
     const viaSetModel = plan.kind === "set-model" && !awaiting;
     const switchId = viaSetModel ? null : crypto.randomUUID();
+    const userAccount = req.kind === "account" && lead === undefined;
     const next: LastSwitch = {
       profile, target: r.target, window: r.window, resumeFailed: false, switchId,
       resume: plan.kind === "restart-resume" || plan.kind === "resume-with-delta" ? plan.nativeThreadId : plan.kind === "set-model" ? current.nativeThreadId : null,
@@ -286,7 +289,7 @@ export class ChatSwitch {
     this.pending.set(s.id, next);
     if (switchId !== null) {
       const t = (x: Target): Target => ({ harness: x.harness, account: x.account, model: x.model });
-      const u: Unconfirmed = { from, profile, kind: plan.kind, current: t(current), target: t(r.target), window: r.window, resume: next.resume };
+      const u: Unconfirmed = { from, profile, kind: plan.kind, current: t(current), target: t(r.target), window: r.window, resume: next.resume, user: userAccount };
       saveUnconfirmedSwitch(this.d.db, s.id, switchId, u, this.d.now());
     }
     try {
@@ -317,7 +320,7 @@ export class ChatSwitch {
     this.last.set(s.id, next);
     // Already confirmed when the bridge's target.applied came before its answer.
     if (switchId === null || takeUnconfirmedSwitch(this.d.db, s.id, switchId) !== null) this.confirmed(s, from, profile, current, r.target, plan.kind);
-    if (req.kind === "account" && lead === undefined && r.target.account !== null) this.d.onUserAccount?.(s.id, r.target.harness, r.target.account);
+    if (userAccount && r.target.account !== null) this.d.onUserAccount?.(s.id, r.target.harness, r.target.account);
     const exhausted = r.exhausted ? { exhausted: true as const } : {};
     if (done === null) {
       this.settled(s.id);
@@ -498,6 +501,8 @@ export class ChatSwitch {
     const s = getSession(this.d.db, sessionId);
     if (!s) return;
     this.confirmed(s, u.from, u.profile, u.current, u.target, u.kind);
+    // Also when run() never saw the bridge's answer (a timeout): the confirmation came only here.
+    if (u.user && u.target.account !== null) this.d.onUserAccount?.(sessionId, u.target.harness, u.target.account);
     const p = this.pending.get(sessionId);
     if (p?.switchId === switchId) {
       p.applied = true;

@@ -68,7 +68,9 @@ as one budget (`devd/src/chatAutoSwitch.ts`). It uses the same switch as the com
 picker (`chatSwitch.ts`): the bridge applies it between turns and the DB follows its confirmation.
 **A running or queued turn is never touched**, nor is background work that holds the session (a
 wakeup/loop, a monitor, a background agent — the switch would close the CLI under it): the check
-simply waits for the next trigger.
+simply waits for the next trigger. Other background work the agent started (a dev server) holds the
+threshold path too; a turn refused on the limit still moves the session, and the notice then says
+those background processes may have stopped.
 
 - **Triggers:** the end of every run, and every account-poller tick (30 s) for idle sessions.
 - **When:** the session's account is over `thresholdPct` (Codex: it reported its limit), or the run
@@ -88,7 +90,8 @@ simply waits for the next trigger.
 - **The user's choice wins:** an account the user picks in the composer is no longer held out, and the
   session is left on it while it stays exhausted (also over the threshold, also after the cooldown).
   Only when that account refuses a turn again, or recovers and later runs out anew, does the
-  automation act again.
+  automation act again. A manual pick clears that account's limit hold for all sessions; the manual
+  choice and the holds live in devd's memory only and are forgotten on a devd restart.
 - **The poller does not wait** for a switch: the sweep runs alongside. One session is never checked
   twice at once. With `autoSwitchChats` on, chat sessions get no "switch it" notification at all (the
   automation owns them); tmux sessions keep it.

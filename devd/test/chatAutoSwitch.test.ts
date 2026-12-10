@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BridgeCommand } from "../../image/agent-bridge/src/protocol";
 import type { BridgeEvent, Capabilities } from "../../shared/thread";
-import { AgentNotConnected, CommandFailed } from "../src/bridgeLink";
+import { AgentNotConnected, CommandFailed, CommandTimeout } from "../src/bridgeLink";
 import { ChatAutoSwitch } from "../src/chatAutoSwitch";
 import { ChatSwitch, UNCONFIRMED_HOLD_MS } from "../src/chatSwitch";
 import type { CodexAccountView } from "../src/codexAccounts";
@@ -50,6 +50,7 @@ function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[]; cod
   cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const sent: BridgeCommand[] = [];
+  const switchIds: string[] = [];
   let onSend: (cmd: BridgeCommand) => void | Promise<void> = () => {};
   let connected = true;
   let now = NOW;
@@ -59,7 +60,7 @@ function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[]; cod
     db,
     links: {
       send: async (_id, cmd) => {
-        if (cmd.kind === "switchTarget") delete cmd.switchId;
+        if (cmd.kind === "switchTarget") { if (cmd.switchId) switchIds.push(cmd.switchId); delete cmd.switchId; }
         sent.push(cmd);
         await onSend(cmd);
       },
@@ -93,7 +94,7 @@ function setup(o: { agent?: SessionRow["agent"]; codex?: CodexAccountView[]; cod
   const activeLease = () => leaseHistory(db, "devbox", CHAT.id).filter((l) => l.released_at === null).map((l) => l.account_id);
   const events = () => (db.query("SELECT data FROM events WHERE type='chat-auto-switch' ORDER BY id").all() as { data: string }[]).map((r) => JSON.parse(r.data));
   return {
-    db, store, sent, feed, auto, sw, notices, activeLease, events, logs, codex,
+    db, store, sent, switchIds, feed, auto, sw, notices, activeLease, events, logs, codex,
     setOnSend: (f: (cmd: BridgeCommand) => void | Promise<void>) => { onSend = f; },
     setConnected: (c: boolean) => { connected = c; },
     setNow: (t: number) => { now = t; },
@@ -471,4 +472,34 @@ test("a proxy profile runs on no pool account: nothing to do", async () => {
   await t.auto.sweep([CHAT.id]);
   expect(t.sent).toEqual([]);
   expect(t.logs).toEqual([]);
+});
+
+// --- review round 3 ---
+
+test("background work the agent started (a dev server) holds the threshold switch; a refused turn moves and says it may have stopped", async () => {
+  const t = setup();
+  claudeTurn(t);
+  t.feed([{ type: "background.changed", work: [{ id: "dev", kind: "command", label: "npm run dev", holding: false }] }]);
+  upsertAccountUsage(t.db, usage("primary", 95));
+  await t.auto.sweep([CHAT.id]);
+  expect(t.sent).toEqual([]);
+  await limitRun(t, "r2");
+  expect(switchedTo(t)).toEqual(["backup"]);
+  expect(t.notices().at(-1)).toBe("Account switched automatically: primary → backup (primary hit its usage limit; your last message was not resent, send it again; background processes the agent started may have stopped) · resumed");
+});
+
+test("a manual switch the bridge confirms only later (target.applied) is the user's choice too", async () => {
+  const t = setup();
+  claudeTurn(t);
+  await limitRun(t, "r2");
+  expect(switchedTo(t)).toEqual(["backup"]);
+  // The user picks primary; the bridge's answer does not come in time, its target.applied does later.
+  t.setOnSend(() => { throw new CommandTimeout("no answer"); });
+  await expect(t.sw.switch(CHAT.id, { kind: "account", accountId: "primary" })).rejects.toThrow("no answer");
+  t.setOnSend(() => {});
+  t.feed([{ type: "target.applied", switchId: t.switchIds.at(-1)!, harness: "claude", account: "primary", model: "claude-opus-5-5" }]);
+  expect(t.activeLease()).toEqual(["primary"]);
+  // The limit hold of primary is cleared and the session stays.
+  await t.auto.sweep([CHAT.id]);
+  expect(switchedTo(t)).toEqual(["backup", "primary"]);
 });

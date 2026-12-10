@@ -20,7 +20,7 @@ const POOL = [acc("max20", 50, 93), acc("pro2", 10, 20), acc("max5", 30, 40)];
 
 function claude(over: Partial<ClaudeInput> = {}) {
   return decideClaude({
-    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), userChoice: false, current: "max20", now: NOW,
+    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), userChoice: false, background: false, current: "max20", now: NOW,
     candidates: POOL, project: "a", repo: "chat", lastSwitchAt: null, settings: ACCOUNT_POOL_DEFAULTS, ...over,
   });
 }
@@ -113,7 +113,7 @@ function codexAcc(id: string, over: { usedPct?: number; limitReached?: string | 
 
 function codex(over: Partial<CodexInput> = {}) {
   return decideCodex({
-    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), userChoice: false, current: "default", now: NOW,
+    enabled: true, runActive: false, switchPending: false, rateLimited: false, limited: new Set(), userChoice: false, background: false, current: "default", now: NOW,
     accounts: [codexAcc("default", { usedPct: 100, limitReached: "primary" }), codexAcc("c-two")], preferred: null, ...over,
   });
 }
@@ -160,6 +160,13 @@ test("Codex: a remembered rate-limited account is out too", () => {
   expect(codex({ accounts: fine, limited: new Set(["default"]) })).toEqual({ kind: "switch", from: "default", to: "c-three", cause: "default hit its usage limit" });
   expect(codex({ accounts: fine, limited: new Set(["default", "c-three"]) })).toMatchObject({ kind: "switch", to: "c-two" });
   expect(codex({ accounts: fine, limited: new Set(["default", "c-two", "c-three"]) })).toMatchObject({ kind: "stuck", why: "all-exhausted" });
+});
+
+test("background work that does not hold the session (a dev server) holds the threshold path, not a refused turn", () => {
+  expect(claude({ background: true })).toEqual({ kind: "stay", why: "background" });
+  expect(codex({ background: true })).toEqual({ kind: "stay", why: "background" });
+  expect(claude({ background: true, rateLimited: true })).toMatchObject({ kind: "switch", from: "max20" });
+  expect(claude({ background: true, limited: new Set(["max20"]) })).toMatchObject({ kind: "switch", from: "max20" });
 });
 
 test("the user's own choice of the current account holds it, also over the threshold or held out", () => {

@@ -20,7 +20,7 @@ import type { AccountPoolSettings } from "./config";
 import { getAccountUsage, getSession, leaseHistory, logEvent } from "./db";
 import type { ThreadStore } from "./threadStore";
 
-export type StayReason = "disabled" | "no-account" | "not-exhausted" | "user-choice" | "run-active" | "switch-pending" | "cooldown";
+export type StayReason = "disabled" | "no-account" | "not-exhausted" | "user-choice" | "run-active" | "background" | "switch-pending" | "cooldown";
 export type AutoSwitchDecision =
   | { kind: "stay"; why: StayReason }
   | { kind: "switch"; from: string; to: string; cause: string }
@@ -33,6 +33,8 @@ interface Common {
   /** A run is going or queued, or background work holds the session (a wakeup, a monitor, a background agent): the
    *  switch would close the harness under it. The next run end or tick checks again. */
   runActive: boolean;
+  /** Background work that does not hold the session (a dev server the agent started): closing the CLI may stop it. */
+  background: boolean;
   /** The user picked the current account by hand (the composer) in this exhaustion episode: the automation leaves it
    *  there until it refuses a turn again or its window resets. */
   userChoice: boolean;
@@ -68,6 +70,8 @@ function gate(i: Common, exhausted: boolean): AutoSwitchDecision | null {
   if (i.userChoice) return { kind: "stay", why: "user-choice" };
   if (i.runActive) return { kind: "stay", why: "run-active" };
   if (i.switchPending) return { kind: "stay", why: "switch-pending" };
+  // Only a nearing limit waits for it; an account that refuses turns is of no use to that work anyway.
+  if (i.background && !refusedTurn(i)) return { kind: "stay", why: "background" };
   return null;
 }
 
@@ -281,6 +285,7 @@ export class ChatAutoSwitch {
     const common = {
       enabled: settings.autoSwitchChats, now, rateLimited, current: target.account,
       userChoice: this.chosen.get(sessionId) === `${target.harness}:${target.account}`,
+      background: snap.background.length > 0,
       runActive: snap.runs.some((r) => r.endedSeq === null) || snap.background.some((w) => w.holding),
       switchPending: this.d.switcher.switchPending(sessionId),
     };
@@ -336,7 +341,9 @@ export class ChatAutoSwitch {
       if (ep.failedAt !== null && now - ep.failedAt < settings.cooldownMinutes * 60_000) return;
       // Only for the switch a user's own rate-limited message caused: a wakeup's or critic's run lost no message.
       const hint = rateLimited && trigger?.user ? "; your last message was not resent, send it again" : "";
-      const notice = `Account switched automatically: ${d.from} → ${d.to} (${d.cause}${hint})`;
+      // Only a refused turn gets here with background work (holding work and the threshold path wait for it).
+      const stopped = common.background ? "; background processes the agent started may have stopped" : "";
+      const notice = `Account switched automatically: ${d.from} → ${d.to} (${d.cause}${hint}${stopped})`;
       try {
         await this.d.switcher.switch(sessionId, { kind: "account", accountId: d.to }, { notice });
       } catch (e) {
