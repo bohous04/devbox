@@ -107,6 +107,16 @@ live. Antigravity is not available in chat yet. Vibe runs only in chat.
 **Home.** The dashboard opens on the Inbox (waiting, working, done), and Overview moved to
 `/overview`.
 
+**Ended sessions.** An ended session stays in the Inbox's Settled shelf as a read-only
+transcript for 30 days. *Continue* starts a new session in the same repo, agent and runtime:
+it resumes the agent's own conversation where it can, otherwise it hands off (the new
+session's first message points at the transcript). *Continue in…* starts the new session on
+another agent instead, always as a handoff, with the first message saying which agent the
+transcript came from (`POST /api/ended/:id/continue` with `{"agent": "<agent>"}`; without a
+body it behaves as before). An agent the session's runtime cannot run, or a proxy profile
+without its key or model, is refused. The new session gets a fresh worktree; code the old
+one left uncommitted stays where the transcript page says.
+
 **What the bridge keeps.** Each chat session stores its conversation as an event log
 (`events.jsonl`) and a small `state.json` in the container's bridge directory; the bridge trims the log
 once devd has stored the events, and recovers a damaged state file from the log.

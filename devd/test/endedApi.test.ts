@@ -36,7 +36,9 @@ function setup(o: { runtime?: "chat" | "tmux"; remote?: string; open?: (t: Recor
   /** What devd finds about the Codex conversation in the shared home (null: it is there). */
   sharedRollout?: string | null;
   /** The Codex account the mirror read the conversation in, and what copying it for the new session gives. */
-  codexAccount?: string; resumeCopy?: (from: string, thread: string) => Promise<{ account: string } | { reason: string }> } = {}) {
+  codexAccount?: string; resumeCopy?: (from: string, thread: string) => Promise<{ account: string } | { reason: string }>;
+  /** The DEVD_* inputs devd assembles for a proxy profile (SessionManager.proxyEnvFor). */
+  proxyEnv?: Record<string, string> } = {}) {
   const root = mkdtempSync(join(tmpdir(), "ended-api-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const db = openDb(":memory:");
@@ -63,7 +65,8 @@ function setup(o: { runtime?: "chat" | "tmux"; remote?: string; open?: (t: Recor
   };
   const open = o.open ?? (async (t: Record<string, unknown>) => ({ created: true, session: { ...S, id: "dev-acme-app-2", runtime: t.runtime, status: "running" } }));
   const a = createApp({
-    db, root, mgr: { isEnding: () => false, resumeImageBlock: async () => o.imageBlock ?? null, open: async (t: Record<string, unknown>) => { opened.push(t); return open(t); } } as never,
+    db, root, mgr: { isEnding: () => false, resumeImageBlock: async () => o.imageBlock ?? null, open: async (t: Record<string, unknown>) => { opened.push(t); return open(t); },
+      proxyEnvFor: async () => o.proxyEnv ?? {} } as never,
     cfg: { version: 1, settings: { autoStopHours: 4, portRangeStart: 40100, portsPerSession: 10, diskWarnPercent: 80 }, folders: {} },
     tree: async () => [], listener: {} as never, notify: () => {}, stats: () => ({ sessions: [], disk: {} }), cloneQueue: {} as never,
     configRepo: { read: () => ({ version: 1, settings: {}, folders: {} }) } as never, dashboardDir: root, bus,
@@ -257,4 +260,65 @@ test("a resume the image cannot take, or a conversation gone since the list, han
   const g = (await (await gone.a.fetch(post(`/api/ended/${ID}/continue`))).json()) as ContinueResult;
   expect(g.mode).toBe("handoff");
   expect(g.reason).toContain("not in the archive");
+});
+
+const postJson = (path: string, body: unknown) => new Request(`http://x${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+const error = async (r: Response) => ((await r.json()) as { error: string }).error;
+
+test("continue in another agent hands the transcript to a new session of that agent, saying whose it was", async () => {
+  // A Claude conversation that would resume: another agent gets the handoff, and nothing failed to say.
+  const t = setup({ claude: true });
+  const r = await t.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent: "codex" }));
+  expect(r.status).toBe(201);
+  expect((await r.json()) as ContinueResult).toEqual({ mode: "handoff", sessionId: "dev-acme-app-2", runtime: "chat", reason: null });
+  expect(t.opened).toEqual([{ folder: "acme", project: "acme", repo: "app", agent: "codex", runtime: "chat", fresh: true, handoff: expect.stringContaining("Make the header sticky") }]);
+  expect(t.firstTurns[0]![1]).toContain("It ran on Claude Code, not on you");
+  expect(t.firstTurns[0]![1]).toContain("/run/devd/ended-transcript.md");
+  // A tmux session's first prompt says it too.
+  const tmux = setup({ runtime: "tmux" });
+  expect((await tmux.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent: "grok" }))).status).toBe(201);
+  expect(tmux.opened[0]).toMatchObject({ agent: "grok", runtime: "tmux", fresh: true });
+  expect(String(tmux.opened[0]!.firstPrompt)).toContain("It ran on Claude Code, not on you");
+});
+
+test("continue naming the ended session's own agent, or a body without one, is the plain continue", async () => {
+  for (const body of [{ agent: "claude" }, {}, null]) {
+    const t = setup({ claude: true });
+    const r = await t.a.fetch(postJson(`/api/ended/${ID}/continue`, body));
+    expect((await r.json()) as ContinueResult).toEqual({ mode: "resume", sessionId: "dev-acme-app-2", runtime: "chat", reason: null });
+    expect(t.opened[0]).toMatchObject({ agent: "claude", resume: { harness: "claude", thread: THREAD } });
+  }
+});
+
+test("continue refuses an unknown agent, one the runtime cannot run, and an unconfigured proxy profile; nothing is opened", async () => {
+  const t = setup();
+  for (const agent of ["nope", 5, ""]) {
+    const r = await t.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent }));
+    expect(r.status).toBe(400);
+    expect(await error(r)).toContain("unknown agent");
+  }
+  const chat = await t.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent: "antigravity" }));
+  expect(chat.status).toBe(409);
+  expect(await error(chat)).toBe("Antigravity is not available in chat sessions yet");
+  const tmux = setup({ runtime: "tmux" });
+  const vibe = await tmux.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent: "vibe" }));
+  expect(vibe.status).toBe(409);
+  expect(await error(vibe)).toBe("Mistral Vibe runs only in chat sessions");
+  // A proxy profile without its key or model would start an agent that fails on its first request.
+  const proxy = await t.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent: "claude-gemini" }));
+  expect(proxy.status).toBe(409);
+  expect(await error(proxy)).toBe("Claude Code + Gemini is not configured: profile claude-gemini has no upstream key");
+  expect([...t.opened, ...tmux.opened]).toEqual([]);
+  const ready = setup({ proxyEnv: { DEVD_UPSTREAM_URL: "http://192.0.2.1:8317", DEVD_UPSTREAM_KEY: "k", DEVD_AGENT_MODEL: "gemini-4-neon" } });
+  expect((await ready.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent: "claude-gemini" }))).status).toBe(201);
+  expect(ready.opened[0]).toMatchObject({ agent: "claude-gemini" });
+});
+
+test("continue in another agent without a transcript has nothing to hand off", async () => {
+  const t = setup({ claude: true });
+  rmSync(join(t.root, "_chat-archive", ID, "dev-acme-app.sqlite"));
+  const r = await t.a.fetch(postJson(`/api/ended/${ID}/continue`, { agent: "codex" }));
+  expect(r.status).toBe(409);
+  expect(await error(r)).toContain("nothing to hand off");
+  expect(t.opened).toEqual([]);
 });

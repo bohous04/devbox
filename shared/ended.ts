@@ -44,6 +44,14 @@ export interface EndedRemoved {
   removed: true;
 }
 
+/** `POST /api/ended/:id/continue`'s body, optional. `agent`: the agent (an AgentName) the new session runs instead of
+ *  the ended session's own; another agent cannot take the native conversation, so it always gets the handoff. Absent,
+ *  or the ended session's agent: continue as without a body. 400 for an unknown agent, 409 for one the session's
+ *  runtime cannot run or a proxy profile that is not configured. */
+export interface ContinueRequest {
+  agent?: string;
+}
+
 /** `POST /api/ended/:id/continue`: the new session and how it was started. */
 export interface ContinueResult {
   mode: ContinueMode;
