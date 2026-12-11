@@ -17,6 +17,23 @@ export function presetMinutes(label: string): number | null {
 
 export const shareExpiryLabel = untilLabel;
 
+/** Extending a live share keeps its link; devd caps the new end at 24 h from now. */
+export const EXTEND_PRESETS: { label: string; minutes: number }[] = [
+  { label: "+30 min", minutes: 30 },
+  { label: "+1 h", minutes: 60 },
+  { label: "+4 h", minutes: 240 },
+];
+
+export const HISTORY_STATUS_LABEL: Record<"live" | "revoked" | "expired", string> = { live: "Live", revoked: "Revoked", expired: "Expired" };
+
+/** Why the session's notifications are off, or null when they go out. Sharing wins over the owner's mute: the
+ *  toggle cannot turn them on while a guest drives the session. */
+export function notificationsOff(s: { shared?: boolean; notify_muted?: 0 | 1 }): "shared" | "muted" | null {
+  if (s.shared) return "shared";
+  return s.notify_muted === 1 ? "muted" : null;
+}
+export const NOTIFY_SHARED_NOTE = "Notifications off while shared";
+
 /** Fixed warning text (the user's decision). */
 export function shareWarning(expiresAt: number, now = Date.now()): string {
   return `Anyone with the link gets full terminal access to this session until ${shareExpiryLabel(expiresAt, now)} — they can see the code and may obtain your AI account logins (Claude, Codex). Share only with people you trust.`;

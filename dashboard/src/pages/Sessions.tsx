@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronRight, Plus, Search, Terminal, Monitor, Star, ShieldCheck, Pencil, Square, RotateCcw, Trash2, ArrowLeftRight, Download, Folder, Box, Bell, Save, Share2 } from "lucide-react";
+import { Check, ChevronRight, Plus, Search, Terminal, Monitor, Star, ShieldCheck, Pencil, Square, RotateCcw, Trash2, ArrowLeftRight, Download, Folder, Box, Bell, BellOff, Save, Share2 } from "lucide-react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api, type ActivityEvent, type AgentName, type CcStatus, type SessionLive, type SessionUsage,
@@ -25,6 +25,7 @@ import { FormDialog } from "../components/FormDialog";
 import { SessionCodexAccount } from "../components/SessionCodexAccount";
 import { InstaboxPanel } from "../components/InstaboxPanel";
 import { ActiveShares, ShareTerminalDialog } from "../components/ShareTerminal";
+import { NOTIFY_SHARED_NOTE, notificationsOff } from "../shareView";
 
 const selectCls = "h-11 w-full rounded-md border bg-background px-2 text-sm text-foreground disabled:cursor-not-allowed disabled:opacity-50";
 const labelCls = "flex flex-col gap-1.5 text-sm font-medium";
@@ -136,6 +137,7 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
   const running = s.status === "running";
   const important = s.important === 1;
   const critic = s.critic === 1;
+  const notifyOff = notificationsOff(s);
   const nick = s.name?.trim() || null;
   const badge = criticBadge(reviews?.[0] ?? null);
   // Live agent switch: the select holds the TARGET profile, default = current. Derived
@@ -163,7 +165,7 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
           <ChevronRight className={cn("size-4 flex-none text-muted-foreground", open && "rotate-90")} />
           <StatusDot kind={running ? s.claudeState : "stopped"} />
           <span className="min-w-0 flex-1">
-            <span className="flex items-center gap-2"><span className="truncate text-sm font-semibold">{nick ?? s.repo}</span>{important && <Star className="size-3.5 shrink-0 text-muted-foreground" aria-label="Important" />}{critic && <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-label="Critic enabled" />}{s.host === "instabox" && <Badge variant="secondary" className="text-[10px]">InstaBox</Badge>}</span>
+            <span className="flex items-center gap-2"><span className="truncate text-sm font-semibold">{nick ?? s.repo}</span>{important && <Star className="size-3.5 shrink-0 text-muted-foreground" aria-label="Important" />}{critic && <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-label="Critic enabled" />}{notifyOff && <BellOff className="size-3.5 shrink-0 text-muted-foreground" aria-label={notifyOff === "shared" ? NOTIFY_SHARED_NOTE : "Notifications off"} />}{s.host === "instabox" && <Badge variant="secondary" className="text-[10px]">InstaBox</Badge>}</span>
             <span className="mt-1 block truncate text-xs text-muted-foreground">{s.project} · {profileFor(s.agent).short}{s.accountId ? ` · ${s.accountId}` : ""}</span>
           </span>
           <span className="hidden shrink-0 text-xs text-muted-foreground sm:block">{running ? stateLabel(s.claudeState) : "Stopped"}</span>
@@ -208,6 +210,13 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
                   title="Loud phone alert on completion, blocking, or getting stuck"
                   onAction={async () => { await api.setImportant(s.id, !important); await onChanged(); }}
                   icon={<Bell className="size-4" />}>{important ? "Priority alerts on" : "Priority alerts off"}</ActionButton>
+
+                <ActionButton
+                  variant={notifyOff ? "outline" : "secondary"} size="sm" aria-pressed={!notifyOff} onError={setErr}
+                  disabled={notifyOff === "shared"}
+                  title={notifyOff === "shared" ? NOTIFY_SHARED_NOTE : "Completion, blocking and CI notifications for this session"}
+                  onAction={async () => { await api.setNotificationsMuted(s.id, notifyOff !== "muted"); await onChanged(); }}
+                  icon={notifyOff ? <BellOff className="size-4" /> : <Bell className="size-4" />}>{notifyOff === "shared" ? NOTIFY_SHARED_NOTE : notifyOff ? "Notifications off" : "Notifications on"}</ActionButton>
 
                 <ActionButton
                   variant={critic ? "secondary" : "outline"} size="sm" aria-pressed={critic} onError={setErr}

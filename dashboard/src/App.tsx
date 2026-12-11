@@ -15,6 +15,7 @@ import { useStore } from "./store";
 // and xterm were downloaded even when the user only looked at Overview. Inbox stays
 // static — it is the default route, lazy loading would only add a flash there.
 const Overview = lazy(() => import("./pages/Overview").then((m) => ({ default: m.Overview })));
+const Sharing = lazy(() => import("./pages/Sharing").then((m) => ({ default: m.Sharing })));
 const AgentUpkeep = lazy(() => import("./pages/AgentUpkeep").then((m) => ({ default: m.AgentUpkeep })));
 const Sessions = lazy(() => import("./pages/Sessions").then((m) => ({ default: m.Sessions })));
 const NewSession = lazy(() => import("./pages/NewSession").then((m) => ({ default: m.NewSession })));
@@ -100,6 +101,7 @@ export function App() {
           <Route path="/prod-writes" element={<ProdWrites />} />
           <Route path="/operations" element={<Operations />} />
           <Route path="/ssh-approvals" element={<SshApprovals />} />
+          <Route path="/sharing" element={<Sharing />} />
           <Route path="/unpushed" element={<Unpushed />} />
           {/* Terminal in its own tab — the overlay component covers the menu as well. */}
           <Route path="/terminal/:id" element={<TerminalPage />} />

@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Circle, Copy, Loader2, Minus, TriangleAlert } from "lucide-react";
-import { api, type ActiveShare, type CreatedShare, type RebuildProgress, type SessionLive } from "../api";
-import { REBUILD_LOST, REBUILD_NOTE, SHARE_PRESETS, clockLabel, rebuildRunning, rebuildView, rebuiltMessage, TAINT_ACTION, TAINT_MESSAGE, needsRebuild, shareExpiryLabel, shareWarning, taintedWithoutShare } from "../shareView";
+import { Check, ChevronDown, Circle, Copy, Loader2, Minus, TriangleAlert } from "lucide-react";
+import { api, type ActiveShare, type CreatedShare, type RebuildProgress, type SessionLive, type ShareHistoryRow } from "../api";
+import { agoLabel, durationLabel } from "../format";
+import { EXTEND_PRESETS, HISTORY_STATUS_LABEL, REBUILD_LOST, REBUILD_NOTE, SHARE_PRESETS, clockLabel, rebuildRunning, rebuildView, rebuiltMessage, TAINT_ACTION, TAINT_MESSAGE, needsRebuild, shareExpiryLabel, shareWarning, taintedWithoutShare } from "../shareView";
 import { useNow } from "../store";
 import { FormDialog } from "./FormDialog";
-import { ActionButton, ConfirmButton, Section } from "./primitives";
+import { ActionButton, ConfirmButton, EmptyState, Section } from "./primitives";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
@@ -192,11 +194,12 @@ function RebuildPanel({ sessionId, onFinished }: { sessionId: string; onFinished
   );
 }
 
-/** List of active shares with Revoke and below it sessions whose sharing ended but
- *  whose container is still restricted (taint) — with a rebuild offer. Hidden until there is something to show.
+/** List of active shares with Extend and Revoke and below it sessions whose sharing ended but
+ *  whose container is still restricted (taint) — with a rebuild offer. Hidden until there is something to show,
+ *  unless `alwaysShow` (the Sharing page) — then an empty state says there is nothing shared.
  *  `version` = reload (the page bumps it after creating a share); `onChanged` = refresh
- *  the session list after a rebuild. */
-export function ActiveShares({ sessions, version, onChanged }: { sessions: SessionLive[]; version: number; onChanged?: () => void | Promise<void> }) {
+ *  the session list after a rebuild, and the page's history after an extend or revoke. */
+export function ActiveShares({ sessions, version, onChanged, alwaysShow = false }: { sessions: SessionLive[]; version: number; onChanged?: () => void | Promise<void>; alwaysShow?: boolean }) {
   const now = useNow(1000);
   const [shares, setShares] = useState<ActiveShare[]>([]);
   const [err, setErr] = useState<string | null>(null);
@@ -212,7 +215,13 @@ export function ActiveShares({ sessions, version, onChanged }: { sessions: Sessi
 
   const visible = shares.filter((s) => s.expires_at > now);
   const tainted = taintedWithoutShare(sessions, shares, now);
-  if (visible.length === 0 && tainted.length === 0 && !err) return null;
+  if (visible.length === 0 && tainted.length === 0 && !err) {
+    return alwaysShow ? <Section label="Active shares"><EmptyState title="Nothing is shared" hint="Share a running session's terminal from the Sessions page." /></Section> : null;
+  }
+  const extend = async (id: string, minutes: number) => {
+    try { await api.extendShare(id, minutes); await load(); await onChanged?.(); }
+    catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+  };
   const label = (s: ActiveShare) => s.name?.trim() || sessions.find((x) => x.id === s.session_id)?.repo || s.session_id;
 
   return (
@@ -224,7 +233,15 @@ export function ActiveShares({ sessions, version, onChanged }: { sessions: Sessi
               <p className="truncate text-sm font-medium">{label(s)}</p>
               <p className="text-xs text-muted-foreground">Valid until {shareExpiryLabel(s.expires_at, now)}</p>
             </div>
-            <ConfirmButton variant="outline" confirmLabel="Revoke?" onConfirm={async () => { await api.revokeShare(s.id); await load(); }} onError={setErr}>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline" className="gap-1.5" aria-label={`Extend the share of ${label(s)}`}>Extend<ChevronDown aria-hidden="true" className="size-3.5 opacity-50" /></Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {EXTEND_PRESETS.map((p) => <DropdownMenuItem key={p.minutes} onSelect={() => void extend(s.id, p.minutes)}>{p.label}</DropdownMenuItem>)}
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <ConfirmButton variant="outline" confirmLabel="Revoke?" onConfirm={async () => { await api.revokeShare(s.id); await load(); await onChanged?.(); }} onError={setErr}>
               Revoke
             </ConfirmButton>
           </div>
@@ -250,6 +267,39 @@ export function ActiveShares({ sessions, version, onChanged }: { sessions: Sessi
         ))}
         {err && <p role="alert" className="flex items-center justify-between gap-3 px-4 py-3 text-sm text-destructive">{err}<ActionButton size="sm" variant="ghost" onAction={load}>Retry</ActionButton></p>}
       </CardContent></Card>
+    </Section>
+  );
+}
+
+/** Every share, ended ones too: when, for which session, how long and how it ended. `version` = reload. */
+export function ShareHistory({ version }: { version: number }) {
+  const now = useNow(30_000);
+  const [rows, setRows] = useState<ShareHistoryRow[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const load = () => api.shareHistory().then((r) => { setRows(r); setErr(null); }).catch((e) => setErr(e instanceof Error ? e.message : String(e)));
+  useEffect(() => { void load(); }, [version]);
+
+  return (
+    <Section label="History" meta={rows ? <span className="text-xs text-muted-foreground">{rows.length}</span> : undefined}>
+      {err ? (
+        <p role="alert" className="flex items-center justify-between gap-3 text-sm text-destructive">{err}<ActionButton size="sm" variant="ghost" onAction={load}>Retry</ActionButton></p>
+      ) : rows === null ? null : rows.length === 0 ? (
+        <EmptyState title="No shares yet" />
+      ) : (
+        <Card><CardContent className="flex flex-col divide-y p-0">
+          {rows.map((r) => (
+            <div key={r.id} className="flex items-center gap-3 px-4 py-3">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium">{r.name?.trim() || r.repo || r.session_id}</p>
+                <p className="text-xs text-muted-foreground">
+                  Shared {agoLabel(now - r.created_at)} · {r.status === "live" ? `until ${shareExpiryLabel(r.expires_at, now)}` : `for ${durationLabel(r.ended_at - r.created_at)}`}
+                </p>
+              </div>
+              <span className={r.status === "live" ? "text-xs font-medium text-emerald-600 dark:text-emerald-400" : "text-xs text-muted-foreground"}>{HISTORY_STATUS_LABEL[r.status]}</span>
+            </div>
+          ))}
+        </CardContent></Card>
+      )}
     </Section>
   );
 }

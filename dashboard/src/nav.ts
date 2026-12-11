@@ -27,6 +27,7 @@ export const NAV: NavItem[] = [
   { to: "/prod-writes", label: "Production writes", glyph: "✎" },
   { to: "/operations", label: "Operations", glyph: "⚙" },
   { to: "/ssh-approvals", label: "SSH keys", glyph: "⚿" },
+  { to: "/sharing", label: "Sharing", glyph: "⇄" },
   // The label is "Unpushed", not "Work in progress" — same reason as for "AI subs":
   // sixteen characters wrap in the sidebar. The page title is longer.
   { to: "/unpushed", label: "Unpushed", glyph: "⇡" },
@@ -62,6 +63,6 @@ export function activeLabel(pathname: string): string {
 /** Visual groups share the route inventory, so no page disappears from navigation. */
 export const NAV_GROUPS = [
   { label: "Workspace", routes: ["/", "/overview", "/sessions", "/folders", "/stats", "/subscriptions", "/unpushed"] },
-  { label: "Operations", routes: ["/cron", "/upkeep", "/prod-writes", "/operations", "/ssh-approvals"] },
+  { label: "Operations", routes: ["/cron", "/upkeep", "/prod-writes", "/operations", "/ssh-approvals", "/sharing"] },
   { label: "System", routes: ["/hardware", "/log", "/notifications", "/settings"] },
 ];
