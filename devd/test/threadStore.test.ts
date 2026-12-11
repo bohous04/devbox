@@ -213,6 +213,12 @@ test("a bridge.notice is shown in the thread", () => {
   expect(s.snapshot().items.map((i) => [i.kind, i.text])).toEqual([["notice", "events 1-2 are no longer available"]]);
 });
 
+test("a bridge.notice with tone recap keeps its tone, also when read back", () => {
+  const s = store();
+  s.apply(ev({ type: "bridge.notice", text: "Goal: green CI.", tone: "recap" }));
+  expect(s.snapshot().items.map((i) => [i.kind, i.text, i.tone])).toEqual([["notice", "Goal: green CI.", "recap"]]);
+});
+
 test("a target.applied (devd's switch confirmation) adds nothing to the thread", () => {
   const s = store();
   s.apply(ev({ type: "target.applied", switchId: "sw-1", harness: "codex", account: "default", model: null }));

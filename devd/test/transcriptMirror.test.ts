@@ -91,6 +91,17 @@ test("the fixture maps onto user, assistant, tool and notice items; thinking, si
   expect(JSON.stringify(snapshot)).not.toContain("Summary:");
 });
 
+test("Claude Code's recap (away_summary) is a recap notice; an empty one adds nothing", () => {
+  const sys = (uuid: string, content: string) =>
+    JSON.stringify({ type: "system", subtype: "away_summary", content, uuid, timestamp: "2026-12-11T00:16:00.000Z", isMeta: false });
+  const user = JSON.stringify({ type: "user", uuid: "u1", timestamp: "2026-12-11T00:15:00.000Z", message: { role: "user", content: "watch it" } });
+  const { snapshot } = render([user, sys("s1", " Goal: green CI. PR #12 is pushed. \n"), sys("s2", "  ")]);
+  expect(snapshot.items.map((i) => [i.kind, i.text, i.tone ?? null])).toEqual([
+    ["user", "watch it", null],
+    ["notice", "Goal: green CI. PR #12 is pushed.", "recap"],
+  ]);
+});
+
 test("reading the fixture line by line gives the same thread as reading it at once", () => {
   const whole = render(fixtureLines()).snapshot;
   const parts = render(fixtureLines(), 1).snapshot;

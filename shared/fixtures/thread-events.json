@@ -1291,6 +1291,63 @@
       }
     },
     {
+      "name": "a bridge.notice with tone recap (the terminal mirror's away summary) keeps its tone; another tone is dropped",
+      "steps": [
+        {
+          "event": {
+            "seq": 1,
+            "ts": 1000,
+            "event": {
+              "type": "bridge.notice",
+              "text": "Goal: green CI. PR #12 is pushed.",
+              "tone": "recap"
+            }
+          }
+        },
+        {
+          "event": {
+            "seq": 2,
+            "ts": 1001,
+            "event": {
+              "type": "bridge.notice",
+              "text": "plain",
+              "tone": "something-later"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "lastSeq": 2,
+        "seenSeq": 0,
+        "runs": [],
+        "items": [
+          {
+            "seq": 1,
+            "runId": null,
+            "itemId": null,
+            "kind": "notice",
+            "text": "Goal: green CI. PR #12 is pushed.",
+            "ts": 1000,
+            "status": "done",
+            "tone": "recap"
+          },
+          {
+            "seq": 2,
+            "runId": null,
+            "itemId": null,
+            "kind": "notice",
+            "text": "plain",
+            "ts": 1001,
+            "status": "done"
+          }
+        ],
+        "pending": [],
+        "background": [],
+        "native": null,
+        "effort": null
+      }
+    },
+    {
       "name": "background.changed replaces the list; active and queued runs",
       "steps": [
         {

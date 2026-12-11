@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, ChevronRight, CircleAlert, Copy, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Check, ChevronRight, CircleAlert, Copy, ShieldCheck, Sparkle, TriangleAlert } from "lucide-react";
 import type { PendingRequest, RunRow, ThreadItem } from "../../../../shared/thread";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -246,6 +246,12 @@ export function MessageList({ sessionId, endedId = null, items, partialRun = nul
                   <CircleAlert className="mt-px size-3.5 flex-none" aria-hidden="true" />
                   <span className="min-w-0 break-words">{it.text}</span>
                 </p>
+              ) : it.tone === "recap" ? (
+                // The agent's recap of the session (Claude Code's away summary): a block of its own, as the terminal shows it.
+                <aside aria-label="Recap" className="flex items-start gap-2 text-[0.8125rem] leading-normal text-muted-foreground">
+                  <Sparkle className="mt-[3px] size-3.5 flex-none opacity-80" aria-hidden="true" />
+                  <p className="min-w-0 break-words"><span className="font-medium text-foreground/85">Recap: </span><span className="italic">{it.text}</span></p>
+                </aside>
               ) : it.tone === "warn" ? (
                 <p className="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300">
                   <TriangleAlert className="mt-px size-3.5 flex-none" aria-hidden="true" />

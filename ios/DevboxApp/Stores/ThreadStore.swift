@@ -269,8 +269,8 @@ enum ThreadView {
                              failureReason: nil))
     }
 
-    private static func notice(_ n: inout ThreadSnapshot, _ seq: Int, _ ts: Int, runId: String?, _ text: String) {
-        n.items.append(ThreadItem(seq: seq, runId: runId, itemId: nil, kind: .notice, text: text, status: .done, ts: ts))
+    private static func notice(_ n: inout ThreadSnapshot, _ seq: Int, _ ts: Int, runId: String?, _ text: String, tone: String? = nil) {
+        n.items.append(ThreadItem(seq: seq, runId: runId, itemId: nil, kind: .notice, text: text, status: .done, ts: ts, tone: tone))
     }
 
     private static func terminal(_ n: inout ThreadSnapshot, _ seq: Int, _ ts: Int, _ runId: String, _ status: RunRow.Status,
@@ -397,8 +397,8 @@ enum ThreadView {
             if resumed { notice(&n, seq, ts, runId: nil, "Agent bridge restarted (v\(version))") }
             if let text, !text.isEmpty { notice(&n, seq, ts, runId: nil, text) }
 
-        case let .bridgeNotice(text):
-            notice(&n, seq, ts, runId: nil, text)
+        case let .bridgeNotice(text, tone):
+            notice(&n, seq, ts, runId: nil, text, tone: tone == "recap" ? tone : nil)
 
         case .targetApplied:
             break

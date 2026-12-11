@@ -47,6 +47,15 @@ struct MessageRow: View, Equatable {
             Label { Text(item.text) } icon: { Image(systemName: "exclamationmark.circle") }
                 .font(Theme.F.meta).foregroundStyle(Theme.C.dangerText)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        } else if item.kind == .notice, item.recap {
+            // The agent's recap of the session (Claude Code's away summary): a block of its own, as the terminal shows it.
+            Label {
+                (Text("Recap: ").fontWeight(.medium).foregroundColor(Theme.C.foreground) + Text(item.text).italic())
+                    .textSelection(.enabled)
+            } icon: { Image(systemName: "sparkle") }
+                .font(.system(size: ChatType.s(13))).foregroundStyle(Theme.C.mutedForeground)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
         } else if item.kind == .notice, item.warns {
             Label { Text(item.text) } icon: { Image(systemName: "exclamationmark.triangle") }
                 .font(Theme.F.meta).foregroundStyle(Theme.C.warnText)

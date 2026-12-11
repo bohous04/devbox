@@ -315,7 +315,7 @@ export class ThreadStore {
         if (ev.notice) this.insertItem(seq, ts, { runId: null, itemId: null, kind: "notice", text: ev.notice, status: "done" });
         return;
       case "bridge.notice":
-        this.insertItem(seq, ts, { runId: null, itemId: null, kind: "notice", text: ev.text, status: "done" });
+        this.insertItem(seq, ts, { runId: null, itemId: null, kind: "notice", text: ev.text, status: "done", ...(ev.tone === "recap" ? { tone: "recap" } : {}) });
         return;
       case "effort.state": {
         // Parsed whatever its shape (shared/effort.ts): the bridge's values reach the UI only as known levels.
@@ -447,7 +447,7 @@ export class ThreadStore {
       if (r.is_error !== null) it.isError = r.is_error === 1;
       if (r.status !== null) it.status = r.status;
       if (r.attachments !== null) it.attachments = JSON.parse(r.attachments);
-      if (r.tone === "warn") it.tone = "warn";
+      if (r.tone === "warn" || r.tone === "recap") it.tone = r.tone;
       return it;
     });
     const runs = (this.db.query(`SELECT * FROM runs WHERE updated_seq > ? ORDER BY rowid`).all(after) as Record<string, any>[])

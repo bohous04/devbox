@@ -482,6 +482,9 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
     }
     if (j.type === "system") {
       if (j.subtype === "compact_boundary") push({ type: "bridge.notice", text: "Conversation compacted" });
+      else if (j.subtype === "away_summary" && typeof j.content === "string" && j.content.trim() !== "") {
+        push({ type: "bridge.notice", text: j.content.trim(), tone: "recap" });
+      }
       else if (j.subtype === "stop_hook_summary" || j.subtype === "turn_duration") endRun();
       continue;
     }
