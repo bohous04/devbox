@@ -75,8 +75,20 @@ test("runningTool: the call a fold is on now, in the present tense; none when no
     .toEqual({ kind: "command", verb: "Running", target: "bun test", code: true });
   expect(runningTool([item("a", "tool", { tool: "Grep", input: { pattern: "TODO" }, status: "streaming" })])).toMatchObject({ verb: "Searching for", target: "TODO" });
   expect(runningTool([item("a", "tool", { tool: "Edit", input: { file_path: "/w/q.ts" }, status: "streaming" })])).toMatchObject({ verb: "Editing", target: "q.ts" });
-  // An MCP tool has no tense: it keeps its own name.
-  expect(runningTool([item("a", "tool", { tool: "mcp__docs__search", input: { q: "x" }, status: "streaming" })])).toMatchObject({ verb: "docs · search" });
+  // An MCP tool has no tense: it keeps its own name, without its raw input.
+  expect(runningTool([item("a", "tool", { tool: "mcp__docs__search", input: { q: "x" }, status: "streaming" })])).toMatchObject({ verb: "docs · search", target: "" });
+  // Two at once (parallel calls): the later one.
+  expect(runningTool([item("a", "tool", { tool: "Read", input: { file_path: "/w/a.md" }, status: "streaming" }),
+    item("a", "tool", { tool: "Bash", input: { command: "ls" }, status: "streaming" })])).toMatchObject({ verb: "Running", target: "ls" });
+});
+
+test("runningTool: every verb toolLabel knows has a present tense", () => {
+  const tools = ["Bash", "BashOutput", "command", "execute", "Read", "read", "Edit", "MultiEdit", "NotebookEdit", "Write", "fileChange",
+    "edit", "delete", "move", "Grep", "Glob", "search", "WebFetch", "fetch", "WebSearch", "Task", "Agent", "TodoWrite", "update_plan"];
+  for (const tool of tools) {
+    const past = toolLabel(tool, {}).verb;
+    expect({ tool, verb: runningTool([item("a", "tool", { tool, input: {}, status: "streaming" })])?.verb }).not.toEqual({ tool, verb: past });
+  }
 });
 
 test("toolLabel: Claude, Codex, ACP and MCP tools", () => {

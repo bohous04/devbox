@@ -182,38 +182,39 @@ function WorkGroup({ row }: { row: WorkRow }) {
 
 type ToolsRow = Extract<ThreadRow, { type: "tools" }>;
 
-/** Tool calls in a row while the run still works, folded to "Used 15 tools" (a spinner while one runs, failures in
- *  red). Open, it lists every call. */
 /** What a working fold is doing now, beside its count: "· Running `bun test`" (cut to fit, never wrapped). */
 function RunningTool({ label }: { label: ToolLabel }) {
   return (
     <span className="flex min-w-0 items-center gap-1.5">
       <span aria-hidden="true" className="opacity-50">·</span>
-      <span className="flex-none">{label.verb}</span>
+      {/* An MCP tool's "verb" is its whole name, so it may shrink too, but the target gives way first (shrink-5; a
+          fraction on the verb would leave overflow, as flex hands out only that share of the shortfall). */}
+      <span title={label.verb} className="min-w-0 truncate">{label.verb}</span>
       {label.target && (label.code
-        ? <code className="min-w-0 truncate rounded-[5px] bg-muted/70 px-1.5 py-px font-mono text-[0.78rem] text-foreground/85">{label.target}</code>
-        : <span className="min-w-0 truncate text-foreground/85">{label.target}</span>)}
+        ? <code title={label.target} className="min-w-0 shrink-5 truncate rounded-[5px] bg-muted/70 px-1.5 py-px font-mono text-[0.78rem] text-foreground/85">{label.target}</code>
+        : <span title={label.target} className="min-w-0 shrink-5 truncate text-foreground/85">{label.target}</span>)}
     </span>
   );
 }
 
+/** Tool calls in a row while the run still works, folded to "Used 15 tools" (a spinner while one runs, failures in
+ *  red). Open, it lists every call. */
 function ToolsGroup({ row }: { row: ToolsRow }) {
   const [open, setOpen] = useState(false);
-  const running = row.items.some((i) => i.status === "streaming");
   const now = runningTool(row.items);
   const failed = row.items.filter((i) => i.isError).length;
   return (
     <div>
       <button type="button" aria-expanded={open} onClick={() => setOpen((o) => !o)}
         className="group flex min-h-8 max-w-full min-w-0 items-center gap-1.5 py-1 text-left text-sm text-muted-foreground transition-colors hover:text-foreground aria-expanded:text-foreground">
-        {running && <Loader2 role="img" className="size-3.5 flex-none animate-spin" aria-label="running" />}
+        {now !== null && <Loader2 role="img" className="size-3.5 flex-none animate-spin" aria-label="running" />}
         <span className="flex-none">{toolsLabel(row.items.length)}</span>
-        {now !== null && !open && <RunningTool label={now} />}
         {failed > 0 && (
           <span className="flex-none text-red-600 dark:text-red-400">
             <span aria-hidden="true" className="mr-1.5 text-muted-foreground opacity-50">·</span>{failed} failed
           </span>
         )}
+        {now !== null && !open && <RunningTool label={now} />}
         <ChevronRight className={cn("size-4 flex-none opacity-70 transition-transform group-hover:opacity-100", open && "rotate-90")} aria-hidden="true" />
       </button>
       <Collapse open={open}>

@@ -84,7 +84,6 @@ struct ToolsGroupView: View, Equatable {
 
     static func == (a: ToolsGroupView, b: ToolsGroupView) -> Bool { a.tools == b.tools }
 
-    private var running: Bool { tools.items.contains { $0.item.status == .streaming } }
     private var failed: Int { WorkGroups.failures(tools.items.map(\.item)) }
     private var now: ToolLabel? { WorkGroups.runningTool(tools.items.map(\.item)) }
 
@@ -94,13 +93,14 @@ struct ToolsGroupView: View, Equatable {
                 HStack(spacing: 6) {
                     spinner
                     // One line while it fits; at large Dynamic Type the failure count moves to a second line instead
-                    // of being cut (WorkGroupView). It takes its room first; the running call gets what is left.
+                    // of being cut (WorkGroupView). It takes its room first; the running call gets what is left and
+                    // claims no minimum, so whether a call runs never changes the line count (the row would jump).
                     ViewThatFits(in: .horizontal) {
                         label(sameLine: true).lineLimit(1).fixedSize()
                         label(sameLine: false)
                     }
                     .layoutPriority(1)
-                    if !open, let now { runningCall(now) }
+                    if !open, let now { runningCall(now).frame(minWidth: 0, alignment: .leading).clipped() }
                     chevron
                     Spacer(minLength: 0)
                 }
@@ -121,7 +121,7 @@ struct ToolsGroupView: View, Equatable {
     }
 
     @ViewBuilder private var spinner: some View {
-        if running { ProgressView().controlSize(.mini).accessibilityLabel("running") }
+        if now != nil { ProgressView().controlSize(.mini).accessibilityLabel("running") }
     }
 
     /// "· Running `bun test`": what the fold is doing now, cut to fit, never wrapped.

@@ -60,8 +60,20 @@ final class ChatLayoutTests: XCTestCase {
         XCTAssertEqual(WorkGroups.runningTool([done, bash]), ToolLabel(kind: .command, verb: "Running", target: "bun test", code: true))
         XCTAssertEqual(WorkGroups.runningTool([item(3, "a", .tool, tool: "Grep", input: .object(["pattern": .string("TODO")]), status: .streaming)])?.verb, "Searching for")
         XCTAssertEqual(WorkGroups.runningTool([item(4, "a", .tool, tool: "Edit", input: .object(["file_path": .string("/w/q.ts")]), status: .streaming)])?.verb, "Editing")
-        // An MCP tool has no tense: it keeps its own name.
-        XCTAssertEqual(WorkGroups.runningTool([item(5, "a", .tool, tool: "mcp__docs__search", input: .object(["q": .string("x")]), status: .streaming)])?.verb, "docs · search")
+        // An MCP tool has no tense: it keeps its own name, without its raw input.
+        let mcp = WorkGroups.runningTool([item(5, "a", .tool, tool: "mcp__docs__search", input: .object(["q": .string("x")]), status: .streaming)])
+        XCTAssertEqual(mcp?.verb, "docs · search")
+        XCTAssertEqual(mcp?.target, "")
+        // Two at once (parallel calls): the later one.
+        let two = [item(6, "a", .tool, tool: "Read", input: .object(["file_path": .string("/w/a.md")]), status: .streaming),
+                   item(7, "a", .tool, tool: "Bash", input: .object(["command": .string("ls")]), status: .streaming)]
+        XCTAssertEqual(WorkGroups.runningTool(two)?.target, "ls")
+        // Every verb ToolLabel knows has a present tense.
+        for tool in ["Bash", "BashOutput", "command", "execute", "Read", "read", "Edit", "MultiEdit", "NotebookEdit", "Write", "fileChange",
+                     "edit", "delete", "move", "Grep", "Glob", "search", "WebFetch", "fetch", "WebSearch", "Task", "Agent", "TodoWrite", "update_plan"] {
+            let past = ToolLabel(tool, .object([:])).verb
+            XCTAssertNotEqual(WorkGroups.runningTool([item(8, "a", .tool, tool: tool, input: .object([:]), status: .streaming)])?.verb, past, tool)
+        }
     }
 
     /// After older calls went in front of a tools fold (a new first call, so a new id), the fold is found again; a
