@@ -1,15 +1,19 @@
 import { isHousekeepingNotice, type RunRow, type ThreadItem } from "../../shared/thread";
 
 // How the chat thread is laid out: a finished run's work (its tool calls and the prose between them) folds into one
-// "Worked for …" row above the run's answer (its last assistant message). Nothing is dropped: opening the row shows
-// every folded item, and each tool row opens to its full input and output.
+// "Worked for …" row above the run's answer (its last assistant message). Before that, each stretch of tool calls in a
+// row folds into one "Used N tools" line, with the prose between stretches shown. Nothing is dropped: opening a fold
+// shows every folded item, and each tool row opens to its full input and output.
 
 export type WorkStatus = "completed" | "interrupted" | "failed";
 
 export type ThreadRow =
   /** `answer`: the last assistant message of a finished run (gets the copy action). */
   | { type: "item"; item: ThreadItem; answer?: true }
-  | { type: "work"; runId: string; status: WorkStatus; durationMs: number | null; items: ThreadItem[] };
+  | { type: "work"; runId: string; status: WorkStatus; durationMs: number | null; items: ThreadItem[] }
+  /** Tool calls in a row outside a "work" fold (a run still running, or only partly loaded). `key`: its first call's,
+   *  so the fold keeps its identity (and stays open) while calls are added at its end. */
+  | { type: "tools"; key: string; items: ThreadItem[] };
 
 const ENDED: ReadonlySet<string> = new Set<WorkStatus>(["completed", "interrupted", "failed"]);
 
@@ -20,9 +24,13 @@ export function opensTurn(rows: ThreadRow[], i: number): boolean {
   return i > 0 && row?.type === "item" && row.item.kind === "user" && !(prev?.type === "item" && prev.item.kind === "notice");
 }
 
-/** The thread's rows. A run folds only once it ended and only when it called a tool; a running run stays expanded
- *  (its last message may still turn out to be prose before the next tool). The fold sits where its first item was;
- *  user messages, requests and notices never fold. `partialRun`: a run only partly loaded, which stays expanded. */
+/** A row's identity across loads (unlike its index, which grows as older items go in front). */
+export const rowKey = (it: ThreadItem) => `item:${it.seq}:${it.runId}:${it.itemId}:${it.kind}`;
+
+/** The thread's rows. A run folds only once it ended and only when it called a tool; a running run keeps its prose in
+ *  view (its last message may still turn out to be prose before the next tool), each stretch of its tool calls folded
+ *  to one "tools" row. The fold sits where its first item was; user messages, requests and notices never fold.
+ *  `partialRun`: a run only partly loaded, which does not fold whole (its tools still fold by stretch). */
 export function threadRows(all: ThreadItem[], runs: RunRow[], partialRun: string | null = null): ThreadRow[] {
   const items = all.filter((i) => !isHousekeepingNotice(i));
   // A run only partly loaded (threadView tailView) does not fold: its fold would undercount the work.
@@ -53,7 +61,23 @@ export function threadRows(all: ThreadItem[], runs: RunRow[], partialRun: string
     }
     g.items.push(item);
   });
-  return rows;
+  return foldToolStretches(rows);
+}
+
+function foldToolStretches(rows: ThreadRow[]): ThreadRow[] {
+  const out: ThreadRow[] = [];
+  for (const row of rows) {
+    if (row.type !== "item" || row.item.kind !== "tool") { out.push(row); continue; }
+    const last = out[out.length - 1];
+    if (last?.type === "tools") last.items.push(row.item);
+    else out.push({ type: "tools", key: `tools:${rowKey(row.item)}`, items: [row.item] });
+  }
+  return out;
+}
+
+/** A "tools" fold's line: "Used 15 tools". */
+export function toolsLabel(count: number): string {
+  return `Used ${count} ${count === 1 ? "tool" : "tools"}`;
 }
 
 /** "45s" · "2m 14s" · "1h 5m". */

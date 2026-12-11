@@ -24,16 +24,45 @@ final class ChatLayoutTests: XCTestCase {
             switch $0 {
             case .item(let r, let answer): return "\(r.item.seq)\(answer ? "*" : "")"
             case .work(let w): return "work[\(w.items.map { String($0.item.seq) }.joined(separator: ","))]"
+            case .tools(let t): return "tools[\(t.items.map { String($0.item.seq) }.joined(separator: ","))]"
             }
         }
     }
 
-    /// A run only partly loaded (ThreadView.tailView) stays expanded; the others still fold (workGroups.test.ts).
+    /// A run only partly loaded (ThreadView.tailView) folds its tools by stretch, not whole; the others still fold
+    /// (workGroups.test.ts).
     func testPartlyLoadedRunDoesNotFold() {
-        let items = [item(1, "a", .tool, tool: "Bash"), item(2, "a", .assistant), item(3, "b", .user), item(4, "b", .tool, tool: "Bash"),
-                     item(5, "b", .assistant)]
+        let items = [item(1, "a", .tool, tool: "Bash"), item(2, "a", .tool, tool: "Bash"), item(3, "a", .assistant), item(4, "b", .user),
+                     item(5, "b", .tool, tool: "Bash"), item(6, "b", .assistant)]
         let rows = WorkGroups.rows(chatRows(items), runs: [run("a", .completed), run("b", .completed)], partialRun: "a")
-        XCTAssertEqual(shape(rows), ["1", "2", "3", "work[4]", "5*"])
+        XCTAssertEqual(shape(rows), ["tools[1,2]", "3", "4", "work[5]", "6*"])
+    }
+
+    /// A running run folds each stretch of tool calls; its prose, requests and notices stay apart (workGroups.test.ts).
+    func testRunningRunFoldsEachStretchOfTools() {
+        let items = [item(1, "a", .user), item(2, "a", .tool), item(3, "a", .tool), item(4, "a", .tool), item(5, "a", .assistant),
+                     item(6, "a", .tool), item(7, "a", .request), item(8, "a", .tool), item(9, nil, .notice), item(10, "a", .tool)]
+        let rows = WorkGroups.rows(chatRows(items), runs: [run("a", .running, end: nil)])
+        XCTAssertEqual(shape(rows), ["1", "tools[2,3,4]", "5", "tools[6]", "7", "tools[8]", "9", "tools[10]"])
+        // Keyed by its first call: a call added at its end keeps the fold (and whether it is open).
+        let more = WorkGroups.rows(chatRows(Array(items[0..<4]) + [item(11, "a", .tool)]), runs: [run("a", .running, end: nil)])
+        XCTAssertEqual(more[1].id, rows[1].id)
+        XCTAssertEqual(shape(more), ["1", "tools[2,3,4,11]"])
+        XCTAssertEqual(WorkGroups.toolsLabel(1), "Used 1 tool")
+        XCTAssertEqual(WorkGroups.toolsLabel(15), "Used 15 tools")
+    }
+
+    /// After older calls went in front of a tools fold (a new first call, so a new id), the fold is found again; a
+    /// run that ended meanwhile is found as its fold.
+    func testAnchorFindsAToolsFoldThatGrewInFront() {
+        let older = ChatRow(id: -1, item: item(1, "a", .tool), pending: nil, queued: false, critic: false)
+        let rows = chatRows([item(2, "a", .tool), item(3, "a", .assistant)])
+        let before = WorkGroups.rows(rows, runs: [run("a", .running, end: nil)])
+        let after = WorkGroups.rows([older] + rows, runs: [run("a", .running, end: nil)])
+        XCTAssertNotEqual(after[0].id, before[0].id)
+        XCTAssertEqual(WorkGroups.anchor(for: before[0], in: after), after[0].id)
+        let ended = WorkGroups.rows([older] + rows, runs: [run("a", .completed)])
+        XCTAssertEqual(WorkGroups.anchor(for: before[0], in: ended), "work:a")
     }
 
     private func finished(_ seq: Int, _ itemId: String, _ output: String) -> LoggedEvent {
@@ -204,7 +233,7 @@ final class ChatLayoutTests: XCTestCase {
     func testRunningRunAndRunWithoutToolsStayExpanded() {
         let items = [item(1, "a", .user), item(2, "a", .assistant), item(3, "b", .user), item(4, "b", .tool, tool: "Bash"), item(5, "b", .assistant)]
         let rows = WorkGroups.rows(chatRows(items), runs: [run("a", .completed), run("b", .running, end: nil)])
-        XCTAssertEqual(shape(rows), ["1", "2*", "3", "4", "5"])
+        XCTAssertEqual(shape(rows), ["1", "2*", "3", "tools[4]", "5"])
     }
 
     /// A prompt opens a turn (more room above it) unless it is the first row or follows a notice.

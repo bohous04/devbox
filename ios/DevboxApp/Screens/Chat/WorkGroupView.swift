@@ -75,3 +75,67 @@ struct WorkGroupView: View, Equatable {
         return t
     }
 }
+
+/// Tool calls in a row while the run still works, folded to "Used 15 tools" (a spinner while one runs, failures in
+/// red); open, it lists every call.
+struct ToolsGroupView: View, Equatable {
+    let tools: ToolsRow
+    @State private var open = false
+
+    static func == (a: ToolsGroupView, b: ToolsGroupView) -> Bool { a.tools == b.tools }
+
+    private var running: Bool { tools.items.contains { $0.item.status == .streaming } }
+    private var failed: Int { WorkGroups.failures(tools.items.map(\.item)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { withAnimation(.snappy) { open.toggle() } } label: {
+                // One line while it fits; at large Dynamic Type the failure count moves to a second line instead of
+                // being cut (WorkGroupView).
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        spinner
+                        label(sameLine: true).lineLimit(1).fixedSize()
+                        chevron
+                        Spacer(minLength: 0)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        spinner
+                        label(sameLine: false)
+                        chevron
+                        Spacer(minLength: 0)
+                    }
+                }
+                .font(.system(size: ChatType.s(14)))
+                .foregroundStyle(open ? Theme.C.foreground : Theme.C.mutedForeground)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(open ? "Hides the tool calls" : "Shows the tool calls")
+            if open {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(tools.items) { ToolCallView(item: $0.item) }
+                }
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    @ViewBuilder private var spinner: some View {
+        if running { ProgressView().controlSize(.mini).accessibilityLabel("running") }
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.right").font(.system(size: ChatType.s(11), weight: .semibold))
+            .rotationEffect(.degrees(open ? 90 : 0)).accessibilityHidden(true)
+    }
+
+    /// "Used 15 tools · 1 failed", the failure count in red; on a line of its own unless `sameLine`.
+    private func label(sameLine: Bool) -> Text {
+        let head = Text(WorkGroups.toolsLabel(tools.items.count))
+        guard failed > 0 else { return head }
+        let count = Text("\(failed) failed").foregroundColor(Theme.C.dangerText)
+        return sameLine ? head + Text(" · ").foregroundColor(Theme.C.mutedForeground.opacity(0.6)) + count : head + Text("\n") + count
+    }
+}

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { RunRow, ThreadItem } from "../../shared/thread";
 import cases from "../../shared/fixtures/housekeeping-notices.json";
-import { type ThreadRow, opensTurn, shortDuration, threadRows, toolLabel, workLabel, workSummary } from "./workGroups";
+import { type ThreadRow, opensTurn, rowKey, shortDuration, threadRows, toolLabel, toolsLabel, workLabel, workSummary } from "./workGroups";
 
 let seq = 0;
 const item = (runId: string | null, kind: ThreadItem["kind"], extra: Partial<ThreadItem> = {}): ThreadItem =>
@@ -9,7 +9,7 @@ const item = (runId: string | null, kind: ThreadItem["kind"], extra: Partial<Thr
 const run = (runId: string, status: RunRow["status"], startedAt: number | null = 1_000, endedAt: number | null = 135_000): RunRow =>
   ({ runId, origin: "user", status, harness: "claude", nativeThreadId: null, model: null, queuedAt: null, startedAt, endedAt, endedSeq: null, usage: null, error: null });
 const shape = (rows: ReturnType<typeof threadRows>) =>
-  rows.map((r) => (r.type === "item" ? r.item.kind : `work[${r.items.map((i) => i.kind).join(",")}]`));
+  rows.map((r) => (r.type === "item" ? r.item.kind : `${r.type}[${r.items.map((i) => i.kind).join(",")}]`));
 
 test("threadRows: a finished run folds its tools and interim prose; the answer, user message and notices stay", () => {
   const items = [
@@ -29,9 +29,28 @@ test("threadRows: a running run, a run without tools and requests do not fold", 
     item("c", "user"), item("c", "tool"), item("c", "request"), item("c", "assistant"),
   ];
   const rows = threadRows(items, [run("a", "running", 1, null), run("b", "completed"), run("c", "completed")]);
-  expect(shape(rows)).toEqual(["user", "tool", "assistant", "user", "assistant", "assistant", "user", "work[tool]", "request", "assistant"]);
+  expect(shape(rows)).toEqual(["user", "tools[tool]", "assistant", "user", "assistant", "assistant", "user", "work[tool]", "request", "assistant"]);
   // Only a finished run's last message is its answer.
   expect(rows.map((r) => r.type === "item" && r.answer === true)).toEqual([false, false, false, false, false, true, false, false, false, true]);
+});
+
+test("threadRows: a running run folds each stretch of tool calls; its prose, requests and notices stay apart", () => {
+  const items = [
+    item("a", "user"), item("a", "tool"), item("a", "tool"), item("a", "tool"), item("a", "assistant"),
+    item("a", "tool"), item("a", "request"), item("a", "tool"), item(null, "notice"), item("a", "tool", { status: "streaming" }),
+  ];
+  const rows = threadRows(items, [run("a", "running", 1, null)]);
+  expect(shape(rows)).toEqual(["user", "tools[tool,tool,tool]", "assistant", "tools[tool]", "request", "tools[tool]", "notice", "tools[tool]"]);
+  // Keyed by its first call: a call added at its end keeps the fold (and whether it is open).
+  expect(rows[1]).toMatchObject({ type: "tools", key: `tools:${rowKey(items[1]!)}` });
+  const more = threadRows([...items.slice(0, 4), item("a", "tool")], [run("a", "running", 1, null)]);
+  expect(more[1]).toMatchObject({ type: "tools", key: `tools:${rowKey(items[1]!)}` });
+  expect(more[1]?.type === "tools" && more[1].items).toHaveLength(4);
+});
+
+test("toolsLabel", () => {
+  expect(toolsLabel(1)).toBe("Used 1 tool");
+  expect(toolsLabel(15)).toBe("Used 15 tools");
 });
 
 test("threadRows: a run with tools and no answer folds everything; unknown duration is null", () => {
@@ -85,8 +104,8 @@ test("opensTurn: a prompt after another row, not the first and not right after a
   expect(rows.map((_, i) => opensTurn(rows, i))).toEqual([false, false, true, false, false]);
 });
 
-test("threadRows: a run only partly loaded stays expanded, the others still fold", () => {
-  const items = [item("a", "tool"), item("a", "assistant"), item("b", "user"), item("b", "tool"), item("b", "assistant")];
+test("threadRows: a run only partly loaded folds its tools by stretch, not whole; the others still fold", () => {
+  const items = [item("a", "tool"), item("a", "tool"), item("a", "assistant"), item("b", "user"), item("b", "tool"), item("b", "assistant")];
   const rows = threadRows(items, [run("a", "completed"), run("b", "completed")], "a");
-  expect(shape(rows)).toEqual(["tool", "assistant", "user", "work[tool]", "assistant"]);
+  expect(shape(rows)).toEqual(["tools[tool,tool]", "assistant", "user", "work[tool]", "assistant"]);
 });
