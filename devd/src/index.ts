@@ -775,6 +775,7 @@ function liveStats() {
   const taints = sessionsWithTaint(db);
   // After a rebuild the container map must know the new docker id — the next poll (5 s) sees the result.
   if (taints.size) void containerIdentity.refreshIfStale().catch(() => {});
+  const shared = restrictedView.active();
   const sessions = listSessions(db).map((s) => {
     const ibx = s.host === "instabox";
     const ws = ibx ? IBX_PATHS.ws(s.id) : sessionWorkdir(root, s);
@@ -788,6 +789,8 @@ function liveStats() {
       dockerHost: remoteDockerAlias(s.container),
       // The container was shared and has not been rebuilt yet → restricted (shareTaint.ts); the UI offers a rebuild.
       tainted: taints.has(s.id) && restrictedView.tainted(s.id),
+      // A live share link — its notifications are off meanwhile (notify.ts mutedReason).
+      shared: shared.has(s.id),
     };
   });
   const usedBytes = diskHistoryEnds(db).at(-1)?.bytes ?? 0;
