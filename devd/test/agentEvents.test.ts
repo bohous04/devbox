@@ -37,6 +37,33 @@ test('stop → silence → sweep sends "finished" with the session payload, no s
   expect(notified).toHaveLength(1); // one-shot
 });
 
+test("a stopped turn shows its stop time (finishedAt) through the quiet window; done keeps that time", () => {
+  const { row, hub, tick, now } = fixture();
+  hub.handle(row, "user_prompt_submit");
+  expect(hub.liveSnapshot(row.id)?.finishedAt).toBeUndefined();
+  tick(5_000);
+  hub.handle(row, "stop");
+  const stopAt = now();
+  expect(hub.liveSnapshot(row.id)).toMatchObject({ status: "working", finishedAt: stopAt });
+  tick(20_000);
+  hub.sweep();
+  const done = hub.liveSnapshot(row.id)!;
+  expect(done).toMatchObject({ status: "done", statusSince: stopAt });
+  expect(done.finishedAt).toBeUndefined();
+});
+
+test("a prompt or a subagent in the quiet window takes the finish back", () => {
+  const { row, hub, tick } = fixture();
+  hub.handle(row, "stop");
+  tick(3_000);
+  hub.handle(row, "user_prompt_submit");
+  expect(hub.liveSnapshot(row.id)?.finishedAt).toBeUndefined();
+  hub.handle(row, "stop");
+  tick(3_000);
+  hub.handle(row, "subagent_start");
+  expect(hub.liveSnapshot(row.id)?.finishedAt).toBeUndefined();
+});
+
 test("user_prompt_submit cancels a pending done and writes last_active_at", () => {
   const { db, row, hub, notified, tick, now } = fixture();
   hub.handle(row, "stop");
