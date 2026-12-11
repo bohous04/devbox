@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, MessageSquare, SquareTerminal, X } from "lucide-react";
+import { ArrowLeft, Loader2, MessageSquare, SquareTerminal, X } from "lucide-react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import type { MirrorInfo } from "../../../shared/mirror";
 import { isHousekeepingNotice, type ThreadSnapshot } from "../../../shared/thread";
@@ -306,6 +306,13 @@ function ChatPage({ id }: { id: string }) {
                 <OlderItems firstSeq={thread.items[0]?.seq} more={more} load={loadOlder} />
                 <MessageList sessionId={id} items={view!.items} partialRun={view!.partialRun} runs={thread.runs} pending={thread.pending} queued={queuedRunIds(thread)} critic={criticRunIds(thread)} onAnswer={(rid, a) => api.answerRequest(id, rid, a)} onLayout={pinEnd} />
               </>}
+            {/* The thread's end says the agent is at work (the terminal's own status for a tmux session), as the CLI's
+                spinner line does, whether or not a call shows its own progress above. */}
+            {running && thread.items.length > 0 && (
+              <p role="status" className="mt-4 flex items-center gap-1.5 text-sm text-muted-foreground sm:mt-5">
+                <Loader2 className="size-3.5 flex-none animate-spin" aria-hidden="true" />Working…
+              </p>
+            )}
             {thread.background.length > 0 && (
               <p className="mt-3 text-xs text-muted-foreground">background: {thread.background.map((b) => b.label).join(", ")}</p>
             )}
