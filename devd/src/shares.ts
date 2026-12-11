@@ -110,6 +110,42 @@ export function listActiveShares(db: Database, now = Date.now()): (ShareRow & { 
     ORDER BY ts.created_at DESC`).all(now) as (ShareRow & { name: string | null })[];
 }
 
+/** Extends a live share by `minutes` from its current end, capped at SHARE_MAX_MINUTES from `now`, keeping its
+ *  token (the guest's link keeps working). Only a live share: an expired one has already closed its guests and
+ *  been logged as expired. Returns the new end and the session, or null when the share is not live. */
+export function extendShare(db: Database, id: string, minutes: number, now = Date.now()): { sessionId: string; expiresAt: number } | null {
+  const row = db.query(`UPDATE terminal_shares SET expires_at = MIN(expires_at + $add, $cap)
+    WHERE id=$id AND revoked_at IS NULL AND expires_at > $now RETURNING session_id, expires_at`)
+    .get({ $add: minutes * 60_000, $cap: now + SHARE_MAX_MINUTES * 60_000, $id: id, $now: now }) as { session_id: string; expires_at: number } | null;
+  return row ? { sessionId: row.session_id, expiresAt: row.expires_at } : null;
+}
+
+/** The share's current end, or null once it is revoked or unknown. An extension moves the end after a guest
+ *  connected, so the expiry timers of open connections (shareListener.ts) re-read it before closing them. */
+export function shareExpiresAt(db: Database, id: string): number | null {
+  const row = db.query(`SELECT expires_at FROM terminal_shares WHERE id=? AND revoked_at IS NULL`).get(id) as { expires_at: number } | null;
+  return row?.expires_at ?? null;
+}
+
+export type ShareStatus = "live" | "revoked" | "expired";
+export type ShareHistoryRow = ShareRow & { name: string | null; repo: string | null; status: ShareStatus; ended_at: number | null };
+
+/** Every share, newest first, ended ones included, with the session name (null once the session is gone).
+ *  For the sharing overview's history; never the token. Ending a session revokes its already expired shares
+ *  too (revokeSessionShares), so a share counts as revoked only when that happened before its expiry. */
+export function listShareHistory(db: Database, now = Date.now(), limit = 100): ShareHistoryRow[] {
+  const rows = db.query(`
+    SELECT ts.id AS id, ts.session_id AS session_id, ts.created_at AS created_at,
+           ts.expires_at AS expires_at, ts.revoked_at AS revoked_at, s.name AS name, s.repo AS repo
+    FROM terminal_shares ts LEFT JOIN sessions s ON s.id = ts.session_id
+    ORDER BY ts.created_at DESC, ts.rowid DESC LIMIT ?`).all(limit) as (ShareRow & { name: string | null; repo: string | null })[];
+  return rows.map((r) => {
+    if (r.revoked_at !== null && r.revoked_at < r.expires_at) return { ...r, status: "revoked", ended_at: r.revoked_at };
+    if (r.expires_at <= now) return { ...r, status: "expired", ended_at: r.expires_at };
+    return { ...r, status: "live", ended_at: null };
+  });
+}
+
 /** The session's newest live share, or null. An SSH grant asked under it lasts only as long as it does. */
 export function liveShareId(db: Database, sessionId: string, now = Date.now()): string | null {
   const row = db.query(`SELECT id FROM terminal_shares WHERE session_id=? AND revoked_at IS NULL AND expires_at>?

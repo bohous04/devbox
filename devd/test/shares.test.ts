@@ -8,8 +8,8 @@ import { DEFAULT_CONFIG } from "../src/config";
 import { insertSession, listEvents, openDb, setSessionName, updateSession, type SessionRow } from "../src/db";
 import { SessionManager } from "../src/sessions";
 import {
-  createShare, isShared, listActiveShares, onShareRevoked, resolveShare, revokeShare, revokeSessionShares,
-  SHARE_MAX_MINUTES, SHARE_PRESETS,
+  createShare, extendShare, isShared, listActiveShares, listShareHistory, onShareRevoked, resolveShare, revokeShare,
+  revokeSessionShares, SHARE_MAX_MINUTES, SHARE_PRESETS, shareExpiresAt,
 } from "../src/shares";
 import { markTainted, taintedContainerIds } from "../src/shareTaint";
 import { fakeDeps } from "./helpers/apiHarness";
@@ -203,6 +203,42 @@ test("isShared: true while at least one live share of the session exists", () =>
   expect(isShared(d, "dev-p-app", T0)).toBe(false);
 });
 
+test("extendShare: adds to the current end, capped at 24 h from now; never an ended share", () => {
+  const d = db();
+  running(d);
+  const { id, expiresAt } = createShare(d, "dev-p-app", 30, T0);
+  expect(extendShare(d, id, 60, T0)).toEqual({ sessionId: "dev-p-app", expiresAt: expiresAt + 60 * 60_000 });
+  expect(shareExpiresAt(d, id)).toBe(expiresAt + 60 * 60_000);
+  expect(extendShare(d, id, SHARE_MAX_MINUTES, T0)?.expiresAt).toBe(T0 + SHARE_MAX_MINUTES * 60_000);
+
+  const expired = createShare(d, "dev-p-app", 1, T0);
+  expect(extendShare(d, expired.id, 30, expired.expiresAt)).toBeNull();
+  revokeShare(d, id, T0);
+  expect(extendShare(d, id, 30, T0)).toBeNull();
+  expect(shareExpiresAt(d, id)).toBeNull();
+  expect(extendShare(d, "missing", 30, T0)).toBeNull();
+});
+
+test("listShareHistory: live, revoked and expired shares, newest first; revoking after expiry stays expired", () => {
+  const d = db();
+  running(d);
+  setSessionName(d, "dev-p-app", "Demo");
+  const expired = createShare(d, "dev-p-app", 1, T0);
+  const revoked = createShare(d, "dev-p-app", 30, T0 + 1);
+  const live = createShare(d, "dev-p-app", 30, T0 + 2);
+  const now = T0 + 2 * 60_000;
+  revokeShare(d, revoked.id, now);
+  const rows = listShareHistory(d, now);
+  expect(rows.map((r) => [r.id, r.status, r.ended_at, r.name])).toEqual([
+    [live.id, "live", null, "Demo"],
+    [revoked.id, "revoked", now, "Demo"],
+    [expired.id, "expired", expired.expiresAt, "Demo"],
+  ]);
+  revokeSessionShares(d, "dev-p-app", now + 1); // ending the session revokes the expired row too
+  expect(listShareHistory(d, now + 1).find((r) => r.id === expired.id)?.status).toBe("expired");
+  expect(JSON.stringify(rows)).not.toContain("token");
+});
+
 test("SHARE_PRESETS and SHARE_MAX_MINUTES match the spec", () => {
   expect(SHARE_PRESETS).toEqual([30, 60, 240, 480, 1440]);
   expect(SHARE_MAX_MINUTES).toBe(1440);
@@ -311,6 +347,47 @@ test("GET /api/shares returns only active shares; DELETE /api/shares/:id revokes
   expect((await app.request("/api/shares/missing", { method: "DELETE" })).status).toBe(404);
 });
 
+test("POST /api/shares/:id/extend: extends a live share and logs it; bad minutes → 400, ended → 404", async () => {
+  const { app, db: d } = harness();
+  running(d);
+  const created = await (await app.request("/api/sessions/dev-p-app/shares", post({ minutes: 30 }))).json() as { id: string; expiresAt: number };
+  const res = await app.request(`/api/shares/${created.id}/extend`, post({ minutes: 60 }));
+  expect(res.status).toBe(200);
+  const body = await res.json() as { id: string; expiresAt: number };
+  expect(body).toEqual({ id: created.id, expiresAt: created.expiresAt + 60 * 60_000 });
+  const [ev] = listEvents(d, { session: "dev-p-app", type: "terminal_share_extended" });
+  expect(JSON.parse(ev!.data ?? "{}")).toEqual({ id: created.id, minutes: 60, expiresAt: body.expiresAt });
+  for (const minutes of [0, 1441, 1.5, "60"]) {
+    expect((await app.request(`/api/shares/${created.id}/extend`, post({ minutes }))).status).toBe(400);
+  }
+  await app.request(`/api/shares/${created.id}`, { method: "DELETE" });
+  expect((await app.request(`/api/shares/${created.id}/extend`, post({ minutes: 30 }))).status).toBe(404);
+});
+
+test("GET /api/shares/history lists ended shares too; GET /api/sessions says which session is shared", async () => {
+  const { app, db: d } = harness();
+  running(d);
+  running(d, "dev-p-other");
+  const created = await (await app.request("/api/sessions/dev-p-app/shares", post({ minutes: 30 }))).json() as { id: string };
+  const sessions = await (await app.request("/api/sessions")).json() as { id: string; shared: boolean }[];
+  expect(Object.fromEntries(sessions.map((s) => [s.id, s.shared]))).toEqual({ "dev-p-app": true, "dev-p-other": false });
+  await app.request(`/api/shares/${created.id}`, { method: "DELETE" });
+  const history = await (await app.request("/api/shares/history")).json() as { id: string; status: string }[];
+  expect(history.map((r) => [r.id, r.status])).toEqual([[created.id, "revoked"]]);
+});
+
+test("POST /api/sessions/:id/notifications mutes and unmutes; the session list carries notify_muted", async () => {
+  const { app, db: d } = harness();
+  running(d);
+  expect((await app.request("/api/sessions/dev-p-app/notifications", post({ muted: true }))).status).toBe(204);
+  const [s] = await (await app.request("/api/sessions")).json() as { notify_muted: number }[];
+  expect(s!.notify_muted).toBe(1);
+  expect((await app.request("/api/sessions/dev-p-app/notifications", post({ muted: false }))).status).toBe(204);
+  expect(listEvents(d, { session: "dev-p-app" }).map((e) => e.type)).toEqual(expect.arrayContaining(["notifications_muted", "notifications_unmuted"]));
+  expect((await app.request("/api/sessions/dev-p-app/notifications", post({ muted: "yes" }))).status).toBe(400);
+  expect((await app.request("/api/sessions/dev-missing/notifications", post({ muted: true }))).status).toBe(404);
+});
+
 test("approvalGate: share admin routes from a container address are 403, from loopback they pass", async () => {
   const DOCKER_BRIDGE_ADDR = "172.17.0.2";
   const { app: blocked, db: d } = harness({ remoteAddr: () => DOCKER_BRIDGE_ADDR });
@@ -318,6 +395,9 @@ test("approvalGate: share admin routes from a container address are 403, from lo
   expect((await blocked.request("/api/sessions/dev-p-app/shares", post({ minutes: 30 }))).status).toBe(403);
   expect((await blocked.request("/api/shares")).status).toBe(403);
   expect((await blocked.request("/api/shares/x", { method: "DELETE" })).status).toBe(403);
+  expect((await blocked.request("/api/shares/history")).status).toBe(403);
+  expect((await blocked.request("/api/shares/x/extend", post({ minutes: 30 }))).status).toBe(403);
+  expect((await blocked.request("/api/sessions/dev-p-app/notifications", post({ muted: true }))).status).toBe(403);
 
   const { app: allowed } = harness({ remoteAddr: () => "127.0.0.1", db: d });
   expect((await allowed.request("/api/sessions/dev-p-app/shares", post({ minutes: 30 }))).status).toBe(201);

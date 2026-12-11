@@ -67,7 +67,7 @@ import { startRecovery } from "./recovery";
 import { harvestGrok } from "./grokHarvester";
 import { collectTurnDiff, headSha } from "./criticDiff";
 import { criticArgv, resolveCriticCfg } from "./criticProvider";
-import { diskWarnMessage, pushOptsFor, shouldWarnDisk } from "./notify";
+import { diskWarnMessage, mutedReason, pushOptsFor, shouldWarnDisk } from "./notify";
 import { createListenerClient, type ListenerClient } from "./listener";
 import { guardedTick } from "./tick";
 import { createPushover, type Pushover } from "./pushover";
@@ -218,7 +218,10 @@ const dashboardUrl = env("DEVD_DASHBOARD_URL", "").replace(/\/+$/, "");
 // otherwise a normal push. The Mac listener gets extra unchanged. The tap target
 // (session terminal, or a page/screen per `extra.target`) is built by pushOptsFor.
 // Defined BEFORE the vault: its hooks (onUnlock/onLock) notify through vaultNotifier.
+// A muted or shared session's notifications go nowhere (mutedReason); the hub logs its own as suppressed.
 const notify = (title: string, message: string, extra?: NotifyExtra) => {
+  const muted = extra?.session ? mutedReason(db, extra.session.id) : null;
+  if (muted) { console.log(`notification not sent (${muted}) for ${extra!.session!.id}: ${title} — ${message}`); return; }
   listener.notify(title, message, extra);
   pushover.send(title, message, pushOptsFor(extra, dashboardUrl));
 };
@@ -263,7 +266,7 @@ function hydrate(s: Secrets): void {
 // The inbox shelves (sessionAttention.ts): `inbox` is declared below; the hub calls these only once hooks and bridge
 // events arrive, after startup. Failures are logged, never fail the hook; an unreadable snooze notifies (S5-R14).
 const agentEvents = new AgentEventHub({
-  db, notify,
+  db, notify, muted: (id) => mutedReason(db, id),
   ...hubShelfDeps({ activity: (id, kind) => inbox.activity(id, kind), snoozed: (id) => inbox.snoozed(id) }, (m) => console.error(m)),
   // Chat sessions only: a tmux "finished" is not held for CI (S5-R19). `prWatch` is declared below; the sweep runs
   // after startup. An unreadable PR state does not hold: the "finished" goes out and the error is logged (S5-R14).

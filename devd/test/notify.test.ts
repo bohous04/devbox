@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { diskWarnMessage, pushOptsFor, shouldWarnDisk } from "../src/notify";
+import { insertSession, openDb, setNotifyMuted } from "../src/db";
+import { diskWarnMessage, mutedReason, pushOptsFor, shouldWarnDisk } from "../src/notify";
+import { createShare, revokeShare } from "../src/shares";
 import { EMERGENCY } from "../src/pushover";
 
 const H = 3600_000;
@@ -53,4 +55,21 @@ test("pushOptsFor: without a dashboard URL the push carries no link, but keeps t
   expect(opts.url).toBeUndefined();
   expect(opts.url_title).toBeUndefined();
   expect(opts.target).toBe("vault");
+});
+
+test("mutedReason: the owner's mute wins, a live share mutes, an ended share does not", () => {
+  const db = openDb(":memory:");
+  const T = 1_700_000_000_000;
+  insertSession(db, { id: "dev-a", folder: "f", project: "p", repo: "app", container: "dev-a", port_base: 41000,
+    status: "running", solo: 0, created_at: T, last_active_at: T, important: 0 });
+  expect(mutedReason(db, "dev-a", T)).toBeNull();
+  const share = createShare(db, "dev-a", 30, T);
+  expect(mutedReason(db, "dev-a", T)).toBe("shared");
+  expect(mutedReason(db, "dev-a", share.expiresAt)).toBeNull(); // expired
+  setNotifyMuted(db, "dev-a", 1);
+  expect(mutedReason(db, "dev-a", T)).toBe("muted");
+  setNotifyMuted(db, "dev-a", 0);
+  revokeShare(db, share.id, T);
+  expect(mutedReason(db, "dev-a", T)).toBeNull();
+  expect(mutedReason(db, "dev-missing", T)).toBeNull();
 });

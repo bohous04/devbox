@@ -12,7 +12,7 @@ import type { BunWebSocketData } from "hono/bun";
 import type { WSContext, WSEvents } from "hono/ws";
 import { getSession } from "./db";
 import { CLOSE_ENDED, CLOSE_ENDED_REASON, createInvalidTokenLimiter, createShareConnRegistry, type GuestConn } from "./shareListener";
-import { resolveShare, type ShareRow } from "./shares";
+import { resolveShare, shareExpiresAt, type ShareRow } from "./shares";
 
 /** Placeholder; the real domain comes from DEVD_PREVIEW_DOMAIN (pN.<domain> → session port N). */
 export const DEFAULT_PREVIEW_DOMAIN = "example.com";
@@ -163,7 +163,7 @@ export function createPreview(d: PreviewDeps): PreviewFetch {
   const now = d.now ?? Date.now;
   const domain = (d.domain ?? DEFAULT_PREVIEW_DOMAIN).toLowerCase();
   const limiter = createInvalidTokenLimiter(now);
-  const conns = createShareConnRegistry({ now, onRevoked: d.onRevoked });
+  const conns = createShareConnRegistry({ now, onRevoked: d.onRevoked, expiresAt: (id) => shareExpiresAt(d.db, id) });
   const portCount = Math.min(d.portsPerSession, MAX_PREVIEW_PORTS);
 
   async function proxyHttp(req: Request, share: ShareRow, target: string, containerPort: number, publicHost: string): Promise<Response> {

@@ -5,7 +5,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { insertSession, listEvents, openDb, setSessionName, type SessionRow } from "../src/db";
-import { createShare, onShareRevoked, revokeShare } from "../src/shares";
+import { createShare, extendShare, onShareRevoked, revokeShare } from "../src/shares";
 import { createInvalidTokenLimiter, createShareApp, createShareFetch, limiterKey, startShareServer, tcpListening } from "../src/shareListener";
 import type { PtyLike } from "../src/terminal";
 
@@ -281,6 +281,19 @@ test("WS: share expiry closes the connection with code 4001 and logs expired", a
   expect(r.code).toBe(4001);
   await tick();
   expect(listEvents(db).some((e) => e.type === "terminal_share_expired")).toBe(true);
+});
+
+test("WS: a share extended after the guest connected stays open past its original end", async () => {
+  let clock = Date.now();
+  const { db, server } = setup({ now: () => clock });
+  const { id, token, expiresAt } = createShare(db, "dev-a", 1, clock);
+  clock = expiresAt - 200;
+  const a = openWs(server.port!, `/s/${token}/ws`); expect(await a.openP).toBe(true);
+  expect(extendShare(db, id, 60, clock)).not.toBeNull();
+  await Bun.sleep(400); // the timer armed for the original end fires, re-reads the end and re-arms
+  expect(a.ws.readyState).toBe(WebSocket.OPEN);
+  expect(listEvents(db).some((e) => e.type === "terminal_share_expired")).toBe(false);
+  a.ws.close();
 });
 
 test("tcpListening: listening port → true, closed → false", async () => {
