@@ -1,12 +1,12 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Check, ChevronRight, CircleAlert, Copy, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Check, ChevronRight, CircleAlert, Copy, Loader2, ShieldCheck, TriangleAlert } from "lucide-react";
 import type { PendingRequest, RunRow, ThreadItem } from "../../../../shared/thread";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { changesAnchor } from "../../changesView";
 import { attachmentUrl } from "../../imageView";
 import { endedAttachmentUrl, openRequestLabel } from "../../endedView";
-import { opensTurn, threadRows, workLabel, workSummary, type ThreadRow } from "../../workGroups";
+import { opensTurn, rowKey, threadRows, toolsLabel, workLabel, workSummary, type ThreadRow } from "../../workGroups";
 import { Collapse } from "../primitives";
 import { Markdown } from "./Markdown";
 import { RequestForm } from "./RequestForm";
@@ -180,10 +180,38 @@ function WorkGroup({ row }: { row: WorkRow }) {
   );
 }
 
-/** The thread: user and assistant messages, tool calls (a finished run's folded under one line), requests (open
- *  ones as a form) and notices. */
-/** A row's identity across loads (unlike its index, which grows as older items go in front). */
-export const rowKey = (it: ThreadItem) => `item:${it.seq}:${it.runId}:${it.itemId}:${it.kind}`;
+type ToolsRow = Extract<ThreadRow, { type: "tools" }>;
+
+/** Tool calls in a row while the run still works, folded to "Used 15 tools" (a spinner while one runs, failures in
+ *  red). Open, it lists every call. */
+function ToolsGroup({ row }: { row: ToolsRow }) {
+  const [open, setOpen] = useState(false);
+  const running = row.items.some((i) => i.status === "streaming");
+  const failed = row.items.filter((i) => i.isError).length;
+  return (
+    <div>
+      <button type="button" aria-expanded={open} onClick={() => setOpen((o) => !o)}
+        className="group flex min-h-8 max-w-full min-w-0 items-center gap-1.5 py-1 text-left text-sm text-muted-foreground transition-colors hover:text-foreground aria-expanded:text-foreground">
+        {running && <Loader2 role="img" className="size-3.5 flex-none animate-spin" aria-label="running" />}
+        <span className="flex-none">{toolsLabel(row.items.length)}</span>
+        {failed > 0 && (
+          <span className="flex-none text-red-600 dark:text-red-400">
+            <span aria-hidden="true" className="mr-1.5 text-muted-foreground opacity-50">·</span>{failed} failed
+          </span>
+        )}
+        <ChevronRight className={cn("size-4 flex-none opacity-70 transition-transform group-hover:opacity-100", open && "rotate-90")} aria-hidden="true" />
+      </button>
+      <Collapse open={open}>
+        <ol className="mt-1 space-y-0.5">
+          {row.items.map((it, i) => <li key={`${it.seq}:${it.itemId}:${i}`}><ToolCall item={it} /></li>)}
+        </ol>
+      </Collapse>
+    </div>
+  );
+}
+
+/** The thread: user and assistant messages, tool calls (folded: a finished run's under one line, a working run's by
+ *  stretch), requests (open ones as a form) and notices. */
 
 export function MessageList({ sessionId, endedId = null, items, partialRun = null, runs, pending, queued, critic, onAnswer, onLayout }: {
   /** For the user's images (attachmentUrl). */
@@ -215,13 +243,20 @@ export function MessageList({ sessionId, endedId = null, items, partialRun = nul
       {rows.map((row, i) => {
         // data-row-key: what OlderItems keeps in place while older items go in above.
         if (row.type === "work") return <li key={`work:${row.runId}`} data-row-key={`work:${row.runId}`} className="min-w-0"><WorkGroup row={row} /></li>;
+        if (row.type === "tools") {
+          // data-row-members: OlderItems finds the fold again when older calls went in front of it (a new first call).
+          return (
+            <li key={row.key} data-row-key={row.key} data-row-members={row.items.map(rowKey).join("\n")}
+              data-row-run={row.items[0]!.runId ?? undefined} className="min-w-0">
+              <ToolsGroup row={row} />
+            </li>
+          );
+        }
         const it = row.item;
         const isQueued = it.runId !== null && queued.has(it.runId);
-        // A tool right after another (a running run) sits close to it, like the rows of a fold.
-        const toolRun = it.kind === "tool" && rows[i - 1]?.type === "item" && (rows[i - 1] as { item: ThreadItem }).item.kind === "tool";
         return (
           // A prompt opens a turn: a little more room above it, so prompt, work and answer read as one group.
-          <li key={`${it.seq}:${it.runId}:${it.itemId}:${i}`} data-row-key={rowKey(it)} data-row-run={it.runId ?? undefined} className={cn("min-w-0", toolRun && "-mt-4", opensTurn(rows, i) && "sm:mt-3")}>
+          <li key={`${it.seq}:${it.runId}:${it.itemId}:${i}`} data-row-key={rowKey(it)} data-row-run={it.runId ?? undefined} className={cn("min-w-0", opensTurn(rows, i) && "sm:mt-3")}>
             {it.kind === "user" ? (
               it.runId !== null && critic.has(it.runId)
                 ? <CriticNote sessionId={sessionId} item={it} queued={isQueued} />

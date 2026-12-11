@@ -11,3 +11,13 @@ test("anchorRow finds the row that was first in view, else the fold its run beca
   expect(anchorRow(folded, a)).toBe(folded[1]!);
   expect(anchorRow(folded, { ...a, run: null })).toBeNull();
 });
+
+test("anchorRow finds a tools fold again after older calls went in front of it (its key is its first call's)", () => {
+  const a = { key: "tools:item:61:r2:i61:tool", run: "r2", top: 40 };
+  const grown = { dataset: { rowKey: "tools:item:59:r2:i59:tool", rowMembers: "item:59:r2:i59:tool\nitem:61:r2:i61:tool" } as DOMStringMap };
+  const rows = [row("item:58:r2:i58:user"), grown];
+  expect(anchorRow(rows, a)).toBe(grown);
+  // Its run ended meanwhile: the run's fold.
+  const folded = [row("item:58:r2:i58:user"), row("work:r2")];
+  expect(anchorRow(folded, a)).toBe(folded[1]!);
+});

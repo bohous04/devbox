@@ -276,6 +276,7 @@ struct ChatScreen: View {
                     ForEach(store.display) { row in
                         switch row {
                         case .work(let w): WorkGroupView(work: w).equatable().modifier(ThreadEdge.Track(id: row.id, frames: rowFrames))
+                        case .tools(let t): ToolsGroupView(tools: t).equatable().modifier(ThreadEdge.Track(id: row.id, frames: rowFrames))
                         case .item(let r, _):
                             MessageRow(row: r, sessionId: sessionId, client: client,
                                        onAnswer: { try await store.answer(requestId: $0, answer: $1) })

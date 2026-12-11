@@ -2,8 +2,9 @@ import Foundation
 
 // How the chat thread is laid out (dashboard/src/workGroups.ts, threadTitle.ts): a finished run's work (its tool
 // calls and the prose between them) folds into one "Worked for …" row above the run's answer (its last assistant
-// message). Nothing is dropped: opening the row shows every folded item, and each tool row opens to its full input
-// and output.
+// message). Before that, each stretch of tool calls in a row folds into one "Used N tools" line, with the prose
+// between stretches shown. Nothing is dropped: opening a fold shows every folded item, and each tool row opens to its
+// full input and output.
 
 /// A finished run's folded work.
 struct WorkRow: Equatable {
@@ -13,15 +14,24 @@ struct WorkRow: Equatable {
     var items: [ChatRow]
 }
 
+/// Tool calls in a row outside a finished run's fold (a run still running, or only partly loaded).
+struct ToolsRow: Equatable {
+    var items: [ChatRow]
+    /// Its first call's: the fold keeps its identity (and stays open) while calls are added at its end.
+    var id: String { "tools:\(items[0].id)" }
+}
+
 enum ThreadDisplayRow: Identifiable, Equatable {
     /// `answer`: the last assistant message of a finished run.
     case item(ChatRow, answer: Bool)
     case work(WorkRow)
+    case tools(ToolsRow)
 
     var id: String {
         switch self {
         case .item(let r, _): return Self.itemId(r.id)
         case .work(let w): return "work:\(w.runId)"
+        case .tools(let t): return t.id
         }
     }
 
@@ -44,10 +54,11 @@ enum WorkGroups {
         return out
     }
 
-    /// The thread's rows. A run folds only once it ended and only when it called a tool; a running run stays
-    /// expanded (its last message may still turn out to be prose before the next tool). The fold sits where its first
-    /// item was; user messages, requests and notices never fold. `partialRun`: a run only partly loaded
-    /// (ThreadView.tailView), which stays expanded, since its fold would undercount its work.
+    /// The thread's rows. A run folds only once it ended and only when it called a tool; a running run keeps its
+    /// prose in view (its last message may still turn out to be prose before the next tool), each stretch of its tool
+    /// calls folded to one `.tools` row. The fold sits where its first item was; user messages, requests and notices
+    /// never fold. `partialRun`: a run only partly loaded (ThreadView.tailView), which does not fold whole, since its
+    /// fold would undercount its work (its tools still fold by stretch).
     static func rows(_ rows: [ChatRow], runs: [RunRow], partialRun: String? = nil) -> [ThreadDisplayRow] {
         let endedRuns = Dictionary(runs.filter { ended.contains($0.status) && $0.runId != partialRun }.map { ($0.runId, $0) },
                                    uniquingKeysWith: { a, _ in a })
@@ -77,14 +88,41 @@ enum WorkGroups {
                 out.append(.work(WorkRow(runId: run.runId, status: run.status, durationMs: duration, items: [r])))
             }
         }
+        return foldToolStretches(out)
+    }
+
+    private static func foldToolStretches(_ rows: [ThreadDisplayRow]) -> [ThreadDisplayRow] {
+        var out: [ThreadDisplayRow] = []
+        for row in rows {
+            guard case .item(let r, _) = row, r.item.kind == .tool else { out.append(row); continue }
+            if case .tools(var t) = out.last {
+                t.items.append(r)
+                out[out.count - 1] = .tools(t)
+            } else {
+                out.append(.tools(ToolsRow(items: [r])))
+            }
+        }
         return out
     }
 
-    /// After older items went in front, the row showing what `old` showed: the same row, else the fold its run became
-    /// (a run whole only now folds its work). nil when neither is there.
+    /// A `.tools` fold's line: "Used 15 tools".
+    static func toolsLabel(_ count: Int) -> String { "Used \(count) \(count == 1 ? "tool" : "tools")" }
+
+    /// After older items went in front, the row showing what `old` showed: the same row, else the `.tools` fold that
+    /// now holds its first call under a new id (older calls went in front of it), else the fold its run became (a run
+    /// whole only now folds its work). nil when none is there.
     static func anchor(for old: ThreadDisplayRow, in rows: [ThreadDisplayRow]) -> String? {
         if rows.contains(where: { $0.id == old.id }) { return old.id }
-        if case .item(let r, _) = old, let run = r.item.runId, rows.contains(where: { $0.id == "work:\(run)" }) { return "work:\(run)" }
+        let first: ChatRow
+        switch old {
+        case .item(let r, _): first = r
+        case .tools(let t): first = t.items[0]
+        case .work: return nil
+        }
+        if let holder = rows.first(where: { if case .tools(let t) = $0 { return t.items.contains { $0.id == first.id } }; return false }) {
+            return holder.id
+        }
+        if let run = first.item.runId, rows.contains(where: { $0.id == "work:\(run)" }) { return "work:\(run)" }
         return nil
     }
 

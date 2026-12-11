@@ -75,3 +75,49 @@ struct WorkGroupView: View, Equatable {
         return t
     }
 }
+
+/// Tool calls in a row while the run still works, folded to "Used 15 tools" (a spinner while one runs, failures in
+/// red); open, it lists every call.
+struct ToolsGroupView: View, Equatable {
+    let tools: ToolsRow
+    @State private var open = false
+
+    static func == (a: ToolsGroupView, b: ToolsGroupView) -> Bool { a.tools == b.tools }
+
+    private var running: Bool { tools.items.contains { $0.item.status == .streaming } }
+    private var failed: Int { WorkGroups.failures(tools.items.map(\.item)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { withAnimation(.snappy) { open.toggle() } } label: {
+                HStack(spacing: 6) {
+                    if running { ProgressView().controlSize(.mini).accessibilityLabel("running") }
+                    label.lineLimit(1)
+                    Image(systemName: "chevron.right").font(.system(size: ChatType.s(11), weight: .semibold))
+                        .rotationEffect(.degrees(open ? 90 : 0)).accessibilityHidden(true)
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: ChatType.s(14)))
+                .foregroundStyle(open ? Theme.C.foreground : Theme.C.mutedForeground)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(open ? "Hides the tool calls" : "Shows the tool calls")
+            if open {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(tools.items) { ToolCallView(item: $0.item) }
+                }
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    /// "Used 15 tools · 1 failed", the failure count in red.
+    private var label: Text {
+        let head = Text(WorkGroups.toolsLabel(tools.items.count))
+        guard failed > 0 else { return head }
+        return head + Text(" · ").foregroundColor(Theme.C.mutedForeground.opacity(0.6))
+            + Text("\(failed) failed").foregroundColor(Theme.C.dangerText)
+    }
+}

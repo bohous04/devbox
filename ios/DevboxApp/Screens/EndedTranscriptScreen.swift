@@ -127,6 +127,7 @@ struct EndedTranscriptScreen: View {
                 ForEach(rows) { row in
                     switch row {
                     case .work(let w): WorkGroupView(work: w).equatable()
+                    case .tools(let t): ToolsGroupView(tools: t).equatable()
                     case .item(let r, _):
                         MessageRow(row: r, sessionId: e.sessionId, client: client,
                                    onAnswer: { _, _ in throw TranscriptReadOnly() }, endedId: e.id)
