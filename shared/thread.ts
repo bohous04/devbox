@@ -15,9 +15,10 @@ export interface ThreadItem {
   status?: "streaming" | "done" | "open" | "answered" | "expired";
   /** A user message's images: container paths under `/inbox/<sessionId>/` (devd/src/threadImages.ts). */
   attachments?: string[];
-  /** A notice the user has to act on, or data that may be missing (devd sets it): shown raised, not as a faint line.
-   *  Absent = a plain notice. */
-  tone?: "warn";
+  /** "warn": a notice the user has to act on, or data that may be missing (devd sets it): shown raised, not as a faint
+   *  line. "recap": the agent's recap of the session (Claude Code's away summary, from the terminal mirror), shown as a
+   *  block of its own. Absent = a plain notice. */
+  tone?: "warn" | "recap";
   ts: number;
 }
 

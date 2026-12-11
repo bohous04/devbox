@@ -66,8 +66,9 @@ export type BridgeEvent =
   // the log), shown in the thread.
   | { type: "bridge.started"; version: string; resumed: boolean; awaitingTarget?: boolean; notice?: string }
   // (bridge 1.5.0+) Something the user must know that is not about a run, shown in the thread as a notice: e.g. devd
-  // asked for events the log no longer holds.
-  | { type: "bridge.notice"; text: string }
+  // asked for events the log no longer holds. tone "recap": Claude Code's recap of the session (its away summary),
+  // which only devd's terminal mirror sends (transcriptMirror.ts); the bridge sends none.
+  | { type: "bridge.notice"; text: string; tone?: "recap" }
   // (bridge 1.7.0) Reasoning effort of the current harness and model (effort.ts EffortState).
   // `unchecked` (1.8.0): levels taken before the model is known, checked against its list on the next message.
   | { type: "effort.state"; model: string | null; supported: string[] | null; effective: string | null; chosen: string | null; unchecked?: string[] }

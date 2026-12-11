@@ -30,6 +30,7 @@ function insertItem(n: ThreadSnapshot, seq: number, ts: number, i: Omit<ThreadIt
   if (i.isError !== undefined) it.isError = i.isError;
   if (i.status !== undefined) it.status = i.status;
   if (i.attachments !== undefined) it.attachments = i.attachments;
+  if (i.tone !== undefined) it.tone = i.tone;
   n.items.push(it);
 }
 
@@ -155,7 +156,7 @@ function dispatch(n: ThreadSnapshot, { seq, ts, event: ev }: LoggedEvent) {
       if (ev.notice) insertItem(n, seq, ts, { runId: null, itemId: null, kind: "notice", text: ev.notice, status: "done" });
       return;
     case "bridge.notice":
-      insertItem(n, seq, ts, { runId: null, itemId: null, kind: "notice", text: ev.text, status: "done" });
+      insertItem(n, seq, ts, { runId: null, itemId: null, kind: "notice", text: ev.text, status: "done", ...(ev.tone === "recap" ? { tone: "recap" } : {}) });
       return;
     case "effort.state":
     case "commands.changed":

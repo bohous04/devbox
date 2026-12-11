@@ -1047,12 +1047,14 @@ struct ThreadItem: Codable, Equatable {
     /// A user message's images: container paths under `/inbox/<sessionId>/`.
     var attachments: [String]?
     var ts: Int
-    /// shared/thread.ts ThreadItem.tone: "warn" for a notice the user has to act on; nil (or a value of a later devd)
-    /// is a plain notice.
+    /// shared/thread.ts ThreadItem.tone: "warn" for a notice the user has to act on, "recap" for the agent's recap of
+    /// the session; nil (or a value of a later devd) is a plain notice.
     var tone: String?
 
     /// A notice shown raised rather than as a faint line.
     var warns: Bool { tone == "warn" }
+    /// The agent's recap of the session (Claude Code's away summary), shown as a block of its own.
+    var recap: Bool { tone == "recap" }
 
     init(seq: Int, runId: String?, itemId: String?, kind: Kind, text: String, tool: String? = nil, input: JSONValue? = nil,
          output: String? = nil, isError: Bool? = nil, status: Status? = nil, attachments: [String]? = nil, ts: Int, tone: String? = nil) {
@@ -1265,15 +1267,16 @@ enum BridgeEvent: Decodable, Equatable {
     case runFailed(runId: String, error: String, reason: String?)
     /// `notice` (bridge 1.5.0+): something the user must know about this start, e.g. state.json rebuilt from the log.
     case bridgeStarted(version: String, resumed: Bool, notice: String?)
-    /// (bridge 1.5.0+) A notice for the thread that is not about a run.
-    case bridgeNotice(text: String)
+    /// (bridge 1.5.0+) A notice for the thread that is not about a run. `tone` "recap": Claude Code's recap of the
+    /// session, from devd's terminal mirror (ThreadItem.tone).
+    case bridgeNotice(text: String, tone: String?)
     /// (bridge 1.11.0) devd's switch confirmation; devd does not stream it, and the thread ignores it.
     case targetApplied
     case unknown(type: String)
 
     private enum K: String, CodingKey {
         case type, harness, nativeThreadId, account, model, runId, text, attachments, origin, itemId, role, tool, input
-        case isError, output, requestId, kind, prompt, options, multiSelect, answer, by, work, usage, error, reason, version, resumed, notice
+        case isError, output, requestId, kind, prompt, options, multiSelect, answer, by, work, usage, error, reason, version, resumed, notice, tone
     }
 
     init(from decoder: Decoder) throws {
@@ -1315,7 +1318,7 @@ enum BridgeEvent: Decodable, Equatable {
         case "bridge.started":
             self = .bridgeStarted(version: try s(.version), resumed: try c.decode(Bool.self, forKey: .resumed), notice: try o(.notice))
         case "bridge.notice":
-            self = .bridgeNotice(text: try s(.text))
+            self = .bridgeNotice(text: try s(.text), tone: try o(.tone))
         case "target.applied":
             self = .targetApplied
         default:

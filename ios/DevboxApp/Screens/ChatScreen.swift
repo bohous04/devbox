@@ -281,7 +281,7 @@ struct ChatScreen: View {
                             MessageRow(row: r, sessionId: sessionId, client: client,
                                        onAnswer: { try await store.answer(requestId: $0, answer: $1) })
                                 .equatable()
-                                .modifier(ThreadEdge.Track(id: row.id, frames: rowFrames, quiet: r.item.kind == .notice && !r.failedRun && !r.item.warns))
+                                .modifier(ThreadEdge.Track(id: row.id, frames: rowFrames, quiet: r.item.kind == .notice && !r.failedRun && !r.item.warns && !r.item.recap))
                                 // A prompt opens a turn: a little more room above it, so prompt, work and answer read
                                 // as one group.
                                 .padding(.top, turnStarts.contains(row.id) ? ChatLayout.turnGap : 0)
