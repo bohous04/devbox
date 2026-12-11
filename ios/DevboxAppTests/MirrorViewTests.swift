@@ -134,6 +134,13 @@ final class MirrorViewTests: XCTestCase {
         XCTAssertFalse(MirrorView.working(with(live, activity: "waiting"), thread: finished))
         XCTAssertTrue(MirrorView.working(nil, thread: running), "a chat session")
         XCTAssertFalse(MirrorView.working(nil, thread: finished))
+        let asking = try JSONDecoder().decode(ThreadSnapshot.self, from: Data(#"""
+            {"lastSeq":2,"seenSeq":0,"items":[],"background":[],"native":null,
+            "pending":[{"requestId":"q1","runId":"r","kind":"question","prompt":"ok?","options":[],"openedAt":2}],
+            "runs":[{"runId":"r","origin":"user","status":"running","harness":"claude","nativeThreadId":null,"model":null,
+            "queuedAt":null,"startedAt":1,"endedAt":null,"endedSeq":null,"usage":null,"error":null}]}
+            """#.utf8))
+        XCTAssertFalse(MirrorView.working(nil, thread: asking), "an open question waits on the owner")
     }
 
     func testTheLockStaysUntilThePaneReallyChanges() {

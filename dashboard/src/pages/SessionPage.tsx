@@ -170,6 +170,10 @@ function ChatPage({ id }: { id: string }) {
   // Follow the conversation while the user is at its end (any change: text, tool output, a resolved request);
   // leave them alone when they scrolled up.
   const lastSeq = thread?.lastSeq ?? 0;
+  const running = mirror ? mirror.activity === "busy" : thread ? activeRun(thread) !== undefined : false;
+  // The thread's end says the agent is at work (the terminal's own status for a tmux session), as the CLI's spinner line
+  // does, whether or not a call shows its own progress above; not under an open question, which waits on the owner.
+  const working = running && thread !== null && thread.items.length > 0 && thread.pending.length === 0;
   const atEnd = useRef(true);
   useEffect(() => {
     const onScroll = () => { atEnd.current = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 160; };
@@ -179,7 +183,7 @@ function ChatPage({ id }: { id: string }) {
   // To the page's end, not the marker's: the sticky composer would cover the last lines.
   useLayoutEffect(() => {
     if (atEnd.current && bottom.current) window.scrollTo({ top: document.documentElement.scrollHeight });
-  }, [lastSeq]);
+  }, [lastSeq, working]);
   // The composer's toolbar loads after the thread and can wrap to more lines (a phone): keep the end in view.
   const composerBox = useRef<HTMLDivElement | null>(null);
   // Also called by the changes card, which loads after the thread and adds its height below the last answer.
@@ -206,7 +210,6 @@ function ChatPage({ id }: { id: string }) {
   }, [memoryKey, readable]);
   // The user's own switch; a tmux session remembers it for next time (a chat session has no Terminal to remember).
   const choose = (next: TmuxTab) => setTabState(userChoose(browserStorage, memoryKey, next));
-  const running = mirror ? mirror.activity === "busy" : thread ? activeRun(thread) !== undefined : false;
   const mirrorLine = mirror ? mirrorNotice(mirror, sendLock) : null;
   const openTerminal = (
     <Button type="button" variant="outline" size="sm" className="flex-none" onClick={() => { setSendLock(null); choose("terminal"); }}>Open terminal</Button>
@@ -306,9 +309,7 @@ function ChatPage({ id }: { id: string }) {
                 <OlderItems firstSeq={thread.items[0]?.seq} more={more} load={loadOlder} />
                 <MessageList sessionId={id} items={view!.items} partialRun={view!.partialRun} runs={thread.runs} pending={thread.pending} queued={queuedRunIds(thread)} critic={criticRunIds(thread)} onAnswer={(rid, a) => api.answerRequest(id, rid, a)} onLayout={pinEnd} />
               </>}
-            {/* The thread's end says the agent is at work (the terminal's own status for a tmux session), as the CLI's
-                spinner line does, whether or not a call shows its own progress above. */}
-            {running && thread.items.length > 0 && (
+            {working && (
               <p role="status" className="mt-4 flex items-center gap-1.5 text-sm text-muted-foreground sm:mt-5">
                 <Loader2 className="size-3.5 flex-none animate-spin" aria-hidden="true" />Working…
               </p>
