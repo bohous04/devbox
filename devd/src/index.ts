@@ -67,7 +67,7 @@ import { startRecovery } from "./recovery";
 import { harvestGrok } from "./grokHarvester";
 import { collectTurnDiff, headSha } from "./criticDiff";
 import { criticArgv, resolveCriticCfg } from "./criticProvider";
-import { diskWarnMessage, pushOptsFor, shouldWarnDisk } from "./notify";
+import { diskWarnMessage, mutedReason, notifyMutedReason, pushOptsFor, shouldWarnDisk } from "./notify";
 import { createListenerClient, type ListenerClient } from "./listener";
 import { guardedTick } from "./tick";
 import { createPushover, type Pushover } from "./pushover";
@@ -218,7 +218,10 @@ const dashboardUrl = env("DEVD_DASHBOARD_URL", "").replace(/\/+$/, "");
 // otherwise a normal push. The Mac listener gets extra unchanged. The tap target
 // (session terminal, or a page/screen per `extra.target`) is built by pushOptsFor.
 // Defined BEFORE the vault: its hooks (onUnlock/onLock) notify through vaultNotifier.
+// A muted or shared session's notifications go nowhere (mutedReason); the hub logs its own as suppressed.
 const notify = (title: string, message: string, extra?: NotifyExtra) => {
+  const muted = notifyMutedReason(db, extra);
+  if (muted) { console.log(`notification not sent (${muted}) for ${extra!.session!.id}: ${title} — ${message}`); return; }
   listener.notify(title, message, extra);
   pushover.send(title, message, pushOptsFor(extra, dashboardUrl));
 };
@@ -263,7 +266,7 @@ function hydrate(s: Secrets): void {
 // The inbox shelves (sessionAttention.ts): `inbox` is declared below; the hub calls these only once hooks and bridge
 // events arrive, after startup. Failures are logged, never fail the hook; an unreadable snooze notifies (S5-R14).
 const agentEvents = new AgentEventHub({
-  db, notify,
+  db, notify, muted: (id) => mutedReason(db, id),
   ...hubShelfDeps({ activity: (id, kind) => inbox.activity(id, kind), snoozed: (id) => inbox.snoozed(id) }, (m) => console.error(m)),
   // Chat sessions only: a tmux "finished" is not held for CI (S5-R19). `prWatch` is declared below; the sweep runs
   // after startup. An unreadable PR state does not hold: the "finished" goes out and the error is logged (S5-R14).
@@ -494,7 +497,7 @@ const bridgeLinks = new BridgeLinks({
     // The thread notice is only seen in the session; the user hears it here, with the session to act on.
     onRefused: (id, text) => {
       const s = getSession(db, id);
-      notify(s ? `${s.project}/${s.repo}` : id, text, s ? { session: scheduledNotifySession(s) } : undefined);
+      notify(s ? `${s.project}/${s.repo}` : id, text, s ? { session: scheduledNotifySession(s), needsOwner: true } : undefined);
       inbox.changed(id);
     },
   },
@@ -772,6 +775,7 @@ function liveStats() {
   const taints = sessionsWithTaint(db);
   // After a rebuild the container map must know the new docker id — the next poll (5 s) sees the result.
   if (taints.size) void containerIdentity.refreshIfStale().catch(() => {});
+  const shared = restrictedView.active();
   const sessions = listSessions(db).map((s) => {
     const ibx = s.host === "instabox";
     const ws = ibx ? IBX_PATHS.ws(s.id) : sessionWorkdir(root, s);
@@ -785,6 +789,8 @@ function liveStats() {
       dockerHost: remoteDockerAlias(s.container),
       // The container was shared and has not been rebuilt yet → restricted (shareTaint.ts); the UI offers a rebuild.
       tainted: taints.has(s.id) && restrictedView.tainted(s.id),
+      // A live share link — its notifications are off meanwhile (notify.ts mutedReason).
+      shared: shared.has(s.id),
     };
   });
   const usedBytes = diskHistoryEnds(db).at(-1)?.bytes ?? 0;

@@ -173,13 +173,14 @@ export function pinAlerts(views: AccountView[], s: AccountPoolSettings): SwitchA
   return out;
 }
 
-/** Extra for `notify()`: alert with a devbox session → session (click = attach);
+/** Extra for `notify()`: alert with a devbox session → session (click = attach), sent even for a muted or shared
+ *  session, since only the owner can switch the account;
  *  without a session (mac lease) → target "subscriptions", so a tap opens AI limits.
  *  project/repo from the alert (derived from the lease label), not an empty string —
  *  listener.parseSession drops an empty project/repo and the notification would arrive
  *  without a working "click to attach" (review round 1, I6). */
 export function alertNotifyExtra(a: SwitchAlert): NotifyExtra {
   return a.sessionId
-    ? { session: { id: a.sessionId, project: a.project ?? "", repo: a.repo ?? "" } }
+    ? { session: { id: a.sessionId, project: a.project ?? "", repo: a.repo ?? "" }, needsOwner: true }
     : { target: { kind: "subscriptions" } };
 }

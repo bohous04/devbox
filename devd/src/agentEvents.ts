@@ -14,7 +14,11 @@ export type NotifyTargetKind = "prodWrites" | "sshApprovals" | "schedules" | "su
 export interface NotifyTarget { kind: NotifyTargetKind; id?: string }
 /** `blocked`: the alert wants something from a human (approval, unlock) — APNs category
  *  "blocked" regardless of the text (see categoryFor in pushChannel.ts). */
-export interface NotifyExtra { sound?: boolean; session?: NotifySession; important?: boolean; target?: NotifyTarget; blocked?: boolean }
+export interface NotifyExtra {
+  sound?: boolean; session?: NotifySession; important?: boolean; target?: NotifyTarget; blocked?: boolean;
+  /** Only the owner can act on it (an exhausted account, a refused bridge): sent even when the session is muted or shared. */
+  needsOwner?: boolean;
+}
 export type NotifyFn = (title: string, message: string, extra?: NotifyExtra) => void;
 
 export type AgentEvent =
@@ -198,6 +202,9 @@ export interface HubDeps {
   coalesceMs?: number;  // min. spacing of two blocking notifications of the same session
   /** The inbox shelves (Inbox.activity): a new prompt, a blocking request or a failure of the session's agent. */
   onActivity?: (sessionId: string, kind: Activity) => void;
+  /** The session's notifications are muted by the owner or while it is shared (notify.ts mutedReason): its
+   *  "finished" and blocked notifications are logged as suppressed with this reason and not sent. */
+  muted?: (sessionId: string) => string | null;
   /** The session is snoozed: its "finished" is logged but not sent. */
   snoozed?: (sessionId: string) => boolean;
   /** The CI checks of the session's open PR (PrWatch, chat sessions only, S5-R3/S5-R19). Pending holds the armed
@@ -715,13 +722,15 @@ export class AgentEventHub {
       // A snoozed session's completion is silent, and so is one CI failed after holding it ("CI failed" went out);
       // it still counts as done (autoEnd, the log).
       const snoozed = this.d.snoozed?.(id) ?? false;
-      if (!snoozed && !ciFailed) {
+      const muted = this.d.muted?.(id) ?? null;
+      const silenced = snoozed ? "snoozed" : ciFailed ? "ci-failed" : muted;
+      if (!silenced) {
         const t = doneText(st.session);
         this.d.notify(t.title, t.message, { session: st.session, important: st.important });
       }
       logEvent(this.d.db, id, "agent_done", { project: st.session.project, repo: st.session.repo, at: now, via: "hook" });
       insertNotifyLog(this.d.db, {
-        ts: now, session_id: id, event: "sweep_done", decision: snoozed || ciFailed ? "suppressed" : "sent", reason: snoozed ? "snoozed" : ciFailed ? "ci-failed" : null,
+        ts: now, session_id: id, event: "sweep_done", decision: silenced ? "suppressed" : "sent", reason: silenced,
         inflight: st.inflight, teammates: st.teammates, agent_session_id: null, detail: null,
       });
     }
@@ -764,11 +773,14 @@ export class AgentEventHub {
     this.d.onActivity?.(st.session.id, "request");
     st.pendingDoneAt = null;
     this.live(st, "waiting", kind === "permission" ? "Waiting for permission" : "Waiting for a reply", now, waitReason(st));
+    // Muted before coalescing: a muted block must not swallow the first one sent after unmuting.
+    const muted = this.d.muted?.(st.session.id) ?? null;
+    if (muted) { logEvent(this.d.db, st.session.id, "agent_blocked", { kind, at: now }); log("suppressed", muted); return; }
     if (now - st.lastBlockedAt < (this.d.coalesceMs ?? 30_000)) { log("suppressed", "coalesced"); return; }
     st.lastBlockedAt = now;
+    logEvent(this.d.db, st.session.id, "agent_blocked", { kind, at: now });
     const t = blockedText(st.session, kind);
     this.d.notify(t.title, t.message, { sound: true, session: st.session, important: st.important });
-    logEvent(this.d.db, st.session.id, "agent_blocked", { kind, at: now });
     log("sent");
   }
 }

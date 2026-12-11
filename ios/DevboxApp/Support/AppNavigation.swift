@@ -81,6 +81,7 @@ enum MoreMenu {
         case prodWrites
         case operations
         case sshKeys
+        case sharing
         case activity
         case notifications
         case settings
@@ -116,6 +117,7 @@ enum MoreMenu {
             Item(title: "Production writes", systemImage: "checklist", destination: .prodWrites),
             Item(title: "Operations", systemImage: "paperplane", destination: .operations),
             Item(title: "SSH keys", systemImage: "key", destination: .sshKeys),
+            Item(title: "Sharing", systemImage: "link", destination: .sharing),
         ]),
         Section(title: "System", items: [
             Item(title: "Hardware", systemImage: "cpu", destination: .hardware),

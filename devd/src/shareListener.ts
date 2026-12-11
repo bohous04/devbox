@@ -11,7 +11,7 @@ import { upgradeWebSocket } from "hono/bun";
 import type { WSContext } from "hono/ws";
 import { join } from "node:path";
 import { getSession, logEvent, type SessionRow } from "./db";
-import { resolveShare, type ShareRow } from "./shares";
+import { resolveShare, shareExpiresAt, type ShareRow } from "./shares";
 import { createBridge, type Bridge, type SpawnPty } from "./terminal";
 import { MAX_THREAD_IMAGE_BYTES, stageThreadImage, ThreadImageError } from "./threadImages";
 import { readUpload, UploadError } from "./uploads";
@@ -133,11 +133,23 @@ export interface GuestConn { close(code: number, reason: string): void }
 /** Open guest connections per share: closed by an explicit revoke (`onRevoked`) as well as expiry
  *  (one timer per share, not per connection → `onExpired` is called once). Shared by
  *  the guest terminal and the preview proxy (sharePreview.ts), each with its own instance. */
-export function createShareConnRegistry(d: { now: () => number; onRevoked: (cb: (ids: string[]) => void) => void; onExpired?: (share: ShareRow) => void }) {
+export function createShareConnRegistry(d: {
+  now: () => number; onRevoked: (cb: (ids: string[]) => void) => void; onExpired?: (share: ShareRow) => void;
+  /** The share's current end (shareExpiresAt), null once revoked: the owner may extend a share after its guests connected. */
+  expiresAt: (id: string) => number | null;
+}) {
   const live = new Map<string, Set<GuestConn>>(); // share id → open connections
   const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const closeShare = (id: string) => {
     for (const conn of live.get(id) ?? []) conn.close(CLOSE_ENDED, CLOSE_ENDED_REASON);
+  };
+  const scheduleExpiry = (share: ShareRow, at: number) => {
+    expiryTimers.set(share.id, setTimeout(() => {
+      const current = d.expiresAt(share.id);
+      if (current !== null && current > at) { scheduleExpiry(share, current); return; } // extended meanwhile
+      d.onExpired?.(share);
+      closeShare(share.id);
+    }, Math.max(0, at - d.now())));
   };
   d.onRevoked((ids) => { for (const id of ids) closeShare(id); });
   return {
@@ -147,10 +159,7 @@ export function createShareConnRegistry(d: { now: () => number; onRevoked: (cb: 
       if (!set) {
         set = new Set();
         live.set(share.id, set);
-        expiryTimers.set(share.id, setTimeout(() => {
-          d.onExpired?.(share);
-          closeShare(share.id);
-        }, Math.max(0, share.expires_at - d.now())));
+        scheduleExpiry(share, share.expires_at);
       }
       set.add(conn);
     },
@@ -190,7 +199,7 @@ export function createShareApp(d: ShareAppDeps): Hono {
   const limiter = createInvalidTokenLimiter(now);
   // One timer per share (not per connection) → one `expired` entry in the log.
   const conns = createShareConnRegistry({
-    now, onRevoked: d.onRevoked,
+    now, onRevoked: d.onRevoked, expiresAt: (id) => shareExpiresAt(d.db, id),
     onExpired: (share) => logEvent(d.db, share.session_id, "terminal_share_expired", { id: share.id }),
   });
 

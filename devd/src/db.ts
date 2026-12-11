@@ -46,6 +46,8 @@ export interface SessionRow {
   // Optional in TS only so that SessionRow literals not yet created (insert) need not write `name`;
   // a row from the DB always carries `name` (string | null) thanks to the migration below.
   name?: string | null;
+  // The owner muted the session's notifications (index.ts notify, mutedReason). Optional like `name`.
+  notify_muted?: 0 | 1;
   // Critic enabled = the agent must not end a turn without review (criticGate). NULL/0 = off.
   // Optional for the same reason as `name`: insert literals need not specify it.
   critic?: 0 | 1;
@@ -197,6 +199,9 @@ export function openDb(path: string): Database {
   }
   if (!sessionCols().includes("bare")) {
     db.run(`ALTER TABLE sessions ADD COLUMN bare TEXT`); // NULL = worktree of the repo's shared bare clone
+  }
+  if (!sessionCols().includes("notify_muted")) {
+    db.run(`ALTER TABLE sessions ADD COLUMN notify_muted INTEGER NOT NULL DEFAULT 0`); // 1 = the owner muted its notifications
   }
   // Current InstaBox base snapshot (single row). image_digest = `docker image inspect` of the
   // devbox image the snapshot was made from — the dashboard uses it to detect a stale base.
@@ -739,6 +744,10 @@ export function setSessionBare(db: Database, id: string, bare: string): void {
 
 export function setImportant(db: Database, id: string, important: 0 | 1): void {
   db.query(`UPDATE sessions SET important=? WHERE id=?`).run(important, id);
+}
+
+export function setNotifyMuted(db: Database, id: string, muted: 0 | 1): void {
+  db.query(`UPDATE sessions SET notify_muted=? WHERE id=?`).run(muted, id);
 }
 
 export function setCritic(db: Database, id: string, critic: 0 | 1): void {

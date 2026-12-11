@@ -264,7 +264,7 @@ test("pinAlerts: only a repo-level pin → I3 is not considered at all", () => {
 test("alertNotifyExtra: with a session → session (click = attach), without a session → subscriptions target", () => {
   const base = { key: "k", accountId: "a", title: "t", message: "m" };
   expect(alertNotifyExtra({ ...base, sessionId: "dev-x-y", project: "x", repo: "y" }))
-    .toEqual({ session: { id: "dev-x-y", project: "x", repo: "y" } });
+    .toEqual({ session: { id: "dev-x-y", project: "x", repo: "y" }, needsOwner: true }); // only the owner can switch it
   expect(alertNotifyExtra({ ...base, sessionId: null, project: null, repo: null }))
     .toEqual({ target: { kind: "subscriptions" } });
 });

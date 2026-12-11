@@ -51,6 +51,7 @@ struct MoreScreen: View {
         case .prodWrites: ProdWritesScreen(client: client)
         case .operations: OperationsScreen(client: client)
         case .sshKeys: SshApprovalsScreen(client: client)
+        case .sharing: SharingScreen(client: client)
         case .activity: LogScreen(client: client)
         case .notifications: NotificationsScreen(client: client)
         case .settings: SettingsScreen(prefill: true)

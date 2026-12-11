@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// The terminal's F9 menu (cli/src/manager-view.ts `exitMenuOptions`, run by `handleExit` in cli/src/main.ts) in the
-/// sidebar row's context menu: Rename, Change Agent and Change Account (End is the row's settle). "Back to session" and "Just detach" are
+/// sidebar row's context menu: Rename, Change Agent and Change Account (End is the row's settle), plus the dashboard's
+/// Share terminal and the Notifications switch. "Back to session" and "Just detach" are
 /// about the terminal tab and have no place here. What the menu offers is decided here, apart from the views, so the
 /// rules are tested on their own.
 enum MacSessionMenu {
@@ -40,6 +41,9 @@ enum MacSessionMenu {
     struct Menu: Equatable {
         /// False until the session is in the live list (its current name is needed to prefill the field).
         let canRename: Bool
+        let canShare: Bool
+        /// nil until the session is in the live list, or when its devd does not report the mute.
+        let notifications: ShareView.Notifications?
         /// Empty = no Change Agent submenu.
         let agents: [Choice]
         /// nil = no Change Account submenu.
@@ -49,6 +53,10 @@ enum MacSessionMenu {
     /// What the live session list knows of the session.
     struct Facts: Equatable {
         let accountId: String?
+        /// Running and not on InstaBox (ShareView.canShare).
+        var canShare = false
+        /// ShareView.notifications: nil when devd does not report the mute.
+        var notifications: ShareView.Notifications? = nil
     }
 
     /// `runtime` and `agent` come from the inbox item; `facts` from the live list (nil while it does not have the
@@ -62,7 +70,7 @@ enum MacSessionMenu {
         let agents = switches ? AgentProfiles.ids.map {
             Choice(id: $0.rawValue, label: AgentProfiles.profile(for: $0).label, current: $0 == current)
         } : []
-        return Menu(canRename: facts != nil, agents: agents,
+        return Menu(canRename: facts != nil, canShare: facts?.canShare == true, notifications: facts?.notifications, agents: agents,
                     account: switches ? accountMenu(agent: agent, accountId: facts?.accountId, claude: claude, codex: codex) : nil)
     }
 
@@ -160,10 +168,13 @@ final class MacSessionActions: ObservableObject {
     enum Sheet: Identifiable {
         case rename(Rename)
         case job(Job)
+        /// Share terminal for the session (its id).
+        case share(String)
         var id: String {
             switch self {
             case .rename(let r): return "rename-\(r.sessionId)"
             case .job(let t): return t.id.uuidString
+            case .share(let sessionId): return "share-\(sessionId)"
             }
         }
     }
@@ -174,6 +185,7 @@ final class MacSessionActions: ObservableObject {
     /// loading.
     @Published private(set) var codex: [String: MacSessionMenu.Accounts] = [:]
     private(set) var actions: SessionActions?
+    private var client: DevdClient?
     private weak var live: LiveStore?
     /// The confirmed job's work, cancelled when its sheet goes away (devd carries on with it).
     private var running: Task<Void, Never>?
@@ -184,6 +196,7 @@ final class MacSessionActions: ObservableObject {
 
     func attach(client: DevdClient?, live: LiveStore?) {
         self.live = live
+        self.client = client
         actions = client.map { SessionActions(client: $0) }
     }
 
@@ -254,6 +267,24 @@ final class MacSessionActions: ObservableObject {
             return try await Self.codexSwitch(actions: actions, sessionId: item.sessionId, account: account,
                                               pollEvery: self.codexPollInterval, maxWait: self.codexMaxWait, progress: progress)
         })
+    }
+
+    func requestShare(_ item: InboxItem) {
+        sheet = .share(item.sessionId)
+    }
+
+    /// No confirmation: it is undone the same way. A refusal is said in the job sheet.
+    func setNotifications(_ item: InboxItem, muted: Bool) async {
+        do {
+            guard let client else { throw DevdClientError(description: "Not connected to devd") }
+            try await client.setNotificationsMuted(sessionId: item.sessionId, muted: muted)
+            await live?.refreshNow()
+        } catch {
+            open(Job(title: muted ? "Couldn't mute \(item.title)" : "Couldn't unmute \(item.title)", message: "", confirmLabel: "",
+                     destructive: false, progress: "", phase: .done(Outcome(text: errorText(error), tone: .failure))) { _ in
+                Self.unknownOutcome
+            })
+        }
     }
 
     private func open(_ task: Job) {
@@ -380,11 +411,25 @@ struct MacSessionMenuItems: View {
     var body: some View {
         let session = live.live?.sessions.first { $0.id == item.sessionId }
         let menu = MacSessionMenu.menu(sessionId: item.sessionId, runtime: item.runtime, agent: item.agent,
-                                       facts: session.map { .init(accountId: $0.accountId) },
+                                       facts: session.map { .init(accountId: $0.accountId, canShare: ShareView.canShare($0),
+                                                                  notifications: ShareView.notifications($0)) },
                                        claude: actions.claude, codex: actions.codex[item.sessionId] ?? .loading)
         Divider()
         Button("Rename Session…") { actions.requestRename(item, name: session?.name) }
             .disabled(!menu.canRename)
+        if menu.canShare {
+            Button("Share Terminal…") { actions.requestShare(item) }
+        }
+        switch menu.notifications {
+        case .on, .muted:
+            Toggle("Notifications", isOn: Binding(get: { menu.notifications == .on }, set: { on in
+                Task { await actions.setNotifications(item, muted: !on) }
+            }))
+        case .offWhileShared:
+            Text("Notifications: \(ShareView.notifySharedNote.lowercased())")
+        case nil:
+            EmptyView()
+        }
         if !menu.agents.isEmpty {
             Menu("Change Agent") {
                 ForEach(menu.agents, id: \.id) { agent in
@@ -451,6 +496,12 @@ private struct MacSessionActionsHost: ViewModifier {
                 switch sheet {
                 case .rename(let r): MacRenameSheet(rename: r, actions: actions)
                 case .job: MacSessionTaskSheet(actions: actions)
+                case .share(let sessionId):
+                    if let client = appModel.client {
+                        ShareSessionSheet(client: client, sessionId: sessionId) { Task { await state.live?.refreshNow() } }
+                    } else {
+                        Text("Not connected to devd").padding(20)
+                    }
                 }
             }
             .onDisappear(perform: actions.cancelRunning)

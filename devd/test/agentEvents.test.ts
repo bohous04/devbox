@@ -5,7 +5,7 @@ import {
 } from "../src/db";
 import { AgentEventHub, blockedText, doneText, sessionTitle, stuckText, type NotifyExtra } from "../src/agentEvents";
 
-function fixture(quietMs = 20_000, coalesceMs = 30_000) {
+function fixture(quietMs = 20_000, coalesceMs = 30_000, muted?: () => string | null) {
   const db = openDb(":memory:");
   const row: SessionRow = {
     id: "dev-shop-cms", folder: "acme", project: "shop", repo: "cms", container: "dev-shop-cms",
@@ -16,7 +16,7 @@ function fixture(quietMs = 20_000, coalesceMs = 30_000) {
   let t = 100_000;
   const hub = new AgentEventHub({
     db, notify: (title, message, extra) => notified.push({ title, message, extra }),
-    now: () => t, quietMs, coalesceMs,
+    now: () => t, quietMs, coalesceMs, muted,
   });
   return { db, row, hub, notified, tick: (ms: number) => { t += ms; }, now: () => t };
 }
@@ -1039,4 +1039,35 @@ test("a chat session's notification carries its runtime, so the push links to th
   tick(20_000);
   hub.sweep();
   expect(notified[0].extra?.session).toMatchObject({ id: "dev-shop-cms", runtime: "chat" });
+});
+
+test("a muted session: done and blocked are logged as suppressed with the reason, nothing is sent", () => {
+  let reason: string | null = "shared";
+  const { db, row, hub, notified, tick } = fixture(20_000, 30_000, () => reason);
+  hub.handle(row, "permission_request");
+  hub.handle(row, "user_prompt_submit");
+  hub.handle(row, "stop");
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(0);
+  const rows = listNotifyLog(db, { session: row.id }).filter((r) => r.decision === "suppressed");
+  expect(rows.map((r) => [r.event, r.reason])).toEqual(expect.arrayContaining([["sweep_done", "shared"], ["permission_request", "shared"]]));
+  expect(hub.completionDecided(row.id, 0)).toBe(true);
+  reason = null; // unmuted: the next turn notifies again
+  hub.handle(row, "user_prompt_submit");
+  hub.handle(row, "stop");
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+});
+
+test("a block while muted does not start the coalescing window: the first block after unmuting is sent", () => {
+  let reason: string | null = "muted";
+  const { row, hub, notified, tick } = fixture(20_000, 30_000, () => reason);
+  hub.handle(row, "permission_request");
+  expect(notified).toHaveLength(0);
+  reason = null;
+  tick(5_000);
+  hub.handle(row, "permission_request");
+  expect(notified).toHaveLength(1);
 });

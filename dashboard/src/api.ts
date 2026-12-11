@@ -30,6 +30,10 @@ export interface SessionLive {
   dockerHost?: string | null;
   // The container was shared and not rebuilt yet → still restricted (devd/src/shareTaint.ts).
   tainted?: boolean;
+  // A live share link: devd sends none of this session's notifications meanwhile (devd/src/notify.ts mutedReason).
+  shared?: boolean;
+  // The owner muted the session's notifications.
+  notify_muted?: 0 | 1;
   runtime?: SessionRuntime;
 }
 /** How the agent runs: in tmux panes (the terminal) or behind the chat bridge (the chat view). */
@@ -429,6 +433,9 @@ export type SeriesRange = "1h" | "6h" | "24h" | "7d";
 // Terminal sharing (devd/src/shares.ts). `url` with the token comes only from POST — once.
 export interface CreatedShare { id: string; url: string; expiresAt: number }
 export interface ActiveShare { id: string; session_id: string; name: string | null; created_at: number; expires_at: number }
+/** GET /api/shares/history — devd/src/shares.ts listShareHistory. name/repo are null once the session is gone. */
+export type ShareHistoryRow = ActiveShare & { repo: string | null; revoked_at: number | null }
+  & ({ status: "live"; ended_at: null } | { status: "revoked" | "expired"; ended_at: number });
 
 /** GET /api/self-update — see devd/src/selfUpdate.ts. */
 export interface SelfUpdateStatus {
@@ -583,6 +590,9 @@ export const api = {
   createShare: (sessionId: string, minutes: number) => j<CreatedShare>(`/api/sessions/${encodeURIComponent(sessionId)}/shares`, post({ minutes })),
   shares: () => j<ActiveShare[]>("/api/shares"),
   revokeShare: (id: string) => j<void>(`/api/shares/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  shareHistory: () => j<ShareHistoryRow[]>("/api/shares/history"),
+  extendShare: (id: string, minutes: number) => j<{ id: string; expiresAt: number }>(`/api/shares/${encodeURIComponent(id)}/extend`, post({ minutes })),
+  setNotificationsMuted: (id: string, muted: boolean) => j<void>(`/api/sessions/${encodeURIComponent(id)}/notifications`, post({ muted })),
   // Container rebuild (new docker id) — the only thing that lifts the restriction after sharing.
   /** Starts a rebuild without waiting (it outlasts the tunnel's ~100 s request limit); follow rebuildProgress. */
   startRebuild: (id: string) => j<{ started: true }>(`/api/sessions/${encodeURIComponent(id)}/recreate`, post({ background: true })),

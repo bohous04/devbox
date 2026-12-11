@@ -123,14 +123,14 @@ actor DevdClient {
     // is cross-session), so it would fit into `SessionActions` no better than here — and two of the three
     // methods are just one-line redirects to `post`/`get`/`deleteVoid`, which the actor already has.
 
-    private struct CreateShareBody: Encodable { let minutes: Int }
+    private struct MinutesBody: Encodable { let minutes: Int }
 
     /// `POST /api/sessions/:id/shares` — creates a short-lived link. The server returns the token in `url` ONLY
     /// in this response (it is not stored anywhere afterwards). Errors (400 bad `minutes`, 404 unknown session,
     /// 409 not running/InstaBox/no DIND) carry `{error}` in the body — `perform` maps it into
     /// `DevdHTTPError.serverMessage`, `errorText` shows it to the caller unchanged.
     func createShare(sessionId: String, minutes: Int) async throws -> TerminalShare {
-        try await post("/api/sessions/\(sessionId)/shares", body: CreateShareBody(minutes: minutes))
+        try await post("/api/sessions/\(sessionId)/shares", body: MinutesBody(minutes: minutes))
     }
 
     /// `GET /api/shares` — all live shares across sessions; the caller (`SessionDetailView`)
@@ -145,12 +145,43 @@ actor DevdClient {
         try await deleteVoid("/api/shares/\(id)")
     }
 
-    private struct EmptyBody: Encodable {}
+    /// `GET /api/shares/history` — up to 100 shares, newest first, with live/revoked/expired.
+    func shareHistory() async throws -> [ShareHistoryRow] {
+        try await get("/api/shares/history")
+    }
 
-    /// `POST /api/sessions/:id/recreate` — rebuilds the container (new docker id). The only thing that
-    /// lifts the session restriction after a finished share (`SessionLive.tainted`).
-    func recreateSession(_ id: String) async throws {
-        try await postVoid("/api/sessions/\(id)/recreate", body: EmptyBody())
+    /// `POST /api/shares/:id/extend` — moves a live share's end by `minutes` (devd caps it at 24 h from now), keeping
+    /// its link. 404 when the share is no longer live.
+    func extendShare(_ id: String, minutes: Int) async throws -> ExtendedShare {
+        try await post("/api/shares/\(id)/extend", body: MinutesBody(minutes: minutes))
+    }
+
+    private struct MutedBody: Encodable { let muted: Bool }
+
+    /// `POST /api/sessions/:id/notifications` — mutes or unmutes the session's notifications (done, blocked, stuck,
+    /// CI failed, schedules). Approval requests are never muted.
+    func setNotificationsMuted(sessionId: String, muted: Bool) async throws {
+        try await postVoid("/api/sessions/\(sessionId)/notifications", body: MutedBody(muted: muted))
+    }
+
+    private struct BackgroundBody: Encodable { let background = true }
+
+    /// `POST /api/sessions/:id/recreate` with `{background: true}`: devd answers 202 at once and rebuilds in the
+    /// background (it waits for the offsite backup, minutes, longer than the tunnel lets a request last); follow it
+    /// with `rebuildProgress`. devd's 409 for a rebuild that is already running counts as started, as on the web; it
+    /// is told apart from other 409s by asking devd whether one runs.
+    func startRebuild(_ id: String) async throws {
+        do {
+            try await postVoid("/api/sessions/\(id)/recreate", body: BackgroundBody())
+        } catch let error as DevdHTTPError where error.statusCode == 409 {
+            guard let progress = try await rebuildProgress(id), progress.outcome == nil else { throw error }
+        }
+    }
+
+    /// `GET /api/sessions/:id/rebuild-progress` — nil when devd knows no rebuild of the session.
+    func rebuildProgress(_ id: String) async throws -> RebuildProgressResponse.Progress? {
+        let response: RebuildProgressResponse = try await get("/api/sessions/\(id)/rebuild-progress")
+        return response.progress
     }
 
     /// WS URL over the active path — the http(s) scheme is translated to ws(s). Throws if

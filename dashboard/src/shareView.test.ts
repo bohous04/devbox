@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { SHARE_PRESETS, TAINT_ACTION, TAINT_MESSAGE, clockLabel, needsRebuild, rebuildRunning, rebuildView, rebuiltMessage, presetMinutes, shareWarning, shareExpiryLabel, taintedWithoutShare } from "./shareView";
+import { EXTEND_PRESETS, notificationsOff, SHARE_PRESETS, TAINT_ACTION, TAINT_MESSAGE, clockLabel, needsRebuild, rebuildRunning, rebuildView, rebuiltMessage, presetMinutes, shareWarning, shareExpiryLabel, taintedWithoutShare } from "./shareView";
 
 test("presets → minutes (30, 60, 240, 480, 1440)", () => {
   expect(SHARE_PRESETS.map((p) => p.label)).toEqual(["30 min", "1 h", "4 h", "8 h", "24 h"]);
@@ -77,4 +77,16 @@ test("rebuildRunning: only the 409 that says a rebuild is already running", () =
   expect(rebuildRunning({ status: 409, body: { error: "x", running: true } })).toBe(true);
   expect(rebuildRunning({ status: 409, body: { error: "Recreate is not supported for InstaBox sessions" } })).toBe(false);
   expect(rebuildRunning(new Error("x"))).toBe(false);
+});
+
+test("notificationsOff: a live share wins over the owner's choice, then the mute", () => {
+  expect(notificationsOff({})).toBeNull();
+  expect(notificationsOff({ notify_muted: 0, shared: false })).toBeNull();
+  expect(notificationsOff({ notify_muted: 1 })).toBe("muted");
+  expect(notificationsOff({ notify_muted: 0, shared: true })).toBe("shared");
+  expect(notificationsOff({ notify_muted: 1, shared: true })).toBe("shared");
+});
+
+test("extend presets stay under the 24 h cap", () => {
+  expect(EXTEND_PRESETS.map((p) => p.minutes)).toEqual([30, 60, 240]);
 });

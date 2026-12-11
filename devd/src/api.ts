@@ -49,7 +49,7 @@ import type { IbxStatus } from "./instabox/reconcile";
 import { suggestPlacement, type HostLoad } from "./placement";
 import { proxyContextRows } from "./proxyContext";
 import type { ConfigRepo } from "./configrepo";
-import { countEvents, diskHistoryEnds, distinctEventTypes, getHarvestState, getRepoAgent, getSession, insertMetrics, insertNotifyLog, isAgentName, lastMetricTs, listCriticReviews, listEvents, listNotifyLog, listRepoAgents, listSessions, logEvent, resetStats, sanitizeSessionName, setCritic, setHarvestState, setImportant, setNotifyVerdict, setSessionName, deleteSchedule, getSchedule, insertSchedule, listSchedules, updateSchedule, deleteAccount, getAccount, insertAccount, insertLease, isLeaseClient, leaseHistory, setAccountDisabled, setAccountLabel, setAccountOrgId, setAccountQuarantined, setAccountWeight, ackPushAlert, upsertPushDevice, type AgentName, type LeaseClient, type NotifyDecision, type NotifyVerdict, type ScheduleRow, type SessionRow, type SessionRuntime } from "./db";
+import { countEvents, diskHistoryEnds, distinctEventTypes, getHarvestState, getRepoAgent, getSession, insertMetrics, insertNotifyLog, isAgentName, lastMetricTs, listCriticReviews, listEvents, listNotifyLog, listRepoAgents, listSessions, logEvent, resetStats, sanitizeSessionName, setCritic, setHarvestState, setImportant, setNotifyMuted, setNotifyVerdict, setSessionName, deleteSchedule, getSchedule, insertSchedule, listSchedules, updateSchedule, deleteAccount, getAccount, insertAccount, insertLease, isLeaseClient, leaseHistory, setAccountDisabled, setAccountLabel, setAccountOrgId, setAccountQuarantined, setAccountWeight, ackPushAlert, upsertPushDevice, type AgentName, type LeaseClient, type NotifyDecision, type NotifyVerdict, type ScheduleRow, type SessionRow, type SessionRuntime } from "./db";
 import { validCron } from "./cron";
 import { memoAsync, type Snapshot } from "./cache";
 import { GithubError, listOwners, listRepos, listSharedRepos, validOwner, type GithubOwner, type GithubRepo } from "./github";
@@ -101,7 +101,7 @@ import {
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
 import { isApprovalAllowed, isInstaboxAddress } from "./network";
-import { createShare, isShared, lastShareId, listActiveShares, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
+import { createShare, extendShare, isShared, lastShareId, listActiveShares, listShareHistory, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
 import { createRateLimiter } from "./rateLimit";
@@ -981,11 +981,14 @@ export function createApp(d: ApiDeps): Hono {
     // map must be fresh, otherwise the session would look restricted until the next event.
     const taints = sessionsWithTaint(d.db);
     if (taints.size) await identity.refreshIfStale().catch(() => {});
+    const shared = sharedSessions.active();
     const rows = listSessions(d.db).map((s) => ({
       ...s,
       ending: d.mgr.isEnding(s.id),
       // The container was shared and has not been rebuilt yet → still restricted (UI offers a rebuild).
       tainted: taints.has(s.id) && isTainted(d.db, s.id, identity.containerIdFor(s.id)),
+      // A live share link — its notifications are off meanwhile (notify.ts mutedReason).
+      shared: shared.has(s.id),
       ports: Array.from({ length: n }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
       // Live agent state from metrics — so the manager CLI does not show an autonomously working
       // session (long subagent, no prompt) as "active X min ago". See stats.ts.
@@ -1366,6 +1369,19 @@ export function createApp(d: ApiDeps): Hono {
     return c.body(null, 204);
   });
 
+  // Muting a session's notifications (index.ts notify, notify.ts mutedReason). Owner only: a session's container
+  // could otherwise mute or unmute itself.
+  app.post("/api/sessions/:id/notifications", async (c) => {
+    const denied = approvalGate(c); if (denied) return denied;
+    const body = (await c.req.json().catch(() => ({}))) as { muted?: unknown };
+    if (typeof body.muted !== "boolean") return c.json({ error: "muted must be a boolean" }, 400);
+    const s = getSession(d.db, c.req.param("id"));
+    if (!s) return c.json({ error: "unknown session" }, 404);
+    setNotifyMuted(d.db, s.id, body.muted ? 1 : 0);
+    logEvent(d.db, s.id, body.muted ? "notifications_muted" : "notifications_unmuted", {});
+    return c.body(null, 204);
+  });
+
   // Renaming a session: optional nickname for display (otherwise project/repo).
   // Empty/whitespace → null (clears the nickname). The server sanitizes the input (sanitizeSessionName).
   app.post("/api/sessions/:id/name", async (c) => {
@@ -1512,6 +1528,28 @@ export function createApp(d: ApiDeps): Hono {
   app.get("/api/shares", (c) => {
     const denied = approvalGate(c); if (denied) return denied;
     return c.json(listActiveShares(d.db));
+  });
+
+  // Every share, ended ones too (status live/revoked/expired) — the sharing overview's history.
+  app.get("/api/shares/history", (c) => {
+    const denied = approvalGate(c); if (denied) return denied;
+    return c.json(listShareHistory(d.db));
+  });
+
+  // Extending a live share keeps its link: the new end is the old one plus `minutes`, at most SHARE_MAX_MINUTES from now.
+  app.post("/api/shares/:id/extend", async (c) => {
+    const denied = approvalGate(c); if (denied) return denied;
+    const body = (await c.req.json().catch(() => ({}))) as { minutes?: number };
+    const minutes = body.minutes;
+    if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > SHARE_MAX_MINUTES) {
+      return c.json({ error: `minutes must be an integer 1…${SHARE_MAX_MINUTES}` }, 400);
+    }
+    const id = c.req.param("id");
+    const extended = extendShare(d.db, id, minutes);
+    if (!extended) return c.json({ error: "unknown, revoked or expired share" }, 404);
+    sharedSessions.invalidate();
+    logEvent(d.db, extended.sessionId, "terminal_share_extended", { id, minutes, expiresAt: extended.expiresAt });
+    return c.json({ id, expiresAt: extended.expiresAt });
   });
 
   app.delete("/api/shares/:id", (c) => {

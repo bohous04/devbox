@@ -12,7 +12,7 @@ import type { BunWebSocketData } from "hono/bun";
 import type { WSContext, WSEvents } from "hono/ws";
 import { getSession } from "./db";
 import { CLOSE_ENDED, CLOSE_ENDED_REASON, createInvalidTokenLimiter, createShareConnRegistry, type GuestConn } from "./shareListener";
-import { resolveShare, type ShareRow } from "./shares";
+import { resolveShare, shareExpiresAt, type ShareRow } from "./shares";
 
 /** Placeholder; the real domain comes from DEVD_PREVIEW_DOMAIN (pN.<domain> → session port N). */
 export const DEFAULT_PREVIEW_DOMAIN = "example.com";
@@ -163,10 +163,15 @@ export function createPreview(d: PreviewDeps): PreviewFetch {
   const now = d.now ?? Date.now;
   const domain = (d.domain ?? DEFAULT_PREVIEW_DOMAIN).toLowerCase();
   const limiter = createInvalidTokenLimiter(now);
-  const conns = createShareConnRegistry({ now, onRevoked: d.onRevoked });
+  const conns = createShareConnRegistry({ now, onRevoked: d.onRevoked, expiresAt: (id) => shareExpiresAt(d.db, id) });
   const portCount = Math.min(d.portsPerSession, MAX_PREVIEW_PORTS);
 
-  async function proxyHttp(req: Request, share: ShareRow, target: string, containerPort: number, publicHost: string): Promise<Response> {
+  /** The guest's preview cookie lives until the share ends. Re-sent with every proxied response, because the
+   *  owner may extend the share after the cookie was set; responses are no-store, so nothing caches it. */
+  const shareCookie = (token: string, expiresAt: number) =>
+    `${PREVIEW_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${Math.max(0, Math.floor((expiresAt - now()) / 1000))}`;
+
+  async function proxyHttp(req: Request, share: ShareRow, token: string, target: string, containerPort: number, publicHost: string): Promise<Response> {
     const ac = new AbortController();
     const conn: GuestConn = { close: () => ac.abort() };
     const release = () => conns.remove(share.id, conn);
@@ -188,6 +193,7 @@ export function createPreview(d: PreviewDeps): PreviewFetch {
     // Application cookies only host-only under __Host-pv- (I2); a service worker is never served from pN (I1).
     headers.delete("set-cookie");
     for (const c of res.headers.getSetCookie()) { const r = rewriteAppSetCookie(c); if (r) headers.append("set-cookie", r); }
+    headers.append("set-cookie", shareCookie(token, share.expires_at));
     headers.delete("service-worker-allowed");
     // The upstream must not leave anything in the HTTP cache of the shared pN origin (rereview I1): guest A's
     // application `/assets/x.js` with a one-year max-age would otherwise also be served to guest B on the same pN.
@@ -273,12 +279,11 @@ export function createPreview(d: PreviewDeps): PreviewFetch {
       if (limiter.blocked(ip)) return new Response("too many invalid attempts", { status: 429, headers: { ...NO_STORE, "retry-after": "60" } });
       const share = resolveShare(d.db, m[1], now());
       if (share) {
-        const maxAge = Math.max(0, Math.floor((share.expires_at - now()) / 1000));
         return new Response(null, {
           status: 302,
           headers: {
             ...NO_STORE, ...CLEAR_STORAGE, location: "/", "referrer-policy": "no-referrer",
-            "set-cookie": `${PREVIEW_COOKIE}=${m[1]}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`,
+            "set-cookie": shareCookie(m[1], share.expires_at),
           },
         });
       }
@@ -292,6 +297,6 @@ export function createPreview(d: PreviewDeps): PreviewFetch {
     const containerPort = CONTAINER_PORT_BASE + n;
     const target = `http://${d.bindIp}:${s.port_base + n}${url.pathname}${url.search}`;
     if (req.headers.get("upgrade")?.toLowerCase() === "websocket") return proxyWs(req, server, cookieShare, cookieToken!, target, containerPort, publicHost);
-    return proxyHttp(req, cookieShare, target, containerPort, publicHost);
+    return proxyHttp(req, cookieShare, cookieToken!, target, containerPort, publicHost);
   };
 }
