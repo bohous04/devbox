@@ -1010,3 +1010,14 @@ test("a muted session: done and blocked are logged as suppressed with the reason
   hub.sweep();
   expect(notified).toHaveLength(1);
 });
+
+test("a block while muted does not start the coalescing window: the first block after unmuting is sent", () => {
+  let reason: string | null = "muted";
+  const { row, hub, notified, tick } = fixture(20_000, 30_000, () => reason);
+  hub.handle(row, "permission_request");
+  expect(notified).toHaveLength(0);
+  reason = null;
+  tick(5_000);
+  hub.handle(row, "permission_request");
+  expect(notified).toHaveLength(1);
+});

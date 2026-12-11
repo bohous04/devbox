@@ -277,7 +277,12 @@ export function ShareHistory({ version }: { version: number }) {
   const [rows, setRows] = useState<ShareHistoryRow[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const load = () => api.shareHistory().then((r) => { setRows(r); setErr(null); }).catch((e) => setErr(e instanceof Error ? e.message : String(e)));
-  useEffect(() => { void load(); }, [version]);
+  // Polled like the active list, so a live row that expires does not keep saying "Live".
+  useEffect(() => {
+    void load();
+    const h = setInterval(load, 30_000);
+    return () => clearInterval(h);
+  }, [version]);
 
   return (
     <Section label="History" meta={rows ? <span className="text-xs text-muted-foreground">{rows.length}</span> : undefined}>

@@ -14,7 +14,11 @@ export type NotifyTargetKind = "prodWrites" | "sshApprovals" | "schedules" | "su
 export interface NotifyTarget { kind: NotifyTargetKind; id?: string }
 /** `blocked`: the alert wants something from a human (approval, unlock) — APNs category
  *  "blocked" regardless of the text (see categoryFor in pushChannel.ts). */
-export interface NotifyExtra { sound?: boolean; session?: NotifySession; important?: boolean; target?: NotifyTarget; blocked?: boolean }
+export interface NotifyExtra {
+  sound?: boolean; session?: NotifySession; important?: boolean; target?: NotifyTarget; blocked?: boolean;
+  /** Only the owner can act on it (an exhausted account, a refused bridge): sent even when the session is muted or shared. */
+  needsOwner?: boolean;
+}
 export type NotifyFn = (title: string, message: string, extra?: NotifyExtra) => void;
 
 export type AgentEvent =
@@ -754,11 +758,12 @@ export class AgentEventHub {
     this.d.onActivity?.(st.session.id, "request");
     st.pendingDoneAt = null;
     this.live(st, "waiting", kind === "permission" ? "Waiting for permission" : "Waiting for a reply", now, waitReason(st));
+    // Muted before coalescing: a muted block must not swallow the first one sent after unmuting.
+    const muted = this.d.muted?.(st.session.id) ?? null;
+    if (muted) { logEvent(this.d.db, st.session.id, "agent_blocked", { kind, at: now }); log("suppressed", muted); return; }
     if (now - st.lastBlockedAt < (this.d.coalesceMs ?? 30_000)) { log("suppressed", "coalesced"); return; }
     st.lastBlockedAt = now;
     logEvent(this.d.db, st.session.id, "agent_blocked", { kind, at: now });
-    const muted = this.d.muted?.(st.session.id) ?? null;
-    if (muted) { log("suppressed", muted); return; }
     const t = blockedText(st.session, kind);
     this.d.notify(t.title, t.message, { sound: true, session: st.session, important: st.important });
     log("sent");

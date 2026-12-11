@@ -67,7 +67,7 @@ import { startRecovery } from "./recovery";
 import { harvestGrok } from "./grokHarvester";
 import { collectTurnDiff, headSha } from "./criticDiff";
 import { criticArgv, resolveCriticCfg } from "./criticProvider";
-import { diskWarnMessage, mutedReason, pushOptsFor, shouldWarnDisk } from "./notify";
+import { diskWarnMessage, mutedReason, notifyMutedReason, pushOptsFor, shouldWarnDisk } from "./notify";
 import { createListenerClient, type ListenerClient } from "./listener";
 import { guardedTick } from "./tick";
 import { createPushover, type Pushover } from "./pushover";
@@ -220,7 +220,7 @@ const dashboardUrl = env("DEVD_DASHBOARD_URL", "").replace(/\/+$/, "");
 // Defined BEFORE the vault: its hooks (onUnlock/onLock) notify through vaultNotifier.
 // A muted or shared session's notifications go nowhere (mutedReason); the hub logs its own as suppressed.
 const notify = (title: string, message: string, extra?: NotifyExtra) => {
-  const muted = extra?.session ? mutedReason(db, extra.session.id) : null;
+  const muted = notifyMutedReason(db, extra);
   if (muted) { console.log(`notification not sent (${muted}) for ${extra!.session!.id}: ${title} — ${message}`); return; }
   listener.notify(title, message, extra);
   pushover.send(title, message, pushOptsFor(extra, dashboardUrl));
@@ -497,7 +497,7 @@ const bridgeLinks = new BridgeLinks({
     // The thread notice is only seen in the session; the user hears it here, with the session to act on.
     onRefused: (id, text) => {
       const s = getSession(db, id);
-      notify(s ? `${s.project}/${s.repo}` : id, text, s ? { session: scheduledNotifySession(s) } : undefined);
+      notify(s ? `${s.project}/${s.repo}` : id, text, s ? { session: scheduledNotifySession(s), needsOwner: true } : undefined);
       inbox.changed(id);
     },
   },

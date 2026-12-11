@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { insertSession, openDb, setNotifyMuted } from "../src/db";
-import { diskWarnMessage, mutedReason, pushOptsFor, shouldWarnDisk } from "../src/notify";
+import { diskWarnMessage, mutedReason, notifyMutedReason, pushOptsFor, shouldWarnDisk } from "../src/notify";
 import { createShare, revokeShare } from "../src/shares";
 import { EMERGENCY } from "../src/pushover";
 
@@ -72,4 +72,17 @@ test("mutedReason: the owner's mute wins, a live share mutes, an ended share doe
   revokeShare(db, share.id, T);
   expect(mutedReason(db, "dev-a", T)).toBeNull();
   expect(mutedReason(db, "dev-missing", T)).toBeNull();
+});
+
+test("notifyMutedReason: a session notification follows the mute, owner-only and target ones never do", () => {
+  const db = openDb(":memory:");
+  const T = 1_700_000_000_000;
+  insertSession(db, { id: "dev-a", folder: "f", project: "p", repo: "app", container: "dev-a", port_base: 41000,
+    status: "running", solo: 0, created_at: T, last_active_at: T, important: 0 });
+  createShare(db, "dev-a", 30, T);
+  const session = { id: "dev-a", project: "p", repo: "app" };
+  expect(notifyMutedReason(db, { session }, T)).toBe("shared");
+  expect(notifyMutedReason(db, { session, needsOwner: true }, T)).toBeNull();
+  expect(notifyMutedReason(db, { target: { kind: "sshApprovals" }, blocked: true }, T)).toBeNull();
+  expect(notifyMutedReason(db, undefined, T)).toBeNull();
 });

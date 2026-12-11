@@ -5,11 +5,18 @@ import { EMERGENCY, type PushOpts } from "./pushover";
 import { isShared } from "./shares";
 
 /** Why a session's notifications are not sent, or null when they are: the owner muted the session, or it is
- *  shared right now (someone else drives it, its done/blocked pings are theirs, not the owner's). Requests that
- *  need the owner (SSH keys, production writes) carry a target, not a session, and are never muted. */
+ *  shared right now (someone else drives it, its done/blocked pings are theirs, not the owner's). */
 export function mutedReason(db: Database, sessionId: string, now = Date.now()): "muted" | "shared" | null {
   if (getSession(db, sessionId)?.notify_muted === 1) return "muted";
   return isShared(db, sessionId, now) ? "shared" : null;
+}
+
+/** The gate of every `notify()` (index.ts): a notification about a session is muted with it, unless only the
+ *  owner can act on it (`needsOwner`). Requests for the owner without a session (SSH keys, production writes,
+ *  carried as a `target`) are never muted. */
+export function notifyMutedReason(db: Database, extra: NotifyExtra | undefined, now = Date.now()): "muted" | "shared" | null {
+  if (!extra?.session || extra.needsOwner) return null;
+  return mutedReason(db, extra.session.id, now);
 }
 
 /** Target → dashboard page for Pushover (paths from dashboard/src/nav.ts). The vault is unlocked from the

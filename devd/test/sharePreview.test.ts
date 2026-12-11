@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { insertSession, openDb, type SessionRow } from "../src/db";
-import { createShare, onShareRevoked, revokeShare } from "../src/shares";
+import { createShare, extendShare, onShareRevoked, revokeShare } from "../src/shares";
 import { createShareApp, createShareFetch } from "../src/shareListener";
 import { createPreview, PREVIEW_COOKIE, previewPortForHost, rewriteAppSetCookie } from "../src/sharePreview";
 
@@ -305,10 +305,11 @@ test("I2: application Set-Cookie → host-only __Host-pv-*, without Domain; the 
   } });
   const r = await req("/", { headers: { cookie } });
   const set = r.headers.getSetCookie();
-  expect(set).toEqual([
+  expect(set.slice(0, 2)).toEqual([
     "__Host-pv-sid=42; Path=/; Secure; HttpOnly; SameSite=Lax",
     `__Host-pv-${PREVIEW_COOKIE}=stolen; Path=/; Secure`,
   ]);
+  expect(set[2]).toStartWith(`${cookie}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=`); // devd's own, refreshed
   for (const c of set) expect(c.toLowerCase()).not.toContain("domain=");
 });
 
@@ -316,4 +317,15 @@ test("rewriteAppSetCookie: an unreadable header is dropped", () => {
   expect(rewriteAppSetCookie("=x")).toBeNull();
   expect(rewriteAppSetCookie("no-equals-sign")).toBeNull();
   expect(rewriteAppSetCookie("a=1; Secure; Partitioned; Max-Age=60")).toBe("__Host-pv-a=1; Path=/; Secure; Max-Age=60");
+});
+
+test("an extended share: proxied responses re-send the guest cookie until the new end", async () => {
+  let clock = Date.now();
+  const { req, share, cookie, db } = setup({ now: () => clock });
+  extendShare(db, share.id, 60, clock);
+  clock = share.expiresAt + 60_000; // past the original end
+  const r = await req("/", { headers: { cookie } });
+  expect(r.status).toBe(200);
+  const own = r.headers.getSetCookie().find((c) => c.startsWith(`${cookie};`));
+  expect(Number(own?.match(/Max-Age=(\d+)$/)?.[1])).toBe(59 * 60);
 });
