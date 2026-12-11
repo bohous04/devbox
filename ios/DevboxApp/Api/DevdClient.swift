@@ -164,7 +164,6 @@ actor DevdClient {
         try await postVoid("/api/sessions/\(sessionId)/notifications", body: MutedBody(muted: muted))
     }
 
-    private struct EmptyBody: Encodable {}
     private struct BackgroundBody: Encodable { let background = true }
 
     /// `POST /api/sessions/:id/recreate` with `{background: true}`: devd answers 202 at once and rebuilds in the
@@ -183,12 +182,6 @@ actor DevdClient {
     func rebuildProgress(_ id: String) async throws -> RebuildProgressResponse.Progress? {
         let response: RebuildProgressResponse = try await get("/api/sessions/\(id)/rebuild-progress")
         return response.progress
-    }
-
-    /// `POST /api/sessions/:id/recreate` — rebuilds the container (new docker id). The only thing that
-    /// lifts the session restriction after a finished share (`SessionLive.tainted`).
-    func recreateSession(_ id: String) async throws {
-        try await postVoid("/api/sessions/\(id)/recreate", body: EmptyBody())
     }
 
     /// WS URL over the active path — the http(s) scheme is translated to ws(s). Throws if

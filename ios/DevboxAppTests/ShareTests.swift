@@ -283,16 +283,6 @@ final class ShareTests: XCTestCase {
         XCTAssertEqual(ShareView.linkState(TerminalShare(id: "s", url: "not a url", expiresAt: 1)), .invalid)
     }
 
-    func testRecreateSessionPostsRecreatePath() async throws {
-        let client = makeClient { _ in .init(statusCode: 200, data: #"{"session":{}}"#.data(using: .utf8)!) }
-
-        try await client.recreateSession("dev-x")
-
-        let req = try XCTUnwrap(MockURLProtocol.capturedRequests.first)
-        XCTAssertEqual(req.url?.path, "/api/sessions/dev-x/recreate")
-        XCTAssertEqual(req.httpMethod, "POST")
-    }
-
     // MARK: - Background rebuild (DevdClient.startRebuild / rebuildProgress, RebuildFollower)
 
     func testStartRebuildPostsBackgroundAndAccepts202() async throws {
