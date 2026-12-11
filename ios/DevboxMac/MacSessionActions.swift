@@ -38,19 +38,12 @@ enum MacSessionMenu {
         let note: String?
     }
 
-    /// The session's notifications as the menu shows them.
-    enum Notifications: Equatable {
-        case on, muted
-        /// A live share link: devd sends none, and the switch cannot turn them on.
-        case offWhileShared
-    }
-
     struct Menu: Equatable {
         /// False until the session is in the live list (its current name is needed to prefill the field).
         let canRename: Bool
         let canShare: Bool
-        /// nil until the session is in the live list.
-        let notifications: Notifications?
+        /// nil until the session is in the live list, or when its devd does not report the mute.
+        let notifications: ShareView.Notifications?
         /// Empty = no Change Agent submenu.
         let agents: [Choice]
         /// nil = no Change Account submenu.
@@ -62,7 +55,8 @@ enum MacSessionMenu {
         let accountId: String?
         /// Running and not on InstaBox (ShareView.canShare).
         var canShare = false
-        var notificationsOff: ShareView.NotificationsOff? = nil
+        /// ShareView.notifications: nil when devd does not report the mute.
+        var notifications: ShareView.Notifications? = nil
     }
 
     /// `runtime` and `agent` come from the inbox item; `facts` from the live list (nil while it does not have the
@@ -76,14 +70,7 @@ enum MacSessionMenu {
         let agents = switches ? AgentProfiles.ids.map {
             Choice(id: $0.rawValue, label: AgentProfiles.profile(for: $0).label, current: $0 == current)
         } : []
-        let notifications: Notifications? = facts.map {
-            switch $0.notificationsOff {
-            case nil: return .on
-            case .muted: return .muted
-            case .shared: return .offWhileShared
-            }
-        }
-        return Menu(canRename: facts != nil, canShare: facts?.canShare == true, notifications: notifications, agents: agents,
+        return Menu(canRename: facts != nil, canShare: facts?.canShare == true, notifications: facts?.notifications, agents: agents,
                     account: switches ? accountMenu(agent: agent, accountId: facts?.accountId, claude: claude, codex: codex) : nil)
     }
 
@@ -425,7 +412,7 @@ struct MacSessionMenuItems: View {
         let session = live.live?.sessions.first { $0.id == item.sessionId }
         let menu = MacSessionMenu.menu(sessionId: item.sessionId, runtime: item.runtime, agent: item.agent,
                                        facts: session.map { .init(accountId: $0.accountId, canShare: ShareView.canShare($0),
-                                                                  notificationsOff: ShareView.notificationsOff($0)) },
+                                                                  notifications: ShareView.notifications($0)) },
                                        claude: actions.claude, codex: actions.codex[item.sessionId] ?? .loading)
         Divider()
         Button("Rename Session…") { actions.requestRename(item, name: session?.name) }

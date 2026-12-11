@@ -48,7 +48,7 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(MoreMenu.sections.map(\.title), ["Workspace", "Operations", "System"])
         XCTAssertEqual(MoreMenu.sections.map { $0.items.map(\.title) }, [
             ["Folders", "AI limits & accounts", "Unpushed"],
-            ["Schedules", "Agent upkeep", "Production writes", "Operations", "SSH keys"],
+            ["Schedules", "Agent upkeep", "Production writes", "Operations", "SSH keys", "Sharing"],
             ["Hardware", "Activity", "Notifications", "Settings"],
         ])
     }

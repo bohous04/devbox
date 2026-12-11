@@ -165,6 +165,25 @@ actor DevdClient {
     }
 
     private struct EmptyBody: Encodable {}
+    private struct BackgroundBody: Encodable { let background = true }
+
+    /// `POST /api/sessions/:id/recreate` with `{background: true}`: devd answers 202 at once and rebuilds in the
+    /// background (it waits for the offsite backup, minutes, longer than the tunnel lets a request last); follow it
+    /// with `rebuildProgress`. devd's 409 for a rebuild that is already running counts as started, as on the web; it
+    /// is told apart from other 409s by asking devd whether one runs.
+    func startRebuild(_ id: String) async throws {
+        do {
+            try await postVoid("/api/sessions/\(id)/recreate", body: BackgroundBody())
+        } catch let error as DevdHTTPError where error.statusCode == 409 {
+            guard let progress = try await rebuildProgress(id), progress.outcome == nil else { throw error }
+        }
+    }
+
+    /// `GET /api/sessions/:id/rebuild-progress` — nil when devd knows no rebuild of the session.
+    func rebuildProgress(_ id: String) async throws -> RebuildProgressResponse.Progress? {
+        let response: RebuildProgressResponse = try await get("/api/sessions/\(id)/rebuild-progress")
+        return response.progress
+    }
 
     /// `POST /api/sessions/:id/recreate` — rebuilds the container (new docker id). The only thing that
     /// lifts the session restriction after a finished share (`SessionLive.tainted`).

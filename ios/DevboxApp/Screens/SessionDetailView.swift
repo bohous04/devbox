@@ -40,6 +40,9 @@ struct SessionDetailView: View {
     @State private var sharesVersion = 0
     @State private var revokeShareId: String?
     @State private var showRecreateConfirm = false
+    @StateObject private var rebuilds = RebuildFollower()
+    /// The toggle's value while devd and the refresh catch up, so it does not snap back in between.
+    @State private var pendingNotificationsOn: Bool?
 
     private var session: SessionLive? {
         store.live?.sessions.first { $0.id == sessionId }
@@ -167,7 +170,9 @@ struct SessionDetailView: View {
                     }
                     .disabled(busy)
                 }
-                notificationsCard(session)
+                if let notifications = ShareView.notifications(session) {
+                    notificationsCard(session, notifications)
+                }
             }
 
             // Live agent (harness) swap — devd restarts the panes onto the new profile in place
@@ -278,19 +283,9 @@ struct SessionDetailView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionHeader("Sharing")
                     Card {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label {
-                                Text(ShareView.taintMessage)
-                                    .font(Theme.F.body)
-                            } icon: {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(Theme.C.warn)
-                            }
-                            Button(ShareView.taintAction) { showRecreateConfirm = true }
-                                .buttonStyle(DevboxButtonStyle(variant: .outline))
-                                .disabled(busy || appModel.client == nil)
-                        }
-                        .padding(.vertical, 8)
+                        RebuildRow(title: nil, state: rebuilds.states[session.id]) { showRecreateConfirm = true }
+                            .disabled(appModel.client == nil)
+                            .padding(.vertical, 8)
                     }
                 }
             }
@@ -301,27 +296,9 @@ struct SessionDetailView: View {
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(sessionShares.enumerated()), id: \.element.id) { index, share in
                                 if index > 0 { Divider() }
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(shareLabel(share, session: session))
-                                            .font(Theme.F.body.weight(.medium))
-                                        Text("Valid until \(ShareView.expiryLabel(Double(share.expires_at)))")
-                                            .font(Theme.F.meta)
-                                            .foregroundStyle(Theme.C.mutedForeground)
-                                    }
-                                    Spacer(minLength: 8)
-                                    Menu("Extend") {
-                                        ForEach(ShareView.extendPresets, id: \.minutes) { preset in
-                                            Button(preset.label) { extendShare(share.id, minutes: preset.minutes) }
-                                        }
-                                    }
-                                    .buttonStyle(DevboxButtonStyle(variant: .outline))
-                                    .disabled(busy)
-                                    Button("Revoke") { revokeShareId = share.id }
-                                        .buttonStyle(DevboxButtonStyle(variant: .outline))
-                                        .disabled(busy)
-                                }
-                                .padding(.vertical, 8)
+                                LiveShareRow(share: share, label: ShareView.label(name: share.name, repo: session.repo, sessionId: share.session_id),
+                                             disabled: busy, extend: { extendShare(share.id, minutes: $0) },
+                                             revoke: { revokeShareId = share.id })
                             }
                         }
                     }
@@ -431,12 +408,13 @@ struct SessionDetailView: View {
         ) {
             Button(ShareView.taintAction, role: .destructive) {
                 guard let client = appModel.client else { return }
-                run { try await client.recreateSession(session.id) }
+                rebuilds.start(session.id, client: client) { await store.refreshNow() }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("The container is rebuilt (unfinished work in /workspace is kept) — this lifts the post-sharing restriction.")
         }
+        .onDisappear { rebuilds.stopFollowing() }
         .task(id: "\(session.id)-shares-\(sharesVersion)") {
             await loadShares(session: session)
         }
@@ -538,22 +516,35 @@ struct SessionDetailView: View {
 
     /// The owner's mute. While a share is live devd sends none of them anyway, so the toggle shows off and cannot
     /// turn them on.
-    private func notificationsCard(_ session: SessionLive) -> some View {
-        let off = ShareView.notificationsOff(session)
-        return Card {
+    private func notificationsCard(_ session: SessionLive, _ state: ShareView.Notifications) -> some View {
+        Card {
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Notifications", isOn: Binding(get: { off == nil }, set: { on in
-                    run {
-                        guard let client = appModel.client else { throw DevdClientError(description: "Not connected to devd") }
-                        try await client.setNotificationsMuted(sessionId: session.id, muted: !on)
-                    }
-                }))
+                Toggle("Notifications", isOn: Binding(get: { pendingNotificationsOn ?? (state == .on) },
+                                                      set: { setNotifications(session, on: $0) }))
                 .font(Theme.F.body)
-                .disabled(busy || off == .shared || appModel.client == nil)
-                Text(off == .shared ? ShareView.notifySharedNote : ShareView.notifyNote)
+                .disabled(busy || state == .offWhileShared || appModel.client == nil)
+                Text(state == .offWhileShared ? ShareView.notifySharedNote : ShareView.notifyNote)
                     .font(Theme.F.meta)
                     .foregroundStyle(Theme.C.mutedForeground)
             }
+        }
+    }
+
+    /// Not through `run`: the pending value must stay until the refreshed session carries the new state.
+    private func setNotifications(_ session: SessionLive, on: Bool) {
+        guard !busy, let client = appModel.client else { return }
+        busy = true
+        errorMessage = nil
+        pendingNotificationsOn = on
+        Task {
+            do {
+                try await client.setNotificationsMuted(sessionId: session.id, muted: !on)
+                await store.refreshNow()
+            } catch {
+                errorMessage = errorText(error)
+            }
+            pendingNotificationsOn = nil
+            busy = false
         }
     }
 
@@ -575,12 +566,6 @@ struct SessionDetailView: View {
         } catch {
             shares = []
         }
-    }
-
-    /// Share name in the list — nickname, otherwise repo (same as web `label` in `ActiveShares`).
-    private func shareLabel(_ share: ActiveShare, session: SessionLive) -> String {
-        let nick = share.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (nick?.isEmpty == false ? nick : nil) ?? session.repo
     }
 
     /// A tmux session's view for its inbox row (InboxRoute.row); a chat session's row always opens its thread.
@@ -707,6 +692,12 @@ enum ShareView {
     static let taintMessage = "Sharing ended — the session stays restricted until you rebuild it"
     static let taintAction = "Rebuild session"
 
+    /// Live shares across sessions: a kept list still holds rows that expired since it loaded.
+    static func liveShares(_ shares: [ActiveShare], now: Date = Date()) -> [ActiveShare] {
+        let nowMs = Int(now.timeIntervalSince1970 * 1000)
+        return shares.filter { $0.expires_at > nowMs }
+    }
+
     /// Live shares of the session: `GET /api/shares` is cross-session and the list is kept in memory between
     /// polls — expired rows are therefore filtered out here too (`expires_at > now`), as on the web.
     static func activeShares(_ shares: [ActiveShare], sessionId: String, now: Date = Date()) -> [ActiveShare] {
@@ -745,16 +736,40 @@ enum ShareView {
         }
     }
 
-    enum NotificationsOff: Equatable { case shared, muted }
+    /// Who a share is for, by the web's rule: the session's nickname, else its repo, else the bare session id (a
+    /// history row of a session that is gone).
+    static func label(name: String?, repo: String?, sessionId: String) -> String {
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
+        return repo ?? sessionId
+    }
 
-    /// Why the session's notifications are off, nil when they go out — 1:1 `notificationsOff`. Sharing wins over the
-    /// owner's mute: the toggle cannot turn them on while a guest drives the session.
-    static func notificationsOff(_ session: SessionLive) -> NotificationsOff? {
-        if session.shared == true { return .shared }
-        return session.notify_muted == 1 ? .muted : nil
+    /// The web's history line: "Shared 2 h ago · until 18:00" while live, "Shared 3 d ago · for 30 min" once ended.
+    static func historyLine(_ row: ShareHistoryRow, now: Date = Date()) -> String {
+        let nowMs = now.timeIntervalSince1970 * 1000
+        let shared = "Shared \(Format.agoLabel(nowMs - Double(row.created_at)))"
+        guard let ended = row.ended_at else { return "\(shared) · until \(expiryLabel(Double(row.expires_at), now: now))" }
+        return "\(shared) · for \(Format.durationLabel(Double(ended - row.created_at)))"
+    }
+
+    /// A session's notifications as the toggle shows them.
+    enum Notifications: Equatable {
+        case on, muted
+        /// A live share link: devd sends none, and the toggle cannot turn them on.
+        case offWhileShared
+    }
+
+    /// nil when devd does not report the mute (`notify_muted` missing: a devd without the route), so no toggle is
+    /// offered. Sharing wins over the owner's mute, by the server's `shared` flag alone (devd notify.ts mutedReason).
+    static func notifications(_ session: SessionLive) -> Notifications? {
+        guard let muted = session.notify_muted else { return nil }
+        if session.shared == true { return .offWhileShared }
+        return muted == 1 ? .muted : .on
     }
     static let notifySharedNote = "Off while the session is shared"
     static let notifyNote = "Done, blocked, stuck, CI failed and schedule alerts. Approval requests always come through."
+
+    /// devd no longer knows a rebuild the app was following — 1:1 `REBUILD_LOST`.
+    static let rebuildLost = "devd no longer knows how this rebuild went (devd restarted?) — check the session before sharing it."
 
     /// Link state in the share sheet. An unreadable `url` from the server is an error, NOT a reason to offer
     /// "Create link" again (a second click would create another live share).
@@ -832,7 +847,7 @@ struct ShareSessionSheet: View {
                             Label("Share link", systemImage: "square.and.arrow.up")
                         }
                         #endif
-                        Text("This link is shown only now. Revoke it any time under Active shares.")
+                        Text("This link is shown only now. Revoke it any time under Sharing.")
                             .font(Theme.F.meta)
                             .foregroundStyle(Theme.C.mutedForeground)
                     }

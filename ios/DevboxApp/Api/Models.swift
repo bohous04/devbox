@@ -107,7 +107,7 @@ struct SessionLive: Decodable {
     /// 1 = the owner muted the session's notifications (devd/src/db.ts `notify_muted`); nil from an older devd.
     let notify_muted: Int?
     /// A live share link exists, so devd sends none of its notifications (devd/src/notify.ts mutedReason); nil from
-    /// an older devd.
+    /// an older devd. The server's flag is the only rule the apps follow.
     let shared: Bool?
 
     private enum CodingKeys: String, CodingKey {
@@ -624,6 +624,21 @@ struct ShareHistoryRow: Decodable, Identifiable {
     let revoked_at: Int?
     let status: Status
     let ended_at: Int?
+}
+
+/// `GET /api/sessions/:id/rebuild-progress` (devd sessions.ts `RebuildProgress`), narrowed to how it ended: the apps
+/// show a running rebuild as one progress state, without the dashboard's step list.
+struct RebuildProgressResponse: Decodable {
+    struct Progress: Decodable {
+        struct Outcome: Decodable {
+            let ok: Bool
+            let error: String?
+        }
+        /// nil while the rebuild runs.
+        let outcome: Outcome?
+    }
+    /// nil = devd knows no rebuild of the session (none started, or its outcome expired).
+    let progress: Progress?
 }
 
 /// `POST /api/shares/:id/extend` response: the share's new end (the link stays the same).

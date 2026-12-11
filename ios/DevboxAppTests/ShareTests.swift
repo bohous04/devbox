@@ -293,6 +293,90 @@ final class ShareTests: XCTestCase {
         XCTAssertEqual(req.httpMethod, "POST")
     }
 
+    // MARK: - Background rebuild (DevdClient.startRebuild / rebuildProgress, RebuildFollower)
+
+    func testStartRebuildPostsBackgroundAndAccepts202() async throws {
+        let client = makeClient { _ in .init(statusCode: 202, data: #"{"started":true}"#.data(using: .utf8)!) }
+
+        try await client.startRebuild("dev-x")
+
+        let req = try XCTUnwrap(MockURLProtocol.capturedRequests.first)
+        XCTAssertEqual(req.url?.path, "/api/sessions/dev-x/recreate")
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(bodyJSON(req)["background"] as? Bool, true)
+    }
+
+    /// A 409 because a rebuild already runs is a start (the web's rebuildRunning); any other 409 stays an error.
+    func testStartRebuild409CountsAsStartedOnlyWhileOneRuns() async throws {
+        let running = makeClient { req in
+            req.httpMethod == "POST"
+                ? .init(statusCode: 409, data: #"{"error":"a rebuild of this session is already running","running":true}"#.data(using: .utf8)!)
+                : .init(statusCode: 200, data: #"{"progress":{"phases":[],"now":5}}"#.data(using: .utf8)!)
+        }
+        try await running.startRebuild("dev-x")
+        XCTAssertEqual(MockURLProtocol.capturedRequests.last?.url?.path, "/api/sessions/dev-x/rebuild-progress")
+
+        let refused = makeClient { req in
+            req.httpMethod == "POST"
+                ? .init(statusCode: 409, data: #"{"error":"Recreate is not available on InstaBox"}"#.data(using: .utf8)!)
+                : .init(statusCode: 200, data: #"{"progress":null}"#.data(using: .utf8)!)
+        }
+        do {
+            try await refused.startRebuild("dev-x")
+            XCTFail("expected error")
+        } catch {
+            XCTAssertEqual(errorText(error), "Recreate is not available on InstaBox")
+        }
+    }
+
+    func testRebuildProgressDecodesOutcomeAndNull() async throws {
+        let done = makeClient { _ in .init(statusCode: 200, data: #"{"progress":{"phases":[{"step":"container","startedAt":1,"endedAt":2}],"now":3,"outcome":{"ok":false,"error":"boom"}}}"#.data(using: .utf8)!) }
+        let progress = try await done.rebuildProgress("dev-x")
+        XCTAssertEqual(progress?.outcome?.ok, false)
+        XCTAssertEqual(progress?.outcome?.error, "boom")
+        let none = makeClient { _ in .init(statusCode: 200, data: #"{"progress":null}"#.data(using: .utf8)!) }
+        let missing = try await none.rebuildProgress("dev-x")
+        XCTAssertNil(missing)
+    }
+
+    /// Follows the progress until its outcome: a success drops the row's state, a failure says why.
+    @MainActor
+    func testRebuildFollowerReportsTheOutcome() async throws {
+        for (outcome, expected) in [(#"{"ok":true}"#, nil as RebuildFollower.State?),
+                                    (#"{"ok":false,"error":"backup failed"}"#, .failed("Rebuild failed: backup failed"))] {
+            let polls = Counter()
+            let client = makeClient { req in
+                if req.httpMethod == "POST" { return .init(statusCode: 202, data: #"{"started":true}"#.data(using: .utf8)!) }
+                let body = polls.next() < 2 ? #"{"progress":{"phases":[],"now":1}}"# : #"{"progress":{"phases":[],"now":2,"outcome":\#(outcome)}}"#
+                return .init(statusCode: 200, data: body.data(using: .utf8)!)
+            }
+            let follower = RebuildFollower()
+            follower.pollInterval = .milliseconds(5)
+            let finished = expectation(description: "finished")
+            follower.start("dev-x", client: client) { finished.fulfill() }
+            XCTAssertEqual(follower.states["dev-x"], .running(lostContact: nil))
+            await fulfillment(of: [finished], timeout: 5)
+            XCTAssertEqual(follower.states["dev-x"], expected)
+        }
+    }
+
+    /// devd forgetting a rebuild it was reporting is said, not followed forever.
+    @MainActor
+    func testRebuildFollowerSaysWhenDevdForgetsTheRebuild() async throws {
+        let polls = Counter()
+        let client = makeClient { req in
+            if req.httpMethod == "POST" { return .init(statusCode: 202) }
+            let body = polls.next() == 1 ? #"{"progress":{"phases":[],"now":1}}"# : #"{"progress":null}"#
+            return .init(statusCode: 200, data: body.data(using: .utf8)!)
+        }
+        let follower = RebuildFollower()
+        follower.pollInterval = .milliseconds(5)
+        let finished = expectation(description: "finished")
+        follower.start("dev-x", client: client) { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertEqual(follower.states["dev-x"], .failed(ShareView.rebuildLost))
+    }
+
     // MARK: - Notifications mute, share history and extend (sharing overview)
 
     private func session(_ extra: String) throws -> SessionLive {
@@ -313,14 +397,31 @@ final class ShareTests: XCTestCase {
         XCTAssertNil(old.shared)
     }
 
-    /// Sharing wins over the owner's mute (dashboard notificationsOff).
-    func testNotificationsOffRules() throws {
-        XCTAssertNil(ShareView.notificationsOff(try session(#","notify_muted":0,"shared":false"#)))
-        XCTAssertNil(ShareView.notificationsOff(try session("")))
-        XCTAssertEqual(ShareView.notificationsOff(try session(#","notify_muted":1,"shared":false"#)), .muted)
-        XCTAssertEqual(ShareView.notificationsOff(try session(#","notify_muted":0,"shared":true"#)), .shared)
-        XCTAssertEqual(ShareView.notificationsOff(try session(#","notify_muted":1,"shared":true"#)), .shared)
+    /// Sharing wins over the owner's mute (dashboard notificationsOff), by the server's flag alone; a devd that does
+    /// not report the mute gets no toggle.
+    func testNotificationsRules() throws {
+        XCTAssertEqual(ShareView.notifications(try session(#","notify_muted":0,"shared":false"#)), .on)
+        XCTAssertEqual(ShareView.notifications(try session(#","notify_muted":0"#)), .on)
+        XCTAssertEqual(ShareView.notifications(try session(#","notify_muted":1,"shared":false"#)), .muted)
+        XCTAssertEqual(ShareView.notifications(try session(#","notify_muted":0,"shared":true"#)), .offWhileShared)
+        XCTAssertEqual(ShareView.notifications(try session(#","notify_muted":1,"shared":true"#)), .offWhileShared)
+        XCTAssertNil(ShareView.notifications(try session("")))
+        XCTAssertNil(ShareView.notifications(try session(#","shared":true"#)))
         XCTAssertEqual(ShareView.notifySharedNote, "Off while the session is shared")
+    }
+
+    /// The web's label rule: nickname (trimmed, non-empty), else repo, else the session id.
+    func testShareLabelRule() {
+        XCTAssertEqual(ShareView.label(name: " web ", repo: "shop", sessionId: "dev-x"), "web")
+        XCTAssertEqual(ShareView.label(name: "  ", repo: "shop", sessionId: "dev-x"), "shop")
+        XCTAssertEqual(ShareView.label(name: nil, repo: "shop", sessionId: "dev-x"), "shop")
+        XCTAssertEqual(ShareView.label(name: nil, repo: nil, sessionId: "dev-x"), "dev-x")
+    }
+
+    func testLiveSharesDropExpiredRows() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let rows = [share("a", session: "dev-x", expires: 2_000_000), share("b", session: "dev-y", expires: 500_000)]
+        XCTAssertEqual(ShareView.liveShares(rows, now: now).map(\.id), ["a"])
     }
 
     func testCanShareOnlyRunningNonInstaboxSessions() throws {
@@ -367,8 +468,8 @@ final class ShareTests: XCTestCase {
         XCTAssertNil(rows[0].ended_at)
         XCTAssertEqual(rows[1].ended_at, 5)
         XCTAssertEqual(rows[1].revoked_at, 5)
-        XCTAssertEqual(SharingScreen.historyLabel(rows[0]), "web")
-        XCTAssertEqual(SharingScreen.historyLabel(rows[1]), "dev-gone")
+        XCTAssertEqual(ShareView.label(name: rows[0].name, repo: rows[0].repo, sessionId: rows[0].session_id), "web")
+        XCTAssertEqual(ShareView.label(name: rows[1].name, repo: rows[1].repo, sessionId: rows[1].session_id), "dev-gone")
     }
 
     /// The status is required: a row without it is an error, not a guess.
@@ -383,11 +484,11 @@ final class ShareTests: XCTestCase {
         let ended = try JSONDecoder().decode(ShareHistoryRow.self, from: """
         {"id":"s1","session_id":"dev-x","created_at":\(ms(9, 5)),"expires_at":\(ms(10, 0)),"revoked_at":null,"name":null,"repo":"r","status":"expired","ended_at":\(ms(10, 0))}
         """.data(using: .utf8)!)
-        XCTAssertEqual(SharingScreen.historyLine(ended, now: now), "Created 09:05 · ended 10:00")
+        XCTAssertEqual(ShareView.historyLine(ended, now: now), "Shared 2 h ago · for 55 min")
         let live = try JSONDecoder().decode(ShareHistoryRow.self, from: """
         {"id":"s2","session_id":"dev-x","created_at":\(ms(11, 30)),"expires_at":\(ms(15, 0)),"revoked_at":null,"name":null,"repo":"r","status":"live","ended_at":null}
         """.data(using: .utf8)!)
-        XCTAssertEqual(SharingScreen.historyLine(live, now: now), "Created 11:30 · until 15:00")
+        XCTAssertEqual(ShareView.historyLine(live, now: now), "Shared 30 min ago · until 15:00")
     }
 
     func testExtendSharePostsMinutesAndDecodesNewEnd() async throws {
@@ -430,4 +531,12 @@ final class ShareTests: XCTestCase {
         comps.year = year; comps.month = month; comps.day = day; comps.hour = hour; comps.minute = minute
         return Calendar.current.date(from: comps)!
     }
+}
+
+/// A count the mock's handler bumps from URLSession's threads.
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    /// Counts one more and returns the new count.
+    func next() -> Int { lock.withLock { count += 1; return count } }
 }

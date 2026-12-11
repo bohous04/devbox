@@ -133,14 +133,15 @@ final class MacSessionActionsTests: XCTestCase {
         XCTAssertNil(unknown.notifications)
         let plain = menu(.chat, "claude")
         XCTAssertFalse(plain.canShare, "Facts default to not shareable")
-        XCTAssertEqual(plain.notifications, .on)
-        func facts(_ off: ShareView.NotificationsOff?) -> M.Menu {
+        XCTAssertNil(plain.notifications, "no toggle when devd does not report the mute")
+        func facts(_ notifications: ShareView.Notifications?) -> M.Menu {
             M.menu(sessionId: "dev-shop-cms", runtime: .tmux, agent: "claude",
-                   facts: M.Facts(accountId: nil, canShare: true, notificationsOff: off), claude: accounts, codex: codexAccounts)
+                   facts: M.Facts(accountId: nil, canShare: true, notifications: notifications), claude: accounts, codex: codexAccounts)
         }
-        XCTAssertTrue(facts(nil).canShare)
+        XCTAssertTrue(facts(.on).canShare)
+        XCTAssertEqual(facts(.on).notifications, .on)
         XCTAssertEqual(facts(.muted).notifications, .muted)
-        XCTAssertEqual(facts(.shared).notifications, .offWhileShared)
+        XCTAssertEqual(facts(.offWhileShared).notifications, .offWhileShared)
     }
 
     func testRequestShareOpensTheShareSheet() throws {
