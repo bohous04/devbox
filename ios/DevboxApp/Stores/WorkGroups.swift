@@ -108,6 +108,22 @@ enum WorkGroups {
     /// A `.tools` fold's line: "Used 15 tools".
     static func toolsLabel(_ count: Int) -> String { "Used \(count) \(count == 1 ? "tool" : "tools")" }
 
+    private static let runningVerb: [String: String] = [
+        "Ran": "Running", "Read": "Reading", "Edited": "Editing", "Wrote": "Writing", "Deleted": "Deleting", "Moved": "Moving",
+        "Searched for": "Searching for", "Searched": "Searching", "Listed": "Listing", "Fetched": "Fetching",
+        "Searched the web for": "Searching the web for", "Ran agent": "Running agent", "Updated the plan": "Updating the plan",
+    ]
+
+    /// The call a working fold is on now, for its collapsed line ("Running `bun test`"); nil when none runs. An MCP or
+    /// unknown tool's "verb" is its own name ("docs · search"), which has no tense, so it stays as it is, and its target
+    /// (the raw input) is left out: the name says enough in one line, and opening the fold shows the input (workGroups.ts).
+    static func runningTool(_ items: [ThreadItem]) -> ToolLabel? {
+        guard let now = items.last(where: { $0.kind == .tool && $0.status == .streaming }) else { return nil }
+        let label = ToolLabel(now.tool, now.input)
+        return ToolLabel(kind: label.kind, verb: runningVerb[label.verb] ?? label.verb, target: label.kind == .other ? "" : label.target,
+                         code: label.code)
+    }
+
     /// After older items went in front, the row showing what `old` showed: the same row, else the `.tools` fold that
     /// now holds its first call under a new id (older calls went in front of it), else the fold its run became (a run
     /// whole only now folds its work). nil when none is there.

@@ -128,10 +128,13 @@ export function stuckText(s: NotifySession): { title: string; message: string } 
 }
 
 export type LiveAgentStatus = "working" | "waiting" | "done" | "failed" | "unknown" | "stalled";
-/** `statusSince` = the last state TRANSITION (not the last hook); `reason` = why it waits, otherwise null. */
+/** `statusSince` = the last state TRANSITION (not the last hook); `reason` = why it waits, otherwise null.
+ *  `finishedAt`: the turn stopped then and "finished" only waits out the quiet window (still `working`, so a turn that
+ *  goes on right away sends no push); the inbox already counts it as done (tmuxAttention). Absent otherwise. */
 export interface AgentLiveSnapshot {
   status: LiveAgentStatus; body: string; reason: string | null;
   startedAt: number; updatedAt: number; statusSince: number;
+  finishedAt?: number;
 }
 
 // A working agent from which no hook or metric has arrived for this long is reported in the Live Activity
@@ -176,6 +179,7 @@ interface SessionState {
   session: NotifySession;
   important: boolean;
   pendingDoneAt: number | null;
+  finishedAt: number | null;     // when the turn whose "finished" is pending ended (read only while pendingDoneAt is set)
   lastBlockedAt: number;
   lastHookAt: number;
   lastStopAt: number;
@@ -261,7 +265,7 @@ export class AgentEventHub {
   private freshState(session: NotifySession, important: boolean, live: AgentLiveSnapshot): SessionState {
     return {
       live, waits: new Map(), openCalls: new Set(), promptId: null, completionAllowed: true,
-      session, important, pendingDoneAt: null, lastBlockedAt: 0, lastHookAt: 0, lastStopAt: 0, lastPromptAt: 0,
+      session, important, pendingDoneAt: null, finishedAt: null, lastBlockedAt: 0, lastHookAt: 0, lastStopAt: 0, lastPromptAt: 0,
       inflight: 0, lastSubagentAt: 0, stalled: false, deferredStopAt: null, teammates: 0, mainAgentSessionId: null, lastBackgroundTasks: undefined,
       prHeldSince: null,
     };
@@ -298,9 +302,13 @@ export class AgentEventHub {
     let snap: AgentLiveSnapshot | null = st ? { ...st.live } : null;
     if (snap && stalledSince !== null)
       snap = { ...snap, status: "stalled", body: "May be stuck", reason: null, statusSince: stalledSince };
+    // A "finished" held for CI is not one the quiet window is about to send.
+    if (snap && st && snap.status === "working" && st.pendingDoneAt !== null && st.prHeldSince === null && st.finishedAt !== null)
+      snap = { ...snap, finishedAt: st.finishedAt };
     const ssh = this.ssh.get(sessionId);
     if (ssh) {
-      const base: AgentLiveSnapshot = snap
+      // A pending SSH approval is not a finished turn: finishedAt stays off the waiting snapshot.
+      const { finishedAt: _, ...base }: AgentLiveSnapshot = snap
         ?? { status: "unknown", body: "", reason: null, startedAt: ssh.since, updatedAt: ssh.since, statusSince: ssh.since };
       snap = {
         ...base, status: "waiting", body: "Waiting for SSH key approval",
@@ -339,9 +347,10 @@ export class AgentEventHub {
   // Writes TO THE DB only on a TRANSITION (the status changes) — not on every hook. Reading
   // after a restart (loadPersisted) thus gets exactly what `liveSnapshot` would have returned
   // just before the crash, without having to write on every hook (the live DB has expensive writes).
-  private live(st: SessionState, status: LiveAgentStatus, body: string, at: number, reason: string | null = null): void {
+  /** `since`: when a changed state began, if not `at` (a done that began when its turn stopped). */
+  private live(st: SessionState, status: LiveAgentStatus, body: string, at: number, reason: string | null = null, since = at): void {
     const changed = status !== st.live.status;
-    const statusSince = changed ? at : st.live.statusSince;
+    const statusSince = changed ? since : st.live.statusSince;
     st.live = { ...st.live, status, body, reason, updatedAt: at, statusSince };
     if (changed) this.persist(st);
   }
@@ -701,10 +710,14 @@ export class AgentEventHub {
         });
         this.d.onPrHoldExpired?.(id);
       }
-      const ciFailed = st.prHeldSince !== null && checks === "failure";
+      const held = st.prHeldSince !== null;
+      const ciFailed = held && checks === "failure";
+      // Done since the turn stopped, as the snapshot showed it through the quiet window (finishedAt); one held for CI
+      // finishes now, when its checks did.
+      const since = held || st.finishedAt === null ? now : st.finishedAt;
       st.pendingDoneAt = null;
       st.prHeldSince = null;
-      this.live(st, "done", "Work finished", now);
+      this.live(st, "done", "Work finished", now, null, since);
       done.push(id);
       // A snoozed session's completion is silent, and so is one CI failed after holding it ("CI failed" went out);
       // it still counts as done (autoEnd, the log).
@@ -752,6 +765,8 @@ export class AgentEventHub {
       });
     }
     st.pendingDoneAt = now + (this.d.quietMs ?? 20_000);
+    // Now, not endedAt: a stop deferred for a subagent finishes when that one did (the inbox shows it from here).
+    st.finishedAt = now;
   }
 
   private blocked(st: SessionState, kind: BlockedKind, now: number, log: (d: NotifyDecision, r?: string) => void): void {

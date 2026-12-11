@@ -292,6 +292,17 @@ struct ChatScreen: View {
                             }
                         }
                     }
+                    // The thread's end says the agent is at work, as the CLI's spinner line does, whether or not a
+                    // call shows its own progress above.
+                    if !t.items.isEmpty, MirrorView.working(store.mirror, thread: t) {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini).accessibilityHidden(true)
+                            Text("Working…")
+                        }
+                        .font(.system(size: ChatType.s(14)))
+                        .foregroundStyle(Theme.C.mutedForeground)
+                        .accessibilityElement(children: .combine)
+                    }
                     if !t.background.isEmpty {
                         Text("background: \(t.background.map(\.label).joined(separator: ", "))")
                             .font(Theme.F.meta).foregroundStyle(Theme.C.mutedForeground)
@@ -322,8 +333,8 @@ struct ChatScreen: View {
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .modifier(MacTopEdgeEffect())
-            // lastSeq moves with events; a notice adds an item without one.
-            .onChange(of: [t.lastSeq, t.items.count]) { _, _ in
+            // lastSeq moves with events; a notice adds an item without one; the Working… row comes with the pane's status.
+            .onChange(of: [t.lastSeq, t.items.count, MirrorView.working(store.mirror, thread: t) ? 1 : 0]) { _, _ in
                 if atEnd { proxy.scrollTo("end", anchor: .bottom) }
             }
             .onChange(of: revealChanges + ownReveal) { _, _ in

@@ -98,7 +98,15 @@ export function tmuxAttention(live: AgentLiveSnapshot | null, pr: PrHold | null 
     case "failed":
       return seen ? prAttention(pr, since) ?? { section: "idle", reason: null, since } : { section: "needs_you", reason: "failed", since };
     case "done": return prAttention(pr, since) ?? (seen ? { section: "idle", reason: null, since } : { section: "needs_you", reason: "completed", since });
-    case "working":
+    case "working": {
+      // Stopped, "finished" only waits out the quiet window: done for the inbox from the stop, so the row moves now.
+      const at = live.finishedAt;
+      if (at !== undefined) {
+        const seenIt = seenAt !== null && seenAt >= at;
+        return prAttention(pr, at) ?? (seenIt ? { section: "idle", reason: null, since: at } : { section: "needs_you", reason: "completed", since: at });
+      }
+      return { section: "working", reason: "running", since };
+    }
     case "stalled": return { section: "working", reason: "running", since };
     // Unknown (after a devd restart) says nothing about when the last run ended: any seen failure stands.
     case "unknown": return prAttention(pr, 0) ?? { section: "idle", reason: null, since };

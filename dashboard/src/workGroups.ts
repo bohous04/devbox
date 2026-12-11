@@ -156,6 +156,22 @@ export function toolLabel(tool: string | undefined, input: unknown): ToolLabel {
   }
 }
 
+const RUNNING_VERB: Record<string, string> = {
+  Ran: "Running", Read: "Reading", Edited: "Editing", Wrote: "Writing", Deleted: "Deleting", Moved: "Moving",
+  "Searched for": "Searching for", Searched: "Searching", Listed: "Listing", Fetched: "Fetching",
+  "Searched the web for": "Searching the web for", "Ran agent": "Running agent", "Updated the plan": "Updating the plan",
+};
+
+/** The call a working fold is on now, for its collapsed line ("Running `bun test`"); null when none runs. An MCP or
+ *  unknown tool's "verb" is its own name ("docs · search"), which has no tense, so it stays as it is, and its target
+ *  (the raw input) is left out: the name says enough in one line, and opening the fold shows the input. */
+export function runningTool(items: ThreadItem[]): ToolLabel | null {
+  const now = items.findLast((i) => i.kind === "tool" && i.status === "streaming");
+  if (now === undefined) return null;
+  const label = toolLabel(now.tool, now.input);
+  return { ...label, verb: RUNNING_VERB[label.verb] ?? label.verb, target: label.kind === "other" ? "" : label.target };
+}
+
 /** One line for an unknown tool's input: its command, file or pattern when it has one, otherwise the JSON. */
 export function inputSummary(input: unknown): string {
   if (input !== null && typeof input === "object") {
