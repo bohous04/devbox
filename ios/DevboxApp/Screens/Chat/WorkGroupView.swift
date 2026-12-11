@@ -86,25 +86,23 @@ struct ToolsGroupView: View, Equatable {
 
     private var running: Bool { tools.items.contains { $0.item.status == .streaming } }
     private var failed: Int { WorkGroups.failures(tools.items.map(\.item)) }
+    private var now: ToolLabel? { WorkGroups.runningTool(tools.items.map(\.item)) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { withAnimation(.snappy) { open.toggle() } } label: {
-                // One line while it fits; at large Dynamic Type the failure count moves to a second line instead of
-                // being cut (WorkGroupView).
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        spinner
+                HStack(spacing: 6) {
+                    spinner
+                    // One line while it fits; at large Dynamic Type the failure count moves to a second line instead
+                    // of being cut (WorkGroupView). It takes its room first; the running call gets what is left.
+                    ViewThatFits(in: .horizontal) {
                         label(sameLine: true).lineLimit(1).fixedSize()
-                        chevron
-                        Spacer(minLength: 0)
-                    }
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        spinner
                         label(sameLine: false)
-                        chevron
-                        Spacer(minLength: 0)
                     }
+                    .layoutPriority(1)
+                    if !open, let now { runningCall(now) }
+                    chevron
+                    Spacer(minLength: 0)
                 }
                 .font(.system(size: ChatType.s(14)))
                 .foregroundStyle(open ? Theme.C.foreground : Theme.C.mutedForeground)
@@ -124,6 +122,24 @@ struct ToolsGroupView: View, Equatable {
 
     @ViewBuilder private var spinner: some View {
         if running { ProgressView().controlSize(.mini).accessibilityLabel("running") }
+    }
+
+    /// "· Running `bun test`": what the fold is doing now, cut to fit, never wrapped.
+    private func runningCall(_ now: ToolLabel) -> some View {
+        HStack(spacing: 6) {
+            Text("·").foregroundStyle(Theme.C.mutedForeground.opacity(0.6)).accessibilityHidden(true)
+            Text(now.verb).lineLimit(1).layoutPriority(1)
+            if !now.target.isEmpty {
+                if now.code {
+                    Text(now.target).font(.system(size: ChatType.s(13), design: .monospaced)).foregroundStyle(Theme.C.foreground.opacity(0.85))
+                        .lineLimit(1).truncationMode(.tail)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Theme.C.muted, in: RoundedRectangle(cornerRadius: 5))
+                } else {
+                    Text(now.target).foregroundStyle(Theme.C.foreground.opacity(0.85)).lineLimit(1).truncationMode(.tail)
+                }
+            }
+        }
     }
 
     private var chevron: some View {

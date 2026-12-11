@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { RunRow, ThreadItem } from "../../shared/thread";
 import cases from "../../shared/fixtures/housekeeping-notices.json";
-import { type ThreadRow, opensTurn, rowKey, shortDuration, threadRows, toolLabel, toolsLabel, workLabel, workSummary } from "./workGroups";
+import { type ThreadRow, opensTurn, rowKey, runningTool, shortDuration, threadRows, toolLabel, toolsLabel, workLabel, workSummary } from "./workGroups";
 
 let seq = 0;
 const item = (runId: string | null, kind: ThreadItem["kind"], extra: Partial<ThreadItem> = {}): ThreadItem =>
@@ -66,6 +66,17 @@ test("workLabel and shortDuration", () => {
   expect(workLabel("completed", 134_000)).toBe("Worked for 2m 14s");
   expect(workLabel("interrupted", 5_000)).toBe("Stopped after 5s");
   expect(workLabel("failed", null)).toBe("Failed");
+});
+
+test("runningTool: the call a fold is on now, in the present tense; none when nothing runs", () => {
+  const done = item("a", "tool", { tool: "Read", input: { file_path: "/w/a.md" } });
+  expect(runningTool([done])).toBeNull();
+  expect(runningTool([done, item("a", "tool", { tool: "Bash", input: { command: "bun test\nmore" }, status: "streaming" })]))
+    .toEqual({ kind: "command", verb: "Running", target: "bun test", code: true });
+  expect(runningTool([item("a", "tool", { tool: "Grep", input: { pattern: "TODO" }, status: "streaming" })])).toMatchObject({ verb: "Searching for", target: "TODO" });
+  expect(runningTool([item("a", "tool", { tool: "Edit", input: { file_path: "/w/q.ts" }, status: "streaming" })])).toMatchObject({ verb: "Editing", target: "q.ts" });
+  // An MCP tool has no tense: it keeps its own name.
+  expect(runningTool([item("a", "tool", { tool: "mcp__docs__search", input: { q: "x" }, status: "streaming" })])).toMatchObject({ verb: "docs · search" });
 });
 
 test("toolLabel: Claude, Codex, ACP and MCP tools", () => {

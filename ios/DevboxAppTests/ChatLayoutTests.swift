@@ -5,9 +5,9 @@ import XCTest
 /// workGroups.test.ts, threadTitle.test.ts and markdown.test.ts.
 final class ChatLayoutTests: XCTestCase {
     private func item(_ seq: Int, _ run: String?, _ kind: ThreadItem.Kind, text: String = "", tool: String? = nil,
-                      input: JSONValue? = nil, isError: Bool? = nil) -> ThreadItem {
+                      input: JSONValue? = nil, isError: Bool? = nil, status: ThreadItem.Status = .done) -> ThreadItem {
         ThreadItem(seq: seq, runId: run, itemId: "\(seq)", kind: kind, text: text, tool: tool, input: input, output: nil,
-                   isError: isError, status: .done, attachments: nil, ts: seq)
+                   isError: isError, status: status, attachments: nil, ts: seq)
     }
 
     private func run(_ id: String, _ status: RunRow.Status, start: Int? = 1_000, end: Int? = 135_000) -> RunRow {
@@ -50,6 +50,18 @@ final class ChatLayoutTests: XCTestCase {
         XCTAssertEqual(shape(more), ["1", "tools[2,3,4,11]"])
         XCTAssertEqual(WorkGroups.toolsLabel(1), "Used 1 tool")
         XCTAssertEqual(WorkGroups.toolsLabel(15), "Used 15 tools")
+    }
+
+    /// The call a fold is on now, in the present tense; none when nothing runs (workGroups.test.ts).
+    func testRunningToolNamesTheCallInProgress() {
+        let done = item(1, "a", .tool, tool: "Read", input: .object(["file_path": .string("/w/a.md")]))
+        XCTAssertNil(WorkGroups.runningTool([done]))
+        let bash = item(2, "a", .tool, tool: "Bash", input: .object(["command": .string("bun test\nmore")]), status: .streaming)
+        XCTAssertEqual(WorkGroups.runningTool([done, bash]), ToolLabel(kind: .command, verb: "Running", target: "bun test", code: true))
+        XCTAssertEqual(WorkGroups.runningTool([item(3, "a", .tool, tool: "Grep", input: .object(["pattern": .string("TODO")]), status: .streaming)])?.verb, "Searching for")
+        XCTAssertEqual(WorkGroups.runningTool([item(4, "a", .tool, tool: "Edit", input: .object(["file_path": .string("/w/q.ts")]), status: .streaming)])?.verb, "Editing")
+        // An MCP tool has no tense: it keeps its own name.
+        XCTAssertEqual(WorkGroups.runningTool([item(5, "a", .tool, tool: "mcp__docs__search", input: .object(["q": .string("x")]), status: .streaming)])?.verb, "docs · search")
     }
 
     /// After older calls went in front of a tools fold (a new first call, so a new id), the fold is found again; a
