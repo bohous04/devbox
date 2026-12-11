@@ -64,6 +64,29 @@ test("a prompt or a subagent in the quiet window takes the finish back", () => {
   expect(hub.liveSnapshot(row.id)?.finishedAt).toBeUndefined();
 });
 
+test("a stop deferred for a subagent whose end got lost finishes when the sweep gives up on it, not at the old stop", () => {
+  const { row, hub, tick, now } = fixture();
+  hub.handle(row, "user_prompt_submit");
+  hub.handle(row, "subagent_start");
+  hub.handle(row, "stop"); // deferred: the subagent still runs
+  expect(hub.liveSnapshot(row.id)?.finishedAt).toBeUndefined();
+  tick(11 * 60_000);
+  hub.sweep(); // arms the finish
+  const armedAt = now();
+  tick(20_000);
+  hub.sweep();
+  expect(hub.liveSnapshot(row.id)).toMatchObject({ status: "done", statusSince: armedAt });
+});
+
+test("an SSH approval over a finishing turn is a request, without the finish", () => {
+  const { row, hub } = fixture();
+  hub.handle(row, "stop");
+  hub.setSshWaiting(row.id, "infra-root · root@1.2.3.4:22");
+  const snap = hub.liveSnapshot(row.id)!;
+  expect(snap.status).toBe("waiting");
+  expect(snap.finishedAt).toBeUndefined();
+});
+
 test("user_prompt_submit cancels a pending done and writes last_active_at", () => {
   const { db, row, hub, notified, tick, now } = fixture();
   hub.handle(row, "stop");

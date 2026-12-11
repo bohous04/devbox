@@ -300,7 +300,8 @@ export class AgentEventHub {
       snap = { ...snap, finishedAt: st.finishedAt };
     const ssh = this.ssh.get(sessionId);
     if (ssh) {
-      const base: AgentLiveSnapshot = snap
+      // A pending SSH approval is not a finished turn: finishedAt stays off the waiting snapshot.
+      const { finishedAt: _, ...base }: AgentLiveSnapshot = snap
         ?? { status: "unknown", body: "", reason: null, startedAt: ssh.since, updatedAt: ssh.since, statusSince: ssh.since };
       snap = {
         ...base, status: "waiting", body: "Waiting for SSH key approval",
@@ -755,7 +756,8 @@ export class AgentEventHub {
       });
     }
     st.pendingDoneAt = now + (this.d.quietMs ?? 20_000);
-    st.finishedAt = endedAt;
+    // Now, not endedAt: a stop deferred for a subagent finishes when that one did (the inbox shows it from here).
+    st.finishedAt = now;
   }
 
   private blocked(st: SessionState, kind: BlockedKind, now: number, log: (d: NotifyDecision, r?: string) => void): void {
