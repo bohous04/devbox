@@ -165,6 +165,15 @@ test("tmux done and failed are needs-you until seen at or after statusSince; a r
   expect(tmuxAttention(live("failed"), { checks: "failure", since: 7 }, 0, 6)).toEqual({ section: "needs_you", reason: "ci-failed", since: 7 });
 });
 
+test("a tmux turn that stopped and only waits out the quiet window reads as done since its stop", () => {
+  const finishing: AgentLiveSnapshot = { status: "working", body: "", reason: null, startedAt: 1, updatedAt: 9, statusSince: 2, finishedAt: 7 };
+  expect(tmuxAttention(finishing)).toEqual({ section: "needs_you", reason: "completed", since: 7 });
+  // Seen before the stop does not cover it; seen at or after it does, as for done.
+  expect(tmuxAttention(finishing, null, 0, 6)).toEqual({ section: "needs_you", reason: "completed", since: 7 });
+  expect(tmuxAttention(finishing, null, 0, 7)).toEqual({ section: "idle", reason: null, since: 7 });
+  expect(tmuxAttention(finishing, { checks: "pending", since: 8 }, 0, 0)).toEqual({ section: "working", reason: "pr-checks", since: 8 });
+});
+
 test("a bridge log behind the store is needs-you", () => {
   const s = thread([started("r1"), completed("r1")]);
   s.markSeen(2);

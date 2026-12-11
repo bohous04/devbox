@@ -119,6 +119,30 @@ final class MirrorViewTests: XCTestCase {
         XCTAssertNil(MirrorView.headerState(nil, thread: nil, now: now))
     }
 
+    /// The thread's "Working…" row: a tmux session's from the pane (as the header), a chat session's from its runs.
+    func testTheWorkingRowFollowsThePaneOrTheRuns() throws {
+        func thread(_ status: String) throws -> ThreadSnapshot {
+            try JSONDecoder().decode(ThreadSnapshot.self, from: Data(#"""
+                {"lastSeq":2,"seenSeq":0,"items":[],"pending":[],"background":[],"native":null,"runs":[{"runId":"r","origin":"user",
+                "status":"\#(status)","harness":"claude","nativeThreadId":null,"model":null,"queuedAt":null,"startedAt":1,
+                "endedAt":null,"endedSeq":null,"usage":null,"error":null}]}
+                """#.utf8))
+        }
+        let running = try thread("running"), finished = try thread("completed")
+        XCTAssertTrue(MirrorView.working(with(live, activity: "busy"), thread: finished))
+        XCTAssertFalse(MirrorView.working(live, thread: running), "the pane says idle: the mirror's runs do not decide")
+        XCTAssertFalse(MirrorView.working(with(live, activity: "waiting"), thread: finished))
+        XCTAssertTrue(MirrorView.working(nil, thread: running), "a chat session")
+        XCTAssertFalse(MirrorView.working(nil, thread: finished))
+        let asking = try JSONDecoder().decode(ThreadSnapshot.self, from: Data(#"""
+            {"lastSeq":2,"seenSeq":0,"items":[],"background":[],"native":null,
+            "pending":[{"requestId":"q1","runId":"r","kind":"question","prompt":"ok?","options":[],"openedAt":2}],
+            "runs":[{"runId":"r","origin":"user","status":"running","harness":"claude","nativeThreadId":null,"model":null,
+            "queuedAt":null,"startedAt":1,"endedAt":null,"endedSeq":null,"usage":null,"error":null}]}
+            """#.utf8))
+        XCTAssertFalse(MirrorView.working(nil, thread: asking), "an open question waits on the owner")
+    }
+
     func testTheLockStaysUntilThePaneReallyChanges() {
         XCTAssertTrue(MirrorView.keepsLock(from: live, to: live))
         XCTAssertTrue(MirrorView.keepsLock(from: nil, to: live))

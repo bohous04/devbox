@@ -109,6 +109,13 @@ enum MirrorView {
         }
     }
 
+    /// Whether the thread ends in "Working…": a tmux session's pane says busy (its own status, as the header reads it),
+    /// a chat session has a run going and no open question (that one waits on the owner, the header says Needs you).
+    static func working(_ mirror: MirrorInfo?, thread: ThreadSnapshot) -> Bool {
+        if let mirror { return mirror.activity == "busy" }
+        return ThreadView.activeRun(thread) != nil && thread.pending.isEmpty
+    }
+
     /// devd repeats the info on every (re)connect: a refused send's lock goes only when the pane really changed.
     static func keepsLock(from old: MirrorInfo?, to new: MirrorInfo) -> Bool {
         guard let old else { return true }
