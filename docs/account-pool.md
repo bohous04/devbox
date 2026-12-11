@@ -51,6 +51,7 @@ Missing fields are filled with defaults, so it is enough to list what changes:
 | `hysteresisPct` | `10` | how many percentage points better a candidate must be to switch |
 | `cooldownMinutes` | `5` | minimum interval between switches |
 | `activePollSec` / `idlePollSec` | `60` / `300` | quota measurement cadence |
+| `autoSwitchChats` | `true` | chat sessions leave an exhausted account on their own, between turns (see below); must be `true` or `false` |
 
 A config change takes effect **immediately**, without restarting devd — `settings()` is read on every
 request.
@@ -59,6 +60,55 @@ The preferred account, the `spilloverPct`/`thresholdPct` thresholds, single-acco
 editor can also be controlled from the dashboard (Settings → "Account pool" section) — without
 editing the config by hand. `hysteresisPct`, `cooldownMinutes` and the poll intervals are
 not there, though; they remain config-only.
+
+## Chat sessions switch accounts on their own
+
+A chat session (runtime `chat`) is moved off an exhausted account automatically, so the pool works
+as one budget (`devd/src/chatAutoSwitch.ts`). It uses the same switch as the composer's account
+picker (`chatSwitch.ts`): the bridge applies it between turns and the DB follows its confirmation.
+**A running or queued turn is never touched**, nor is background work that holds the session (a
+wakeup/loop, a monitor, a background agent — the switch would close the CLI under it): the check
+simply waits for the next trigger. Other background work the agent started (a dev server) holds the
+threshold path too; a turn refused on the limit still moves the session, and the notice then says
+those background processes may have stopped.
+
+- **Triggers:** the end of every run, and every account-poller tick (30 s) for idle sessions.
+- **When:** the session's account is over `thresholdPct` (Codex: it reported its limit), or the run
+  that just ended failed on the usage limit (`run.failed` with `reason: "rate-limited"`).
+- **Where to:** what a lease would get (`chooseAccount`, preference and spillover included) with the
+  current account left out; Codex uses its own launch choice (`chooseCodexAccount`).
+  **Pins and single-account mode hold:** a pinned/solo session never leaves its account. For Codex
+  the preferred Codex account holds a session the same way.
+- **No flip-flop:** only an account over the threshold is left, and only for one under it. The
+  threshold path also waits `cooldownMinutes` after the session's last move; a rate-limited run does
+  not wait (its account just refused a turn).
+- **Accounts that refused a turn are remembered** (in devd's memory, for all sessions): they count as
+  exhausted until their measured limit resets, or, when the numbers lag behind, until 30 minutes have
+  passed **and** a successful measurement taken after the refusal shows them under the threshold. So
+  a session does not bounce A → B → A, and the "nowhere to go" notice stays one per episode. A devd
+  restart forgets them (the next refusal records them again).
+- **The user's choice wins:** an account the user picks in the composer is no longer held out, and the
+  session is left on it while it stays exhausted (also over the threshold, also after the cooldown).
+  Only when that account refuses a turn again, or recovers and later runs out anew, does the
+  automation act again. A manual pick clears that account's limit hold for all sessions; the manual
+  choice and the holds live in devd's memory only and are forgotten on a devd restart.
+- **The poller does not wait** for a switch: the sweep runs alongside. One session is never checked
+  twice at once. With `autoSwitchChats` on, chat sessions get no "switch it" notification at all (the
+  automation owns them); tmux sessions keep it.
+- **Visible:** one thread notice per switch, e.g. `Account switched automatically: max20 → pro2
+  (max20 at 93% of the weekly limit) · resumed`, plus a `chat-auto-switch` devd event. When the switch
+  follows the user's own message failing on the limit, the notice says it was **not** resent — the
+  user sends it again (not for a wakeup's or critic's run).
+- **Nowhere to go** (every allowed account exhausted, or a pin): no switch, one notice per
+  exhaustion episode with the next reset time.
+- **A failed switch** (bridge refused, profile missing) leaves the session where it is, says so once in
+  the thread (and one `failed` event per episode) and is tried again only after `cooldownMinutes`. A
+  link that is down or a switch the user started meanwhile is no failure: the next trigger tries
+  again. A Codex account the container does not mount is no target: the choice is made again without
+  it.
+- **Older bridges:** Claude's and Codex's `rate-limited` reason comes from bridge 1.12.0; a container
+  on an older image gets only the threshold path until it is recreated.
+- Off switch: `"autoSwitchChats": false`. tmux sessions are not switched automatically (see below).
 
 ## The account id is not just a label
 
@@ -290,7 +340,8 @@ right away.
 
 - **The mac shim does not install itself.** It sits in front of every `claude` launch
   (`~/.claude-pool/bin/claude` in PATH), so it is enabled deliberately.
-- **There is no automatic switching of a running session.** It stays manual via
+- **There is no automatic switching of a running tmux session** (chat sessions do switch, see
+  "Chat sessions switch accounts on their own"). It stays manual via
   `dev switch`, because a restart in the middle of a turn destroys that turn. In the dashboard a
   session has a "Switch account" button with the same effect (it also shows the account it
   runs on) — but only for a session that is in the pool at all; without an `accountId` there is

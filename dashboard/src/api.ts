@@ -6,7 +6,7 @@ import { normalizeForm, type DbCandidate, type DbDiscovery, type DbRequestRow, t
 import type { IbxJobDto, IbxStatusDto, PlacementDto } from "./instaboxView";
 import type { MirrorResponse } from "../../shared/mirror";
 import type { InboxItem, ThreadSnapshot } from "../../shared/thread";
-import type { ContinueResult, EndedSession } from "../../shared/ended";
+import type { ContinueRequest, ContinueResult, EndedSession } from "../../shared/ended";
 
 export interface SessionPort { host: number; container: number }
 export type ClaudeState = "working" | "waiting" | "idle";
@@ -639,8 +639,10 @@ export const api = {
   endedSession: (id: string) => j<EndedSession>(`/api/ended/${encodeURIComponent(id)}`),
   endedTranscript: (id: string, opts?: ThreadPage) => j<ThreadSnapshot>(`/api/ended/${encodeURIComponent(id)}/transcript${pageQuery(opts)}`),
   hideEnded: (id: string) => j<void>(`/api/ended/${encodeURIComponent(id)}/hide`, { method: "POST" }),
-  /** A new session in the same repo; the answer names the mode devd used and the session to open. */
-  continueEnded: (id: string) => j<ContinueResult>(`/api/ended/${encodeURIComponent(id)}/continue`, { method: "POST" }),
+  /** A new session in the same repo; the answer names the mode devd used and the session to open. `agent`: continue
+   *  in another agent (always a handoff, shared/ended.ts ContinueRequest); without it, the ended session's own. */
+  continueEnded: (id: string, agent?: AgentName) =>
+    j<ContinueResult>(`/api/ended/${encodeURIComponent(id)}/continue`, agent === undefined ? { method: "POST" } : post({ agent } satisfies ContinueRequest)),
   /** A tmux session was looked at: its current finish or failure is seen. 204; 409 not-a-tmux-session or
    *  session-ending; 404 unknown session. */
   tmuxSeen: (id: string) => j<void>(`/api/sessions/${encodeURIComponent(id)}/seen`, { method: "POST" }),

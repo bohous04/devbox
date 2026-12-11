@@ -185,7 +185,7 @@ export function SwitcherStatus({ target, targetErr, note, err, onRetry }: {
 
 /** One section of the menu. Disabled options show their reason inline (a disabled menu item gets no hover, and touch
  *  has none); a blocked section shows its reason under the title, unless it is the menu-wide block shown at the top. */
-function Section({ title, options, loadErr, blocked, current, render, onPick, nameTooltip = false }: {
+export function Section({ title, options, loadErr, blocked, current, render, onPick, nameTooltip = false }: {
   title: string;
   /** null = loading. */
   options: SwitchOption[] | null;

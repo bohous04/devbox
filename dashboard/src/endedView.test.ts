@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { EndedSession } from "../../shared/ended";
 import type { InboxItem } from "../../shared/thread";
 import {
-  canContinue, continueInFlight, endedMetaTail, continueLabel, continueOnce, endedAttachmentUrl, endedHref, endedSecondLine, endedTitle, openRequestLabel,
+  canContinue, continueAgentOptions, continueInFlight, endedMetaTail, continueLabel, continueOnce, endedAttachmentUrl, endedHref, endedSecondLine, endedTitle, openRequestLabel,
   keptWorktreeNote, settledShelf, transcriptNote, upsertEnded,
 } from "./endedView";
 
@@ -53,10 +53,24 @@ test("an open request in a transcript will never be answered; a transcript that 
   expect(canContinue(ended("e", 1, { transcript: "missing", continueMode: "resume" }))).toBe(true);
 });
 
+test("Continue in… offers the other agents, the ones the runtime cannot run disabled with devd's reason", () => {
+  const chat = continueAgentOptions(ended("e", 1));
+  expect(chat.map((o) => o.value)).toEqual(["claude-gemini", "claude-openrouter", "codex", "grok", "antigravity", "vibe"]);
+  expect(chat.filter((o) => o.disabled !== null).map((o) => [o.value, o.disabled])).toEqual([["antigravity", "Antigravity is not available in chat sessions yet"]]);
+  expect(chat.find((o) => o.value === "codex")).toEqual({ value: "codex", label: "Codex", detail: null, current: false, disabled: null, warning: null });
+  const tmux = continueAgentOptions(ended("e", 1, { runtime: "tmux", agent: "codex" }));
+  expect(tmux.map((o) => o.value)).toEqual(["claude", "claude-gemini", "claude-openrouter", "grok", "antigravity", "vibe"]);
+  expect(tmux.filter((o) => o.disabled !== null).map((o) => [o.value, o.disabled])).toEqual([["vibe", "Mistral Vibe runs only in chat sessions"]]);
+  // An agent this dashboard does not know leaves every known one to pick.
+  expect(continueAgentOptions(ended("e", 1, { agent: "later-agent" })).length).toBe(7);
+  // Another agent always gets the handoff, which needs the transcript.
+  expect(continueAgentOptions(ended("e", 1, { transcript: "missing", continueMode: "resume" }))).toEqual([]);
+});
+
 test("a second continue of the same transcript joins the one in flight", async () => {
   let calls = 0;
   let finish!: () => void;
-  const start = (id: string) => { calls++; return new Promise<{ mode: "handoff"; sessionId: string; runtime: "chat"; reason: null }>((r) => { finish = () => r({ mode: "handoff", sessionId: `${id}-new`, runtime: "chat", reason: null }); }); };
+  const start = (id: string) => { calls++; return new Promise<{ mode: "handoff"; sessionId: string; runtime: "chat"; reason: null; agent: string }>((r) => { finish = () => r({ mode: "handoff", sessionId: `${id}-new`, runtime: "chat", reason: null, agent: "claude" }); }); };
   const a = continueOnce("e1", start);
   const b = continueOnce("e1", start);
   expect(calls).toBe(1);

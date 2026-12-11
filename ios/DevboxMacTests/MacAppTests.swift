@@ -183,6 +183,17 @@ final class MacAppTests: XCTestCase {
                        "not measured yet")
     }
 
+    /// The usage bars under the shelves count in the estimate, all macOS 14 has (it cannot measure a list), so they are
+    /// not cut off there; a change of the bars re-measures from it.
+    func testTheUsageBarsCountInTheShelvesEstimate() {
+        let withBars = MacSidebarLayout.ShelfLayout(shelves: ["Settled"], rows: [], usageHeight: 98)
+        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: nil, layout: withBars),
+                       MacSidebarLayout.estimatedContent(headers: 1, rows: 0) + 98)
+        let measured = MacSidebarLayout.ShelfMeasure(layout: MacSidebarLayout.ShelfLayout(shelves: ["Settled"], rows: []), height: 60)
+        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: measured, layout: withBars),
+                       MacSidebarLayout.estimatedContent(headers: 1, rows: 0) + 98, "measured before the bars arrived")
+    }
+
     /// The pinned block is as tall as its content, up to 45 % of the sidebar; it scrolls inside beyond that.
     func testPinnedBlockGrowsUpTo45PercentOfTheSidebar() {
         XCTAssertEqual(MacSidebarLayout.shelfHeight(content: 90, sidebar: 800, chrome: 90), 90)

@@ -15,6 +15,10 @@ final class MacAppState: ObservableObject {
     /// Built per client; nil until the app is configured.
     @Published private(set) var inbox: InboxStore?
     @Published private(set) var live: LiveStore?
+    /// The account lists behind the sidebars' usage bars, polled once for every window: a sidebar coming back from
+    /// the dashboard shows them at once instead of growing a moment later.
+    @Published private(set) var usage: UsageBarsStore?
+    private var usagePoll: Task<Void, Never>?
     /// Each thread asked to come forward (openThread): the window showing it leaves its dashboard.
     let focusedThread = PassthroughSubject<String, Never>()
     /// Settle with undo and the tmux seen marker, for every window's sidebar.
@@ -136,18 +140,23 @@ final class MacAppState: ObservableObject {
         client = next
         inbox?.stop()
         live?.stop()
+        usagePoll?.cancel()
         windows.dropStores()
         guard let next else {
             inbox = nil
             live = nil
+            usage = nil
             return
         }
         let i = InboxStore(client: next)
         let l = LiveStore(client: next)
+        let u = UsageBarsStore()
         inbox = i
         live = l
+        usage = u
         i.start()
         l.start()
+        usagePoll = Task { await u.poll(next) }
     }
 }
 

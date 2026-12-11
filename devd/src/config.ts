@@ -10,7 +10,7 @@ export interface RepoRef { name: string; provider: Provider; repo?: string; clon
 export interface ProjectCfg { sources?: Source[]; repos?: RepoRef[] }
 export interface FolderCfg extends ProjectCfg { projects?: Record<string, ProjectCfg> }
 export interface CriticSettings { provider: "claude" | "codex" | "antigravity"; model: string; rounds: number; timeoutSec: number }
-export interface AccountPoolSettings { thresholdPct: number; hysteresisPct: number; cooldownMinutes: number; activePollSec: number; idlePollSec: number; preferredAccountId: string | null; spilloverPct: number; projectAccounts: Record<string, string>; soloAccountId: string | null; discordExcludeAccountIds: string[]; discordBoardTitle: string }
+export interface AccountPoolSettings { thresholdPct: number; hysteresisPct: number; cooldownMinutes: number; activePollSec: number; idlePollSec: number; preferredAccountId: string | null; spilloverPct: number; projectAccounts: Record<string, string>; soloAccountId: string | null; discordExcludeAccountIds: string[]; discordBoardTitle: string; autoSwitchChats: boolean }
 export interface Settings {
   autoStopHours: number; portRangeStart: number; portsPerSession: number; diskWarnPercent: number;
   critic?: Partial<CriticSettings>; ccUpkeep?: Partial<CcUpkeepSettings>; accountPool?: Partial<AccountPoolSettings>;
@@ -102,6 +102,8 @@ export const ACCOUNT_POOL_DEFAULTS: AccountPoolSettings = {
   // Accounts kept off the Discord usage board (discordBoard.ts) — e.g. a personal account.
   discordExcludeAccountIds: [],
   discordBoardTitle: "AI Accounts",
+  // Chat sessions move off an exhausted account between turns on their own (chatAutoSwitch.ts).
+  autoSwitchChats: true,
 };
 
 /** Missing fields get defaults — old configs without `accountPool` remain valid. */
@@ -158,6 +160,10 @@ export function validateConfig(value: unknown): DevConfig {
   // Discord rejects an embed title over 256 characters, and with it the whole board.
   if (title !== undefined && (typeof title !== "string" || !title.trim() || title.length > 256))
     throw new ConfigError("config.settings.accountPool.discordBoardTitle must be a non-empty string of at most 256 characters");
+  const autoSwitch = s.accountPool?.autoSwitchChats;
+  // A string "false" would read as on: the off switch must be unambiguous.
+  if (autoSwitch !== undefined && typeof autoSwitch !== "boolean")
+    throw new ConfigError("config.settings.accountPool.autoSwitchChats must be true or false");
   if (!cfg.folders || typeof cfg.folders !== "object") throw new ConfigError("config.folders must be an object");
   const sshIssues = sshServerIssues(cfg.sshServers);
   if (sshIssues.length > 0) throw new ConfigError(sshIssues[0]);

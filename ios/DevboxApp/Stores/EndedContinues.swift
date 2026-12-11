@@ -21,7 +21,25 @@ final class EndedContinues: ObservableObject {
         return try await task.value
     }
 
-    func start(_ id: String, client: DevdClient) async throws -> ContinueResult {
-        try await run(id) { try await client.post("/api/ended/\(pathSegment(id))/continue", body: nil, timeout: 300) }
+    /// `agent`: continue in another agent (always a handoff, shared/ended.ts ContinueRequest); nil sends no body, so
+    /// the ended session's own agent continues as before.
+    func start(_ id: String, client: DevdClient, agent: String? = nil) async throws -> ContinueResult {
+        let body: (any Encodable)? = agent.map { ContinueRequest(agent: $0) }
+        return try await run(id) {
+            let r: ContinueResult = try await client.post("/api/ended/\(pathSegment(id))/continue", body: body, timeout: 300)
+            // A devd that predates `agent` ignores the body and continues on the ended session's own agent: said as an
+            // error, never shown as the continue that was asked for.
+            if let agent, r.agent != agent { throw ContinueAgentIgnored(sessionId: r.sessionId) }
+            return r
+        }
     }
+}
+
+private struct ContinueRequest: Encodable {
+    let agent: String
+}
+
+private struct ContinueAgentIgnored: Error, CustomStringConvertible {
+    let sessionId: String
+    var description: String { "devd is too old to continue in another agent (it started \(sessionId) on the ended session's agent): update devd" }
 }

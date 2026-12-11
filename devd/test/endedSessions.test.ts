@@ -300,3 +300,33 @@ test("continue never reads a planted link as the conversation, and never a threa
   expect(await continuePlan(row, null)).toMatchObject({ mode: "handoff", reason: expect.stringContaining("could not be read") });
   expect(await continuePlan({ ...row, native_thread: "../secret" }, null)).toEqual({ mode: "handoff", reason: null });
 });
+
+test("continuing in another agent hands off: the conversation is not that agent's to resume, and nothing failed", async () => {
+  const root = tmp();
+  const db = openDb(":memory:");
+  const dir = join(root, "_chat-archive", "dev-acme-app-20261120-101500");
+  archivedStore(dir, "dev-acme-app.sqlite", CONVO);
+  writeFileSync(join(dir, `${THREAD}.jsonl`), '{"type":"user"}\n');
+  const row = getEnded(db, recordEnded(db, S, dir, 5_000)!.id)!;
+  // Its own agent, named or not, still resumes; any other one hands off without a reason, also where the image could not resume.
+  const resume = { mode: "resume", seed: { harness: "claude", thread: THREAD, jsonl: Buffer.from('{"type":"user"}\n') } } as const;
+  expect(await continuePlan(row, null)).toEqual(resume);
+  expect(await continuePlan(row, null, "claude")).toEqual(resume);
+  expect(await continuePlan(row, null, "codex")).toEqual({ mode: "handoff", reason: null });
+  expect(await continuePlan(row, "the session image predates resume", "claude-gemini")).toEqual({ mode: "handoff", reason: null });
+});
+
+test("a handoff to another agent says whose the transcript's assistant messages are", () => {
+  const root = tmp();
+  const db = openDb(":memory:");
+  const dir = join(root, "_chat-archive", "dev-acme-app-20261120-101500");
+  archivedStore(dir, "dev-acme-app.sqlite", CONVO);
+  const row = getEnded(db, recordEnded(db, S, dir, 5_000)!.id)!;
+  expect(handoffPrompt(row)).not.toContain("It ran on");
+  expect(handoffPrompt(row, null, "claude")).toBe(handoffPrompt(row));
+  const other = handoffPrompt(row, null, "codex");
+  expect(other).toContain("It ran on Claude Code, not on you: its assistant messages are Claude Code's.");
+  expect(other).toContain(HANDOFF_TRANSCRIPT);
+  // An agent devd no longer knows is named as stored.
+  expect(handoffPrompt({ ...row, agent: "gone-agent" }, null, "codex")).toContain("It ran on gone-agent, not on you");
+});

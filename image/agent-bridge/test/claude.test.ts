@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import fixture from "./fixtures/sdk-turn.json";
-import { claudeEnv, runClaudeTurn, type ClaudeTurnOptions, type QueryFn } from "../src/claude.ts";
+import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
+import { claudeEnv, limitReason, runClaudeTurn, type ClaudeTurnOptions, type QueryFn } from "../src/claude.ts";
 import type { BridgeEvent } from "../src/events.ts";
 
 const opts: ClaudeTurnOptions = {
@@ -69,6 +70,19 @@ describe("runClaudeTurn", () => {
 
     await collect(runClaudeTurn({ ...opts, resume: "sess-9" }, fakeQuery(fixture, seen)));
     expect(seen.options!.resume).toBe("sess-9");
+  });
+
+  test("limitReason: only the CLI's own usage-limit texts are rate-limited", () => {
+    const failed = (text: string) => ({ type: "result", subtype: "success", is_error: true, result: text }) as unknown as SDKResultMessage;
+    expect(limitReason(failed("You've hit your limit · resets 3pm (Europe/Prague)"))).toBe("rate-limited");
+    expect(limitReason(failed("You're out of extra usage · resets Dec 12"))).toBe("rate-limited");
+    // A warning, a server error, an over-long prompt: another account would not help.
+    expect(limitReason(failed("You've used 90% of your weekly limit"))).toBeUndefined();
+    expect(limitReason(failed("API Error: 529 Overloaded"))).toBeUndefined();
+    expect(limitReason(failed("Prompt is too long"))).toBeUndefined();
+    // A successful result with the same text is no failure.
+    expect(limitReason({ type: "result", subtype: "success", is_error: false, result: "You've hit your limit" } as unknown as SDKResultMessage)).toBeUndefined();
+    expect(limitReason({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["You've hit your limit"] } as unknown as SDKResultMessage)).toBeUndefined();
   });
 
   test("an SDK error becomes run.failed", async () => {

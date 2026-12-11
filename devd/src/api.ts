@@ -31,6 +31,7 @@ import { USER_FIRST_PROMPT_TAG } from "./bridgeLink";
 import { CLAUDE_EFFORT_LEVELS } from "../../shared/effort";
 import { AGENT_EVENTS, type AgentEvent, type AgentEventHub, type HookMeta, type NotifyFn } from "./agentEvents";
 import { AGENT_IDS, AGENTS, chatRuntimeBlock, instaboxAgentBlock, runtimeForOmitted, specFor, tmuxRuntimeBlock, type Upstream } from "./agents";
+import { isProxyProfile, proxyProfileEnv } from "../../image/agent-bridge/src/proxyProfile";
 import { buildProjectLeaderboard, buildRange, buildSessionUsage, buildTotals, buildWorkHours, predictDisk, PROMPT_CHARS, PROMPT_WAIT } from "./aggregate";
 import { buildAccountViews, toCandidates } from "./accounts";
 import { currentAccount, lastSwitchAt } from "./accountLease";
@@ -1170,9 +1171,10 @@ export function createApp(d: ApiDeps): Hono {
     }
   });
 
-  /** Continues an ended session's work in a new session of the same repo, agent and runtime (endedSessions.ts
-   *  continuePlan). The response says how: `resume` (the agent starts on the ended conversation) or `handoff` (the new
-   *  session's first message points at the whole transcript), and `reason` why a resume became a handoff. */
+  /** Continues an ended session's work in a new session of the same repo and runtime (endedSessions.ts
+   *  continuePlan), on the ended session's agent or the one the body names (`{ agent }`, shared/ended.ts
+   *  ContinueRequest). The response says how: `resume` (the agent starts on the ended conversation) or `handoff` (the
+   *  new session's first message points at the whole transcript), and `reason` why a resume became a handoff. */
   /** Ended sessions a continue is starting a session for. */
   const continuing = new Set<string>();
   app.post("/api/ended/:id/continue", async (c) => {
@@ -1181,18 +1183,39 @@ export function createApp(d: ApiDeps): Hono {
     if (!row) return c.json({ error: "unknown ended session" }, 404);
     // The new session starts with instructions, so the same rule as a first prompt (POST /api/sessions).
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "an ended session can only be continued from the dashboard or a trusted device, not from a container" }, 403);
-    if (!isAgentName(row.agent)) return c.json({ error: `the ended session's agent ${row.agent} is no longer known` }, 409);
+    // Clients from before `agent` send no body; anything else must be a JSON object, so a mangled request for another
+    // agent is refused instead of continuing on the ended session's own.
+    const raw = await c.req.text();
+    let body: unknown = {};
+    if (raw.trim() !== "") {
+      try { body = JSON.parse(raw); } catch { body = undefined; }
+      if (typeof body !== "object" || body === null || Array.isArray(body)) return c.json({ error: "the body must be a JSON object ({ agent }) or empty" }, 400);
+    }
+    const requested = (body as { agent?: unknown }).agent;
+    if (requested !== undefined && !isAgentName(requested)) return c.json({ error: `unknown agent ${String(requested)} (${AGENT_IDS.join("|")})` }, 400);
+    const agent = requested ?? row.agent;
+    if (!isAgentName(agent)) return c.json({ error: `the ended session's agent ${row.agent} is no longer known` }, 409);
     if (row.runtime === "chat") {
-      const blocked = chatRuntimeBlock(row.agent, "vps");
+      const blocked = chatRuntimeBlock(agent, "vps");
       if (blocked) return c.json({ error: blocked }, 409);
       if (!d.links) return c.json({ error: "chat sessions cannot take a first message here (no bridge link)" }, 503);
+    } else {
+      const blocked = tmuxRuntimeBlock(agent);
+      if (blocked) return c.json({ error: blocked }, 409);
+    }
+    // A proxy profile without its key or model starts an agent that fails on its first request: refused before the
+    // session exists, with the reason the chat switch gives for it (chatSwitch.ts proxyTarget).
+    if (agent !== row.agent && isProxyProfile(agent)) {
+      try { proxyProfileEnv(agent, await d.mgr.proxyEnvFor(agent)); }
+      catch (e) { return c.json({ error: `${AGENTS[agent].label} is not configured: ${(e as Error).message}` }, 409); }
     }
     // A second press while the first still starts its session would start another one.
     if (continuing.has(row.id)) return c.json({ error: "this ended session is already being continued" }, 409);
     continuing.add(row.id);
     try {
       // The image check only where a resume is in question: it asks docker.
-      let plan = await continuePlan(row, continueMode(row) === "resume" ? await d.mgr.resumeImageBlock(row.runtime === "tmux" && row.agent === "codex" ? "tmux-codex" : "any") : null);
+      const resumable = agent === row.agent && continueMode(row) === "resume";
+      let plan = await continuePlan(row, resumable ? await d.mgr.resumeImageBlock(row.runtime === "tmux" && row.agent === "codex" ? "tmux-codex" : "any") : null, agent);
       if (plan.mode === "resume" && plan.seed.harness === "codex") {
         if (plan.seed.account !== undefined) {
           // A tmux Codex conversation lives in its account's home: copied into the account the new session gets first.
@@ -1211,15 +1234,15 @@ export function createApp(d: ApiDeps): Hono {
           if (e instanceof TranscriptGone) return c.json({ error: `there is nothing to hand off: ${e.message}${plan.reason ? `, and ${plan.reason}` : ""}` }, 409);
           return c.json({ error: `the transcript of ${row.id} could not be read: ${(e as Error).message}` }, 500);
         }
-        prompt = handoffPrompt(row, plan.reason);
+        prompt = handoffPrompt(row, plan.reason, agent);
       }
       const r = await d.mgr.open({
-        folder: row.folder, project: row.project, repo: row.repo, agent: row.agent, runtime: row.runtime, fresh: true,
+        folder: row.folder, project: row.project, repo: row.repo, agent, runtime: row.runtime, fresh: true,
         ...(plan.mode === "resume" ? { resume: plan.seed } : { handoff: transcript! }),
         ...(row.runtime === "tmux" && prompt !== undefined ? { firstPrompt: prompt } : {}),
       });
       linkOpenedChat(r, row.runtime === "chat" ? prompt : undefined);
-      const out: ContinueResult = { mode: plan.mode, sessionId: r.session.id, runtime: row.runtime, reason: plan.mode === "handoff" ? plan.reason : null };
+      const out: ContinueResult = { mode: plan.mode, sessionId: r.session.id, runtime: row.runtime, reason: plan.mode === "handoff" ? plan.reason : null, agent };
       return c.json(out, 201);
     } catch (e) {
       if (e instanceof FirstPromptRefused) return c.json({ error: e.message }, 409);

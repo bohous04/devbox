@@ -58,7 +58,8 @@ export type BridgeEvent =
   // usage is null when the harness reported no usage for this run.
   | { type: "run.completed"; runId: string; nativeThreadId: string; usage: TokenUsage | null; costUsd: number | null }
   | { type: "run.interrupted"; runId: string }
-  // reason: the harness was rate-limited (an ACP agent's rate-limit error code); absent for any other failure.
+  // reason: the harness was rate-limited (an ACP agent's rate-limit error code; since bridge 1.12.0 also Claude's
+  // usage-limit result and Codex's usageLimitExceeded); absent for any other failure.
   | { type: "run.failed"; runId: string; error: string; reason?: "rate-limited" }
   // awaitingTarget: restarted after a switch whose secret env was not persisted; no harness until devd re-sends
   // switchTarget. notice (bridge 1.5.0+): something the user must know about this start (state.json was rebuilt from

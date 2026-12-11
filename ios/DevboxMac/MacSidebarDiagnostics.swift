@@ -20,6 +20,8 @@ final class MacSidebarDiagnostics {
         var window: CGFloat?
         /// The main list's scroll view (macOS 15 and later).
         var scroll: Scroll?
+        /// The bottom of the main list's safe area (`listSafeArea`), what AppKit insets the list by.
+        var safeBottom: CGFloat?
     }
 
     struct Scroll: Equatable {
@@ -41,8 +43,15 @@ final class MacSidebarDiagnostics {
         if g.shelf > cap + slack { out.append("shelf \(Int(g.shelf)) > cap \(Int(cap))") }
         if let s = g.scroll {
             if s.insetTop < g.tools - slack { out.append("top inset \(Int(s.insetTop)) < tools \(Int(g.tools))") }
-            if s.insetBottom < g.shelf + g.footer - slack { out.append("bottom inset \(Int(s.insetBottom)) < shelves+footer \(Int(g.shelf + g.footer))") }
-            let top = -s.insetTop, end = max(top, s.content - s.container + s.insetBottom)
+            // The scroll geometry's bottom inset can be stale: content that grows the shelves late (the usage bars
+            // arriving after the inbox) changes only the inset, and SwiftUI does not call onScrollGeometryChange again
+            // until the list itself changes. The safe area follows at once, and AppKit insets by it, so it is the one
+            // judged when known.
+            let bottom = g.safeBottom ?? s.insetBottom
+            if bottom < g.shelf + g.footer - slack {
+                out.append("bottom inset \(Int(bottom)) < shelves+footer \(Int(g.shelf + g.footer))")
+            }
+            let top = -s.insetTop, end = max(top, s.content - s.container + bottom)
             if s.offset < top - slack || s.offset > end + slack { out.append("scrolled to \(Int(s.offset)) outside \(Int(top))…\(Int(end))") }
         }
         return out
@@ -149,6 +158,7 @@ final class MacSidebarDiagnostics {
     func check(now: Date = Date()) {
         var g = geometry
         g.window = window?.contentView?.bounds.height
+        g.safeBottom = listSafeArea?.bottom
         let found = Self.problems(g)
         guard !found.isEmpty else { return }
         if let lastLog, now.timeIntervalSince(lastLog) < gap { return }
