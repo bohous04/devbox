@@ -96,6 +96,22 @@ struct SettingsScreen: View {
                 if prefill, let client = appModel.client {
                     #if os(iOS)
                     AgentActivitySection(manager: appModel.liveActivityManager)
+                    // The Mac has Sharing as its own Settings tab (MacSettings).
+                    SettingsCard("Sharing", footer: "Live terminal links, sessions still restricted after a share, and past shares.") {
+                        NavigationLink {
+                            SharingScreen(client: client)
+                        } label: {
+                            HStack {
+                                Label("Terminal sharing", systemImage: "link").font(Theme.F.body)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Theme.C.mutedForeground)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                     #endif
                     VaultSection(appModel: appModel)
                     AccountsSection(client: client)

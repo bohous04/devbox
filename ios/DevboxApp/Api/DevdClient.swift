@@ -123,14 +123,14 @@ actor DevdClient {
     // is cross-session), so it would fit into `SessionActions` no better than here — and two of the three
     // methods are just one-line redirects to `post`/`get`/`deleteVoid`, which the actor already has.
 
-    private struct CreateShareBody: Encodable { let minutes: Int }
+    private struct MinutesBody: Encodable { let minutes: Int }
 
     /// `POST /api/sessions/:id/shares` — creates a short-lived link. The server returns the token in `url` ONLY
     /// in this response (it is not stored anywhere afterwards). Errors (400 bad `minutes`, 404 unknown session,
     /// 409 not running/InstaBox/no DIND) carry `{error}` in the body — `perform` maps it into
     /// `DevdHTTPError.serverMessage`, `errorText` shows it to the caller unchanged.
     func createShare(sessionId: String, minutes: Int) async throws -> TerminalShare {
-        try await post("/api/sessions/\(sessionId)/shares", body: CreateShareBody(minutes: minutes))
+        try await post("/api/sessions/\(sessionId)/shares", body: MinutesBody(minutes: minutes))
     }
 
     /// `GET /api/shares` — all live shares across sessions; the caller (`SessionDetailView`)
@@ -143,6 +143,25 @@ actor DevdClient {
     /// already revoked/unknown id), the app lets a 404 fall through as a regular error.
     func revokeShare(_ id: String) async throws {
         try await deleteVoid("/api/shares/\(id)")
+    }
+
+    /// `GET /api/shares/history` — up to 100 shares, newest first, with live/revoked/expired.
+    func shareHistory() async throws -> [ShareHistoryRow] {
+        try await get("/api/shares/history")
+    }
+
+    /// `POST /api/shares/:id/extend` — moves a live share's end by `minutes` (devd caps it at 24 h from now), keeping
+    /// its link. 404 when the share is no longer live.
+    func extendShare(_ id: String, minutes: Int) async throws -> ExtendedShare {
+        try await post("/api/shares/\(id)/extend", body: MinutesBody(minutes: minutes))
+    }
+
+    private struct MutedBody: Encodable { let muted: Bool }
+
+    /// `POST /api/sessions/:id/notifications` — mutes or unmutes the session's notifications (done, blocked, stuck,
+    /// CI failed, schedules). Approval requests are never muted.
+    func setNotificationsMuted(sessionId: String, muted: Bool) async throws {
+        try await postVoid("/api/sessions/\(sessionId)/notifications", body: MutedBody(muted: muted))
     }
 
     private struct EmptyBody: Encodable {}

@@ -125,6 +125,46 @@ final class MacSessionActionsTests: XCTestCase {
         XCTAssertFalse(m.agents.isEmpty)
     }
 
+    /// Share Terminal and Notifications need the session in the live list; sharing turns notifications off without
+    /// a way to turn them on.
+    func testShareAndNotificationsFollowTheLiveList() {
+        let unknown = menu(.tmux, "claude", known: false)
+        XCTAssertFalse(unknown.canShare)
+        XCTAssertNil(unknown.notifications)
+        let plain = menu(.chat, "claude")
+        XCTAssertFalse(plain.canShare, "Facts default to not shareable")
+        XCTAssertEqual(plain.notifications, .on)
+        func facts(_ off: ShareView.NotificationsOff?) -> M.Menu {
+            M.menu(sessionId: "dev-shop-cms", runtime: .tmux, agent: "claude",
+                   facts: M.Facts(accountId: nil, canShare: true, notificationsOff: off), claude: accounts, codex: codexAccounts)
+        }
+        XCTAssertTrue(facts(nil).canShare)
+        XCTAssertEqual(facts(.muted).notifications, .muted)
+        XCTAssertEqual(facts(.shared).notifications, .offWhileShared)
+    }
+
+    func testRequestShareOpensTheShareSheet() throws {
+        let (model, _) = makeActions { _ in .init(statusCode: 204) }
+        model.requestShare(try item())
+        guard case .share(let id)? = model.sheet else { return XCTFail("no share sheet") }
+        XCTAssertEqual(id, "dev-shop-cms")
+    }
+
+    func testSetNotificationsPostsAndARefusalIsShown() async throws {
+        let (model, _) = makeActions { _ in .init(statusCode: 204) }
+        await model.setNotifications(try item(), muted: true)
+        let req = try XCTUnwrap(MockURLProtocol.capturedRequests.first)
+        XCTAssertEqual(req.url?.path, "/api/sessions/dev-shop-cms/notifications")
+        XCTAssertEqual(body(req)["muted"] as? Bool, true)
+        XCTAssertNil(model.sheet)
+
+        let (refusing, _) = makeActions { _ in .init(statusCode: 404, data: Data(#"{"error":"unknown session"}"#.utf8)) }
+        await refusing.setNotifications(try item(), muted: false)
+        guard case .job(let job)? = refusing.sheet, case .done(let outcome) = job.phase else { return XCTFail("no outcome") }
+        XCTAssertEqual(job.title, "Couldn't unmute shop/cms")
+        XCTAssertEqual(outcome, .init(text: "unknown session", tone: .failure))
+    }
+
     func testConversationCarriesOnlyWithinClaudeCode() {
         XCTAssertTrue(M.conversationCarries(from: .claude, to: .claudeOpenrouter))
         XCTAssertFalse(M.conversationCarries(from: .claude, to: .codex))

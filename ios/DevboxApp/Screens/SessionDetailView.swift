@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// Detail of one session — actions mirror `dashboard/src/pages/Sessions.tsx` (`SessionRow` when
 /// expanded), Terminal additionally `dashboard/src/components/Terminal.tsx` (see `TerminalScreen`).
@@ -164,6 +167,7 @@ struct SessionDetailView: View {
                     }
                     .disabled(busy)
                 }
+                notificationsCard(session)
             }
 
             // Live agent (harness) swap — devd restarts the panes onto the new profile in place
@@ -306,6 +310,13 @@ struct SessionDetailView: View {
                                             .foregroundStyle(Theme.C.mutedForeground)
                                     }
                                     Spacer(minLength: 8)
+                                    Menu("Extend") {
+                                        ForEach(ShareView.extendPresets, id: \.minutes) { preset in
+                                            Button(preset.label) { extendShare(share.id, minutes: preset.minutes) }
+                                        }
+                                    }
+                                    .buttonStyle(DevboxButtonStyle(variant: .outline))
+                                    .disabled(busy)
                                     Button("Revoke") { revokeShareId = share.id }
                                         .buttonStyle(DevboxButtonStyle(variant: .outline))
                                         .disabled(busy)
@@ -525,6 +536,35 @@ struct SessionDetailView: View {
         }
     }
 
+    /// The owner's mute. While a share is live devd sends none of them anyway, so the toggle shows off and cannot
+    /// turn them on.
+    private func notificationsCard(_ session: SessionLive) -> some View {
+        let off = ShareView.notificationsOff(session)
+        return Card {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Notifications", isOn: Binding(get: { off == nil }, set: { on in
+                    run {
+                        guard let client = appModel.client else { throw DevdClientError(description: "Not connected to devd") }
+                        try await client.setNotificationsMuted(sessionId: session.id, muted: !on)
+                    }
+                }))
+                .font(Theme.F.body)
+                .disabled(busy || off == .shared || appModel.client == nil)
+                Text(off == .shared ? ShareView.notifySharedNote : ShareView.notifyNote)
+                    .font(Theme.F.meta)
+                    .foregroundStyle(Theme.C.mutedForeground)
+            }
+        }
+    }
+
+    private func extendShare(_ id: String, minutes: Int) {
+        run {
+            guard let client = appModel.client else { throw DevdClientError(description: "Not connected to devd") }
+            _ = try await client.extendShare(id, minutes: minutes)
+            shares = try await client.shares()
+        }
+    }
+
     /// `GET /api/shares` is cross-session — the app fetches the whole list and the view (`body`)
     /// filters it by `session.id`. An error is (as with `loadReviewsIfNeeded`) silently
     /// hidden behind an empty list — the section is just not shown, rather than breaking the rest of the detail.
@@ -680,6 +720,42 @@ enum ShareView {
         session.tainted == true && activeShares.isEmpty
     }
 
+    /// Tainted sessions without a live share, for the Sharing overview — 1:1 `taintedWithoutShare`.
+    static func taintedWithoutShare(_ sessions: [SessionLive], shares: [ActiveShare], now: Date = Date()) -> [SessionLive] {
+        let nowMs = Int(now.timeIntervalSince1970 * 1000)
+        let live = Set(shares.filter { $0.expires_at > nowMs }.map(\.session_id))
+        return sessions.filter { $0.tainted == true && !live.contains($0.id) }
+    }
+
+    /// devd refuses to share an InstaBox session (`ibxOnly`) or one that is not running; a missing `host` (older
+    /// devd) counts as the VPS, as on the web.
+    static func canShare(_ session: SessionLive) -> Bool {
+        session.status == .running && (session.host ?? .vps) != .instabox
+    }
+
+    /// Extending keeps the link; devd caps the new end at 24 h from now — 1:1 `EXTEND_PRESETS`.
+    static let extendPresets: [(label: String, minutes: Int)] = [("+30 min", 30), ("+1 h", 60), ("+4 h", 240)]
+
+    /// 1:1 `HISTORY_STATUS_LABEL`.
+    static func statusLabel(_ status: ShareHistoryRow.Status) -> String {
+        switch status {
+        case .live: return "Live"
+        case .revoked: return "Revoked"
+        case .expired: return "Expired"
+        }
+    }
+
+    enum NotificationsOff: Equatable { case shared, muted }
+
+    /// Why the session's notifications are off, nil when they go out — 1:1 `notificationsOff`. Sharing wins over the
+    /// owner's mute: the toggle cannot turn them on while a guest drives the session.
+    static func notificationsOff(_ session: SessionLive) -> NotificationsOff? {
+        if session.shared == true { return .shared }
+        return session.notify_muted == 1 ? .muted : nil
+    }
+    static let notifySharedNote = "Off while the session is shared"
+    static let notifyNote = "Done, blocked, stuck, CI failed and schedule alerts. Approval requests always come through."
+
     /// Link state in the share sheet. An unreadable `url` from the server is an error, NOT a reason to offer
     /// "Create link" again (a second click would create another live share).
     enum LinkState: Equatable { case notCreated, ready(URL), invalid }
@@ -705,6 +781,7 @@ struct ShareSessionSheet: View {
 
     @State private var minutes = ShareView.presets[0].minutes
     @State private var created: TerminalShare?
+    @State private var copied = false
     @State private var busy = false
     @State private var errorMessage: String?
 
@@ -740,9 +817,21 @@ struct ShareSessionSheet: View {
                 switch ShareView.linkState(created) {
                 case .ready(let url):
                     Section {
+                        #if os(macOS)
+                        // On the Mac the link goes to the clipboard, as on the web, not through a share menu.
+                        Text(url.absoluteString)
+                            .font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled)
+                        Button(copied ? "Copied" : "Copy link") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                            copied = true
+                        }
+                        #else
                         ShareLink(item: url) {
                             Label("Share link", systemImage: "square.and.arrow.up")
                         }
+                        #endif
                         Text("This link is shown only now. Revoke it any time under Active shares.")
                             .font(Theme.F.meta)
                             .foregroundStyle(Theme.C.mutedForeground)
@@ -767,6 +856,10 @@ struct ShareSessionSheet: View {
             }
             .navigationTitle("Share terminal")
             .inlineNavigationTitle()
+            #if os(macOS)
+            .formStyle(.grouped)
+            .frame(width: 460)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(created == nil ? "Cancel" : "Done") { dismiss() }

@@ -104,11 +104,16 @@ struct SessionLive: Decodable {
     let worktree: String?
     /// tmux or chat (devd/src/db.ts `runtime`); nil from an older devd.
     let runtime: InboxItem.Runtime?
+    /// 1 = the owner muted the session's notifications (devd/src/db.ts `notify_muted`); nil from an older devd.
+    let notify_muted: Int?
+    /// A live share link exists, so devd sends none of its notifications (devd/src/notify.ts mutedReason); nil from
+    /// an older devd.
+    let shared: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id, folder, project, repo, container, port_base, status, solo, created_at,
              last_active_at, ports, claudeState, cpuPct, memBytes, workspace, important,
-             accountId, name, critic, agent, host, tainted, worktree, runtime
+             accountId, name, critic, agent, host, tainted, worktree, runtime, notify_muted, shared
     }
 
     /// Custom `init(from:)`: `cpuPct`/`memBytes` tolerantly `decodeIfPresent ?? 0` — devd
@@ -141,6 +146,8 @@ struct SessionLive: Decodable {
         tainted = try c.decodeIfPresent(Bool.self, forKey: .tainted)
         worktree = try c.decodeIfPresent(String.self, forKey: .worktree)
         runtime = try c.decodeIfPresent(InboxItem.Runtime.self, forKey: .runtime)
+        notify_muted = try c.decodeIfPresent(Int.self, forKey: .notify_muted)
+        shared = try c.decodeIfPresent(Bool.self, forKey: .shared)
     }
 }
 
@@ -599,6 +606,30 @@ struct ActiveShare: Decodable, Identifiable {
     let name: String?
     let created_at: Int
     let expires_at: Int
+}
+
+/// One row of `GET /api/shares/history` (devd/src/shares.ts `listShareHistory`): newest first, ended shares too.
+/// `name`/`repo` are null once the session is gone; `ended_at` is null while the share is live.
+struct ShareHistoryRow: Decodable, Identifiable {
+    enum Status: String, Decodable {
+        case live, revoked, expired
+    }
+
+    let id: String
+    let session_id: String
+    let name: String?
+    let repo: String?
+    let created_at: Int
+    let expires_at: Int
+    let revoked_at: Int?
+    let status: Status
+    let ended_at: Int?
+}
+
+/// `POST /api/shares/:id/extend` response: the share's new end (the link stays the same).
+struct ExtendedShare: Decodable {
+    let id: String
+    let expiresAt: Int
 }
 
 // MARK: - Schedules
