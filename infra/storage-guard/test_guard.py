@@ -1,11 +1,14 @@
+import fcntl
 import importlib.util
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -1211,6 +1214,15 @@ class Safety(unittest.TestCase):
             self.assertEqual(host.main(),0)
         g.audit.assert_called()
 
+    def test_new_session_asks_for_the_inventory_that_keeps_known_sizes(self):
+        c={'State':{'Running':True},'Mounts':[]}
+        with patch.object(host,'load',return_value=Mock()),patch.object(host,'gate'),patch.object(host,'inspect',return_value=c), \
+             patch.object(host.subprocess,'run',return_value=SimpleNamespace(returncode=0)) as run, \
+             patch.object(host.sys,'argv',['docker','run','--name','dev-fixture','image']):
+            self.assertEqual(host.main(),0)
+        started=[c.args[0][-1] for c in run.call_args_list if c.args[0][:2]==['systemctl','start']]
+        self.assertEqual(started,['devbox-storage-inventory-new.service'])
+
     def preserve_with_unit(self,states,ready_after):
         """preserve() against a fake systemd: `states` are the unit's successive ActiveStates (the last repeats);
         the proof lands after `ready_after` inspections. Returns the systemd-run calls."""
@@ -1362,6 +1374,107 @@ class DockerMaintenance(unittest.TestCase):
     def test_failure_in_a_running_sidecar_still_fails(self):
         r,s=self.fake(running=True)
         with r,s,self.assertRaises(RuntimeError):self.g.docker_maintenance()
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.root=Path(self.tmp.name).resolve()
+        cfg=json.loads((HERE/'config.example.json').read_text())
+        cfg.update(root=str(self.root),state_dir=str(self.root/'state'))
+        self.g=guard.Guard(cfg)
+        # Everything after the measurement talks to Docker or the sessions; not under test here.
+        for name in ('install_client','collect_events','discover','publish'):setattr(self.g,name,Mock())
+        self.g.disk=Mock(return_value={})
+    def tearDown(self):self.tmp.cleanup()
+    def container(self,name,id=None):
+        ws=self.root/name;ws.mkdir(exist_ok=True)
+        return {'Id':id or 'id-'+name,'Name':'/'+name,'State':{'Running':True},'SizeRw':5,
+                'Mounts':[{'Source':str(ws),'Destination':'/workspace'}]}
+    def run_inventory(self,method,names,size,ids={}):
+        with patch.object(guard,'run',return_value=b''),patch.object(guard,'lost_registration',return_value=False), \
+             patch.object(guard,'inspect_existing',return_value=[self.container(n,ids.get(n)) for n in names]), \
+             patch.object(guard,'du',return_value=size) as du:
+            rows={r['name']:r for r in getattr(self.g,method)()['sessions']}
+        return rows,[Path(c.args[0]).name for c in du.call_args_list]
+
+    def test_lifecycle_inventory_measures_only_sessions_it_has_no_size_for(self):
+        # A container start used to re-measure every session: 21 du runs over ~5 GB checkouts,
+        # 4.5-6 min of disk load right while the new session was being checked out (5 Dec 2026).
+        first,_=self.run_inventory('inventory',['dev-old'],100)
+        rows,measured=self.run_inventory('inventory_new',['dev-old','dev-new'],700)
+        self.assertEqual(measured,['dev-new'])
+        self.assertEqual(rows['dev-old']['bytes'],105)
+        self.assertEqual(rows['dev-new']['bytes'],705)
+        # The age of a reused size stays visible: clients refuse to trust one older than 3 h.
+        self.assertEqual(rows['dev-old']['measured_at'],first['dev-old']['measured_at'])
+        self.assertGreater(rows['dev-new']['measured_at'],first['dev-old']['measured_at'])
+
+    def test_lifecycle_inventory_does_not_make_reused_sizes_look_fresh(self):
+        # host-docker's gate and the sweep trust every size in the file by its `time`.
+        self.run_inventory('inventory',['dev-old'],100)
+        full=guard.read(self.g.state/'inventory.json')['time']
+        self.run_inventory('inventory_new',['dev-old','dev-new'],700)
+        self.assertEqual(guard.read(self.g.state/'inventory.json')['time'],full)
+
+    def test_lifecycle_inventory_without_known_sizes_is_a_full_one(self):
+        before=time.time()
+        self.run_inventory('inventory_new',['dev-new'],700)
+        self.assertGreaterEqual(guard.read(self.g.state/'inventory.json')['time'],before)
+
+    def test_hourly_inventory_measures_every_session_again(self):
+        first,_=self.run_inventory('inventory',['dev-old'],100)
+        rows,measured=self.run_inventory('inventory',['dev-old'],300)
+        self.assertEqual(measured,['dev-old'])
+        self.assertEqual(rows['dev-old']['bytes'],305)
+        self.assertEqual(rows['dev-old']['growth_since_last_bytes'],200)
+        self.assertGreater(rows['dev-old']['measured_at'],first['dev-old']['measured_at'])
+
+    def test_lifecycle_inventory_measures_a_container_created_again_under_the_name(self):
+        # A deleted session's size must not become the size of a new one that reuses its name.
+        self.run_inventory('inventory',['dev-old'],100)
+        rows,measured=self.run_inventory('inventory_new',['dev-old'],700,ids={'dev-old':'another-container'})
+        self.assertEqual(measured,['dev-old'])
+        self.assertEqual(rows['dev-old']['bytes'],705)
+
+    def test_lifecycle_inventory_measures_a_path_the_session_gained(self):
+        first,_=self.run_inventory('inventory',['dev-old'],100)
+        full=guard.read(self.g.state/'inventory.json')['time']
+        dind=self.root/'dind';dind.mkdir()
+        sidecar={'Id':'s','Name':'/dind-dev-old','State':{'Running':True},
+                 'Mounts':[{'Source':str(dind),'Destination':'/var/lib/docker'}]}
+        with patch.object(guard,'run',return_value=b''),patch.object(guard,'lost_registration',return_value=False), \
+             patch.object(guard,'inspect_existing',return_value=[self.container('dev-old'),sidecar]), \
+             patch.object(guard,'du',return_value=40) as du:
+            row=self.g.inventory_new()['sessions'][0]
+        self.assertEqual([c.args[0] for c in du.call_args_list],[str(dind)])
+        self.assertEqual(row['bytes'],145)
+        # One kept size is enough for the row and the file to stay as old as that size.
+        self.assertEqual(row['measured_at'],first['dev-old']['measured_at'])
+        self.assertEqual(guard.read(self.g.state/'inventory.json')['time'],full)
+
+    def test_lifecycle_inventory_waits_for_a_running_inventory(self):
+        # Both units write inventory.json. Failing on the lock instead would report an error on
+        # every overlap of the hourly run with a container start.
+        config=self.root/'config.json';config.write_text(json.dumps(self.g.c))
+        done=threading.Event()
+        def lifecycle():
+            with patch.object(guard.sys,'argv',['devbox-storage','--config',str(config),'inventory-new']), \
+                 patch.object(guard.Guard,'inventory_new',return_value=None):
+                guard.main()
+            done.set()
+        with (self.g.state/'inventory.lock').open('w') as hourly:
+            fcntl.flock(hourly,fcntl.LOCK_EX)
+            t=threading.Thread(target=lifecycle);t.start()
+            self.assertFalse(done.wait(0.3))
+        t.join(5)
+        self.assertTrue(done.is_set())
+
+    def test_lifecycle_triggers_start_a_unit_the_installer_creates(self):
+        tasks=re.search(r'^for task in (.+); do$',(HERE/'install.sh').read_text(),re.M).group(1).split()
+        self.assertIn('inventory-new',tasks)
+        started=re.findall(r"'systemctl','start','--no-block','([^']+)'",(HERE/'events.py').read_text())
+        self.assertEqual(started,['devbox-storage-inventory-new.service'])
 
 
 if __name__=='__main__':unittest.main()

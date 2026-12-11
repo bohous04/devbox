@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Docker lifecycle observer, with bounded/coalesced inventory requests."""
+"""Docker lifecycle observer, with bounded/coalesced inventory requests.
+
+It asks for the inventory that keeps known sizes (inventory-new): the full one belongs to the
+hourly timer, not to the moment a session is being created."""
 import json
 import subprocess
 import time
@@ -17,7 +20,7 @@ with subprocess.Popen(['/usr/bin/docker','events','--filter','type=container','-
                 continue
             if time.time()-last<30:
                 continue
-            subprocess.run(['systemctl','start','--no-block','devbox-storage-inventory.service'],check=True)
+            subprocess.run(['systemctl','start','--no-block','devbox-storage-inventory-new.service'],check=True)
             last=time.time()
         except (ValueError,subprocess.CalledProcessError):
             pass

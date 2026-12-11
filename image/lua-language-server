@@ -8,26 +8,36 @@ c="${XDG_CACHE_HOME:-$HOME/.cache}/lua-language-server"
 
 # Agents keep full checkouts of the repo under <workspace>/.worktrees and LuaLS indexes every
 # one of them: 10-17 GB per session within an hour, which filled the host's 99 GB of swap.
-# ignoreDir can only be set in a config file, so LuaLS gets a copy of the workspace's
-# .luarc.json (or an empty config) with .worktrees added. Flat keys only ("Lua.workspace.ignoreDir"
-# or "workspace.ignoreDir"); the copy is rebuilt on every start. A .luarc.json this cannot be
-# done for (not plain JSON, nested keys) stops the launch: starting without the ignore is what
-# took the host down.
+# With .worktrees ignored it still diagnosed the whole FiveM repo (19,000 Lua files) after every
+# start and save: one session reached 13.7 GB in 2 h 15 min, four held 49 GB of swap, and their
+# swap-in traffic left devd waiting minutes for docker and git (5 Dec 2026). Measured on that
+# repo: without workspace-wide diagnostics (workspaceDelay < 0) the server settles at 4 GB and
+# idles once the workspace is loaded; with them it sat at 7 GB after 8 min, a full core busy the
+# whole time. A file the agent opens is diagnosed either way.
+#
+# Both are settings, and the --configpath file is the one place a workspace cannot override:
+# LuaLS still reads the repo's .luarc.json itself and takes every other setting from it. So the
+# file written here holds just these two and is rebuilt on every start. ignoreDir there replaces
+# the repo's list, hence the repo's own entries are carried over, from every spelling LuaLS reads
+# (with and without "Lua.", flat and nested). A .luarc.json that cannot be read that way stops
+# the launch: starting without the ignore is what took the host down.
 cfg="$c/config-$(pwd | cksum | cut -d' ' -f1).json"
 mkdir -p "$c" || exit 1
 if [ -f .luarc.json ]; then src=.luarc.json; else src=/dev/null; fi
 jq -s '
   (.[0] // {}) as $conf
   | if ($conf | type) != "object" then error("the top level is not an object") else . end
-  | if ($conf.workspace?.ignoreDir? // $conf.Lua?.workspace?.ignoreDir?) != null
-    then error("nested workspace.ignoreDir is not supported, use the flat key") else . end
-  | (if $conf | has("Lua.workspace.ignoreDir") then "Lua.workspace.ignoreDir" else "workspace.ignoreDir" end) as $key
-  | ($conf[$key] // [".vscode"]) as $dirs
-  | if ($dirs | type) != "array" then error("ignoreDir is not an array") else . end
-  | $conf + {($key): (if $dirs | index(".worktrees") then $dirs else $dirs + [".worktrees"] end)}
+  | [ (["workspace.ignoreDir"], ["workspace", "ignoreDir"],
+       ["Lua.workspace.ignoreDir"], ["Lua.workspace", "ignoreDir"],
+       ["Lua", "workspace.ignoreDir"], ["Lua", "workspace", "ignoreDir"]) as $spelling
+      | $conf | getpath($spelling) | select(. != null) ] as $lists
+  | if any($lists[]; type != "array") then error("ignoreDir is not an array") else . end
+  | (if $lists == [] then [".vscode"] else $lists | add end) as $dirs
+  | {"Lua.workspace.ignoreDir": (if $dirs | index(".worktrees") then $dirs else $dirs + [".worktrees"] end),
+     "Lua.diagnostics.workspaceDelay": -1}
 ' "$src" > "$cfg.$$" && mv "$cfg.$$" "$cfg" || {
   rm -f "$cfg.$$"
-  echo "lua-language-server: no config with .worktrees in ignoreDir could be built from $(pwd)/.luarc.json, not starting" >&2
+  echo "lua-language-server: the repo's ignoreDir could not be read from $(pwd)/.luarc.json, not starting" >&2
   exit 1
 }
 
