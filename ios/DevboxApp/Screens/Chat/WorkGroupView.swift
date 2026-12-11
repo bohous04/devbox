@@ -90,12 +90,21 @@ struct ToolsGroupView: View, Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { withAnimation(.snappy) { open.toggle() } } label: {
-                HStack(spacing: 6) {
-                    if running { ProgressView().controlSize(.mini).accessibilityLabel("running") }
-                    label.lineLimit(1)
-                    Image(systemName: "chevron.right").font(.system(size: ChatType.s(11), weight: .semibold))
-                        .rotationEffect(.degrees(open ? 90 : 0)).accessibilityHidden(true)
-                    Spacer(minLength: 0)
+                // One line while it fits; at large Dynamic Type the failure count moves to a second line instead of
+                // being cut (WorkGroupView).
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        spinner
+                        label(sameLine: true).lineLimit(1).fixedSize()
+                        chevron
+                        Spacer(minLength: 0)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        spinner
+                        label(sameLine: false)
+                        chevron
+                        Spacer(minLength: 0)
+                    }
                 }
                 .font(.system(size: ChatType.s(14)))
                 .foregroundStyle(open ? Theme.C.foreground : Theme.C.mutedForeground)
@@ -113,11 +122,20 @@ struct ToolsGroupView: View, Equatable {
         }
     }
 
-    /// "Used 15 tools · 1 failed", the failure count in red.
-    private var label: Text {
+    @ViewBuilder private var spinner: some View {
+        if running { ProgressView().controlSize(.mini).accessibilityLabel("running") }
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.right").font(.system(size: ChatType.s(11), weight: .semibold))
+            .rotationEffect(.degrees(open ? 90 : 0)).accessibilityHidden(true)
+    }
+
+    /// "Used 15 tools · 1 failed", the failure count in red; on a line of its own unless `sameLine`.
+    private func label(sameLine: Bool) -> Text {
         let head = Text(WorkGroups.toolsLabel(tools.items.count))
         guard failed > 0 else { return head }
-        return head + Text(" · ").foregroundColor(Theme.C.mutedForeground.opacity(0.6))
-            + Text("\(failed) failed").foregroundColor(Theme.C.dangerText)
+        let count = Text("\(failed) failed").foregroundColor(Theme.C.dangerText)
+        return sameLine ? head + Text(" · ").foregroundColor(Theme.C.mutedForeground.opacity(0.6)) + count : head + Text("\n") + count
     }
 }
