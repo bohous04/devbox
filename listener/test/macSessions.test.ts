@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -35,6 +35,7 @@ function fakeTmux(cmd: string[]) {
       tmuxSessions.add(cmd[cmd.indexOf("-s") + 1]!);
       return ok;
     case "kill-session": tmuxSessions.delete(target()); return ok;
+    case "send-keys": return ok;
     case "list-sessions":
       return tmuxList === null ? { code: 1, stdout: "", stderr: "no server running on /private/tmp/tmux-501/devbox\n" } : { ...ok, stdout: tmuxList };
   }
@@ -380,4 +381,136 @@ test("realRunner kills a command at its timeout and says so", async () => {
   const r = await realRunner(["sleep", "5"], { timeoutMs: 100 });
   expect(r.code).not.toBe(0);
   expect(r.stderr).toContain("timed out after 0.1 s");
+});
+
+describe("end, changes, copyModeCancel", () => {
+  const id = "dev-lnrt-web-2";
+  let wt: string;
+  const killed = () => tmuxCalls.filter((c) => c[4] === "kill-session");
+  const last = () => tmuxCalls[tmuxCalls.length - 1];
+  beforeEach(async () => {
+    await host.start(req());
+    wt = join(wtRoot, "web-2");
+    tmuxCalls = [];
+  });
+
+  test("end refuses uncommitted changes with the file list and changes nothing", async () => {
+    writeFileSync(join(wt, "a.txt"), "x");
+    await expect(host.end(id, { force: false, keepWorktree: false })).rejects.toMatchObject({ status: 409, code: "uncommitted", files: ["?? a.txt"] });
+    expect(existsSync(wt)).toBe(true);
+    expect(killed()).toEqual([]);
+    expect(existsSync(join(sessionsDir, id))).toBe(true);
+  });
+
+  test("end of a clean session kills tmux, removes the worktree and keeps the branch", async () => {
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(existsSync(wt)).toBe(false);
+    expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("session/web-2");
+  });
+
+  test("end with force kills tmux, removes the worktree, keeps the branch and removes the session dir", async () => {
+    writeFileSync(join(wt, "a.txt"), "x");
+    expect(await host.end(id, { force: true, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(killed()).toEqual([[tmuxBin, "-u", "-L", "devbox", "kill-session", "-t", "=" + id]]);
+    expect(existsSync(wt)).toBe(false);
+    expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("session/web-2");
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("end with keepWorktree keeps a dirty worktree and says where", async () => {
+    writeFileSync(join(wt, "a.txt"), "x");
+    expect(await host.end(id, { force: false, keepWorktree: true })).toEqual({ keptWorktree: wt });
+    expect(existsSync(join(wt, "a.txt"))).toBe(true);
+    expect(killed().length).toBe(1);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("end is idempotent: no session dir, no tmux -> {keptWorktree:null} and no kill", async () => {
+    await host.end(id, { force: true, keepWorktree: false });
+    tmuxCalls = [];
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(killed()).toEqual([]);
+  });
+
+  test("end with no session.json but a live tmux session kills it", async () => {
+    tmuxSessions.add("dev-orphan-1");
+    expect(await host.end("dev-orphan-1", { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(killed()).toEqual([[tmuxBin, "-u", "-L", "devbox", "kill-session", "-t", "=dev-orphan-1"]]);
+    expect(tmuxSessions.has("dev-orphan-1")).toBe(false);
+  });
+
+  test("an unreadable worktree status refuses unless forced (status-unknown)", async () => {
+    writeFileSync(join(wt, ".git"), "gitdir: /nonexistent\n");
+    await expect(host.end(id, { force: false, keepWorktree: false })).rejects.toMatchObject({ status: 409, code: "status-unknown" });
+    expect(killed()).toEqual([]);
+  });
+
+  test("a failed worktree removal is a 500 that keeps the worktree and the session dir", async () => {
+    const failing = makeHost({ run: async (cmd, o) => (cmd.includes("worktree") && cmd.includes("remove")
+      ? { code: 128, stdout: "", stderr: "fatal: cannot remove\n" } : run(cmd, o)) });
+    await expect(failing.end(id, { force: true, keepWorktree: false })).rejects.toMatchObject({ status: 500, code: "worktree-remove-failed" });
+    expect(existsSync(wt)).toBe(true);
+    expect(existsSync(join(sessionsDir, id))).toBe(true);
+  });
+
+  test("end refuses an id that is not a Mac session id", async () => {
+    for (const bad of ["../x", "dev-a.b", "main", "dev-a/b"]) {
+      await expect(host.end(bad, { force: true, keepWorktree: false })).rejects.toMatchObject({ status: 400 });
+    }
+  });
+
+  test("end waits for an in-flight start of the same id and removes what it made", async () => {
+    await host.end(id, { force: true, keepWorktree: false });
+    tmuxCalls = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let reached!: () => void;
+    const atTmux = new Promise<void>((r) => { reached = r; });
+    const slow = makeHost({ run: async (cmd, o) => {
+      if (cmd[0] === tmuxBin && cmd[4] === "new-session") { reached(); await gate; }
+      return run(cmd, o);
+    } });
+    const started = slow.start(req());
+    await atTmux;
+    let ended = false;
+    const end = slow.end(id, { force: false, keepWorktree: false }).then((r) => { ended = true; return r; });
+    await Bun.sleep(50);
+    expect(ended).toBe(false);
+    release();
+    await started;
+    expect(await end).toEqual({ keptWorktree: null });
+    expect(tmuxSessions.has(id)).toBe(false);
+    expect(existsSync(wt)).toBe(false);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("end after an in-flight start that failed still ends cleanly", async () => {
+    await host.end(id, { force: true, keepWorktree: false });
+    tmuxFails = true;
+    const started = host.start(req());
+    const end = host.end(id, { force: false, keepWorktree: false });
+    await expect(started).rejects.toMatchObject({ code: "tmux-failed" });
+    expect(await end).toEqual({ keptWorktree: null });
+  });
+
+  test("changes lists porcelain entries, [] when clean, null when git fails", async () => {
+    expect(await host.changes(id)).toEqual([]);
+    writeFileSync(join(wt, "a.txt"), "x");
+    writeFileSync(join(wt, "README"), "r");
+    git(wt, "add", "README");
+    expect((await host.changes(id))!.sort()).toEqual(["?? a.txt", "A  README"]);
+    writeFileSync(join(wt, ".git"), "gitdir: /nonexistent\n");
+    expect(await host.changes(id)).toBeNull();
+  });
+
+  test("changes of an unknown session is a 404", async () => {
+    await expect(host.changes("dev-nope-1")).rejects.toMatchObject({ status: 404 });
+  });
+
+  test("copyModeCancel sends -X cancel to the exact grouped session and refuses a bad name", async () => {
+    await host.copyModeCancel(id, "web-dev-mac-notes-3");
+    expect(last()).toEqual([tmuxBin, "-u", "-L", "devbox", "send-keys", "-t", "=web-dev-mac-notes-3", "-X", "cancel"]);
+    await expect(host.copyModeCancel(id, "main; kill-server")).rejects.toMatchObject({ status: 400 });
+    await expect(host.copyModeCancel(id, "-t")).rejects.toMatchObject({ status: 400 });
+  });
 });

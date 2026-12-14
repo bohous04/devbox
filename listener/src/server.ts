@@ -34,9 +34,10 @@ export function allowedPreviewUrl(raw: string): string | null {
 // userInfo/session from devd: only safe segments are allowed (it goes into AppleScript
 // and the launch config yaml in actions).
 export function parseSession(v: unknown): NotifySession | undefined {
-  const s = v as { id?: unknown; project?: unknown; repo?: unknown; runtime?: unknown } | null;
+  const s = v as { id?: unknown; project?: unknown; repo?: unknown; runtime?: unknown; host?: unknown } | null;
   const ok = (x: unknown): x is string => typeof x === "string" && /^[A-Za-z0-9._-]+$/.test(x);
-  return s && ok(s.id) && ok(s.project) && ok(s.repo) ? { id: s.id, project: s.project, repo: s.repo, ...(s.runtime === "chat" || s.runtime === "tmux" ? { runtime: s.runtime } : {}) }
+  return s && ok(s.id) && ok(s.project) && ok(s.repo) ? { id: s.id, project: s.project, repo: s.repo, ...(s.runtime === "chat" || s.runtime === "tmux" ? { runtime: s.runtime } : {}),
+      ...(s.host === "mac" || s.host === "vps" ? { host: s.host } : {}) }
     : undefined;
 }
 
@@ -44,6 +45,9 @@ export function parseSession(v: unknown): NotifySession | undefined {
 // request can be read from it (requestIP). The type is narrowed to the one thing we need from it, so it can
 // be faked in tests without a whole Bun server.
 export interface RequestSource { requestIP?(req: Request): { address: string } | null; timeout?(req: Request, seconds: number): void }
+
+const SESSION_CHANGES = /^\/sessions\/([A-Za-z0-9_-]+)\/changes$/;
+const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel)$/;
 
 export interface MacOps { run: Runner; sessions?: MacSessionHost }
 
@@ -102,8 +106,12 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
           try { return Response.json(await listProjects(cfg.mac, mac.run)); } catch (e) { return macError(e); }
         }
         if (!mac?.sessions) return notConfigured();
-        if (url.pathname !== "/sessions") return new Response(null, { status: 404 });
-        try { return Response.json(await mac.sessions.list()); } catch (e) { return macError(e); }
+        const changes = url.pathname.match(SESSION_CHANGES);
+        try {
+          if (changes) return Response.json({ files: await mac.sessions.changes(changes[1]!) });
+          if (url.pathname !== "/sessions") return new Response(null, { status: 404 });
+          return Response.json(await mac.sessions.list());
+        } catch (e) { return macError(e); }
       }
       if (req.method !== "POST") return new Response(null, { status: 405 });
       if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
@@ -131,6 +139,23 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
           server?.timeout?.(req, 0); // the fetch and worktree checkout can outlast Bun's idle timeout
           // req.signal fires when devd stops waiting; the start then rolls back instead of leaving an agent nobody recorded.
           return Response.json(await mac.sessions.start(body as unknown as MacStartRequest, req.signal), { status: 201 });
+        } catch (e) { return macError(e); }
+      }
+      const sessionAction = url.pathname.match(SESSION_ACTION);
+      if (sessionAction) {
+        if (!mac?.sessions) return notConfigured();
+        const [, id, action] = sessionAction as unknown as [string, string, "end" | "copy-mode-cancel"];
+        try {
+          if (action === "copy-mode-cancel") {
+            if (typeof body?.name !== "string") throw new MacHostError(400, "bad-request", "missing name");
+            await mac.sessions.copyModeCancel(id, body.name);
+            return new Response(null, { status: 204 });
+          }
+          for (const k of ["force", "keepWorktree"]) {
+            if (body?.[k] !== undefined && typeof body[k] !== "boolean") throw new MacHostError(400, "bad-request", `${k} must be a boolean`);
+          }
+          server?.timeout?.(req, 0); // removing a large worktree can outlast Bun's idle timeout
+          return Response.json(await mac.sessions.end(id, { force: body?.force === true, keepWorktree: body?.keepWorktree === true }));
         } catch (e) { return macError(e); }
       }
       if (url.pathname === "/open") {
@@ -210,7 +235,7 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
       if (url.pathname === "/clicked") {
         try {
           const session = parseSession(body);
-          if (session?.runtime === "chat") {
+          if (session?.runtime === "chat" || session?.host === "mac") {
             actions.openThread(session.id);
           } else if (session) {
             if (!actions.focusWarp(session.repo)) actions.openWarpAttach(session.id);

@@ -13,5 +13,6 @@ export interface MacStartRequest {
   prompt?: string;
 }
 export interface MacStartResult { worktree: string; branch: string; base: string; archivedBranch: string | null; tmux: string }
+export interface MacEndResult { keptWorktree: string | null }
 export interface MacSessionsList { sessions: { id: string; tmux: string }[] }
 export const macTmuxName = (id: string) => id; // session ids already start with "dev-" (nextSessionId)

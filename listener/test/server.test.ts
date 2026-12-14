@@ -352,3 +352,64 @@ test("session routes start with no idle timeout and the request's abort signal, 
   expect((await off.fetch(new Request("http://l/sessions", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
   expect((await off.fetch(new Request("http://l/sessions", { method: "POST", body: "{}" }))).status).toBe(401);
 });
+
+test("a click on a Mac session's notification opens its thread in the Mac app, not Warp", async () => {
+  const { app, threads, focused, attached } = fixture();
+  await post(app, "/clicked", { id: "dev-mac-notes", project: "mac", repo: "notes", runtime: "tmux", host: "mac" }, "secret");
+  expect(threads).toEqual(["dev-mac-notes"]); expect(focused).toEqual([]); expect(attached).toEqual([]);
+});
+
+test("a click on a VPS tmux session still focuses Warp", async () => {
+  const { app, threads, focused } = fixture();
+  await post(app, "/clicked", { id: "dev-shop-cms", project: "shop", repo: "cms", runtime: "tmux", host: "vps" }, "secret");
+  await post(app, "/clicked", { id: "dev-shop-cms", project: "shop", repo: "cms" }, "secret");
+  expect(focused).toEqual(["cms", "cms"]); expect(threads).toEqual([]);
+});
+
+test("notify keeps host in the session it forwards", async () => {
+  const { app, notified } = fixture();
+  await post(app, "/notify", { title: "t", message: "m", session: { id: "dev-mac-notes", project: "mac", repo: "notes", host: "mac" } }, "secret");
+  expect((notified[0]![2] as { session: { host: string } }).session.host).toBe("mac");
+});
+
+test("end, changes and copy-mode-cancel routes", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const calls: unknown[] = []; const timeouts: number[] = [];
+  const sessions = {
+    end: async (id: string, o: unknown) => {
+      calls.push(["end", id, o]);
+      if (id === "dev-dirty") throw new MacHostError(409, "uncommitted", "uncommitted changes", ["?? a.txt"]);
+      return { keptWorktree: null };
+    },
+    changes: async (id: string) => { calls.push(["changes", id]); return ["?? a.txt"]; },
+    copyModeCancel: async (id: string, name: string) => { calls.push(["cancel", id, name]); },
+  } as unknown as MacSessionHost;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); }, sessions });
+  const post = (path: string, body: unknown, headers: Record<string, string> = auth) =>
+    app.fetch(new Request(`http://l${path}`, { method: "POST", headers, body: JSON.stringify(body) }), { timeout: (_r, s) => timeouts.push(s) });
+
+  const end = await post("/sessions/dev-x/end", { force: true, keepWorktree: false });
+  expect(end.status).toBe(200);
+  expect(await end.json()).toEqual({ keptWorktree: null });
+  expect(calls[0]).toEqual(["end", "dev-x", { force: true, keepWorktree: false }]);
+  expect(timeouts).toEqual([0]);
+  await post("/sessions/dev-x/end", {});
+  expect(calls[1]).toEqual(["end", "dev-x", { force: false, keepWorktree: false }]);
+  const dirty = await post("/sessions/dev-dirty/end", {});
+  expect(dirty.status).toBe(409);
+  expect(await dirty.json()).toEqual({ error: "uncommitted changes", code: "uncommitted", files: ["?? a.txt"] });
+  expect((await post("/sessions/dev-x/end", { force: "yes" })).status).toBe(400);
+  expect((await post("/sessions/dev-x/end", {}, {})).status).toBe(401);
+
+  const changes = await app.fetch(new Request("http://l/sessions/dev-x/changes", { headers: auth }));
+  expect(await changes.json()).toEqual({ files: ["?? a.txt"] });
+  expect((await app.fetch(new Request("http://l/sessions/dev-x/changes"))).status).toBe(401);
+
+  const cancel = await post("/sessions/dev-x/copy-mode-cancel", { name: "web-dev-x-1" });
+  expect(cancel.status).toBe(204);
+  expect(calls.at(-1)).toEqual(["cancel", "dev-x", "web-dev-x-1"]);
+  expect((await post("/sessions/dev-x/copy-mode-cancel", {})).status).toBe(400);
+
+  const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); } });
+  expect((await off.fetch(new Request("http://l/sessions/dev-x/end", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+});

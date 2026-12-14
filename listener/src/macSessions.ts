@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { macTmuxName, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
+import { macTmuxName, type MacEndResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
 import { buildClaudeSettings } from "./claudeSettings";
 import type { MacConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
@@ -15,6 +15,7 @@ const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const OWN_ENV = new Set(["PATH", "LANG", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEVD_SESSION_ID", "DEVD_URL", "DEVBOX_SESSION_SECRET",
   "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"]);
 const NO_SERVER = /no server running|error connecting to/;
+const GROUPED_NAME = /^web-[A-Za-z0-9._-]+$/;
 
 type Undo = () => unknown;
 
@@ -135,6 +136,93 @@ export class MacSessionHost {
       p.then(done, done);
     }
     return p;
+  }
+
+  // The id comes from a URL and ends up in `rm -rf <sessionsDir>/<id>`, so it gets the start's id check.
+  private checkId(id: string): void {
+    if (!isSafeName(id) || !id.startsWith("dev-") || id.includes(".")) {
+      throw new MacHostError(400, "bad-request", `"${id}" is not a Mac session id`);
+    }
+  }
+
+  // null: the session was never recorded here (or is already gone).
+  private readSession(id: string): { repoPath: string; worktree: string } | null {
+    const file = join(this.d.cfg.sessionsDir, id, "session.json");
+    const unreadable = (why: string) => new MacHostError(500, "session-unreadable", `${file} is unreadable: ${why}`);
+    let text: string;
+    try { text = readFileSync(file, "utf8"); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw unreadable((e as Error).message);
+    }
+    let v: unknown;
+    try { v = JSON.parse(text); } catch (e) { throw unreadable((e as Error).message); }
+    if (!isObject(v) || typeof v.repoPath !== "string" || typeof v.worktree !== "string") throw unreadable("repoPath or worktree is missing");
+    // `worktree remove --force` deletes the folder, so it only ever targets one this listener made.
+    if (dirname(v.worktree) !== this.d.cfg.worktreeRoot) throw unreadable(`${v.worktree} is not directly inside ${this.d.cfg.worktreeRoot}`);
+    return { repoPath: v.repoPath, worktree: v.worktree };
+  }
+
+  // null: git could not read the status.
+  private async porcelain(wt: string): Promise<string[] | null> {
+    const r = await this.d.run(this.git(wt, "status", "--porcelain", "--untracked-files=all"));
+    return r.code === 0 ? r.stdout.split("\n").filter(Boolean) : null;
+  }
+
+  private async killTmux(name: string): Promise<void> {
+    const r = await this.d.run(this.tmux("kill-session", "-t", `=${name}`));
+    if (r.code !== 0 && !NO_SERVER.test(r.stderr) && !r.stderr.includes("can't find session")) {
+      throw new MacHostError(500, "tmux-failed", `tmux kill-session failed: ${r.stderr.trim()}`);
+    }
+  }
+
+  end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
+    return guarded(async () => {
+      this.checkId(id);
+      // A start devd gave up on keeps running; ending before it finishes would orphan what it creates.
+      // Its own outcome (success or refusal) is not this call's concern: either way what exists is ended below.
+      await this.inFlight.get(id)?.catch(() => undefined);
+      const session = this.readSession(id);
+      const dir = join(this.d.cfg.sessionsDir, id);
+      if (!session) {
+        if (await this.has(id)) await this.killTmux(macTmuxName(id));
+        rmSync(dir, { recursive: true, force: true });
+        return { keptWorktree: null };
+      }
+      const wt = session.worktree;
+      const present = existsSync(wt);
+      if (present && !o.keepWorktree && !o.force) {
+        const files = await this.porcelain(wt);
+        if (files === null) throw new MacHostError(409, "status-unknown", `git could not read the status of ${wt}; end with force to discard it anyway`);
+        if (files.length > 0) throw new MacHostError(409, "uncommitted", `${wt} has uncommitted changes`, files);
+      }
+      await this.killTmux(macTmuxName(id));
+      if (present && !o.keepWorktree) {
+        const r = await this.d.run(this.git(session.repoPath, "worktree", "remove", "--force", wt));
+        // Never fall back to rm: a worktree git still tracks must not be deleted behind its back.
+        if (r.code !== 0) throw new MacHostError(500, "worktree-remove-failed", `git worktree remove ${wt} failed: ${r.stderr.trim()}`);
+      }
+      rmSync(dir, { recursive: true, force: true });
+      return { keptWorktree: present && o.keepWorktree ? wt : null };
+    });
+  }
+
+  changes(id: string): Promise<string[] | null> {
+    return guarded(async () => {
+      this.checkId(id);
+      const session = this.readSession(id);
+      if (!session) throw new MacHostError(404, "no-session", `no session ${id} on the Mac`);
+      return existsSync(session.worktree) ? this.porcelain(session.worktree) : null;
+    });
+  }
+
+  copyModeCancel(id: string, name: string): Promise<void> {
+    return guarded(async () => {
+      this.checkId(id);
+      if (!GROUPED_NAME.test(name)) throw new MacHostError(400, "bad-request", `"${name}" is not a grouped tmux session name (web-...)`);
+      const r = await this.d.run(this.tmux("send-keys", "-t", `=${name}`, "-X", "cancel"));
+      if (r.code !== 0) throw new MacHostError(500, "tmux-failed", `tmux send-keys -X cancel failed: ${r.stderr.trim()}`);
+    });
   }
 
   private async checkRepo(repoPath: string): Promise<string> {

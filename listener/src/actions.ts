@@ -60,7 +60,7 @@ export function mapPath(mappings: Mapping[], path: string): string | null {
   return hit ? hit.to + path.slice(hit.from.length) : null;
 }
 
-export interface NotifySession { id: string; project: string; repo: string; runtime?: "tmux" | "chat" }
+export interface NotifySession { id: string; project: string; repo: string; runtime?: "tmux" | "chat"; host?: "vps" | "mac" }
 export interface NotifyOpts { sound?: boolean; session?: NotifySession }
 
 // AppleScript: walk Warp's windows and focus the first one whose title contains needle
