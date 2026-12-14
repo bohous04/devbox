@@ -305,7 +305,9 @@ export class Inbox {
     const now = this.now();
     const shelved = shelve(b.item.attention, row, now);
     // A settle whose end failed pops up for the owner to end it again; a new run, a snooze or a settle clears it.
-    const attention: Attention = row?.end_error != null && shelved.section !== "settled" && shelved.section !== "snoozed"
+    // Not over an agent that works or asks: that state says more, and an open request must keep blocking a snooze.
+    const popUp = shelved.section === "idle" || (shelved.section === "needs_you" && shelved.reason !== "request");
+    const attention: Attention = row?.end_error != null && popUp
       ? { section: "needs_you", reason: "end-failed", since: row.updated_at } : shelved;
     const snoozeEnd = attention.until ?? null;
     const recheckAt = b.recheckAt === null ? snoozeEnd : snoozeEnd === null ? b.recheckAt : Math.min(b.recheckAt, snoozeEnd);

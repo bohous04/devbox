@@ -488,6 +488,16 @@ test("a failed end stays needs-you after it is seen, until a new run, a snooze o
   expect(item.attention.section).toBe("working");
 });
 
+test("a failed end does not hide an open request: the row asks for the answer and cannot be snoozed", async () => {
+  const t = setup({ endFails: "docker is stuck" });
+  t.feed(CHAT.id, [started("r1"), asked("r1", "q1")]);
+  t.inbox.settle(CHAT.id, "manual", { confirmed: true });
+  t.tick(SETTLE_END_GRACE_MS);
+  t.timers.due();
+  await settled();
+  expect(t.inbox.item(getSession(t.db, CHAT.id)!)).toMatchObject({ attention: { section: "needs_you", reason: "request" }, endError: "docker is stuck" });
+});
+
 test("a failed end goes with a snooze, and the snooze ending does not bring it back", async () => {
   const t = setup({ endFails: "docker is stuck" });
   t.inbox.settle(CHAT.id, "manual");
