@@ -3,8 +3,10 @@ import type { DbRequestReq } from "./dbPrompt";
 import { mapPath, type Actions, type NotifySession } from "./actions";
 import type { ListenerConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
+import type { MacSessionHost } from "./macSessions";
 import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
+import type { MacStartRequest } from "../../shared/macHost";
 
 // Allowed target for /open-url: only http(s) to a tailnet/private/loopback host
 // (the devbox tailscale IP is in CGNAT 100.64.0.0/10). Blocks file:, javascript:
@@ -43,7 +45,7 @@ export function parseSession(v: unknown): NotifySession | undefined {
 // be faked in tests without a whole Bun server.
 export interface RequestSource { requestIP?(req: Request): { address: string } | null; timeout?(req: Request, seconds: number): void }
 
-export interface MacOps { run: Runner }
+export interface MacOps { run: Runner; sessions?: MacSessionHost }
 
 function macError(e: unknown): Response {
   if (e instanceof MacHostError) {
@@ -95,8 +97,13 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
         if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
           return Response.json({ error: "unauthorized" }, { status: 401 });
         }
-        if (!mac || url.pathname !== "/projects") return notConfigured();
-        try { return Response.json(await listProjects(cfg.mac, mac.run)); } catch (e) { return macError(e); }
+        if (url.pathname === "/projects") {
+          if (!mac) return notConfigured();
+          try { return Response.json(await listProjects(cfg.mac, mac.run)); } catch (e) { return macError(e); }
+        }
+        if (!mac?.sessions) return notConfigured();
+        if (url.pathname !== "/sessions") return new Response(null, { status: 404 });
+        try { return Response.json(await mac.sessions.list()); } catch (e) { return macError(e); }
       }
       if (req.method !== "POST") return new Response(null, { status: 405 });
       if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
@@ -115,6 +122,15 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
           }
           server?.timeout?.(req, 0); // a first clone can outlast Bun's idle timeout
           return Response.json(await ensureClone(cfg.mac, mac.run, body.repo, body.cloneUrl));
+        } catch (e) { return macError(e); }
+      }
+      if (url.pathname === "/sessions") {
+        if (!mac?.sessions) return notConfigured();
+        try {
+          if (!body) throw new MacHostError(400, "bad-request", "missing start request");
+          server?.timeout?.(req, 0); // the fetch and worktree checkout can outlast Bun's idle timeout
+          // req.signal fires when devd stops waiting; the start then rolls back instead of leaving an agent nobody recorded.
+          return Response.json(await mac.sessions.start(body as unknown as MacStartRequest, req.signal), { status: 201 });
         } catch (e) { return macError(e); }
       }
       if (url.pathname === "/open") {

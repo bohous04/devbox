@@ -1,4 +1,4 @@
-export type Runner = (cmd: string[], o?: { cwd?: string; env?: Record<string, string> }) => Promise<{ code: number; stdout: string; stderr: string }>;
+export type Runner = (cmd: string[], o?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 export const realRunner: Runner = async (cmd, o) => {
   const p = Bun.spawn(cmd, {
@@ -7,9 +7,12 @@ export const realRunner: Runner = async (cmd, o) => {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
+    timeout: o?.timeoutMs,
   });
   const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
-  return { code, stdout, stderr };
+  // A killed process has no stderr of its own explaining why; say it, so the refusal names the cause.
+  const timedOut = o?.timeoutMs !== undefined && p.killed;
+  return { code, stdout, stderr: timedOut ? `${stderr}timed out after ${o!.timeoutMs! / 1000} s` : stderr };
 };
 
 export class MacHostError extends Error {

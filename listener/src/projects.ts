@@ -6,7 +6,7 @@ import { MacHostError, type Runner } from "./git";
 
 export const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
 
-const isSafeName = (n: string) => SAFE_NAME.test(n) && n !== "." && n !== ".." && !n.startsWith(".");
+export const isSafeName = (n: string) => SAFE_NAME.test(n) && n !== "." && n !== ".." && !n.startsWith(".");
 const git = (cfg: MacConfig, ...args: string[]) => [cfg.gitBin, ...args];
 
 function realRoot(root: string): string {
@@ -21,7 +21,7 @@ async function originOf(cfg: MacConfig, run: Runner, dir: string): Promise<strin
 
 // A top-level folder counts as a project only when it is the root of its own repo; a linked
 // worktree has a `.git` file and would otherwise show up as a duplicate project.
-async function repoKind(cfg: MacConfig, run: Runner, dir: string): Promise<"repo" | "worktree" | "none"> {
+export async function repoKind(cfg: MacConfig, run: Runner, dir: string): Promise<"repo" | "worktree" | "none"> {
   const r = await run(git(cfg, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"), { cwd: dir });
   if (r.code !== 0) return "none";
   const [top, gitDir, common] = r.stdout.trim().split("\n");
@@ -33,7 +33,7 @@ async function repoKind(cfg: MacConfig, run: Runner, dir: string): Promise<"repo
 }
 
 // Callers get MacListenerError JSON for every failure, including raw fs errors.
-async function guarded<T>(fn: () => Promise<T>): Promise<T> {
+export async function guarded<T>(fn: () => Promise<T>): Promise<T> {
   try { return await fn(); }
   catch (e) {
     if (e instanceof MacHostError) throw e;

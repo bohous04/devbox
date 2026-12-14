@@ -19,6 +19,14 @@ performs them on the Mac. Setup: [docs/mac.md](../docs/mac.md#3-listener-and-not
 
 Log: `/tmp/devbox-listener.log` · Health: `curl http://<host>:7777/health`
 
+## Mac sessions
+
+`POST /sessions` starts a devd session on this Mac: a new branch in a worktree under
+`~/My-Repositories/.devbox-worktrees/`, the pool account's profile, per-session settings in
+`~/.devbox/sessions/<id>/`, and the agent in `tmux -L devbox` (`listener/bin/mac-agent-launch.sh`).
+A failed start undoes every step. `GET /sessions` lists the running `dev-*` tmux sessions. Both need
+the token. Setup (config keys, one login per pool account): [docs/mac.md](../docs/mac.md#8-mac-sessions).
+
 ## SMB automount
 
 `install.ts` also installs the LaunchAgent `cz.devbox.smbmount` (`install/mount-devbox.sh`).

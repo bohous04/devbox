@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { loadListenerConfig } from "../src/config";
 import { createListener, allowedPreviewUrl } from "../src/server";
+import { MacHostError } from "../src/git";
+import type { MacSessionHost } from "../src/macSessions";
 import type { Actions } from "../src/actions";
 import type { SshApprovalAnswer, SshApprovalReq } from "../src/sshPrompt";
 
@@ -312,4 +314,41 @@ test("project routes need the token and map MacHostError to its status", async (
   const clone = await post("/projects/clone", { repo: "web", cloneUrl: "https://github.com/o/web.git" }, { timeout: (_r, s) => timeouts.push(s) });
   expect(clone.status).toBe(409);
   expect(timeouts).toEqual([0]);
+});
+
+test("session routes start with no idle timeout and the request's abort signal, list, and map MacHostError", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const started: [unknown, AbortSignal | undefined][] = [];
+  const sessions = {
+    start: async (b: unknown, signal?: AbortSignal) => {
+      started.push([b, signal]);
+      if ((b as { id?: string }).id === "dev-bad") throw new MacHostError(409, "branch-in-use", "session/x is checked out");
+      return { worktree: "/w", branch: "session/x", base: "origin/main", archivedBranch: null, tmux: "dev-x" };
+    },
+    list: async () => ({ sessions: [{ id: "dev-x", tmux: "dev-x" }] }),
+  } as unknown as MacSessionHost;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); }, sessions });
+  const timeouts: number[] = [];
+  const post = (body: unknown) => app.fetch(new Request("http://l/sessions", { method: "POST", headers: auth, body: JSON.stringify(body) }), { timeout: (_r, s) => timeouts.push(s) });
+
+  const ok = await post({ id: "dev-x" });
+  expect(ok.status).toBe(201);
+  expect(await ok.json()).toEqual({ worktree: "/w", branch: "session/x", base: "origin/main", archivedBranch: null, tmux: "dev-x" });
+  expect(timeouts).toEqual([0]);
+  expect(started[0]![0]).toEqual({ id: "dev-x" });
+  expect(started[0]![1]).toBeInstanceOf(AbortSignal);
+  const refused = await post({ id: "dev-bad" });
+  expect(refused.status).toBe(409);
+  expect(await refused.json()).toEqual({ error: "session/x is checked out", code: "branch-in-use" });
+  expect((await post(null)).status).toBe(400);
+
+  const list = await app.fetch(new Request("http://l/sessions", { headers: auth }));
+  expect(await list.json()).toEqual({ sessions: [{ id: "dev-x", tmux: "dev-x" }] });
+  expect((await app.fetch(new Request("http://l/sessions/dev-x/nope", { headers: auth }))).status).toBe(404);
+
+  // Without a session host, both routes say the listener is not configured for Mac sessions.
+  const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); } });
+  expect((await off.fetch(new Request("http://l/sessions", { headers: auth }))).status).toBe(503);
+  expect((await off.fetch(new Request("http://l/sessions", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+  expect((await off.fetch(new Request("http://l/sessions", { method: "POST", body: "{}" }))).status).toBe(401);
 });

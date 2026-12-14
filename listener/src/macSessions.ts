@@ -1,0 +1,299 @@
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { macTmuxName, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
+import { buildClaudeSettings } from "./claudeSettings";
+import type { MacConfig } from "./config";
+import { MacHostError, type Runner } from "./git";
+import { guarded, isSafeName, repoKind } from "./projects";
+
+// fetch and `remote set-head --auto` are the only network calls of a start. Together they stay at
+// 90 s, below devd's 120 s start timeout, and never wait on a credential prompt nobody can answer.
+const NETWORK = { env: { GIT_TERMINAL_PROMPT: "0" }, timeoutMs: 45_000 };
+const BRANCH = /^[A-Za-z0-9._/-]+$/;
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// Set by the listener from the request's own fields; devd's `env` must not replace them.
+const OWN_ENV = new Set(["PATH", "LANG", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEVD_SESSION_ID", "DEVD_URL", "DEVBOX_SESSION_SECRET",
+  "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"]);
+const NO_SERVER = /no server running|error connecting to/;
+
+type Undo = () => unknown;
+
+// Same form as devd's endedBranch (devd/src/git.ts).
+const endedBranch = (branch: string, at: Date) =>
+  `ended/${branch}-${at.toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}`;
+
+const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+// launchd starts the listener with a bare PATH; the agent needs the owner's (Homebrew, node, uvx).
+export async function loginShellPath(run: Runner): Promise<string> {
+  const r = await run(["/bin/zsh", "-l", "-c", 'printf %s "$PATH"']);
+  if (r.code !== 0) throw new Error(`zsh -l exited ${r.code}: ${r.stderr.trim()}`);
+  const path = r.stdout.trim();
+  if (!path) throw new Error("zsh -l printed an empty PATH");
+  return path;
+}
+
+function validate(r: MacStartRequest): MacStartRequest {
+  const bad = (m: string) => new MacHostError(400, "bad-request", m);
+  if (!isObject(r)) throw bad("missing start request");
+  for (const k of ["id", "repoPath", "worktreeName", "branch", "accountId", "secret", "devdUrl"] as const) {
+    if (typeof r[k] !== "string" || !r[k]) throw bad(`missing ${k}`);
+  }
+  // tmux reads "." in a `-t =<name>` target as a window/pane separator, so such a session could
+  // never be found or killed again.
+  if (!isSafeName(r.id) || !r.id.startsWith("dev-") || r.id.includes(".")) {
+    throw bad(`"${r.id}" is not a usable session id: dev- followed by letters, digits, _ and - only`);
+  }
+  if (!isSafeName(r.worktreeName)) throw bad(`"${r.worktreeName}" is not a safe worktree name (letters, digits, . _ -, no leading dot)`);
+  if (!BRANCH.test(r.branch) || r.branch.includes("..") || r.branch.startsWith("-")) throw bad(`"${r.branch}" is not a safe branch name`);
+  if (r.agent !== "claude" && r.agent !== "codex") throw bad(`agent ${String(r.agent)} cannot run on the Mac (claude or codex)`);
+  if (!isSafeName(r.accountId)) throw bad(`"${r.accountId}" is not a safe account id`);
+  if (!isObject(r.env)) throw bad("env must be an object");
+  for (const [k, v] of Object.entries(r.env)) {
+    if (!ENV_KEY.test(k) || typeof v !== "string") throw bad(`env ${k} must be a variable name with a string value`);
+    if (OWN_ENV.has(k)) throw bad(`env ${k} is set by the listener itself`);
+  }
+  if (r.agent === "claude") {
+    if (typeof r.claude?.mcpConfig !== "string") throw bad("missing claude.mcpConfig");
+    try { JSON.parse(r.claude.mcpConfig); } catch { throw bad("claude.mcpConfig is not JSON"); }
+  }
+  if (r.agent === "codex" && !(Array.isArray(r.codex?.configOverrides) && r.codex.configOverrides.every((o) => typeof o === "string"))) {
+    throw bad("missing codex.configOverrides");
+  }
+  if (r.prompt !== undefined && typeof r.prompt !== "string") throw bad("prompt must be a string");
+  return r;
+}
+
+// A missing base file is an owner without settings; anything else unreadable refuses, so a session
+// never starts with silently different settings than the owner's.
+function readSettingsBase(path: string): Record<string, unknown> {
+  const unreadable = (why: string) => new MacHostError(500, "settings-unreadable", `the Claude settings base ${path} is unreadable: ${why}`);
+  let text: string;
+  try { text = readFileSync(path, "utf8"); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw unreadable((e as Error).message);
+  }
+  let v: unknown;
+  try { v = JSON.parse(text); } catch (e) { throw unreadable((e as Error).message); }
+  if (!isObject(v) || (v.env !== undefined && !isObject(v.env)) || (v.enabledPlugins !== undefined && !isObject(v.enabledPlugins))) {
+    throw unreadable("not a settings object");
+  }
+  return v;
+}
+
+function hasDevdStopHook(file: string): boolean {
+  let v: { hooks?: { Stop?: { hooks?: { command?: string }[] }[] } };
+  try { v = JSON.parse(readFileSync(file, "utf8")); } catch { return false; } // missing or corrupt: the caller refuses
+  return (v.hooks?.Stop ?? []).some((g) => (g.hooks ?? []).some((h) => h.command?.includes("/devd-hook.sh stop")));
+}
+
+export class MacSessionHost {
+  // A start that devd gave up on keeps running here; `end` of the same id must wait for it.
+  private readonly inFlight = new Map<string, Promise<MacStartResult>>();
+
+  constructor(private readonly d: { cfg: MacConfig; run: Runner; repoRoot: string; now?: () => Date; sessionPath: () => Promise<string> }) {}
+
+  private tmux(...args: string[]) { return [this.d.cfg.tmuxBin, "-u", "-L", this.d.cfg.tmuxSocket, ...args]; }
+  private git(repo: string, ...args: string[]) { return [this.d.cfg.gitBin, "-C", repo, ...args]; }
+
+  private async mustGit(repo: string, ...args: string[]): Promise<string> {
+    const r = await this.d.run(this.git(repo, ...args));
+    if (r.code !== 0) throw new MacHostError(500, "git-failed", `git ${args.join(" ")} failed: ${r.stderr.trim()}`);
+    return r.stdout;
+  }
+
+  has(id: string): Promise<boolean> {
+    return guarded(async () => {
+      const r = await this.d.run(this.tmux("has-session", "-t", `=${macTmuxName(id)}`));
+      if (r.code === 0) return true;
+      if (NO_SERVER.test(r.stderr) || r.stderr.includes("can't find session")) return false;
+      throw new MacHostError(500, "tmux-failed", `tmux has-session failed: ${r.stderr.trim()}`);
+    });
+  }
+
+  list(): Promise<MacSessionsList> {
+    return guarded(async () => {
+      const r = await this.d.run(this.tmux("list-sessions", "-F", "#{session_name}"));
+      if (r.code !== 0) {
+        if (NO_SERVER.test(r.stderr)) return { sessions: [] };
+        throw new MacHostError(500, "tmux-failed", `tmux list-sessions failed: ${r.stderr.trim()}`);
+      }
+      return { sessions: r.stdout.split("\n").filter((n) => n.startsWith("dev-")).map((n) => ({ id: n, tmux: n })) };
+    });
+  }
+
+  start(req: MacStartRequest, signal?: AbortSignal): Promise<MacStartResult> {
+    const id = isObject(req) && typeof req.id === "string" ? req.id : null;
+    if (id !== null && this.inFlight.has(id)) {
+      return Promise.reject(new MacHostError(409, "start-in-progress", `a start of ${id} is already running on the Mac`));
+    }
+    const p = guarded(() => this.doStart(req, signal));
+    if (id !== null) {
+      this.inFlight.set(id, p);
+      const done = () => { this.inFlight.delete(id); };
+      p.then(done, done);
+    }
+    return p;
+  }
+
+  private async checkRepo(repoPath: string): Promise<string> {
+    const bad = (why: string) => new MacHostError(400, "bad-request", `${repoPath} ${why}`);
+    let real: string;
+    try { real = realpathSync(repoPath); } catch { throw bad("does not exist on the Mac"); }
+    // A configured root that does not exist holds no project, so it simply never matches.
+    const roots = this.d.cfg.projectRoots.flatMap((r) => (existsSync(r) ? [realpathSync(r)] : []));
+    if (!roots.includes(dirname(real))) throw bad(`is not a folder directly inside a project root (${this.d.cfg.projectRoots.join(", ")})`);
+    if (!isSafeName(basename(real))) throw bad("does not have a safe project name (letters, digits, . _ -, no leading dot)");
+    const kind = await repoKind(this.d.cfg, this.d.run, real);
+    if (kind !== "repo") throw bad(kind === "worktree" ? "is a linked worktree, not a project" : "is not the root of a git repo");
+    return real;
+  }
+
+  private checkProfile(agent: MacStartRequest["agent"], accountId: string): string {
+    const profile = join(agent === "claude" ? this.d.cfg.claudePoolDir : this.d.cfg.codexPoolDir, accountId);
+    const missing = (path: string) =>
+      new MacHostError(409, "profile-missing", `account ${accountId} is not logged in on this Mac: expected ${path} (docs/mac.md, section 8)`);
+    if (!existsSync(profile) || !statSync(profile).isDirectory()) throw missing(profile);
+    // Claude keeps its credentials in the Keychain, so only Codex has a file to check.
+    const auth = join(profile, "auth.json");
+    if (agent === "codex" && (!existsSync(auth) || statSync(auth).size === 0)) throw missing(auth);
+    return profile;
+  }
+
+  private async base(repo: string): Promise<string> {
+    const { run } = this.d;
+    const noDefault = (why: string) => new MacHostError(409, "no-default-branch", `${repo}: ${why}`);
+    const origin = await run(this.git(repo, "remote", "get-url", "origin"));
+    if (origin.code === 2) { // no such remote: a local-only project starts from its checked-out branch
+      const head = await run(this.git(repo, "symbolic-ref", "--short", "HEAD"));
+      if (head.code !== 0) throw noDefault("there is no origin and HEAD is detached; check out the default branch");
+      return head.stdout.trim();
+    }
+    if (origin.code !== 0) throw new MacHostError(500, "git-failed", `git remote get-url origin failed: ${origin.stderr.trim()}`);
+    const fetch = await run(this.git(repo, "fetch", "origin"), NETWORK);
+    if (fetch.code !== 0) throw new MacHostError(502, "fetch-failed", `git fetch origin failed in ${repo}: ${fetch.stderr.trim()}`);
+    const originHead = () => run(this.git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"));
+    let head = await originHead();
+    if (head.code !== 0) {
+      const set = await run(this.git(repo, "remote", "set-head", "origin", "--auto"), NETWORK);
+      if (set.code !== 0) throw noDefault(`origin/HEAD is unknown and git remote set-head origin --auto failed: ${set.stderr.trim()}`);
+      head = await originHead();
+      if (head.code !== 0) throw noDefault("origin has no default branch (origin/HEAD)");
+    }
+    return head.stdout.trim();
+  }
+
+  // A local branch left by an ended session with the same number would otherwise be reused.
+  private async setAsideBranch(repo: string, branch: string, undos: Undo[]): Promise<string | null> {
+    if ((await this.d.run(this.git(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`))).code !== 0) return null;
+    const used = await this.mustGit(repo, "worktree", "list", "--porcelain");
+    if (used.split("\n").includes(`branch refs/heads/${branch}`)) {
+      throw new MacHostError(409, "branch-in-use", `${branch} is checked out in another worktree of ${repo}`);
+    }
+    const target = endedBranch(branch, (this.d.now ?? (() => new Date()))());
+    await this.mustGit(repo, "branch", "-m", branch, target);
+    undos.push(() => this.mustGit(repo, "branch", "-m", target, branch));
+    return target;
+  }
+
+  private async seedCodexHooks(profile: string, hook: string): Promise<void> {
+    const r = await this.d.run(["/bin/bash", join(this.d.repoRoot, "image", "seed-codex-hooks.sh")],
+      { env: { CODEX_HOME: profile, DEVD_HOOK: hook, WARP_HOOK: "/nonexistent" } });
+    const file = join(profile, "hooks.json");
+    // The seed script exits 0 without writing when jq is missing or the hook is not executable.
+    if (r.code !== 0 || !hasDevdStopHook(file)) {
+      throw new MacHostError(500, "hooks-failed",
+        `the devd hooks were not written to ${file} (is jq on the listener's PATH and ${hook} executable?) ${r.stderr.trim()}`.trim());
+    }
+  }
+
+  private async doStart(raw: MacStartRequest, signal?: AbortSignal): Promise<MacStartResult> {
+    const { cfg, run } = this.d;
+    const req = validate(raw);
+    const repo = await this.checkRepo(req.repoPath);
+    const profile = this.checkProfile(req.agent, req.accountId);
+    const tmuxName = macTmuxName(req.id);
+    if (await this.has(req.id)) throw new MacHostError(409, "tmux-exists", `a tmux session ${tmuxName} already runs on the Mac`);
+    const wt = join(cfg.worktreeRoot, req.worktreeName);
+    const taken = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
+    if (taken(wt)) throw new MacHostError(409, "worktree-exists", `${wt} already exists`);
+    const dir = join(cfg.sessionsDir, req.id);
+    if (taken(dir)) throw new MacHostError(409, "session-exists", `${dir} is left from an earlier session ${req.id}`);
+    const hook = join(this.d.repoRoot, "image", "vendor", "devd-hooks", "devd-hook.sh");
+    // Once devd stopped waiting, nothing may start: it can no longer record the session.
+    const live = () => {
+      if (signal?.aborted) throw new MacHostError(499, "aborted", `devd cancelled the start of ${req.id}; nothing was started`);
+    };
+
+    const undos: Undo[] = [];
+    try {
+      live();
+      const base = await this.base(repo);
+      live();
+      const archivedBranch = await this.setAsideBranch(repo, req.branch, undos);
+      live();
+      // --no-track: a plain `git push` from the session must not target the default branch.
+      await this.mustGit(repo, "worktree", "add", "--no-track", "-b", req.branch, wt, base);
+      undos.push(async () => {
+        await this.mustGit(repo, "worktree", "remove", "--force", wt);
+        await this.mustGit(repo, "branch", "-D", req.branch);
+      });
+      live();
+
+      mkdirSync(cfg.sessionsDir, { recursive: true, mode: 0o700 });
+      mkdirSync(dir, { mode: 0o700 });
+      undos.push(() => rmSync(dir, { recursive: true, force: true }));
+      const write = (name: string, v: unknown) => writeFileSync(join(dir, name), JSON.stringify(v, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      write("session.json", { id: req.id, repoPath: repo, worktree: wt, branch: req.branch, tmux: tmuxName, agent: req.agent, accountId: req.accountId });
+      const settings = join(dir, "settings.json");
+      if (req.agent === "claude") {
+        write("settings.json", buildClaudeSettings(readSettingsBase(cfg.claudeSettingsBase), { hook, env: req.env, disabledPlugins: cfg.disabledPlugins }));
+      } else {
+        await this.seedCodexHooks(profile, hook);
+      }
+      live();
+
+      let path = cfg.sessionPath;
+      if (path === undefined) {
+        try { path = await this.d.sessionPath(); }
+        catch (e) { throw new MacHostError(500, "path-unavailable", `the session PATH could not be read from the login shell: ${(e as Error).message}`); }
+      }
+      const env: Record<string, string> = {
+        ...req.env,
+        PATH: path,
+        LANG: process.env.LANG ?? "en_US.UTF-8",
+        ...(req.agent === "claude"
+          ? { CLAUDE_CONFIG_DIR: profile, CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS: "1" }
+          : { CODEX_HOME: profile }),
+        DEVD_SESSION_ID: req.id,
+        DEVD_URL: req.devdUrl,
+        DEVBOX_SESSION_SECRET: req.secret,
+      };
+      const agent = req.agent === "claude"
+        ? [cfg.claudeBin, "--dangerously-skip-permissions", "--settings", settings, "--mcp-config", req.claude!.mcpConfig]
+        : [cfg.codexBin, "-c", "check_for_update_on_startup=false", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+          ...req.codex!.configOverrides.flatMap((o) => ["-c", o])];
+      live();
+      const t = await run(this.tmux("new-session", "-d", "-s", tmuxName, "-c", wt, "-x", "200", "-y", "50",
+        ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+        "/bin/sh", join(this.d.repoRoot, "listener", "bin", "mac-agent-launch.sh"), ...agent, ...(req.prompt ? ["--", req.prompt] : [])));
+      if (t.code !== 0) throw new MacHostError(500, "tmux-failed", `tmux new-session failed: ${t.stderr.trim()}`);
+      undos.push(async () => {
+        const k = await run(this.tmux("kill-session", "-t", `=${tmuxName}`));
+        if (k.code !== 0 && !NO_SERVER.test(k.stderr) && !k.stderr.includes("can't find session")) throw new Error(`tmux kill-session failed: ${k.stderr.trim()}`);
+      });
+      if (!(await this.has(req.id))) throw new MacHostError(500, "tmux-failed", `the tmux session ${tmuxName} was gone right after its start`);
+      return { worktree: wt, branch: req.branch, base, archivedBranch, tmux: tmuxName };
+    } catch (e) {
+      const failed: string[] = [];
+      for (const undo of undos.reverse()) {
+        try { await undo(); } catch (u) { failed.push((u as Error).message); }
+      }
+      if (failed.length === 0) throw e;
+      const err = e instanceof MacHostError ? e : new MacHostError(500, "fs-failed", (e as Error).message);
+      console.error(`rollback of ${req.id} incomplete: ${failed.join("; ")}`);
+      throw new MacHostError(err.status, err.code, `${err.message}; rollback incomplete: ${failed.join("; ")}`, err.files);
+    }
+  }
+}

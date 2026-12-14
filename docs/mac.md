@@ -206,6 +206,62 @@ another address and gets 403, add that address to `DEVD_APPROVAL_ALLOW` (see
 [configuration.md](configuration.md)). `DEVD_SSH_APPROVAL=off` disables the gate as a
 break-glass. The dashboard then shows a red banner.
 
+## 8. Mac sessions
+
+devd can run a Claude Code or Codex session in tmux on this Mac instead of in a container on
+the VPS. The listener does the Mac side: it creates the worktree and branch, checks the account
+profile, writes the session's settings and starts the agent.
+
+**On the server**, set `DEVD_MAC_URL` in devd's environment: the URL at which agents on the Mac
+reach devd over the tailnet (hooks, OTEL), e.g. `http://<vps-tailnet-ip>:4300`. Without it Mac
+sessions are off.
+
+**Listener config.** The `mac` block of `~/.config/devbox-listener/config.json` is optional; every
+key has a default and every path must be absolute:
+
+| Key | Default |
+|---|---|
+| `projectRoots` | `["~/My-Repositories"]` (top-level git repos only, dot-folders skipped) |
+| `worktreeRoot` | `~/My-Repositories/.devbox-worktrees` |
+| `sessionsDir` | `~/.devbox/sessions` (one `<id>/` per session, mode 0700, removed on end) |
+| `claudePoolDir` | `~/.claude-pool/accounts` |
+| `codexPoolDir` | `~/.codex-pool/accounts` |
+| `tmuxBin`, `claudeBin`, `codexBin` | `/opt/homebrew/bin/tmux`, `…/claude`, `…/codex` |
+| `gitBin`, `pythonBin` | `/usr/bin/git`, `/usr/bin/python3` |
+| `tmuxSocket` | `devbox` |
+| `claudeSettingsBase` | `~/.claude/settings.json` (the session settings start from it, without its hooks) |
+| `disabledPlugins` | `["lnrt-mcp@lnrt-marketplace", "warp@claude-code-warp"]` |
+| `sessionPath` | unset: the PATH of a `zsh -l` login shell, read at each start |
+
+`jq` and `curl` must be on that PATH (macOS has both in `/usr/bin`): the devd hooks need them
+and stay silent without them. `bun listener/install.ts` lists any missing tool.
+
+**One Mac login per pool account.** Account ids come from the dashboard Accounts page. A session
+on an account that has no profile here is refused with the account named.
+
+- Claude:
+
+      mkdir -p ~/.claude-pool/accounts/<id>
+      CLAUDE_CONFIG_DIR=~/.claude-pool/accounts/<id> claude    # then /login
+
+  Then link `CLAUDE.md`, `rules`, `skills`, `plugins`, `agents` and `commands` from `~/.claude`
+  into the profile (`ln -s ~/.claude/CLAUDE.md ~/.claude-pool/accounts/<id>/`, …). Do **not**
+  link `settings.json`: each session gets its own settings with the devd hooks. Claude keeps the
+  login in the Keychain, so the listener can only check that the profile folder exists. A folder
+  that was never logged in starts the session at Claude's login prompt; it never runs on another
+  account.
+- Codex:
+
+      CODEX_HOME=~/.codex-pool/accounts/<id> codex login
+
+  Then link `AGENTS.md`, `skills` and `plugins` from `~/.codex`, but not `config.toml`. The
+  default Codex account id is `default`. A profile without a non-empty `auth.json` is refused.
+  Each start writes the devd hooks into the profile's `hooks.json`.
+
+**tmux.** Sessions run on their own tmux socket, apart from your own tmux:
+`tmux -L devbox ls` lists them, `tmux -L devbox attach -t <id>` attaches. When the agent exits,
+the pane stays open as a login shell.
+
 ## Where things live on the Mac
 
 | Thing | In the repo | On the Mac |
@@ -215,3 +271,4 @@ break-glass. The dashboard then shows a red banner.
 | notifier app | `listener/notifier/` | `~/Applications/Devbox Notifier.app` |
 | SMB automount | `listener/install/mount-devbox.sh` | LaunchAgent `cz.devbox.smbmount`, `/tmp/devbox-smbmount.log` |
 | Warp recovery | `cli/install-recovery.ts` | `~/.config/devbox-cli/terminals/` |
+| Mac sessions | `listener/src/macSessions.ts` | `~/.devbox/sessions/<id>/`, worktrees in `~/My-Repositories/.devbox-worktrees/`, `tmux -L devbox` |
