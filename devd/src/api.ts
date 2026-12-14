@@ -141,7 +141,7 @@ export function reportPrunedFirstPrompts(d: Parameters<typeof reportFirstPromptF
   }
 }
 
-export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; root: string; tree: () => Promise<TreeProject[]>; listener: ListenerClient; notify: NotifyFn; stats: () => unknown; resources?: () => unknown; cloneQueue: CloneQueue; configRepo: ConfigRepo; dashboardDir?: string; previewHost?: string; backup: { build: () => Promise<string>; restore: (tarPath: string) => Promise<void> }; github?: { owners: () => GithubOwner[] | Promise<GithubOwner[]>; repos: (owner: string) => GithubRepo[] | Promise<GithubRepo[]>; sharedRepos?: () => GithubRepo[] | Promise<GithubRepo[]> }; gitea?: GiteaApi; opToken?: string; vault?: Vault; gitProxy?: Hono; prodCatalogPath?: string; prodAccessPath?: string; sshKeyTitles?: () => Promise<string[]>; coolifyInstances?: () => Record<string, CoolifyInstance>; execOperation?: (op: string, params: Record<string, string>) => Promise<string>; dbTargets?: DbTargets; dbProxyHost?: string; agentEvents?: AgentEventHub; spawnPty?: SpawnPty; scheduler?: { fireNow: (id: string) => Promise<boolean> }; prodCatalog?: Catalog; prodDbAccess?: Record<string, Access>; readProdSecret?: (opItem: string) => string | Promise<string>; execProdWrite?: (opts: { entry: DbEntry; server: ServerRef; sql: string; preview: boolean; scope?: WriteScope }) => Promise<{ rows: number; note: string }>; tmuxProbe?: (containers: string[], now?: number) => Promise<Record<string, TmuxSession[]>>; onConfigWritten?: () => void;
+export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; root: string; tree: () => Promise<TreeProject[]>; listener: ListenerClient; notify: NotifyFn; stats: () => unknown; resources?: () => unknown; cloneQueue: CloneQueue; configRepo: ConfigRepo; dashboardDir?: string; previewHost?: string; backup: { build: () => Promise<string>; restore: (tarPath: string) => Promise<void> }; github?: { owners: () => GithubOwner[] | Promise<GithubOwner[]>; repos: (owner: string) => GithubRepo[] | Promise<GithubRepo[]>; sharedRepos?: () => GithubRepo[] | Promise<GithubRepo[]> }; gitea?: GiteaApi; opToken?: string; vault?: Vault; gitProxy?: Hono; prodCatalogPath?: string; prodAccessPath?: string; sshKeyTitles?: () => Promise<string[]>; coolifyInstances?: () => Record<string, CoolifyInstance>; execOperation?: (op: string, params: Record<string, string>) => Promise<string>; dbTargets?: DbTargets; dbProxyHost?: string; agentEvents?: AgentEventHub; spawnPty?: SpawnPty; macPty?: (sessionId: string) => SpawnPty; scheduler?: { fireNow: (id: string) => Promise<boolean> }; prodCatalog?: Catalog; prodDbAccess?: Record<string, Access>; readProdSecret?: (opItem: string) => string | Promise<string>; execProdWrite?: (opts: { entry: DbEntry; server: ServerRef; sql: string; preview: boolean; scope?: WriteScope }) => Promise<{ rows: number; note: string }>; tmuxProbe?: (containers: string[], now?: number) => Promise<Record<string, TmuxSession[]>>; onConfigWritten?: () => void;
   liveActivities?: LiveActivities;
   /** Sessions on the owner's Mac (macHost.ts); absent = Mac sessions are not set up here. */
   mac?: MacHost;
@@ -1779,14 +1779,35 @@ export function createApp(d: ApiDeps): Hono {
       onOpen(_evt, ws) {
         const guard = terminalGuard(s);
         if (!guard.ok) { ws.close(guard.code, guard.reason); return; }
-        if (!d.spawnPty) { ws.close(1011, "terminal is not enabled"); return; }
+        const mac = isMacSession(s);
+        if (mac) {
+          // A Mac session has one tmux window; the terminal needs only the Mac to be reachable, not the vault.
+          const tmux = c.req.query("tmux");
+          if (tmux !== undefined && tmux !== "main") { ws.close(1008, "Extra tmux windows is not available for Mac sessions"); return; }
+          if (!d.mac || !d.macPty) { ws.close(1011, "Mac sessions are not enabled"); return; }
+          try { d.mac.requireOnline(); } catch (e) { ws.close(1011, (e as Error).message); return; }
+        } else if (!d.spawnPty) { ws.close(1011, "terminal is not enabled"); return; }
         const n = terminalCounts.get(id) ?? 0;
         if (n >= MAX_TERMINALS_PER_SESSION) { ws.close(1013, "too many terminals"); return; }
         terminalCounts.set(id, n + 1); counted = true;
+        const sink = { send: (data: string) => ws.send(data), close: () => ws.close() };
+        if (mac) {
+          try {
+            bridge = createBridge({
+              db: d.db, sessionId: s!.id, container: "", target: "main", spawn: d.macPty!(s!.id), cols: 80, rows: 24, sink,
+              // Outside copy-mode the listener answers 500 tmux-failed ("not in a mode") — the common, harmless case.
+              exitCopyMode: async (name) => {
+                try { await d.listener.macCopyModeCancel(s!.id, name); }
+                catch (e) { console.warn(`Mac terminal ${s!.id}: copy-mode cancel of ${name} failed: ${(e as Error).message}`); }
+              },
+            });
+          } catch (e) { ws.close(1011, (e as Error).message); }
+          return;
+        }
         const target = terminalTarget(c.req.query("tmux"), isValidTmuxName);
         bridge = createBridge({
-          db: d.db, sessionId: s!.id, container: s!.container, target, spawn: d.spawnPty,
-          cols: 80, rows: 24, sink: { send: (data) => ws.send(data), close: () => ws.close() },
+          db: d.db, sessionId: s!.id, container: s!.container, target, spawn: d.spawnPty!,
+          cols: 80, rows: 24, sink,
           // The "↓" jump-to-bottom button: exits copy-mode of the grouped session (pty runs as the same user → same tmux socket).
           // `=` = exact name match, so a dead web-X-1 does not catch web-X-10 by prefix.
           exitCopyMode: async (name) => { await execInContainer(s!.container, ["tmux", "send-keys", "-t", `=${name}`, "-X", "cancel"]); },

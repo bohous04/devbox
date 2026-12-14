@@ -32,6 +32,7 @@ import { CloneQueue } from "./clone";
 import { alertedSessions, alertNotifyExtra, pinAlerts, switchAlerts } from "./accountAlerts";
 import { accountsBySession, leaseAccount } from "./accountLease";
 import { MacHost } from "./macHost";
+import { macPtyFor } from "./macPty";
 import { buildAccountViews } from "./accounts";
 import { switchAccount } from "./accountSwitch";
 import { ensureLiveAccountProfile } from "./liveAccountProfile";
@@ -1151,7 +1152,7 @@ const apiDeps: ApiDeps = {
       setTimeout(() => process.kill(process.pid, "SIGTERM"), 1000);
     },
   },
-  agentEvents, liveActivities, gitea, spawnPty: realSpawnPty, scheduler, critic, codexAuth,
+  agentEvents, liveActivities, gitea, spawnPty: realSpawnPty, macPty: macPtyFor((id, n, c, r) => listener.macPty(id, n, c, r)), scheduler, critic, codexAuth,
   links: bridgeLinks, threads: threadStore, bus, inbox, switcher: chatSwitch, bridgeVersion: (id) => chatSwitch.bridgeVersion(id),
   mirror: transcriptMirror,
   untilReset: (s) => untilReset(s, resetDeps({ db, threads: threadStore, codexAccounts }), Date.now()),
