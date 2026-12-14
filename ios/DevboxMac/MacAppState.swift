@@ -135,6 +135,20 @@ final class MacAppState: ObservableObject {
         }
     }
 
+    /// A name typed over a session's title (sidebar row or thread header, MacRenamableTitle). The row updates over the
+    /// inbox stream; a refusal shows in the sidebar's notice.
+    func rename(_ item: InboxItem, to name: String) {
+        Task {
+            do {
+                guard let client else { throw DevdClientError(description: "Not connected to devd") }
+                try await SessionActions(client: client).setName(item.sessionId, name)
+                await live?.refreshNow()
+            } catch {
+                settler.report("Couldn't rename “\(InboxView.rowTitle(item))”: \(chatErrorText(error))")
+            }
+        }
+    }
+
     private func use(_ next: DevdClient?) {
         guard next !== client else { return }
         client = next

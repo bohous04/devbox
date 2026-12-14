@@ -534,7 +534,8 @@ struct MacInboxSidebar: View {
 
     private func row(_ item: InboxItem, now: Int, preview: Bool, inList: Bool) -> some View {
         MacInboxRow(item: item, now: now, preview: inList ? InboxView.asks(item) : preview,
-                    settle: inList ? { settle(item) } : nil)
+                    settle: inList ? { settle(item) } : nil,
+                    rename: { name in state.rename(item, to: name) })
             .tag(item.sessionId as String?)
             .contextMenu {
                 Button("Open in New Window") { state.openThread(item.sessionId) }
@@ -825,6 +826,8 @@ struct MacInboxRow: View {
     let now: Int
     let preview: Bool
     var settle: (() -> Void)?
+    /// Saves a name typed over the title after a double click (MacRenamableTitle).
+    var rename: ((String) -> Void)?
     @Environment(\.inboxShowsAgent) private var showAgent
     @State private var hovering = false
 
@@ -892,10 +895,12 @@ struct MacInboxRow: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 // Hierarchical styles: on the focused list's accent selection they turn light, as the system's rows do.
-                Text(title)
-                    .font(.system(size: 13))
-                    .modifier(MacSelectionTone(color: quiet ? Self.quietTitle : nil, onSelection: Self.style(.primary)))
-                    .lineLimit(1)
+                MacRenamableTitle(title: title, font: .system(size: 13), save: rename) {
+                    Text(title)
+                        .font(.system(size: 13))
+                        .modifier(MacSelectionTone(color: quiet ? Self.quietTitle : nil, onSelection: Self.style(.primary)))
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 0)
                 if showsSettle, let settle {
                     settleButton(settle)
@@ -1127,7 +1132,8 @@ struct MacThreadDetail: View {
         .navigationSubtitle(item.map(Self.place) ?? "")
         // What the agent is doing goes with the place, as on the iPhone; only on Chat, whose stream keeps the store current.
         .modifier(MacThreadHeading(title: item.map(InboxView.rowTitle) ?? threadId, place: item.map(Self.place),
-                                   store: shown == .chat ? state.windows.store(for: threadId, client: client) : nil))
+                                   store: shown == .chat ? state.windows.store(for: threadId, client: client) : nil,
+                                   rename: item.map { item in { name in state.rename(item, to: name) } }))
         // Opaque, as the thread fades out under it (ChatScreen).
         .toolbarBackground(Theme.C.background, for: .windowToolbar)
         .toolbarBackground(.visible, for: .windowToolbar)
@@ -1190,6 +1196,8 @@ private struct MacThreadHeading: ViewModifier {
     let place: String?
     /// The thread's store while Chat shows it: its state ("Working…", "Finished 3m ago") follows the place.
     let store: ThreadStore?
+    /// Saves a name typed over the title after a double click; nil before the inbox has the session.
+    let rename: ((String) -> Void)?
 
     func body(content: Content) -> some View {
         if #available(macOS 26, *) {
@@ -1210,7 +1218,9 @@ private struct MacThreadHeading: ViewModifier {
     /// One line each, never cut vertically; a narrow window shortens a line at its end (the place, the longer one).
     private var heading: some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.C.foreground)
+            MacRenamableTitle(title: title, font: .system(size: 13, weight: .semibold), save: rename) {
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.C.foreground)
+            }
             if let store {
                 StateLine(place: place, store: store)
             } else if let place {
