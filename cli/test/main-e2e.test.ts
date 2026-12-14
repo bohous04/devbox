@@ -1,3 +1,4 @@
+import { macListenerStub } from "../../devd/test/helpers/apiHarness";
 import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +18,7 @@ const tree = async (): Promise<TreeProject[]> => [
 ];
 const cloneQueue = new CloneQueue({ db, root, tree });
 const app = createApp({ mgr, db, cfg: DEFAULT_CONFIG, root, tree,
-  listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {}, stats: () => ({}), cloneQueue,
+  listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {}, stats: () => ({}), cloneQueue,
   configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },
   backup: { build: async () => "/tmp/x", restore: async () => {} } });
 const server = Bun.serve({ port: 0, fetch: app.fetch });
@@ -166,7 +167,7 @@ test("dev backup downloads the file devd builds and dev restore posts it back th
   let restoredContent: string | undefined;
   const backupApp = createApp({
     mgr, db, cfg: DEFAULT_CONFIG, root, tree,
-    listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {}, stats: () => ({}), cloneQueue,
+    listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {}, stats: () => ({}), cloneQueue,
     configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },
     backup: { build: async () => backupFile, restore: async (p: string) => { restoredContent = readFileSync(p, "utf8"); } },
   });

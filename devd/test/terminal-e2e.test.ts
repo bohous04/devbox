@@ -1,3 +1,4 @@
+import { macListenerStub } from "./helpers/apiHarness";
 import { expect, test } from "bun:test";
 import { websocket } from "hono/bun";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -34,7 +35,7 @@ test.skipIf(!hasImage)("web terminal E2E: WS → unlock → echo comes back, aud
     const mgr = new SessionManager({ db, cfg: DEFAULT_CONFIG, root, image: "devbox:test", extraMounts: [] });
     const app = createApp({
       mgr, db, cfg: DEFAULT_CONFIG, root, tree: async () => [],
-      listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} },
+      listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} },
       notify: () => {}, stats: () => ({ sessions: [], disk: { usedBytes: 0, totalBytes: 1 } }),
       cloneQueue: new CloneQueue({ db, root, tree: async () => [] }),
       configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },

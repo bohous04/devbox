@@ -1,4 +1,5 @@
 import type { NotifyExtra } from "./agentEvents";
+import type { MacEndResult, MacListenerError, MacProject, MacProjectsList, MacSessionsList, MacStartRequest, MacStartResult } from "../../shared/macHost";
 import { httpError, permanentError, sendWithRetry } from "./sendRetry";
 import { parseGrantDuration, type SshApprovalRow } from "./sshApprovals";
 
@@ -20,6 +21,12 @@ function parseSshApprovalAnswer(body: unknown): SshApprovalAnswer | null {
     ...(duration.grantPermanent ? { grantPermanent: true as const } : {}) };
 }
 
+/** An error answered by the listener's Mac routes: the HTTP status plus its `{error, code, files}` body.
+ *  `status` makes sendWithRetry treat it like any other HTTP error (4xx is permanent). */
+export class ListenerError extends Error {
+  constructor(public status: number, message: string, public code?: string, public files?: string[]) { super(message); }
+}
+
 export interface ClipboardResult { status: number; contentType: string | null; filename?: string; body: Uint8Array }
 
 export interface ListenerClient {
@@ -36,6 +43,18 @@ export interface ListenerClient {
   /** `shared` = the request came from a shared/tainted session — the dialog must say so. */
   sshApproval(row: SshApprovalRow & { shared?: boolean }, decide: (d: SshApprovalAnswer) => void): Promise<void>;
   dbRequest(row: { id: number; wanted: string; why: string; project: string | null; session: string | null; shared?: boolean }, decide: (d: { decision: "deny" }) => void): Promise<void>;
+  // Local-Mac sessions. Every method throws ListenerError for an HTTP error answer and a permanent
+  // error when the listener is not configured; none of them swallows anything.
+  macProjects(): Promise<MacProjectsList>;
+  macCreateProject(name: string): Promise<MacProject>;
+  macClone(repo: string, cloneUrl: string): Promise<{ path: string; cloned: boolean }>;
+  macStart(req: MacStartRequest): Promise<MacStartResult>;
+  macSessions(): Promise<MacSessionsList>;
+  macEnd(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult>;
+  macChanges(id: string): Promise<string[] | null>;
+  macCopyModeCancel(id: string, name: string): Promise<void>;
+  /** WebSocket target for the session's tmux pane; null when the listener is not configured. */
+  macPty(id: string, name: string, cols: number, rows: number): { url: string; headers: Record<string, string> } | null;
 }
 
 export function createListenerClient(url: string | undefined, token: string | undefined, timeoutMs = 3000): ListenerClient {
@@ -57,7 +76,37 @@ export function createListenerClient(url: string | undefined, token: string | un
       throw httpError(res.status, `listener returned ${res.status}${typeof detail === "string" && detail ? `: ${detail.slice(0, 300)}` : ""}`);
     }
   };
+  // The Mac routes answer JSON errors `{error, code, files?}`. Kept apart from `post` so open/openUrl/
+  // notify keep their error type and sendWithRetry's classification.
+  const call = async <T>(method: "GET" | "POST", path: string, body: unknown, tmo: number): Promise<T> => {
+    if (!base || !token) throw permanentError("listener is not configured (DEVD_LISTENER_URL / secrets.listenerToken)");
+    const res = await fetch(`${base}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(tmo),
+    });
+    if (!res.ok) {
+      const b = await res.json().catch(() => null) as Partial<MacListenerError> | null;
+      throw new ListenerError(res.status, typeof b?.error === "string" && b.error ? b.error : `listener returned ${res.status}`,
+        typeof b?.code === "string" ? b.code : undefined, Array.isArray(b?.files) ? b.files : undefined);
+    }
+    return res.status === 204 ? undefined as T : await res.json() as T;
+  };
   return {
+    macProjects: () => call("GET", "/projects", undefined, timeoutMs),
+    macCreateProject: (name) => call("POST", "/projects", { name }, 30_000),
+    macClone: (repo, cloneUrl) => call("POST", "/projects/clone", { repo, cloneUrl }, 900_000),
+    macStart: (req) => call("POST", "/sessions", req, 120_000),
+    macSessions: () => call("GET", "/sessions", undefined, 5_000),
+    macEnd: (id, o) => call("POST", `/sessions/${encodeURIComponent(id)}/end`, o, 60_000),
+    macChanges: async (id) => (await call<{ files: string[] | null }>("GET", `/sessions/${encodeURIComponent(id)}/changes`, undefined, 15_000)).files,
+    macCopyModeCancel: (id, name) => call("POST", `/sessions/${encodeURIComponent(id)}/copy-mode-cancel`, { name }, timeoutMs),
+    macPty(id, name, cols, rows) {
+      if (!base || !token) return null;
+      const q = new URLSearchParams({ name, cols: String(cols), rows: String(rows) });
+      return { url: `${base.replace(/^http/, "ws")}/sessions/${encodeURIComponent(id)}/pty?${q}`, headers: { authorization: `Bearer ${token}` } };
+    },
     // /open blocks the listener for the duration of `open` on the Mac (spawnSync) — an app cold launch
     // easily takes 3–10 s, so we give a longer cap than notify (otherwise a spurious 502 even though the
     // file opens; see DEVBOX-10).

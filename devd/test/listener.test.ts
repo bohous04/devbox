@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { createListenerClient } from "../src/listener";
+import { createListenerClient, ListenerError } from "../src/listener";
 
 const received: { path: string; auth: string | null; kind: string }[] = [];
 const fake = Bun.serve({
@@ -204,4 +204,85 @@ test("invalid JSON body (not an object) — decide is not called, does not throw
     await expect(c.sshApproval(ROW, () => { called = true; })).resolves.toBeUndefined();
     expect(called).toBe(false);
   } finally { srv.stop(true); }
+});
+
+// Fake of the Mac routes: records what arrived and answers per path.
+function macFake(answer: (req: Request, path: string) => Response) {
+  const seen: { method: string; path: string; auth: string | null; body: unknown }[] = [];
+  const srv = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      const path = new URL(req.url).pathname;
+      const text = await req.text();
+      seen.push({ method: req.method, path, auth: req.headers.get("authorization"), body: text ? JSON.parse(text) : undefined });
+      return answer(req, path);
+    },
+  });
+  return { seen, srv, url: `http://127.0.0.1:${srv.port}` };
+}
+
+test("macStart posts the request with the bearer token and returns the result", async () => {
+  const result = { worktree: "/w", branch: "session/notes-1", base: "main", archivedBranch: null, tmux: "dev-mac-notes" };
+  const f = macFake(() => Response.json(result, { status: 201 }));
+  const req = { id: "dev-mac-notes", repoPath: "/r", worktreeName: "notes-1", branch: "session/notes-1", agent: "claude" as const,
+    accountId: "acc1", secret: "s", devdUrl: "http://d", env: {} };
+  expect(await createListenerClient(f.url, "tajny").macStart(req)).toEqual(result);
+  f.srv.stop(true);
+  expect(f.seen[0]).toEqual({ method: "POST", path: "/sessions", auth: "Bearer tajny", body: req });
+});
+
+test("macProjects and macChanges use GET with the bearer token; macChanges unwraps files", async () => {
+  const f = macFake((_req, path) => Response.json(path === "/projects" ? { roots: ["/r"], projects: [], skipped: [] } : { files: ["?? a.txt"] }));
+  const c = createListenerClient(f.url, "tajny");
+  expect(await c.macProjects()).toEqual({ roots: ["/r"], projects: [], skipped: [] });
+  expect(await c.macChanges("dev-mac-notes")).toEqual(["?? a.txt"]);
+  f.srv.stop(true);
+  expect(f.seen.map((s) => [s.method, s.path, s.auth])).toEqual([["GET", "/projects", "Bearer tajny"], ["GET", "/sessions/dev-mac-notes/changes", "Bearer tajny"]]);
+});
+
+test("macCopyModeCancel accepts 204", async () => {
+  const f = macFake(() => new Response(null, { status: 204 }));
+  await createListenerClient(f.url, "t").macCopyModeCancel("dev-mac-notes", "web-dev-mac-notes-1");
+  f.srv.stop(true);
+  expect(f.seen[0]).toMatchObject({ method: "POST", path: "/sessions/dev-mac-notes/copy-mode-cancel", body: { name: "web-dev-mac-notes-1" } });
+});
+
+test("a 409 from the listener becomes ListenerError with code and files", async () => {
+  const f = macFake(() => Response.json({ error: "uncommitted changes", code: "uncommitted", files: ["?? a.txt"] }, { status: 409 }));
+  const c = createListenerClient(f.url, "t");
+  await expect(c.macEnd("dev-mac-notes", { force: false, keepWorktree: false })).rejects.toMatchObject({ status: 409, code: "uncommitted", files: ["?? a.txt"], message: "uncommitted changes" });
+  await expect(c.macEnd("dev-mac-notes", { force: false, keepWorktree: false })).rejects.toBeInstanceOf(ListenerError);
+  f.srv.stop(true);
+  expect(f.seen[0].body).toEqual({ force: false, keepWorktree: false });
+});
+
+test("an aborted start (499) and a non-JSON error keep their status", async () => {
+  const f = macFake((_r, path) => path === "/sessions" ? Response.json({ error: "aborted", code: "aborted" }, { status: 499 }) : new Response("boom", { status: 502 }));
+  const c = createListenerClient(f.url, "t");
+  await expect(c.macStart({} as never)).rejects.toMatchObject({ status: 499, code: "aborted" });
+  f.srv.stop(true);
+  const g = macFake(() => new Response("boom", { status: 502 }));
+  await expect(createListenerClient(g.url, "t").macProjects()).rejects.toMatchObject({ status: 502, message: "listener returned 502", code: undefined });
+  g.srv.stop(true);
+});
+
+test("existing post helper keeps its plain error: open on a 404 is not a ListenerError", async () => {
+  const f = macFake(() => Response.json({ error: "nope", code: "x" }, { status: 404 }));
+  const err = await createListenerClient(f.url, "t").open("/x").catch((e) => e);
+  f.srv.stop(true);
+  expect(err).not.toBeInstanceOf(ListenerError);
+  expect(err.message).toBe("HTTP 404: listener returned 404: nope");
+});
+
+test("an unconfigured client refuses Mac calls with a permanent error; macPty is null", async () => {
+  const c = createListenerClient(undefined, undefined);
+  await expect(c.macProjects()).rejects.toMatchObject({ message: expect.stringContaining("not configured"), status: 400 });
+  await expect(c.macStart({} as never)).rejects.toThrow(/not configured/);
+  expect(c.macPty("dev-mac-notes", "n", 80, 24)).toBeNull();
+});
+
+test("macPty builds ws:// from http:// with the token header", () => {
+  expect(createListenerClient("http://100.64.0.2:7777", "t").macPty("dev-mac-notes", "web-dev-mac-notes-1", 80, 24))
+    .toEqual({ url: "ws://100.64.0.2:7777/sessions/dev-mac-notes/pty?name=web-dev-mac-notes-1&cols=80&rows=24", headers: { authorization: "Bearer t" } });
+  expect(createListenerClient("https://mac.example/", "t").macPty("dev-mac-notes", "n", 1, 2)!.url).toStartWith("wss://mac.example/sessions/");
 });

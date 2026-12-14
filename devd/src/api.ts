@@ -33,9 +33,8 @@ import { AGENT_EVENTS, type AgentEvent, type AgentEventHub, type BackgroundShell
 import { AGENT_IDS, AGENTS, chatRuntimeBlock, runtimeForOmitted, specFor, tmuxRuntimeBlock, type Upstream } from "./agents";
 import { isProxyProfile, proxyProfileEnv } from "../../image/agent-bridge/src/proxyProfile";
 import { buildProjectLeaderboard, buildRange, buildSessionUsage, buildTotals, buildWorkHours, predictDisk, PROMPT_CHARS, PROMPT_WAIT } from "./aggregate";
-import { buildAccountViews, toCandidates } from "./accounts";
-import { currentAccount, lastSwitchAt } from "./accountLease";
-import { chooseAccount } from "./accountPolicy";
+import { buildAccountViews } from "./accounts";
+import { leaseAccount } from "./accountLease";
 import type { SwitchAccountResult } from "./accountSwitch";
 import type { SwitchAgentResult } from "./agentSwitch";
 import { isValidAccountId, profileIdentity, profileVolume, provisionProfile, removeProfile, writeProfileCredentials, type ProfileDeps, type ProfileRemoval } from "./accountProfiles";
@@ -45,7 +44,7 @@ import { resolveDefaultRuntime, validateConfig, type AccountPoolSettings, type D
 import { AccountLogin } from "./accountLogin";
 import { proxyContextRows } from "./proxyContext";
 import type { ConfigRepo } from "./configrepo";
-import { countEvents, diskHistoryEnds, distinctEventTypes, getHarvestState, getRepoAgent, getSession, insertMetrics, insertNotifyLog, isAgentName, lastMetricTs, listCriticReviews, listEvents, listNotifyLog, listRepoAgents, listSessions, logEvent, resetStats, sanitizeSessionName, setCritic, setHarvestState, setImportant, setNotifyMuted, setNotifyVerdict, setSessionName, deleteSchedule, getSchedule, insertSchedule, listSchedules, updateSchedule, deleteAccount, getAccount, insertAccount, insertLease, isLeaseClient, leaseHistory, setAccountDisabled, setAccountLabel, setAccountOrgId, setAccountQuarantined, setAccountWeight, ackPushAlert, upsertPushDevice, type AgentName, type LeaseClient, type NotifyDecision, type NotifyVerdict, type ScheduleRow, type SessionRow, type SessionRuntime } from "./db";
+import { countEvents, diskHistoryEnds, distinctEventTypes, getHarvestState, getRepoAgent, getSession, insertMetrics, insertNotifyLog, isAgentName, lastMetricTs, listCriticReviews, listEvents, listNotifyLog, listRepoAgents, listSessions, logEvent, resetStats, sanitizeSessionName, setCritic, setHarvestState, setImportant, setNotifyMuted, setNotifyVerdict, setSessionName, deleteSchedule, getSchedule, insertSchedule, listSchedules, updateSchedule, deleteAccount, getAccount, insertAccount, isLeaseClient, setAccountDisabled, setAccountLabel, setAccountOrgId, setAccountQuarantined, setAccountWeight, ackPushAlert, upsertPushDevice, type AgentName, type LeaseClient, type NotifyDecision, type NotifyVerdict, type ScheduleRow, type SessionRow, type SessionRuntime } from "./db";
 import { validCron } from "./cron";
 import { memoAsync, type Snapshot } from "./cache";
 import { GithubError, listOwners, listRepos, listSharedRepos, validOwner, type GithubOwner, type GithubRepo } from "./github";
@@ -2799,28 +2798,15 @@ export function createApp(d: ApiDeps): Hono {
     const project = sess?.project ?? null;
     const repo = sess?.repo ?? null;
 
-    const history = leaseHistory(d.db, client as LeaseClient, sessionId);
-    const decision = chooseAccount({
-      candidates: toCandidates(d.db),
-      current: currentAccount(history),
-      lastSwitchAt: lastSwitchAt(history),
-      now, force: c.req.query("force") === "1",
-      project, repo,
-      settings: acc.settings(),
-    });
-    if (decision.accountId === null) return c.json({ accountId: null, label: null, exhausted: true });
-
-    // CAUTION: this endpoint NEVER releases previous leases of the same session —
+    // CAUTION: leaseAccount NEVER releases previous leases of the same session —
     // DEVD_SESSION_ID is a container-level env, so main/main-2/main-3 share
     // one sessionId and EACH their own lease (see accountsApi.test.ts,
     // regression test below). Releasing the appropriate old lease on `dev switch`
     // is done by the dedicated `switchAccount` (accountSwitch.ts), and only AFTER a verified
     // panel restart — not here, not on every acquire.
-    insertLease(d.db, {
-      account_id: decision.accountId, client: client as LeaseClient,
-      session_id: sessionId, label, created_at: now, released_at: null,
-    });
-    return c.json({ accountId: decision.accountId, label: decision.label, exhausted: decision.exhausted });
+    return c.json(leaseAccount(d.db, acc.settings(), {
+      client: client as LeaseClient, sessionId, label, project, repo, force: c.req.query("force") === "1",
+    }, now));
   });
 
   // `dev switch`: restarts a running session onto another account. POST (not GET like the lease

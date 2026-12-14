@@ -1,3 +1,4 @@
+import { macListenerStub } from "../../devd/test/helpers/apiHarness";
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +22,7 @@ const cloneQueue = new CloneQueue({ db, root, tree, cloneBare: async (_url, dest
 const app = createApp({
   mgr, db, cfg: DEFAULT_CONFIG, root, remoteAddr: () => "127.0.0.1",
   tree,
-  listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {},
+  listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {},
   stats: () => ({}),
   cloneQueue,
   configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },
@@ -97,7 +98,7 @@ test("backup downloads real file bytes; restore posts bytes through to the deps 
   let restoredBytes: Buffer | undefined;
   const backupApp = createApp({
     mgr, db, cfg: DEFAULT_CONFIG, root, remoteAddr: () => "127.0.0.1", tree,
-    listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {},
+    listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {},
     stats: () => ({}),
     cloneQueue,
     configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },
@@ -123,7 +124,7 @@ test("backup downloads real file bytes; restore posts bytes through to the deps 
 test("backup surfaces a build() failure as a 500 error message", async () => {
   const failApp = createApp({
     mgr, db, cfg: DEFAULT_CONFIG, root, remoteAddr: () => "127.0.0.1", tree,
-    listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {},
+    listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} }, notify: () => {},
     stats: () => ({}),
     cloneQueue,
     configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },

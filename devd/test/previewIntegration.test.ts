@@ -1,3 +1,4 @@
+import { macListenerStub } from "./helpers/apiHarness";
 // Cross-seam integration test: the real image/preview shim (spawned as a subprocess)
 // against a real devd `createApp` instance (via Bun.serve). Verifies that the CONTAINER
 // port the shim scans from /proc/net/tcp and sends as `containerPort` is correctly
@@ -46,7 +47,7 @@ test("cross-seam: shim (container port 3000) → devd → host port 40100", asyn
 
   const captured: string[] = [];
   const listener: ApiDeps["listener"] = {
-    open: async () => {},
+    ...macListenerStub, open: async () => {},
     notify: () => {},
     clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }),
     openUrl: async (u) => { captured.push(u); }, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},

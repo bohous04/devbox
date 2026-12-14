@@ -316,6 +316,67 @@ export function codexMcpCommands(name: string, def: unknown): string[][] | null 
   return null;
 }
 
+// --- Mac sessions ---------------------------------------------------------------
+// A Mac session gets its MCP servers on the agent's command line (nothing is synced into a
+// shared home): `claude --mcp-config <json>` and one `codex -c mcp_servers.<name>={…}` each.
+
+/** The vault's servers only. Not BUILTIN_MCP (its Playwright wrapper is a container binary) and not
+ *  withCoolifyCompatibility (its shim and binary sit under /opt in the image, not on the Mac). */
+export function macMcpServers(vault: Record<string, unknown>): Record<string, unknown> {
+  return { ...vault };
+}
+
+// Allow-list, not the Codex-field deny-list of the VPS path: `claude --mcp-config` is validated
+// strictly on the Mac, so anything it does not know (startup_timeout_sec, tool_timeout_sec, …) must not reach it.
+const CLAUDE_MCP_FIELDS = ["command", "args", "env", "url", "headers", "type"];
+
+export function macClaudeMcpConfig(vault: Record<string, unknown>): string {
+  const mcpServers: Record<string, unknown> = {};
+  for (const [name, def] of Object.entries(macMcpServers(vault)).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!def || typeof def !== "object" || Array.isArray(def)) throw new Error(`MCP server ${name} is not an object, so Claude cannot start with it`);
+    mcpServers[name] = Object.fromEntries(Object.entries(def).filter(([k]) => CLAUDE_MCP_FIELDS.includes(k)));
+  }
+  return JSON.stringify({ mcpServers });
+}
+
+const isStringMap = (v: unknown): v is Record<string, string> =>
+  !!v && typeof v === "object" && !Array.isArray(v) && Object.values(v).every((x) => typeof x === "string");
+const inlineTable = (m: Record<string, string>) => `{${Object.entries(m).map(([k, v]) => `${tomlKey(k)}=${tomlString(v)}`).join(",")}}`;
+
+/** One `mcp_servers.<name>={…}` TOML override for `codex -c`, or null when the definition cannot be expressed. */
+function codexMcpOverride(name: string, def: unknown): string | null {
+  if (!def || typeof def !== "object" || Array.isArray(def)) return null;
+  const d = def as Record<string, unknown>;
+  const fields: string[] = [];
+  if (typeof d.command === "string" && d.command) {
+    if (d.args !== undefined && !(Array.isArray(d.args) && d.args.every((a) => typeof a === "string"))) return null;
+    if (d.env !== undefined && !isStringMap(d.env)) return null;
+    const metadata = codexStdioMetadata(d);
+    if (metadata === null) return null;
+    fields.push(`command=${tomlString(d.command)}`);
+    if (d.args !== undefined) fields.push(`args=[${(d.args as string[]).map(tomlString).join(",")}]`);
+    if (d.env !== undefined) fields.push(`env=${inlineTable(d.env)}`);
+    fields.push(...metadata.map((l) => l.replace(" = ", "=")));
+    if (isPlaneServer(d.args)) fields.push(`disabled_tools=[${PLANE_DELETE_TOOLS.map(tomlString).join(",")}]`);
+  } else if (typeof d.url === "string" && d.url) {
+    if (d.headers !== undefined && !isStringMap(d.headers)) return null;
+    fields.push(`url=${tomlString(d.url)}`);
+    if (d.headers !== undefined) fields.push(`http_headers=${inlineTable(d.headers)}`);
+  } else return null;
+  return `mcp_servers.${tomlTableName(name)}={${fields.join(",")}}`;
+}
+
+/** Sorted by server name so the argv is deterministic. `skipped` = servers Codex cannot express. */
+export function macCodexMcpOverrides(vault: Record<string, unknown>): { overrides: string[]; skipped: string[] } {
+  const overrides: string[] = [];
+  const skipped: string[] = [];
+  for (const [name, def] of Object.entries(macMcpServers(vault)).sort(([a], [b]) => a.localeCompare(b))) {
+    const o = codexMcpOverride(name, def);
+    if (o) overrides.push(o); else skipped.push(name);
+  }
+  return { overrides, skipped };
+}
+
 /** Codex counterpart of buildSyncCommands. `skipped` = MCP servers that could not be translated. */
 export function buildCodexSyncCommands(setup: ClaudeSetup, mcpServers: Record<string, unknown> = {}): { cmds: string[][]; skipped: string[] } {
   const cmds: string[][] = [];

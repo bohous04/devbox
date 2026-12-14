@@ -47,6 +47,13 @@ export function otelResourceAttributes(sessionId: string, project: string, repo:
   return `devbox.session.id=${sessionId},project=${project},repo=${repo},devbox.host=devbox`;
 }
 
+/** Same as otelResourceAttributes for a Mac session. The attribute list is comma-separated and
+ *  unquoted, so a comma in the account label (an org name) would split it; it becomes a space. */
+export function macOtelResourceAttributes(id: string, project: string, repo: string, accountLabel: string | null): string {
+  const account = accountLabel === null ? "" : `,devbox.account=${accountLabel.replaceAll(",", " ")}`;
+  return `devbox.session.id=${id},project=${project},repo=${repo},devbox.host=mac${account}`;
+}
+
 export class ExternalStartError extends Error {
   constructor(message: string, public kind: "unknown" | "not-running") { super(message); }
 }
@@ -383,6 +390,25 @@ export function sessionBranch(project: string, repo: string, id: string, isFirst
   // belong to anyone else. Without this the whole id would yield `session/app-dev-p-app`.
   const suffix = id === base ? "1" : id.startsWith(`${base}-`) ? id.slice(base.length + 1) : id;
   return `session/${repo}-${suffix}`;
+}
+
+/** A Mac worktree is always a new branch, even for the repo's first session: the checkout the owner
+ *  works in sits on the default branch and git refuses to check it out twice. `isFirst` is therefore
+ *  forced to false; the bare id gets `-1`, which `nextSessionId` never hands out otherwise. */
+export function macSessionBranch(project: string, repo: string, id: string): string {
+  return sessionBranch(project, repo, id, false)!;
+}
+
+/** `.devbox-worktrees/<name>`: `<repo>-<n>`, matching the branch suffix. When another Mac session
+ *  (a different project over the same folder) already holds that name, the project is inserted:
+ *  `<repo>-<project>-<n>`. Both taken = refused, never a silent third name. */
+export function macWorktreeName(project: string, repo: string, id: string, taken: ReadonlySet<string>): string {
+  const n = macSessionBranch(project, repo, id).slice(`session/${repo}-`.length);
+  const plain = `${repo}-${n}`;
+  if (!taken.has(plain)) return plain;
+  const withProject = `${repo}-${project}-${n}`;
+  if (!taken.has(withProject)) return withProject;
+  throw new Error(`worktree name ${plain} is taken (and so is ${withProject})`);
 }
 
 /** Branch the session worktree returns to. An existing session carries its branch in its row

@@ -157,6 +157,15 @@ const listener: ListenerClient = {
   clipboard: (k) => listenerInner.clipboard(k),
   dbRequest: (row, decide) => listenerInner.dbRequest(row, decide),
   sshApproval: (row, decide) => listenerInner.sshApproval(row, decide),
+  macProjects: () => listenerInner.macProjects(),
+  macCreateProject: (n) => listenerInner.macCreateProject(n),
+  macClone: (r, u) => listenerInner.macClone(r, u),
+  macStart: (r) => listenerInner.macStart(r),
+  macSessions: () => listenerInner.macSessions(),
+  macEnd: (id, o) => listenerInner.macEnd(id, o),
+  macChanges: (id) => listenerInner.macChanges(id),
+  macCopyModeCancel: (id, n) => listenerInner.macCopyModeCancel(id, n),
+  macPty: (id, n, c, r) => listenerInner.macPty(id, n, c, r),
 };
 let pushoverInner = createPushover(secrets.pushover?.token, secrets.pushover?.user);
 const pushoverChannel: Pushover = {
