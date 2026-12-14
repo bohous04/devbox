@@ -228,6 +228,18 @@ function readEnvFile(path: string): Record<string, string> {
   }
 }
 
+export interface CheckRun { name: string; status: string; conclusion: string | null }
+
+/** The verdict of a commit's check runs. Dependabot's update jobs are left out: they are not CI of the commit, only
+ *  attach to main's head when a manifest changes, and fail on every such push because Dependabot cannot read bun.lock
+ *  ("dependency_file_not_supported"), which blocked the 2026-12-14 deploy of the InstaBox removal. */
+export function ciVerdict(all: CheckRun[]): CiState {
+  const runs = all.filter((r) => r.name !== "Dependabot");
+  if (!runs.length) return "none";
+  if (runs.some((r) => r.status !== "completed")) return "pending";
+  return runs.every((r) => ["success", "skipped", "neutral"].includes(r.conclusion ?? "")) ? "success" : "failure";
+}
+
 /** All check runs on the commit, via the GitHub API (token from `gh` when the repo is private). */
 async function githubCi(repoDir: string, sha: string): Promise<CiState> {
   const remote = (await realRun(["git", "-C", repoDir, "remote", "get-url", "origin"])).stdout.trim();
@@ -238,10 +250,7 @@ async function githubCi(repoDir: string, sha: string): Promise<CiState> {
     headers: { accept: "application/vnd.github+json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
   });
   if (!res.ok) return "none";
-  const runs = ((await res.json()) as { check_runs: { status: string; conclusion: string | null }[] }).check_runs;
-  if (!runs.length) return "none";
-  if (runs.some((r) => r.status !== "completed")) return "pending";
-  return runs.every((r) => ["success", "skipped", "neutral"].includes(r.conclusion ?? "")) ? "success" : "failure";
+  return ciVerdict(((await res.json()) as { check_runs: CheckRun[] }).check_runs);
 }
 
 if (import.meta.main) {
