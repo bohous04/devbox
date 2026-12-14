@@ -26,6 +26,7 @@ import { allocatePortBase } from "./ports";
 import { barePath, isBareLayout, workspacePath } from "./tree";
 import { prodKeyMounts, type Access, type Catalog } from "./prodDb";
 import { recoverManagedSession } from "./recovery";
+import { assertNotMac, isMacSession, vpsOnly } from "./macGate";
 import { revokeSessionShares } from "./shares";
 
 export const DEFAULT_CONTROL_ROOT = "/var/lib/devd/sessions";
@@ -345,7 +346,7 @@ export function existingSessionId(db: Database, project: string, repo: string, a
  *  one, picked by existingSessionId. */
 export function joinableSessionId(db: Database, project: string, repo: string, runtimes: SessionRuntime[]): string | null {
   const pick = (runtime: SessionRuntime, runningOnly: boolean) => existingSessionId(db, project, repo, (s) =>
-    storedRuntime(s) === runtime && (!runningOnly || s.status === "running"));
+    !isMacSession(s) && storedRuntime(s) === runtime && (!runningOnly || s.status === "running"));
   for (const runningOnly of [true, false]) {
     for (const runtime of runtimes) {
       const id = pick(runtime, runningOnly);
@@ -613,6 +614,9 @@ export class SessionManager {
   }
 
   isEnding(id: string): boolean { return this.opNames.get(id) === "end"; }
+
+  /** True while `id` is held by locked() (open, end, stop, switch, …). */
+  busy(id: string): boolean { return (this.d.inFlight ?? this.ownInFlight).has(id); }
 
   /** Lock on the keys for the duration of `fn`. It rejects, it does not queue: a second click should get
    *  "already running", not a fourth recreate in a row (decision in the spec §3.4). A key
@@ -1120,6 +1124,7 @@ export class SessionManager {
   private async openUnlocked(t: { folder: string; project: string; repo: string; cloneUrl?: string; prompt?: string; firstPrompt?: string; agent?: AgentName; runtime?: SessionRuntime; fresh?: boolean; sessionId?: string; requestId?: string; resume?: ResumeSeed; handoff?: string }, id: string, earlyDind?: Promise<void>) {
     const ws = workspacePath(this.d.root, t.folder, t.project, t.repo);
     const existing = getSession(this.d.db, id);
+    if (t.sessionId) assertNotMac(existing, "Reopening");
     // The session ended in the meantime (or belongs to another repo) → an error, not a silent new session with the same id.
     if (t.sessionId && (!existing || existing.folder !== t.folder || existing.project !== t.project || existing.repo !== t.repo)) {
       throw new Error(`Unknown session ${t.sessionId} for ${t.folder}/${t.project}/${t.repo}`);
@@ -1410,6 +1415,7 @@ export class SessionManager {
   // otherwise a vanished session looks as if someone stopped it manually.
   async stop(id: string, reason: "manual" | "idle" = "manual") {
     return this.locked([id], "stop", async () => {
+      assertNotMac(getSession(this.d.db, id), "Stop");
       this.d.releaseThread?.(id);
       await this.checkpointRecovery(id);
       this.markManualStop(id);
@@ -1449,7 +1455,10 @@ export class SessionManager {
    *  inner containers. A recovery-capable image restores these from the journal;
    *  interrupted work continues only with a recorded, unblocked conversation. */
   async recreate(id: string, reason = "manual", entry?: RebuildEntry) {
-    return this.locked([id], "recreate", () => this.recreateUnlocked(id, reason, entry));
+    return this.locked([id], "recreate", () => {
+      assertNotMac(getSession(this.d.db, id), "Recreate");
+      return this.recreateUnlocked(id, reason, entry);
+    });
   }
 
   /** Body of recreate for a caller that already holds the `id` lock (open). `entry` = the progress record
@@ -1518,6 +1527,7 @@ export class SessionManager {
   /** Recreate an idle running container whose baked account mounts are behind the catalog. */
   async repairAccountMounts(id: string): Promise<boolean> {
     const s = getSession(this.d.db, id);
+    assertNotMac(s, "Repairing account mounts");
     if (!s || s.status !== "running") return false;
     if (!await this.accountMountsStale(id)) return false;
     if (await this.hasLiveAgent(id)) return false;
@@ -1561,7 +1571,7 @@ export class SessionManager {
   }
 
   async checkpointRunning(): Promise<void> {
-    await Promise.allSettled(this.list().filter(s => s.status === "running")
+    await Promise.allSettled(vpsOnly(this.list()).filter(s => s.status === "running")
       .map(s => this.checkpointRecovery(s.id)));
   }
 
@@ -1575,6 +1585,7 @@ export class SessionManager {
    * No git operations, account selection, prompt injection or activity bump. */
   async recoverAfterRestart(id: string): Promise<void> {
     return this.locked([id], "recovery", async () => {
+      if (isMacSession(getSession(this.d.db, id))) return;
       const workspace = (s: SessionRow) => s.worktree ?? workspacePath(this.d.root, s.folder, s.project, s.repo);
       await recoverManagedSession({
         get: () => getSession(this.d.db, id),
@@ -1602,6 +1613,7 @@ export class SessionManager {
 
   /** Reopen the exact trusted Remote workspace without git pull or replacement ID selection. */
   async resumeRemote(id: string): Promise<{ session: SessionRow; cwd: string }> {
+    assertNotMac(getSession(this.d.db, id), "Remote resume");
     const initial = loadRemoteRoute(id, this.d.root);
     const scope = codexRemoteLaunchScope(this.d.inFlight, id);
     if (scope) return this.confirmCodexRemoteLaunch(id, initial, scope);
@@ -1668,6 +1680,7 @@ export class SessionManager {
 
   // Reconcile only a verified external start; never pull, recreate, or start an agent.
   async markExternallyStarted(id: string): Promise<SessionRow> {
+    assertNotMac(getSession(this.d.db, id), "External start");
     const scope = codexRemoteLaunchScope(this.d.inFlight, id);
     if (scope) return (await this.confirmCodexRemoteLaunch(id, loadRemoteRoute(id, this.d.root), scope)).session;
     return this.locked([id], "external-resume", async () => {
@@ -1688,6 +1701,7 @@ export class SessionManager {
   async restartSolo(id: string) {
     return this.locked([id], "restart", async () => {
       const s = getSession(this.d.db, id);
+      assertNotMac(s, "Restart");
       if (!s) throw new RestartError(`Unknown session ${id}`, "unknown");
       if (s.solo !== 1) throw new RestartError(`${id} is not a claudeSolo session`, "not-solo");
       const observed = await inspectCanonicalWorkspace(id);
