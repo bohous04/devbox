@@ -8,10 +8,6 @@ import type { WriteRow } from "../../devd/src/prodWrites";
 import type { ClaudeState } from "../../devd/src/stats";
 import type { TmuxSession } from "../../devd/src/tmux";
 import type { CodexSessionAccountView, CodexSessionAccountSwitchResult } from "../../devd/src/codexSessionAccounts";
-import { rememberDockerHosts } from "./attach";
-import type { IbxJob } from "../../devd/src/instabox/sessions";
-import type { IbxStatus } from "../../devd/src/instabox/reconcile";
-import type { BaseStep } from "../../devd/src/instabox/base";
 
 export type { WriteRow, CodexSessionAccountView, CodexSessionAccountSwitchResult, OpenProgress };
 
@@ -24,7 +20,6 @@ export interface SessionInfo extends SessionRow {
   ports: { host: number; container: number }[];
   claudeState?: ClaudeState;
   tmux?: TmuxSession[];
-  dockerHost?: string | null;
 }
 export interface OpenResult { session: SessionRow; pull?: PullResult; created: boolean; claudePrompt?: string; runtimeNotice?: string }
 
@@ -114,7 +109,6 @@ export class ApiClient {
   async sessions(opts?: { tmux?: boolean; timeoutMs?: number }) {
     const rows = await this.req<SessionInfo[]>("GET", `/api/sessions${opts?.tmux ? "?tmux=1" : ""}`, undefined,
       opts?.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined);
-    rememberDockerHosts(rows);   // attach to an InstaBox session needs `docker -H ssh://…`
     return this.sshHost && rows.some(row => row.ending === undefined)
       ? markEnding(rows, endingFromHost(this.sshHost)) : rows;
   }
@@ -134,17 +128,6 @@ export class ApiClient {
     try { return (await this.req<{ progress: OpenProgress | null }>("GET", `/api/open-progress?${q}`)).progress ?? null; }
     catch { return null; }
   }
-  // InstaBox always creates a NEW session (a job with progress); unlike open() it does not join.
-  openInstabox(t: { folder: string; project: string; repo: string; cloneUrl: string; agent?: AgentName }) {
-    return this.req<{ jobId: string; sessionId: string; runtimeNotice?: string }>("POST", "/api/sessions", { ...t, host: "instabox" });
-  }
-  instaboxJob(id: string) { return this.req<IbxJob>("GET", `/api/instabox/jobs/${encodeURIComponent(id)}`); }
-  instaboxStatus() { return this.req<IbxStatus | { enabled: false }>("GET", "/api/instabox/status"); }
-  // Short timeout: placement is only a hint for `openAndAttach` and a slow/stuck devd
-  // must not delay it — the caller swallows the error anyway (.catch(() => null)).
-  placement() { return this.req<{ suggest: "vps" | "instabox"; reason: string | null }>("GET", "/api/placement", undefined, AbortSignal.timeout(2000)); }
-  rebuildBase() { return this.req<{ jobId: string }>("POST", "/api/instabox/base/rebuild"); }
-  baseJob(id: string) { return this.req<{ id: string; status: "running" | "done" | "error"; step: BaseStep; error?: string }>("GET", `/api/instabox/base/jobs/${encodeURIComponent(id)}`); }
 
   stop(id: string) { return this.req<void>("POST", `/api/sessions/${id}/stop`); }
   restart(id: string) { return this.req<void>("POST", `/api/sessions/${id}/restart`); }

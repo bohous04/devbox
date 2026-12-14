@@ -3,10 +3,9 @@ import { ATTACH_ACCOUNT_PROFILE, ensureLiveAccountProfile, type LiveAccountProfi
 
 function fixture(mounted = false) {
   const calls: string[][] = [];
-  const state = { remote: false, missing: false, hostFails: false };
+  const state = { missing: false, hostFails: false };
   const result = (stdout: string, code = 0) => ({ stdout, code, stderr: "", timedOut: false });
   const d: LiveAccountProfileDeps = {
-    isRemote: () => state.remote,
     docker: async (_container, args) => {
       calls.push(args);
       if (args[0] === "inspect") return result(JSON.stringify({ id: "a".repeat(64), pid: 1234, mounts: mounted ? [{ Name: "claude-acct-backup", Destination: "/home/dev/.claude-accounts/backup" }] : [] }));
@@ -18,7 +17,7 @@ function fixture(mounted = false) {
 }
 
 test("an existing canonical account mount needs no host mutation", async () => {
-  const h = fixture(true); h.state.remote = true;
+  const h = fixture(true);
   await h.run();
   expect(h.calls).toHaveLength(1);
 });
@@ -31,8 +30,8 @@ test("an account added after container creation is attached from its original Do
   expect(h.calls.flat().some(x => x === "cp" || x === "rm" || x === "restart")).toBe(false);
 });
 
-test("missing source, unavailable host capability and missing remote mount fail without recreating the container", async () => {
-  for (const reason of ["missing", "hostFails", "remote"] as const) {
+test("missing source and unavailable host capability fail without recreating the container", async () => {
+  for (const reason of ["missing", "hostFails"] as const) {
     const h = fixture(); h.state[reason] = true;
     await expect(h.run()).rejects.toThrow();
     if (reason !== "hostFails") expect(h.calls.some(c => c[0] === "python3")).toBe(false);

@@ -92,7 +92,7 @@ enum MirrorView {
         return loadError.map { "Could not load the terminal's conversation: \($0)" }
     }
 
-    /// The Chat view of an agent the mirror cannot read yet (Grok, Antigravity) or of an InstaBox session.
+    /// The Chat view of an agent the mirror cannot read yet (Grok, Antigravity).
     static func unsupported(_ info: MirrorInfo) -> String? {
         guard info.state == "unsupported" else { return nil }
         return info.sendBlock?.message ?? (info.agent.map { "Chat view isn't supported for \($0) yet." } ?? "Chat view isn't supported for this session yet.")

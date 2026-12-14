@@ -1,6 +1,5 @@
 import { observedMountDestinations } from "./accountMountRepair";
 import { run, timeoutFor, type RunResult, type TimeoutGroup } from "./proc";
-import { dockerArgv, runDocker } from "./dockerTarget";
 
 export interface RunOpts {
   name: string; image: string; workspace: string; portBase: number; portsPerSession: number;
@@ -19,13 +18,13 @@ export interface RunOpts {
 // is not touched; index.ts scheduler.containerRunning — exception → scheduler.tick(...)
 // .catch(console.error), the scheduled run skips that tick. Nowhere is the exception
 // mapped to "missing".
-async function docker(group: TimeoutGroup, target: string, ...args: string[]): Promise<RunResult> {
-  return dockerWithEnv(group, target, args);
+async function docker(group: TimeoutGroup, ...args: string[]): Promise<RunResult> {
+  return dockerWithEnv(group, args);
 }
 
-async function dockerWithEnv(group: TimeoutGroup, target: string, args: string[], env?: Record<string, string>): Promise<RunResult> {
+async function dockerWithEnv(group: TimeoutGroup, args: string[], env?: Record<string, string>): Promise<RunResult> {
   const ms = timeoutFor(group);
-  const r = await runDocker(target, args, { timeoutMs: ms, ...(env ? { env } : {}) });
+  const r = await run(["docker", ...args], { timeoutMs: ms, ...(env ? { env } : {}) });
   if (r.timedOut) throw new Error(`docker ${args[0]} timed out after ${Math.round(ms / 1000)} s`);
   return r;
 }
@@ -67,22 +66,22 @@ export function runArgs(o: RunOpts): string[] {
 }
 
 export async function runContainer(o: RunOpts): Promise<void> {
-  const r = await dockerWithEnv("DOCKER_LIFECYCLE", o.name, runArgs(o), o.secretEnv);
+  const r = await dockerWithEnv("DOCKER_LIFECYCLE", runArgs(o), o.secretEnv);
   if (r.code !== 0) throw new Error(`docker run failed: ${r.stderr.trim()}`);
 }
 
 export async function startContainer(name: string): Promise<void> {
-  const r = await docker("DOCKER_LIFECYCLE", name, "start", name);
+  const r = await docker("DOCKER_LIFECYCLE", "start", name);
   if (r.code !== 0) throw new Error(`docker start failed: ${r.stderr.trim()}`);
 }
 
 export async function stopContainer(name: string): Promise<void> {
-  const r = await docker("DOCKER_LIFECYCLE", name, "stop", name);
+  const r = await docker("DOCKER_LIFECYCLE", "stop", name);
   if (r.code !== 0) throw new Error(`docker stop failed: ${r.stderr.trim()}`);
 }
 
 export async function removeContainer(name: string): Promise<void> {
-  const r = await docker("DOCKER_LIFECYCLE", name, "rm", "-f", name);
+  const r = await docker("DOCKER_LIFECYCLE", "rm", "-f", name);
   // tolerant: missing container is fine; any other failure must surface
   if (r.code !== 0 && !r.stderr.includes("No such container")) {
     throw new Error(`docker rm failed: ${r.stderr.trim()}`);
@@ -90,7 +89,7 @@ export async function removeContainer(name: string): Promise<void> {
 }
 
 export async function containerState(name: string): Promise<"running" | "exited" | "missing"> {
-  const r = await docker("DOCKER_QUERY", name, "inspect", "-f", "{{.State.Status}}", name);
+  const r = await docker("DOCKER_QUERY", "inspect", "-f", "{{.State.Status}}", name);
   if (r.code !== 0) return "missing";
   return r.stdout.trim() === "running" ? "running" : "exited";
 }
@@ -103,7 +102,7 @@ export async function containerState(name: string): Promise<"running" | "exited"
  *  remains — every extra process still costs time.
  *  null = the container does not exist or the output could not be read. */
 export async function containerEnv(name: string): Promise<Record<string, string> | null> {
-  const r = await docker("DOCKER_QUERY", name, "inspect", "-f", "{{json .Config.Env}}", name);
+  const r = await docker("DOCKER_QUERY", "inspect", "-f", "{{json .Config.Env}}", name);
   if (r.code !== 0) return null;
   let list: unknown;
   try { list = JSON.parse(r.stdout.trim()); } catch { return null; }
@@ -119,7 +118,7 @@ export async function containerEnv(name: string): Promise<Record<string, string>
 
 /** Destination paths currently mounted in the container. null = inspect failed. */
 export async function containerMountDestinations(name: string): Promise<string[] | null> {
-  const r = await docker("DOCKER_QUERY", name, "inspect", "-f", "{{json .Mounts}}", name);
+  const r = await docker("DOCKER_QUERY", "inspect", "-f", "{{json .Mounts}}", name);
   if (r.code !== 0) return null;
   try { return observedMountDestinations(JSON.parse(r.stdout.trim())); } catch { return null; }
 }
@@ -127,7 +126,7 @@ export async function containerMountDestinations(name: string): Promise<string[]
 // Watchdog probe and similar short calls. Timeout is NOT thrown here — the caller reads
 // `timedOut`/`code` (the watchdog treats undetermined as "inactive", as it does exit≠0 today).
 export async function execInContainer(name: string, cmd: string[]): Promise<RunResult> {
-  return runDocker(name, ["exec", name, ...cmd], { timeoutMs: timeoutFor("DOCKER_QUERY") });
+  return run(["docker", "exec", name, ...cmd], { timeoutMs: timeoutFor("DOCKER_QUERY") });
 }
 
 /** Backward-compatible name for index.ts and ccUpkeep — just a thin wrapper over proc.run. */
@@ -159,9 +158,9 @@ function criticExecArgs(name: string, cmd: string[], hasInput: boolean): string[
  * Pure function for testability — no process is spawned.
  */
 export function criticExecArgv(name: string, cmd: string[], hasInput: boolean): string[] {
-  return [...dockerArgv(name), ...criticExecArgs(name, cmd, hasInput)];
+  return ["docker", ...criticExecArgs(name, cmd, hasInput)];
 }
 
 export async function execInContainerAsync(name: string, cmd: string[], timeoutMs: number, input?: string) {
-  return runDocker(name, criticExecArgs(name, cmd, input !== undefined), { timeoutMs, stdin: input });
+  return run(["docker", ...criticExecArgs(name, cmd, input !== undefined)], { timeoutMs, stdin: input });
 }

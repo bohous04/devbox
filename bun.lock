@@ -52,7 +52,6 @@
     "devd": {
       "name": "devd",
       "dependencies": {
-        "@insforge/instabox-sdk": "0.5.0",
         "hono": "^4",
         "mysql2": "^3.24.4",
         "postgres": "^3.4.9",
@@ -196,8 +195,6 @@
     "@fontsource/ibm-plex-sans": ["@fontsource/ibm-plex-sans@5.3.0", "", {}, "sha512-CbE4CbbEEZJX860XyUiRpsksXIQR8Rp2XDva2VO53NJox9tVNtusrysd2x5YkUEY3ErQ66W1IiiQL8/wihhw5w=="],
 
     "@hono/node-server": ["@hono/node-server@2.1.9", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-Sk4NQd3GFY0WZWCzndwFMPwJhtD0y9qjsQ+pjID0/03nK9pxyBCUoUHCho8QYBLBVhi0ssL8UkNPHqbgSOFPIQ=="],
-
-    "@insforge/instabox-sdk": ["@insforge/instabox-sdk@0.5.0", "", {}, "sha512-xLIE9UugbzrBXq6nVAphpwwSINTOiQC2ELWrL87bvrSJzJk50BM8aUotXhzHJc4y7ATIrlsHM8qNODw/kcysqA=="],
 
     "@jridgewell/gen-mapping": ["@jridgewell/gen-mapping@0.3.13", "", { "dependencies": { "@jridgewell/sourcemap-codec": "^1.5.0", "@jridgewell/trace-mapping": "^0.3.24" } }, "sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA=="],
 

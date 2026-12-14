@@ -75,32 +75,6 @@ final class ShareTests: XCTestCase {
         XCTAssertEqual(share.name, "web")
     }
 
-    // MARK: - SessionLive.host (InstaBox gating)
-
-    func testSessionLiveDecodesInstaboxHost() throws {
-        let json = """
-        {"id":"dev-x","folder":"f","project":"p","repo":"r","container":"c","port_base":4100,
-         "status":"running","solo":0,"created_at":1,"last_active_at":1,"ports":[],
-         "claudeState":"idle","workspace":"w","important":0,"accountId":null,"host":"instabox"}
-        """.data(using: .utf8)!
-
-        let session = try JSONDecoder().decode(SessionLive.self, from: json)
-
-        XCTAssertEqual(session.host, .instabox)
-    }
-
-    func testSessionLiveHostMissingDecodesAsNil() throws {
-        let json = """
-        {"id":"dev-x","folder":"f","project":"p","repo":"r","container":"c","port_base":4100,
-         "status":"running","solo":0,"created_at":1,"last_active_at":1,"ports":[],
-         "claudeState":"idle","workspace":"w","important":0,"accountId":null}
-        """.data(using: .utf8)!
-
-        let session = try JSONDecoder().decode(SessionLive.self, from: json)
-
-        XCTAssertNil(session.host)
-    }
-
     // MARK: - DevdClient.createShare: request body {minutes} + decode
 
     func testCreateSharePostsMinutesBodyAndDecodesResult() async throws {
@@ -308,14 +282,14 @@ final class ShareTests: XCTestCase {
 
         let refused = makeClient { req in
             req.httpMethod == "POST"
-                ? .init(statusCode: 409, data: #"{"error":"Recreate is not available on InstaBox"}"#.data(using: .utf8)!)
+                ? .init(statusCode: 409, data: #"{"error":"a rebuild of this session is already running","running":true}"#.data(using: .utf8)!)
                 : .init(statusCode: 200, data: #"{"progress":null}"#.data(using: .utf8)!)
         }
         do {
             try await refused.startRebuild("dev-x")
             XCTFail("expected error")
         } catch {
-            XCTAssertEqual(errorText(error), "Recreate is not available on InstaBox")
+            XCTAssertEqual(errorText(error), "a rebuild of this session is already running")
         }
     }
 
@@ -414,10 +388,9 @@ final class ShareTests: XCTestCase {
         XCTAssertEqual(ShareView.liveShares(rows, now: now).map(\.id), ["a"])
     }
 
-    func testCanShareOnlyRunningNonInstaboxSessions() throws {
+    func testCanShareOnlyRunningSessions() throws {
         XCTAssertTrue(ShareView.canShare(try session("")))
         XCTAssertTrue(ShareView.canShare(try session(#","host":"vps""#)))
-        XCTAssertFalse(ShareView.canShare(try session(#","host":"instabox""#)))
         let stopped = try JSONDecoder().decode(SessionLive.self, from: """
         {"id":"dev-x","folder":"f","project":"p","repo":"r","container":"c","port_base":4100,
          "status":"stopped","solo":0,"created_at":1,"last_active_at":1,"ports":[],

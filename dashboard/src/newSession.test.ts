@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, continueTakesPrompt, defaultAgentFor, folderChoices, instaboxAgentBlock, isProxyAgent, profileFor, projectChoices, repoChoices, runningInOtherRuntime, continueDetail, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, soleProject, tmuxRuntimeBlock,
+  AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, continueTakesPrompt, defaultAgentFor, folderChoices, profileFor, projectChoices, repoChoices, runningInOtherRuntime, continueDetail, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, soleProject, tmuxRuntimeBlock,
 } from "./newSession";
 import type { TreeProject } from "./api";
 // Only this test may import devd — it ensures the manual mirror in newSession.ts
@@ -90,26 +90,18 @@ test("mirror in newSession.ts (AGENT_PROFILES) matches devd/src/agents.ts", () =
   }
 });
 
-test("chatRuntimeBlock, tmuxRuntimeBlock and instaboxAgentBlock mirror devd", () => {
+test("chatRuntimeBlock and tmuxRuntimeBlock mirror devd", () => {
   for (const id of DEVD_AGENT_IDS) {
-    for (const host of ["vps", "instabox"] as const) expect(chatRuntimeBlock(id, host)).toBe(devdChatRuntimeBlock(id, host));
+    expect(chatRuntimeBlock(id)).toBe(devdChatRuntimeBlock(id));
     expect(tmuxRuntimeBlock(id)).toBe(devdTmuxRuntimeBlock(id));
   }
-  expect(instaboxAgentBlock("vibe")).toBe("Mistral Vibe runs only in chat sessions");
-  expect(chatRuntimeBlock("claude", "vps")).toBeNull();
-  expect(chatRuntimeBlock("codex", "vps")).toBeNull();
-  expect(chatRuntimeBlock("claude-gemini", "vps")).toBeNull();
-  expect(chatRuntimeBlock("grok", "vps")).toBeNull();
-  expect(chatRuntimeBlock("antigravity", "vps")).not.toBeNull();
-  expect(chatRuntimeBlock("vibe", "vps")).toBeNull();
+  expect(chatRuntimeBlock("claude")).toBeNull();
+  expect(chatRuntimeBlock("codex")).toBeNull();
+  expect(chatRuntimeBlock("claude-gemini")).toBeNull();
+  expect(chatRuntimeBlock("grok")).toBeNull();
+  expect(chatRuntimeBlock("antigravity")).not.toBeNull();
+  expect(chatRuntimeBlock("vibe")).toBeNull();
   expect(tmuxRuntimeBlock("vibe")).toBe("Mistral Vibe runs only in chat sessions");
-});
-
-test("isProxyAgent: InstaBox cannot reach profiles running through CLIProxyAPI/OpenRouter", () => {
-  expect(isProxyAgent("claude")).toBe(false);
-  expect(isProxyAgent("codex")).toBe(false);
-  expect(isProxyAgent("claude-gemini")).toBe(true);
-  expect(isProxyAgent("claude-openrouter")).toBe(true);
 });
 
 // The dashboard gets `agent` from the API as a plain string. `AGENT_PROFILES[s.agent].short`
@@ -150,7 +142,7 @@ test("runtimeChoice on the VPS mirrors devd runtimeForOmitted for every agent an
   for (const id of AGENT_IDS) {
     for (const def of ["tmux", "chat"] as const) {
       const devd = devdRuntimeForOmitted(def, id, "session");
-      expect(runtimeChoice(def, chatRuntimeBlock(id, "vps"), tmuxRuntimeBlock(id))).toEqual({ runtime: devd.runtime, notice: devd.notice ?? null });
+      expect(runtimeChoice(def, chatRuntimeBlock(id), tmuxRuntimeBlock(id))).toEqual({ runtime: devd.runtime, notice: devd.notice ?? null });
     }
   }
 });
@@ -170,25 +162,21 @@ test("runningInOtherRuntime: the repo's running sessions the form's runtime woul
 
 test("sendPlan: typed text with an existing session is asked about, never sent to one side by itself", () => {
   const s = { id: "dev-acme-web" };
-  expect(sendPlan("fix it now", s, false)).toBe("ask");
-  expect(sendPlan("", s, false)).toBe("open");
-  expect(sendPlan("fix it now", null, false)).toBe("new");
-  expect(sendPlan("", null, false)).toBe("new");
-  expect(sendPlan("", s, true)).toBe("instabox");
+  expect(sendPlan("fix it now", s)).toBe("ask");
+  expect(sendPlan("", s)).toBe("open");
+  expect(sendPlan("fix it now", null)).toBe("new");
+  expect(sendPlan("", null)).toBe("new");
 });
 
-test("continueTakesPrompt: not on InstaBox, not into a running terminal (its agent already read the prompt file)", () => {
+test("continueTakesPrompt: not into a running terminal (its agent already read the prompt file)", () => {
   expect(continueTakesPrompt({ status: "running" }, "chat")).toBe(true);
   expect(continueTakesPrompt({ status: "stopped" }, "tmux")).toBe(true);
   expect(continueTakesPrompt({ status: "running" }, "tmux")).toBe(false);
-  expect(continueTakesPrompt({ status: "stopped", host: "instabox" }, "tmux")).toBe(false);
 });
 
 test("continuing an existing session says what happens to the message, and to an effort chosen for a new one", () => {
-  const vps = { host: "vps" as const }, ibx = { host: "instabox" as const };
-  expect(continueDetail(vps, true, false)).toBe("Your message goes to that session.");
-  expect(continueDetail(vps, false, false)).toBe("Opens it without your message: its agent is already running, so the message would not reach it.");
-  expect(continueDetail(ibx, false, false)).toBe("Opens it without your message: an InstaBox session takes no message.");
-  expect(continueDetail(vps, true, true)).toBe("Your message goes to that session. Effort applies to a new session only — set it in the thread.");
-  expect(continueDetail(vps, false, true)).toBe("Opens it without your message: its agent is already running, so the message would not reach it. Effort applies to a new session only — set it in the thread.");
+  expect(continueDetail(true, false)).toBe("Your message goes to that session.");
+  expect(continueDetail(false, false)).toBe("Opens it without your message: its agent is already running, so the message would not reach it.");
+  expect(continueDetail(true, true)).toBe("Your message goes to that session. Effort applies to a new session only — set it in the thread.");
+  expect(continueDetail(false, true)).toBe("Opens it without your message: its agent is already running, so the message would not reach it. Effort applies to a new session only — set it in the thread.");
 });

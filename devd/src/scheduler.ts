@@ -90,7 +90,7 @@ export function createScheduler(d: SchedulerDeps) {
       if (chat) {
         // The agent open() will use: the schedule's own, else the repo's remembered one. Checked before open() so a
         // schedule that cannot run in chat creates no container.
-        const blocked = chatRuntimeBlock(resolveAgent(sch.agent ?? undefined, d.repoAgent!(sch)), "vps");
+        const blocked = chatRuntimeBlock(resolveAgent(sch.agent ?? undefined, d.repoAgent!(sch)));
         if (blocked) throw new Error(blocked);
       }
       // A chat session has no prompt file: the prompt is the first turn, sent through the bridge below.

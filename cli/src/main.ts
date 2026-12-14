@@ -17,9 +17,7 @@ import { clearScreen, endEffect, fitLine, formatDoctor, formatOpenProgress, form
 import { runLocal } from "./local";
 import { promptName, sessionManager } from "./manager";
 import { agentSwitchSummary, exitMenuOptions, type ExitAction } from "./manager-view";
-import { agentFlag, agentOptions, folderOptions, freshLabel, gistOutcome, gistScript, hostFlag, NEW_SOLO, projectOptions, repoOptions, runningSolosIn, shouldAskAgent, soloActionOptions, soloMenuOptions, stripAgentFlags, stripHostFlags } from "./picker";
-import type { IbxStatus } from "../../devd/src/instabox/reconcile";
-import type { BaseStep } from "../../devd/src/instabox/base";
+import { agentFlag, agentOptions, folderOptions, freshLabel, gistOutcome, gistScript, NEW_SOLO, projectOptions, repoOptions, runningSolosIn, shouldAskAgent, soloActionOptions, soloMenuOptions, stripAgentFlags } from "./picker";
 import { attachLoop, createStatusPanel, type RetryStatus, TERMINAL_RESET } from "./reconnect";
 import { fileLastAttached, fileRecents, flattenTree, matchSessions, resolveQuery, sortByRecent, type Target } from "./resolve";
 import { newestRecoveryRecords, ownerAlive, recoveryLaunchConfig, safeTmuxSession, sameRecoveryServer, sameRecoveryTarget, terminalRecoveryStore, waitForSavedSession, warpPaneId } from "./recovery";
@@ -38,9 +36,6 @@ const USAGE = `Usage:
   dev --agent <id> <target>   start it with a given agent profile
                               (claude | claude-gemini | claude-openrouter | codex | grok | antigravity)
   dev --codex / --claude      shortcuts for the two most common ones
-  dev --instabox <target>     start a NEW session on an InstaBox machine (overflow)
-  dev instabox status         InstaBox capacity, base snapshot, orphaned machines
-  dev instabox rebuild-base   rebuild the InstaBox base snapshot from the devbox image
   dev local               run a harness locally in the current folder (picker)
   dev ls                  session overview
   dev stop <target>|--all  stop container(s)
@@ -105,8 +100,7 @@ export async function run(rawArgv: string[], deps: Deps): Promise<number> {
     return 2;
   }
   const forcedAgent = agentFlag(rawArgv);
-  const host = hostFlag(rawArgv);
-  const argv = stripHostFlags(stripAgentFlags(rawArgv));
+  const argv = stripAgentFlags(rawArgv);
   const [cmd, ...rest] = argv;
   try {
     switch (cmd) {
@@ -384,34 +378,12 @@ export async function run(rawArgv: string[], deps: Deps): Promise<number> {
         console.log("Restored. Restart devd to load the restored state: ssh <vps> systemctl restart devd");
         return 0;
       }
-      case "instabox": {
-        if (rest[0] === "status") {
-          for (const l of instaboxStatusLines(await deps.api.instaboxStatus())) console.log(l);
-          return 0;
-        }
-        if (rest[0] === "rebuild-base") {
-          const sp = spinner();
-          sp.start("Rebuilding InstaBox base…");
-          try {
-            const { jobId } = await deps.api.rebuildBase();
-            await waitInstaboxJob({ instaboxJob: (id) => deps.api.baseJob(id) }, jobId, (st) => sp.message(`Rebuilding InstaBox base — ${BASE_STEP[st as BaseStep] ?? st}`));
-          } catch (e) {
-            sp.stop("Rebuild failed.");
-            console.error(`Error: ${(e as Error).message}`);
-            return 1;
-          }
-          sp.stop("InstaBox base is ready.");
-          return 0;
-        }
-        console.error(USAGE);
-        return 2;
-      }
       default: {
         // The target is the only argument; anything with a dash is an unknown flag — including
         // the removed `-n`. Swallowing it silently would tell the user it still works
         // (another session is created from the menu today, see askFresh).
         if (!cmd || [cmd, ...rest].some((a) => a.startsWith("-"))) { console.error(USAGE); return 2; }
-        return await pickAndOpen(deps, cmd, forcedAgent, host);
+        return await pickAndOpen(deps, cmd, forcedAgent);
       }
     }
   } catch (e) {
@@ -442,7 +414,7 @@ export async function askFresh(deps: Deps, t: Target, isTty: boolean): Promise<b
   return what === "fresh";
 }
 
-export async function pickAndOpen(deps: Deps, query: string | undefined, forced?: AgentName, host?: "instabox"): Promise<number> {
+export async function pickAndOpen(deps: Deps, query: string | undefined, forced?: AgentName): Promise<number> {
   const tree = await deps.api.tree();
   const targets = flattenTree(tree);
   let target: Target | undefined;
@@ -455,7 +427,6 @@ export async function pickAndOpen(deps: Deps, query: string | undefined, forced?
   if (query) {
     const [proj, repo] = query.split("/");
     if (repo === "claudeSolo") {
-      if (host === "instabox") { console.error("Error: claudeSolo runs only on the VPS."); return 1; }
       const p = tree.find((t) => t.project === proj);
       if (!p) { console.error(`Error: project "${proj}" doesn't exist.`); return 1; }
       return chooseSolo(deps, tree, p.folder, p.project, { ask, agent: forced });
@@ -476,11 +447,9 @@ export async function pickAndOpen(deps: Deps, query: string | undefined, forced?
         .map((m) => ({ value: m, label: `${m.project}/${m.repo}` })));
     }
     if (!target) return cancelled();
-    // InstaBox always creates a new session — no point asking whether to join
-    // the existing VPS session.
-    const fresh = host === "instabox" ? true : await askFresh(deps, target, isTty);
+    const fresh = await askFresh(deps, target, isTty);
     if (fresh === undefined) return cancelled();
-    return openAndAttach(deps, target, { ask, agent: forced, fresh, host });
+    return openAndAttach(deps, target, { ask, agent: forced, fresh });
   }
 
   if (!requireTty()) return 1;
@@ -522,16 +491,14 @@ export async function pickAndOpen(deps: Deps, query: string | undefined, forced?
         continue;
       }
       if (repo === "claudeSolo") {
-        if (host === "instabox") { console.error("Error: claudeSolo runs only on the VPS."); return 1; }
         return chooseSolo(deps, tree, folder!, project!, { ask, agent: forced });
       }
       const t = targets.find((x) => x.folder === folder && x.project === project && x.repo === repo)!;
       // Same question as for `dev <repo>`: the step picker can also select a repo on
       // which a session is already running, and "join" must be a choice there, not automatic.
-      // InstaBox always creates a new session — no point asking.
-      const fresh = host === "instabox" ? true : await askFresh(deps, t, isTty);
+      const fresh = await askFresh(deps, t, isTty);
       if (fresh === undefined) return cancelled();
-      return openAndAttach(deps, t, { ask, agent: forced, fresh, host });
+      return openAndAttach(deps, t, { ask, agent: forced, fresh });
     }
   }
 }
@@ -559,71 +526,7 @@ async function chooseSolo(deps: Deps, tree: TreeProject[], folder: string, proje
 // `opts.fresh` = the user picked ANOTHER session in the menu instead of joining the existing one
 // (see askFresh). Not passed to claudeSolo — that has its own menu (NEW_SOLO) and devd
 // has its own branch for it (openSolo), which does not know `fresh`.
-export const INSTABOX_STEP: Record<string, string> = {
-  preflight: "checking capacity", machine: "starting machine", ssh: "connecting SSH", tailscale: "joining tailnet",
-  dirs: "preparing disk", volumes: "copying logins and settings", secrets: "passing git access", clone: "cloning repo",
-  container: "starting container", desktop: "starting desktop", done: "done",
-};
-
-// Labels for `dev instabox rebuild-base` — parallel to INSTABOX_STEP, but over BaseStep
-// (devd/src/instabox/base.ts). `Record<BaseStep, string>` (not string): a missing key
-// should fail the typecheck, not silently print the raw step from the API.
-export const BASE_STEP: Record<BaseStep, string> = {
-  digest: "checking image digest", machine: "starting build machine", tools: "installing tools",
-  image: "loading image", snapshot: "creating snapshot", cleanup: "cleaning up", done: "done",
-};
-
-export async function waitInstaboxJob<J extends { status: string; step: string; error?: string }>(
-  api: { instaboxJob: (id: string) => Promise<J> }, jobId: string, onStep: (step: string) => void,
-  sleep: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms),
-): Promise<J> {
-  let last = "";
-  for (;;) {
-    const j = await api.instaboxJob(jobId);
-    if (j.step !== last) { last = j.step; onStep(j.step); }
-    if (j.status === "done") return j;
-    if (j.status === "error") throw new Error(`${j.step}: ${j.error ?? "failed"}`);
-    await sleep(1000);
-  }
-}
-
-export function instaboxStatusLines(st: IbxStatus | { enabled: false }): string[] {
-  if (!st.enabled) return ["InstaBox is not configured on devd."];
-  if (!st.ok) return [`InstaBox API is unavailable: ${st.error ?? "unknown error"}`];
-  return [
-    `InstaBox ${st.machines}/${st.maxMachines} machines (${st.devboxMachines} devbox)`,
-    st.base ? `Base: ${st.base.snapshotId}${st.base.stale ? " (stale — run `dev instabox rebuild-base`)" : ""}` : "Base: not built — run `dev instabox rebuild-base`",
-    ...st.orphans.map((o) => `Orphaned machine: ${o.name} (${o.id}, ${o.state}) — delete it in the dashboard`),
-    ...(st.buildLeftovers ?? []).map((o) => `Leftover base-build machine: ${o.name} (${o.id}, ${o.state}) — delete it in the dashboard`),
-    ...st.lost.map((id) => `Session lost its machine: ${id} — end it with \`dev end ${id}\``),
-  ];
-}
-
-async function openOnInstabox(deps: Deps, t: Target, agent?: AgentName): Promise<number> {
-  if (!t.cloneUrl) { console.error(`Error: ${t.project}/${t.repo} has no clone URL.`); return 1; }
-  const s = spinner();
-  const opening = `Opening ${t.project}/${t.repo} on InstaBox`;
-  s.start(`${opening}…`);
-  let sessionId: string;
-  let notice: string | undefined;
-  try {
-    const r = await deps.api.openInstabox({ folder: t.folder, project: t.project, repo: t.repo, cloneUrl: t.cloneUrl, agent });
-    await waitInstaboxJob(deps.api, r.jobId, (step) => s.message(`${opening} — ${INSTABOX_STEP[step] ?? step}`));
-    sessionId = r.sessionId;
-    notice = r.runtimeNotice;
-  } catch (e) {
-    s.stop("Open failed.");
-    console.error(`Error: ${(e as Error).message}`);
-    return 1;
-  }
-  s.stop(`Session ${sessionId} running on InstaBox.`);
-  if (notice) log.warn(notice);
-  recents.touch(t);
-  await deps.api.sessions(); // fills the dockerHost map (attach goes via `docker -H ssh://ibx-…`)
-  return attachTo(deps, sessionId); // container == id
-}
-
-async function openAndAttach(deps: Deps, t: Target, opts: { ask: boolean; agent?: AgentName; fresh?: boolean; host?: "instabox" }): Promise<number> {
+async function openAndAttach(deps: Deps, t: Target, opts: { ask: boolean; agent?: AgentName; fresh?: boolean }): Promise<number> {
   let agent = opts.agent;
   // The remembered choice comes in the tree (repo_prefs); for claudeSolo under the key "claudeSolo".
   const remembered = t.agent ?? "claude";
@@ -631,12 +534,6 @@ async function openAndAttach(deps: Deps, t: Target, opts: { ask: boolean; agent?
     const picked = await selectVal<AgentName>(`Agent for ${t.project}/${t.repo}?`, agentOptions(remembered));
     if (picked === undefined) return cancelled();
     agent = picked;
-  }
-  if (opts.host === "instabox") return openOnInstabox(deps, t, agent);
-  // VPS busy → just a hint, nothing is moved (spec §1). An older devd lacks the endpoint.
-  if (t.repo !== "claudeSolo") {
-    const hint = await deps.api.placement?.().catch(() => null);
-    if (hint?.suggest === "instabox") log.info(`VPS is busy (${hint.reason}) — consider: dev --instabox ${t.project}/${t.repo}`);
   }
   const s = spinner();
   const opening = `Opening ${t.project}/${t.repo}`;
@@ -680,7 +577,6 @@ async function openAndAttach(deps: Deps, t: Target, opts: { ask: boolean; agent?
     polling = false;
   }
   s.stop(`Session ${result.session.id} running.`);
-  if (result.session.host === "instabox") await deps.api.sessions(); // existing InstaBox session: fill dockerHost
   // A running session does not change its agent — say so out loud, along with the way to actually
   // get the requested agent: create ANOTHER session next to it (its own container), which
   // is a menu choice, not a flag. Guard `!opts.fresh`: whoever has just requested a new

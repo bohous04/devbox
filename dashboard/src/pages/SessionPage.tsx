@@ -214,8 +214,8 @@ function ChatPage({ id }: { id: string }) {
   const openTerminal = (
     <Button type="button" variant="outline" size="sm" className="flex-none" onClick={() => { setSendLock(null); choose("terminal"); }}>Open terminal</Button>
   );
-  // devd searches the repo on the VPS only; an InstaBox session's repo is elsewhere.
-  const vpsRepo = session !== undefined && session.host !== "instabox";
+  // devd searches the session's repo once the session is known.
+  const vpsRepo = session !== undefined;
   const searchFiles = useMemo(() => (vpsRepo ? (q: string) => api.sessionFiles(id, q) : undefined), [id, vpsRepo]);
   const title = session?.name?.trim() || (session ? `${session.project}/${session.repo}` : id);
   // The header names the thread like a breadcrumb: where it runs, then what it is called, as in the inbox

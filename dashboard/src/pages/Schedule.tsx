@@ -37,7 +37,7 @@ function NewSchedule({ open, onClose, onCreated }: { open: boolean; onClose: () 
   const repos = tree && folder && project ? repoChoices(tree, folder, project).filter((r) => r.cloneUrl) : [];
 
   // A chat schedule can only use agents the chat runtime runs; "" = the repository's remembered agent.
-  const agents = AGENT_IDS.filter((a) => runtime !== "chat" || chatRuntimeBlock(a, "vps") === null);
+  const agents = AGENT_IDS.filter((a) => runtime !== "chat" || chatRuntimeBlock(a) === null);
 
   async function create() {
     const choice = repos.find((r) => r.value === repo);
@@ -60,7 +60,7 @@ function NewSchedule({ open, onClose, onCreated }: { open: boolean; onClose: () 
         </div>
         <label className="grid gap-1.5 text-sm font-medium">Repository<select className={selectCls} value={repo} required disabled={!project || busy} onChange={(e) => setRepo(e.target.value)}><option value="">Choose repository</option>{repos.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}</select></label>
         <div className="grid gap-3 sm:grid-cols-2">
-          <label className="grid gap-1.5 text-sm font-medium">Runtime<select className={selectCls} value={runtime ?? ""} required disabled={busy} onChange={(e) => { const r = e.target.value as "tmux" | "chat"; setRuntime(r); if (agent && r === "chat" && chatRuntimeBlock(agent, "vps")) setAgent(""); }}>{runtime === null && <option value="" disabled>Choose runtime</option>}<option value="tmux">Terminal (tmux)</option><option value="chat">Chat</option></select></label>
+          <label className="grid gap-1.5 text-sm font-medium">Runtime<select className={selectCls} value={runtime ?? ""} required disabled={busy} onChange={(e) => { const r = e.target.value as "tmux" | "chat"; setRuntime(r); if (agent && r === "chat" && chatRuntimeBlock(agent)) setAgent(""); }}>{runtime === null && <option value="" disabled>Choose runtime</option>}<option value="tmux">Terminal (tmux)</option><option value="chat">Chat</option></select></label>
           <label className="grid gap-1.5 text-sm font-medium">Agent<select className={selectCls} value={agent} disabled={busy} onChange={(e) => setAgent(e.target.value as AgentName | "")}><option value="">Repository default</option>{agents.map((a) => <option key={a} value={a}>{AGENT_PROFILES[a].label}</option>)}</select></label>
         </div>
         <label className="grid gap-1.5 text-sm font-medium">Cron expression<Input required className="font-mono" value={cron} onChange={(e) => setCron(e.target.value)} aria-describedby="cron-help" /></label>

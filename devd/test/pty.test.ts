@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { sh } from "./helpers/sh";
 import { ensureDevboxPty, frame, realSpawnPty, tmuxCmd, type PtyRunner } from "../src/pty";
 import { hasDocker, RUN_ID } from "./helpers/docker";
-import { setRemoteDocker } from "../src/dockerTarget";
 
 const PTY = "/usr/local/bin/devbox-pty";
 // Runner that only records commands and answers `test -x` according to `present`.
@@ -45,19 +44,6 @@ test("ensureDevboxPty: runner may return a Promise", async () => {
   };
   await ensureDevboxPty("ctr", "/src/devbox-pty", runner);
   expect(cmds.some((c) => c[0] === "docker" && c[1] === "cp")).toBe(true);
-});
-
-test("ensureDevboxPty targets the remote docker of an InstaBox session", async () => {
-  setRemoteDocker("ctr", "ibx-m_1");
-  try {
-    const { runner, cmds } = recordingRunner(false);
-    await ensureDevboxPty("ctr", "/src/devbox-pty", runner);
-    expect(cmds).toEqual([
-      ["docker", "-H", "ssh://ibx-m_1", "exec", "ctr", "test", "-x", PTY],
-      ["docker", "-H", "ssh://ibx-m_1", "cp", "/src/devbox-pty", `ctr:${PTY}`],
-      ["docker", "-H", "ssh://ibx-m_1", "exec", "-u", "0", "ctr", "chmod", "755", PTY],
-    ]);
-  } finally { setRemoteDocker("ctr", null); }
 });
 
 test("tmuxCmd: grouped session from the given target", () => {

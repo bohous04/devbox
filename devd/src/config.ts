@@ -32,9 +32,6 @@ export interface Settings {
    *  "pushover" until the iOS app is live — switching to "apns" is a deliberate step
    *  (dashboard/config) + devd restart. */
   phoneChannel?: "apns" | "pushover";
-  /** InstaBox overflow (the internal design notes).
-   *  Without `devdUrl` the feature is off. Read at devd startup — enabling = restart. */
-  instabox?: Partial<InstaboxSettings>;
   /** Runtime of a new session (and schedule) whose request names none. Absent = tmux; flipping it to chat is an
    *  owner action in the dashboard settings. Read per request (resolveDefaultRuntime), no restart needed. */
   defaultRuntime?: "tmux" | "chat";
@@ -48,16 +45,6 @@ export function resolveDefaultRuntime(s: Settings): "tmux" | "chat" {
   return s.defaultRuntime ?? "tmux";
 }
 
-// `vmPort`: a second devd listener only for the InstaBox VM (C1) — hooks, OTel, git proxy, health,
-// lease. The host is taken from `devdUrl`; ACL tag:devbox-instabox may reach only this port.
-export interface InstaboxSettings { devdUrl: string; vmPort: number; suggestRamPct: number; suggestLoadPerCore: number; desktopWidth: number; desktopHeight: number }
-
-// InstaBox is opt-in: without devdUrl (the devd Tailscale address that hooks, OTel
-// and git proxy from the VM target) the feature is not enabled at all — the container would otherwise hook into the void.
-export function resolveInstaboxSettings(s?: Partial<InstaboxSettings>): InstaboxSettings | null {
-  if (!s?.devdUrl) return null;
-  return { vmPort: 4301, suggestRamPct: 80, suggestLoadPerCore: 1, desktopWidth: 1440, desktopHeight: 900, ...s, devdUrl: s.devdUrl };
-}
 export interface DevConfig {
   version: 1; settings: Settings; folders: Record<string, FolderCfg>; giteaInstances?: { name: string; url: string }[];
   /** Servers for SSH keys (see sshServers.ts) — alias → user/host/port for resolving

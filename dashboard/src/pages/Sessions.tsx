@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronRight, Plus, Search, Terminal, Monitor, Star, ShieldCheck, Pencil, Square, RotateCcw, Trash2, ArrowLeftRight, Download, Folder, Box, Bell, BellOff, Save, Share2 } from "lucide-react";
+import { Check, ChevronRight, Plus, Search, Terminal, Star, ShieldCheck, Pencil, Square, RotateCcw, Trash2, ArrowLeftRight, Download, Folder, Box, Bell, BellOff, Save, Share2 } from "lucide-react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api, type ActivityEvent, type AgentName, type CcStatus, type SessionLive, type SessionUsage,
@@ -9,7 +9,6 @@ import {
   ActionButton, AppPage, ConfirmButton, EmptyState, RowsSkeleton, Section, StatGrid, StatusDot,
 } from "../components/primitives";
 import { Button } from "@/components/ui/button";
-import { DesktopModal } from "../components/DesktopModal";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -23,7 +22,6 @@ import { terminalTabUrl } from "../terminalRoute";
 import { useNow, useStore } from "../store";
 import { FormDialog } from "../components/FormDialog";
 import { SessionCodexAccount } from "../components/SessionCodexAccount";
-import { InstaboxPanel } from "../components/InstaboxPanel";
 import { ActiveShares, ShareTerminalDialog } from "../components/ShareTerminal";
 import { NOTIFY_SHARED_NOTE, notificationsOff } from "../shareView";
 
@@ -131,7 +129,6 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
   const [renaming, setRenaming] = useState(false);
   const [nameVal, setNameVal] = useState("");
   const [savingName, setSavingName] = useState(false);
-  const [desktop, setDesktop] = useState(false);
   const [sharing, setSharing] = useState(false);
 
   const running = s.status === "running";
@@ -165,18 +162,15 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
           <ChevronRight className={cn("size-4 flex-none text-muted-foreground", open && "rotate-90")} />
           <StatusDot kind={running ? s.claudeState : "stopped"} />
           <span className="min-w-0 flex-1">
-            <span className="flex items-center gap-2"><span className="truncate text-sm font-semibold">{nick ?? s.repo}</span>{important && <Star className="size-3.5 shrink-0 text-muted-foreground" aria-label="Important" />}{critic && <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-label="Critic enabled" />}{notifyOff && <BellOff className="size-3.5 shrink-0 text-muted-foreground" aria-label={notifyOff === "shared" ? NOTIFY_SHARED_NOTE : "Notifications off"} />}{s.host === "instabox" && <Badge variant="secondary" className="text-[10px]">InstaBox</Badge>}</span>
+            <span className="flex items-center gap-2"><span className="truncate text-sm font-semibold">{nick ?? s.repo}</span>{important && <Star className="size-3.5 shrink-0 text-muted-foreground" aria-label="Important" />}{critic && <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-label="Critic enabled" />}{notifyOff && <BellOff className="size-3.5 shrink-0 text-muted-foreground" aria-label={notifyOff === "shared" ? NOTIFY_SHARED_NOTE : "Notifications off"} />}</span>
             <span className="mt-1 block truncate text-xs text-muted-foreground">{s.project} · {profileFor(s.agent).short}{s.accountId ? ` · ${s.accountId}` : ""}</span>
           </span>
           <span className="hidden shrink-0 text-xs text-muted-foreground sm:block">{running ? stateLabel(s.claudeState) : "Stopped"}</span>
           {ccState === "outdated" && <Badge variant="outline" className="hidden text-[10px] sm:inline-flex">CC update</Badge>}
         </button>
         {running && <Button size="sm" variant="outline" className="min-h-11" aria-label={`Open terminal for ${nick ?? s.repo}`} onClick={() => openTerminalTab(s.id)}><Terminal className="size-4" /><span className="hidden sm:inline">Terminal</span></Button>}
-        {running && s.host === "instabox" && <Button size="sm" variant="outline" className="min-h-11" aria-label={`Open desktop for ${nick ?? s.repo}`} onClick={() => setDesktop(true)}><Monitor className="size-4" /><span className="hidden sm:inline">Desktop</span></Button>}
-        {/* Terminal sharing only on the VPS (InstaBox devd rejects with 409). */}
-        {running && s.host !== "instabox" && <Button size="sm" variant="outline" className="min-h-11" aria-label={`Share terminal of ${nick ?? s.repo}`} onClick={() => setSharing(true)}><Share2 className="size-4" /><span className="hidden sm:inline">Share</span></Button>}
-        {running && s.host !== "instabox" && <ShareTerminalDialog sessionId={s.id} title={nick ?? s.repo} open={sharing} onOpenChange={setSharing} onCreated={onShared} />}
-        {desktop && <DesktopModal sessionId={s.id} title={nick ?? s.repo} onClose={() => setDesktop(false)} />}
+        {running && <Button size="sm" variant="outline" className="min-h-11" aria-label={`Share terminal of ${nick ?? s.repo}`} onClick={() => setSharing(true)}><Share2 className="size-4" /><span className="hidden sm:inline">Share</span></Button>}
+        {running && <ShareTerminalDialog sessionId={s.id} title={nick ?? s.repo} open={sharing} onOpenChange={setSharing} onCreated={onShared} />}
       </div>
       {open && (
           <div id={`details-${s.id}`}>
@@ -430,7 +424,6 @@ export function Sessions() {
         <select aria-label="Filter session status" className={cn(selectCls, "sm:w-40")} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}><option value="all">All statuses</option><option value="running">Running</option><option value="stopped">Stopped</option></select>
         <select aria-label="Filter agent" className={cn(selectCls, "sm:w-52")} value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)}><option value="all">All agents</option>{AGENT_IDS.map((a) => <option key={a} value={a}>{AGENT_PROFILES[a].label}</option>)}</select>
       </div>
-      <InstaboxPanel />
       <Section label="Workspaces" meta={live ? `${visible.length} of ${sessions.length}` : "Loading…"}>
         {!live ? <RowsSkeleton rows={4} /> : sessions.length === 0 ? (
           <EmptyState

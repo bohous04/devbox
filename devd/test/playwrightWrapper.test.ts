@@ -14,19 +14,17 @@ test("Dockerfile copies playwright-mcp-devbox and makes it executable", () => {
   expect(df.split("\n").some((l) => l.startsWith("RUN chmod 755") && l.includes("/usr/local/bin/playwright-mcp-devbox"))).toBe(true);
 });
 
-async function argsWith(env: Record<string, string>): Promise<string> {
+async function wrapperArgs(): Promise<string> {
   const bin = mkdtempSync(join(tmpdir(), "pw-bin-"));
   writeFileSync(join(bin, "playwright-mcp"), "#!/bin/sh\necho \"$*\"\n");
   chmodSync(join(bin, "playwright-mcp"), 0o755);
-  const r = await run(["sh", WRAPPER, "--browser", "chromium"], { env: { PATH: `${bin}:${process.env.PATH}`, ...env }, unsetEnv: ["DEVBOX_HEADED", "DISPLAY"].filter((k) => !(k in env)), timeoutMs: 5000 });
+  const r = await run(["sh", WRAPPER, "--browser", "chromium"], { env: { PATH: `${bin}:${process.env.PATH}` }, timeoutMs: 5000 });
   expect(r.code).toBe(0);
   return r.stdout.trim();
 }
 
-test("wrapper: headless without DEVBOX_HEADED, headed with it and with DISPLAY", async () => {
-  expect(await argsWith({})).toBe("--headless --browser chromium");
-  expect(await argsWith({ DEVBOX_HEADED: "1" })).toBe("--headless --browser chromium"); // without DISPLAY, prefer headless
-  expect(await argsWith({ DEVBOX_HEADED: "1", DISPLAY: ":1" })).toBe("--browser chromium");
+test("wrapper: always headless", async () => {
+  expect(await wrapperArgs()).toBe("--headless --browser chromium");
 });
 
 // Fix round 1: the registered `command`/`args` (sh -c with a fallback) must, on an old image

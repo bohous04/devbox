@@ -22,8 +22,7 @@ can read these files. Names get a suffix on collisions; files remain until you d
 There is a **25 MB limit per file** and a maximum of 20 files per action. Upload requests
 are accepted only from operator addresses (loopback, the tailnet or `DEVD_APPROVAL_ALLOW`)
 and from allowed dashboard origins. Guest links do not offer file uploads. Uploads work
-with a locked vault and without a desktop listener. The inbox currently lives on the VPS;
-InstaBox sessions report that uploads are unavailable.
+with a locked vault and without a desktop listener. The inbox lives on the VPS.
 
 **Plain HTTP on the tailnet:** keyboard paste, file paste, drag/drop and the file picker
 work without HTTPS. Browsers restrict programmatic clipboard reads on HTTP. In that case,

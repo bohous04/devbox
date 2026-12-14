@@ -131,31 +131,6 @@ export function isAddressInCidr(addr: string, cidr: string): boolean {
   return (a.value & mask) === (c.base & mask);
 }
 
-// Tailnet addresses of InstaBox machines (C1 final review). The machine is in the tailnet (100.64.0.0/10)
-// and docker inside it masquerades container traffic as the machine's IP — without this exception an agent
-// in the VM would pass the allowlist and approve its own prod-db write, operation or SSH grant.
-// The guarantee holds independently of Tailscale ACLs. Addresses of ended sessions are kept until a devd
-// restart (the machine may live on for a while); they are forgotten only for machines that reconcile reports
-// as lost (the IP may be assigned to another tailnet device).
-const instaboxIps = new Set<string>();
-
-/** Registers an InstaBox machine's tailnet IPv4 — from then on no approval gate lets it through. */
-export function addInstaboxIp(ip: string): void {
-  const a = normalizeAddress(ip);
-  if (a) instaboxIps.add(`${a.family}:${a.value}`);
-}
-export function forgetInstaboxIp(ip: string): void {
-  const a = normalizeAddress(ip);
-  if (a) instaboxIps.delete(`${a.family}:${a.value}`);
-}
-/** Tests only (state is per process). */
-export function clearInstaboxIps(): void { instaboxIps.clear(); }
-export function isInstaboxAddress(addr: string | undefined | null): boolean {
-  if (!addr) return false;
-  const a = normalizeAddress(addr);
-  return a !== null && instaboxIps.has(`${a.family}:${a.value}`);
-}
-
 /** Allowlist for the decision and cross-session SSH-approval routes (approve/deny,
  *  DELETE grants, GET lists — see the comment at `approvalGate` in api.ts). Loopback
  *  and tailnet are always in the allowlist; `extra` is the content of `DEVD_APPROVAL_ALLOW` (escape
@@ -169,7 +144,6 @@ export function isInstaboxAddress(addr: string | undefined | null): boolean {
  *  missing `getConnInfo`) can be told apart from an outside attack. */
 export function isApprovalAllowed(addr: string | undefined | null, extra: readonly string[] = []): boolean {
   if (!addr) return false;
-  if (isInstaboxAddress(addr)) return false;
   const cidrs = [...DEFAULT_APPROVAL_CIDRS, ...extra];
   return cidrs.some((cidr) => isAddressInCidr(addr, cidr));
 }

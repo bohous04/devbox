@@ -291,6 +291,6 @@ export async function hardenGit(cmd: string[], opts: RunOpts, raw: Raw, uid: num
   const fixed = SAFE_GIT_CONFIG.flatMap((c) => ["-c", c]);
   const tail = rest.length && DIFF_CMDS.has(rest[0]!) ? [rest[0]!, "--no-ext-diff", "--no-textconv", ...rest.slice(1)] : rest;
   // Order: fixed and dynamic overrides BEFORE the caller's global options (safe.directory,
-  // credential.helper for InstaBox…), so the caller can deliberately override e.g. the helper.
+  // credential.helper…), so the caller can deliberately override e.g. the helper.
   return { cmd: wrap([cmd[0]!, ...fixed, ...dyn.args, ...globals, ...tail]), opts: { ...opts, ...envOpts } };
 }

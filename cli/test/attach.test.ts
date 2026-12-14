@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   altCfg, buildExecArgv, capturePaneArgv, EXIT_KEY, labelSetCmd,
-  probeArgv, rememberDockerHosts, sessionTitleCommand, sessionPickerOptions, singleQuote, tmuxCommand,
+  probeArgv, sessionTitleCommand, sessionPickerOptions, singleQuote, tmuxCommand,
 } from "../src/attach";
 import { probeCmd } from "../../devd/src/tmux";
 
@@ -177,18 +177,6 @@ test("altCfg + buildExecArgv: same remote command, different ssh host", () => {
 test("local docker branch has NO keepalive options", () => {
   const argv = buildExecArgv({ devdUrl: "u" }, "c", "true").join(" ");
   expect(argv).not.toContain("ServerAliveInterval");
-});
-
-test("buildExecArgv: remote docker for an instabox session, only via sshHost", () => {
-  rememberDockerHosts([{ container: "dev-p-r", dockerHost: "ibx-m_1" }]);
-  try {
-    expect(buildExecArgv({ devdUrl: "u", sshHost: "vps" }, "dev-p-r", "tmux a", true).at(-1))
-      .toBe("docker -H ssh://ibx-m_1 exec -it dev-p-r bash -lc 'tmux a'");
-    expect(() => buildExecArgv({ devdUrl: "u" }, "dev-p-r", "tmux a")).toThrow("sshHost");
-  } finally {
-    rememberDockerHosts([{ container: "dev-p-r", dockerHost: null }]);
-  }
-  expect(buildExecArgv({ devdUrl: "u", sshHost: "vps" }, "dev-p-r", "tmux a", true).at(-1)).toBe("docker exec -it dev-p-r bash -lc 'tmux a'");
 });
 
 test("capturePane argv is non-interactive plain-text tmux capture", () => {

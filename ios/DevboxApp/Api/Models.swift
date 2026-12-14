@@ -56,19 +56,6 @@ enum SessionStatus: String, Decodable {
     case running, stopped
 }
 
-/// Where the session runs — `vps` (DIND container on the host) vs. `instabox` (isolated machine, no
-/// clipboard/DIND). Tolerant decoding like `ClaudeState`/`AgentName`: an unknown value falls into
-/// `.unknown` instead of failing the whole `sessions` array.
-enum SessionHost: String, Decodable {
-    case vps, instabox
-    case unknown
-
-    init(from decoder: Decoder) throws {
-        let raw = try decoder.singleValueContainer().decode(String.self)
-        self = SessionHost(rawValue: raw) ?? .unknown
-    }
-}
-
 struct SessionLive: Decodable {
     let id: String
     let folder: String
@@ -93,9 +80,6 @@ struct SessionLive: Decodable {
     let name: String?
     let critic: Int?
     let agent: AgentName?
-    /// Missing on older devd (the field was added for InstaBox) — `nil` behaves everywhere in the app as
-    /// "not InstaBox" (see the Share action in `SessionDetailView`), same as `s.host !== "instabox"` on the web.
-    let host: SessionHost?
     /// The container was shared and has not been rebuilt yet → still restricted (devd/src/shareTaint.ts).
     /// Missing on older devd → nil = no.
     let tainted: Bool?
@@ -113,7 +97,7 @@ struct SessionLive: Decodable {
     private enum CodingKeys: String, CodingKey {
         case id, folder, project, repo, container, port_base, status, solo, created_at,
              last_active_at, ports, claudeState, cpuPct, memBytes, workspace, important,
-             accountId, name, critic, agent, host, tainted, worktree, runtime, notify_muted, shared
+             accountId, name, critic, agent, tainted, worktree, runtime, notify_muted, shared
     }
 
     /// Custom `init(from:)`: `cpuPct`/`memBytes` tolerantly `decodeIfPresent ?? 0` — devd
@@ -142,7 +126,6 @@ struct SessionLive: Decodable {
         name = try c.decodeIfPresent(String.self, forKey: .name)
         critic = try c.decodeIfPresent(Int.self, forKey: .critic)
         agent = try c.decodeIfPresent(AgentName.self, forKey: .agent)
-        host = try c.decodeIfPresent(SessionHost.self, forKey: .host)
         tainted = try c.decodeIfPresent(Bool.self, forKey: .tainted)
         worktree = try c.decodeIfPresent(String.self, forKey: .worktree)
         runtime = try c.decodeIfPresent(InboxItem.Runtime.self, forKey: .runtime)

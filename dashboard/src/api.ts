@@ -3,7 +3,6 @@ import type { ProxyContextRow } from "./proxyContextView";
 import type { VaultStatus } from "./vaultView";
 import type { OpRow } from "./operationsView";
 import { normalizeForm, type DbCandidate, type DbDiscovery, type DbRequestRow, type ProvisionForm } from "./dbRequestsView";
-import type { IbxJobDto, IbxStatusDto, PlacementDto } from "./instaboxView";
 import type { MirrorResponse } from "../../shared/mirror";
 import type { InboxItem, ThreadSnapshot } from "../../shared/thread";
 import type { ContinueRequest, ContinueResult, EndedSession } from "../../shared/ended";
@@ -25,9 +24,6 @@ export interface SessionLive {
   name?: string | null;
   critic?: 0 | 1;
   agent?: AgentName;
-  // Where the session runs; an InstaBox session also has the machine's ssh alias (only while running).
-  host?: "vps" | "instabox";
-  dockerHost?: string | null;
   // The container was shared and not rebuilt yet → still restricted (devd/src/shareTaint.ts).
   tainted?: boolean;
   // A live share link: devd sends none of this session's notifications meanwhile (devd/src/notify.ts mutedReason).
@@ -574,19 +570,10 @@ export const api = {
   // in newSession.ts). openSolo does not know `fresh` — the server does not accept it for solo
   // (`d.mgr.openSolo`), see devd/src/api.ts.
   /** `prompt`: the session's first message (chat: its first turn; tmux: the agent's start prompt); devd refuses what it
-   *  cannot deliver (InstaBox, a running terminal session, a terminal prompt starting with '-') instead of dropping it.
+   *  cannot deliver (a running terminal session, a terminal prompt starting with '-') instead of dropping it.
    *  `effort`: a new (`fresh`) Claude chat session only, with a prompt; set right before that first message. */
   openSession: (t: { folder: string; project: string; repo: string; cloneUrl?: string; agent?: AgentName; fresh?: boolean; runtime?: SessionRuntime; prompt?: string; effort?: string; sessionId?: string }) => j<OpenResult>("/api/sessions", post(t)),
   openSolo: (t: { folder: string; project: string; agent?: AgentName }) => j<OpenResult>("/api/sessions", post({ ...t, solo: true })),
-  openInstabox: (t: { folder: string; project: string; repo: string; cloneUrl: string; agent?: AgentName; runtime?: "tmux" }) =>
-    j<{ jobId: string; sessionId: string; runtime: "tmux"; runtimeNotice?: string }>("/api/sessions", post({ ...t, host: "instabox" })),
-  instaboxJob: (id: string) => j<IbxJobDto>(`/api/instabox/jobs/${encodeURIComponent(id)}`),
-  instaboxStatus: () => j<IbxStatusDto>("/api/instabox/status"),
-  placement: () => j<PlacementDto>("/api/placement"),
-  rebuildBase: () => j<{ jobId: string }>("/api/instabox/base/rebuild", { method: "POST" }),
-  baseJob: (id: string) => j<IbxJobDto>(`/api/instabox/base/jobs/${encodeURIComponent(id)}`),
-  killOrphan: (id: string) => j<void>(`/api/instabox/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  desktopLink: (id: string, control: boolean, refresh = false) => j<{ url: string; expiresAt: number }>(`/api/sessions/${encodeURIComponent(id)}/desktop-link`, post({ control, refresh })),
   createShare: (sessionId: string, minutes: number) => j<CreatedShare>(`/api/sessions/${encodeURIComponent(sessionId)}/shares`, post({ minutes })),
   shares: () => j<ActiveShare[]>("/api/shares"),
   revokeShare: (id: string) => j<void>(`/api/shares/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -597,7 +584,6 @@ export const api = {
   /** Starts a rebuild without waiting (it outlasts the tunnel's ~100 s request limit); follow rebuildProgress. */
   startRebuild: (id: string) => j<{ started: true }>(`/api/sessions/${encodeURIComponent(id)}/recreate`, post({ background: true })),
   rebuildProgress: (id: string) => j<{ progress: RebuildProgress | null }>(`/api/sessions/${encodeURIComponent(id)}/rebuild-progress`),
-  desktopRevoke: (id: string) => j<void>(`/api/sessions/${encodeURIComponent(id)}/desktop-link`, { method: "DELETE" }),
   stop: (id: string) => j<void>(`/api/sessions/${id}/stop`, { method: "POST" }),
   restart: (id: string) => j<void>(`/api/sessions/${id}/restart`, { method: "POST" }),
   end: (id: string, soloAction?: "keep" | "delete") => j<void>(`/api/sessions/${id}/end`, post({ soloAction })),

@@ -84,8 +84,6 @@ async function api(req: Request, url: URL): Promise<Response> {
         const started = opening.get(key(url.searchParams.get("folder") ?? "", url.searchParams.get("project") ?? "", url.searchParams.get("repo") ?? ""));
         return json({ progress: started === undefined ? null : progressAt(Date.now() - started) });
       }
-      case "/api/placement": return json({ suggest: "vps", reason: null });
-      case "/api/instabox/status": return json({ enabled: false });
       case "/api/stats/live": return json({ sessions: D.sessions.map(D.sessionLive), disk: { usedBytes: D.disk().usedBytes, totalBytes: D.disk().totalBytes } });
       case "/api/stats/resources": return json(D.resources());
       case "/api/stats/totals": return json(D.totals());

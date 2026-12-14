@@ -64,7 +64,7 @@ export function continueAgentOptions(e: Pick<EndedSession, "agent" | "runtime" |
   if (e.transcript === "missing") return [];
   return AGENT_IDS.filter((id) => id !== e.agent).map((id) => ({
     value: id, label: AGENT_PROFILES[id].label, detail: null, current: false, warning: null,
-    disabled: e.runtime === "chat" ? chatRuntimeBlock(id, "vps") : tmuxRuntimeBlock(id),
+    disabled: e.runtime === "chat" ? chatRuntimeBlock(id) : tmuxRuntimeBlock(id),
   }));
 }
 

@@ -29,7 +29,7 @@ test("setup preserves operator rules and denies both default-route NICs before a
     expect(r.exitCode).toBe(0);
     const calls = readFileSync(f.log, "utf8");
     expect(calls).not.toContain("reset");
-    for (const nic of ["ens3", "enp7s0"]) for (const port of [4300, 4301, 15432, 15433]) {
+    for (const nic of ["ens3", "enp7s0"]) for (const port of [4300, 15432, 15433]) {
       expect(calls).toContain(`ufw insert 1 deny in on ${nic} to any port ${port} proto tcp`);
     }
     expect(calls).toContain("ufw allow 2222/tcp");

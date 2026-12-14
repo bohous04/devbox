@@ -121,29 +121,6 @@ export function stripAgentFlags(raw: string[]): string[] {
   return out;
 }
 
-/** `--instabox` / `--on=instabox` = open on InstaBox (always a new session). `--on=vps` is the default. */
-// `--on` also takes the value as the next argument (`--on instabox`, `--on vps`) — only when it
-// really is a host; anything else after `--on` is not swallowed (M9).
-const HOSTS = new Set(["instabox", "vps"]);
-function hostArgs(argv: string[]): { host: string | undefined; rest: string[] } {
-  let host: string | undefined;
-  const rest: string[] = [];
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === "--instabox") host = "instabox";
-    else if (a.startsWith("--on=") && HOSTS.has(a.slice(5))) host = a.slice(5);
-    else if (a === "--on" && HOSTS.has(argv[i + 1] ?? "")) host = argv[++i];
-    else rest.push(a);
-  }
-  return { host, rest };
-}
-export function hostFlag(argv: string[]): "instabox" | undefined {
-  return hostArgs(argv).host === "instabox" ? "instabox" : undefined;
-}
-export function stripHostFlags(raw: string[]): string[] {
-  return hostArgs(raw).rest;
-}
-
 // Asking for the agent makes sense only in the step picker (`dev` without a target) on a TTY and only when
 // a flag did not force the choice. `dev <query>`, notification clicks and automation take
 // the remembered choice silently (spec, decision 3).

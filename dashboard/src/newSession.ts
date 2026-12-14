@@ -6,9 +6,8 @@ export const SOLO = "claudeSolo";
 // Mirrors devd/src/agents.ts (the dashboard is deliberately separated from devd sources, see
 // SessionLive in api.ts) — only the fields the dashboard needs: label for the select,
 // short for the badge/heading, yolo for the option caption, runtime for chat (the harness the
-// chat bridge runs, and so the models a chat session offers), proxy for InstaBox (usesProxy
-// in devd/src/agents.ts — proxy profiles go through CLIProxyAPI/OpenRouter and are not
-// reachable from VM v1, the server rejects them on InstaBox with 400), acp/acpLive/chatOnly for the runtime
+// chat bridge runs, and so the models a chat session offers), proxy (usesProxy in devd/src/agents.ts —
+// proxy profiles go through CLIProxyAPI/OpenRouter), acp/acpLive/chatOnly for the runtime
 // blocks (an ACP agent runs in chat only once it passed its live check; a chat-only one has no tmux launcher).
 // The order is the UI order,
 // same as AGENT_IDS in devd (default first, then proxy variants, then standalone CLIs).
@@ -32,28 +31,10 @@ export const AGENT_PROFILES: Record<AgentName, AgentProfile> = {
 
 export const AGENT_IDS = Object.keys(AGENT_PROFILES) as AgentName[];
 
-// Mirrors usesProxy from devd/src/agents.ts — proxy agents run only on the VPS (on InstaBox
-// the server rejects them with 400). This way the dashboard knows, without a hardcoded second
-// copy of the list, which profile the InstaBox button must avoid.
-export function isProxyAgent(agent: AgentName): boolean {
-  return AGENT_PROFILES[agent].proxy;
-}
-
-// Mirrors instaboxAgentBlock from devd/src/agents.ts: proxy profiles and Antigravity run only
-// on the VPS (the server rejects them on InstaBox with 400 on create and on a live agent switch).
-export function instaboxAgentBlock(agent: AgentName): string | null {
-  const tmux = tmuxRuntimeBlock(agent);
-  if (tmux) return tmux;
-  if (isProxyAgent(agent)) return "Proxy agents run only on the VPS";
-  if (agent === "antigravity") return "Antigravity runs only on the VPS";
-  return null;
-}
-
 // Mirrors chatRuntimeBlock from devd/src/agents.ts: the chat bridge runs the Claude and Codex harnesses (the proxy
-// profiles run Claude Code) and the ACP agents that passed their live check, only in VPS containers (devd refuses
-// anything else with this same message).
-export function chatRuntimeBlock(agent: AgentName, host: "vps" | "instabox"): string | null {
-  if (host === "instabox") return "Chat sessions run only on the VPS";
+// profiles run Claude Code) and the ACP agents that passed their live check (devd refuses anything else with this
+// same message).
+export function chatRuntimeBlock(agent: AgentName): string | null {
   const { runtime, label, acp, acpLive } = AGENT_PROFILES[agent];
   const harness = runtime === "claude" || runtime === "codex" ? runtime : acp;
   if (harness === undefined || (acp !== undefined && !acpLive)) return `${label} is not available in chat sessions yet`;
@@ -66,7 +47,7 @@ export function tmuxRuntimeBlock(agent: AgentName): string | null {
   return chatOnly ? `${label} runs only in chat sessions` : null;
 }
 
-/** The runtime the form starts a session in: the wanted one, unless it is blocked for this agent/host and the other
+/** The runtime the form starts a session in: the wanted one, unless it is blocked for this agent and the other
  *  is not — then the other, with the notice shown under the toggle (mirrors runtimeForOmitted in devd/src/agents.ts,
  *  which does the same for a request that names no runtime). */
 export function runtimeChoice(wanted: "tmux" | "chat", chatBlock: string | null, tmuxBlock: string | null): { runtime: "tmux" | "chat"; notice: string | null } {
@@ -160,23 +141,22 @@ export function sessionsFor<T extends { project: string; repo: string; id: strin
 
 /** What the New session page's send does. Typed text with an existing session of the repo is asked about ("ask"),
  *  never sent to one side by itself; an empty box opens that session; otherwise a new one starts. */
-export type SendPlan = "instabox" | "open" | "ask" | "new";
-export function sendPlan(prompt: string, reusable: unknown | null, onInstabox: boolean): SendPlan {
-  if (onInstabox) return "instabox";
+export type SendPlan = "open" | "ask" | "new";
+export function sendPlan(prompt: string, reusable: unknown | null): SendPlan {
   if (reusable === null) return "new";
   return prompt === "" ? "open" : "ask";
 }
 
 /** The Continue choice's line when typed text meets an existing session: whether the message goes there, and that an
  *  effort chosen on this page does not (devd takes it on a new session only; it is set in that thread instead). */
-export function continueDetail(s: { host?: "vps" | "instabox" }, takesPrompt: boolean, effortChosen: boolean): string {
+export function continueDetail(takesPrompt: boolean, effortChosen: boolean): string {
   const message = takesPrompt ? "Your message goes to that session."
-    : `Opens it without your message: ${s.host === "instabox" ? "an InstaBox session takes no message" : "its agent is already running, so the message would not reach it"}.`;
+    : "Opens it without your message: its agent is already running, so the message would not reach it.";
   return effortChosen ? `${message} Effort applies to a new session only — set it in the thread.` : message;
 }
 
-/** Whether continuing `s` can take the typed message: InstaBox sessions take none, and a running terminal's agent has
- *  already read its prompt file (devd refuses one there). */
-export function continueTakesPrompt(s: { status: "running" | "stopped"; host?: "vps" | "instabox" }, runtime: "tmux" | "chat"): boolean {
-  return s.host !== "instabox" && !(runtime === "tmux" && s.status === "running");
+/** Whether continuing `s` can take the typed message: a running terminal's agent has already read its prompt file
+ *  (devd refuses one there). */
+export function continueTakesPrompt(s: { status: "running" | "stopped" }, runtime: "tmux" | "chat"): boolean {
+  return !(runtime === "tmux" && s.status === "running");
 }

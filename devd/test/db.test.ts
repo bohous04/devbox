@@ -12,7 +12,6 @@ import {
   insertCriticReview, latestCriticReview, listCriticReviews, pruneCriticReviews, setCritic, type CriticReviewRow,
   getRepoAgent, isAgentName, listRepoAgents, setRepoAgent, setSessionAgent,
   setAutoEnd, savePendingFirstTurn, getPendingFirstTurn, prunePendingFirstTurns, type SessionRow,
-  setSessionInstabox, getInstaboxBase, setInstaboxBase,
   deleteAgentLiveState, getAgentLiveState, upsertAgentLiveState,
   chatSessionsWithoutBridgeSecret, getBridgeSecret, setBridgeSecret,
 } from "../src/db";
@@ -438,38 +437,27 @@ test("auto_end: migration of an old DB without the auto_end column", () => {
   rmSync(path, { force: true });
 });
 
-const IBX_ROW = { folder: "f", project: "p", repo: "r", status: "running" as const, solo: 0 as const, created_at: 1, last_active_at: 1, important: 0 as const };
+const HOST_ROW = { folder: "f", project: "p", repo: "r", status: "running" as const, solo: 0 as const, created_at: 1, last_active_at: 1, important: 0 as const };
 
-test("sessions.host defaults to vps and instabox can be written", () => {
+test("sessions.host defaults to vps", () => {
   const db = openDb(":memory:");
-  insertSession(db, { ...IBX_ROW, id: "dev-p-r", container: "dev-p-r", port_base: 40100 });
-  expect(getSession(db, "dev-p-r")!.host).toBe("vps");
-  expect(getSession(db, "dev-p-r")!.instabox_machine_id).toBeNull();
-  insertSession(db, { ...IBX_ROW, id: "dev-p-r-2", container: "dev-p-r-2", port_base: 40110, host: "instabox" });
-  setSessionInstabox(db, "dev-p-r-2", "m_1");
-  const s = getSession(db, "dev-p-r-2")!;
-  expect(s.host).toBe("instabox");
-  expect(s.instabox_machine_id).toBe("m_1");
+  insertSession(db, { ...HOST_ROW, id: "dev-p-r", container: "dev-p-r", port_base: 40100 });
+  const s = getSession(db, "dev-p-r")!;
+  expect(s.host).toBe("vps");
   expect(s.worktree).toBeNull();
 });
 
-test("instabox_base: single row, overwrite", () => {
-  const db = openDb(":memory:");
-  expect(getInstaboxBase(db)).toBeNull();
-  setInstaboxBase(db, { snapshot_id: "sn_a", image_digest: "sha256:a", built_at: 1 });
-  setInstaboxBase(db, { snapshot_id: "sn_b", image_digest: "sha256:b", built_at: 2 });
-  expect(getInstaboxBase(db)).toEqual({ snapshot_id: "sn_b", image_digest: "sha256:b", built_at: 2 });
-});
-
-test("migration of an old DB adds host and instabox_machine_id", () => {
-  const path = join(tmpdir(), `devd-mig-ibx-${process.pid}-${Date.now()}.sqlite`);
+test("migration of an old DB adds host and keeps the unused instabox schema (no migration drops it)", () => {
+  const path = join(tmpdir(), `devd-mig-host-${process.pid}-${Date.now()}.sqlite`);
   const old = new Database(path);
   old.run(`CREATE TABLE sessions (id TEXT PRIMARY KEY, folder TEXT NOT NULL, project TEXT NOT NULL, repo TEXT NOT NULL, container TEXT NOT NULL, port_base INTEGER NOT NULL UNIQUE, status TEXT NOT NULL, solo INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL)`);
   old.run(`INSERT INTO sessions VALUES ('dev-a-b','f','a','b','dev-a-b',40100,'running',0,1,1)`);
   old.close();
   const db = openDb(path);
   expect(getSession(db, "dev-a-b")!.host).toBe("vps");
-  expect(getSession(db, "dev-a-b")!.instabox_machine_id).toBeNull();
+  const cols = (db.query("PRAGMA table_info(sessions)").all() as { name: string }[]).map((c) => c.name);
+  expect(cols).toEqual(expect.arrayContaining(["instabox_machine_id", "instabox_ts_ip"]));
+  expect(db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='instabox_base'").get()).not.toBeNull();
 });
 
 test("agent_live_state: upsert overwrites the row of one session_id, delete removes it", () => {

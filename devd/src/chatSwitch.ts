@@ -352,7 +352,7 @@ export class ChatSwitch {
       return from;
     }
     if (!isAgentName(req.agent)) throw new SwitchRefused(400, "unknown-agent", `unknown agent ${req.agent}`);
-    const blocked = chatRuntimeBlock(req.agent, "vps");
+    const blocked = chatRuntimeBlock(req.agent);
     if (blocked) throw new SwitchRefused(400, "unknown-agent", blocked);
     return req.agent;
   }

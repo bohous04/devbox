@@ -30,7 +30,7 @@ import { liveActivitiesRoutes, type LiveActivities } from "./liveActivities";
 import { USER_FIRST_PROMPT_TAG } from "./bridgeLink";
 import { CLAUDE_EFFORT_LEVELS } from "../../shared/effort";
 import { AGENT_EVENTS, type AgentEvent, type AgentEventHub, type HookMeta, type NotifyFn } from "./agentEvents";
-import { AGENT_IDS, AGENTS, chatRuntimeBlock, instaboxAgentBlock, runtimeForOmitted, specFor, tmuxRuntimeBlock, type Upstream } from "./agents";
+import { AGENT_IDS, AGENTS, chatRuntimeBlock, runtimeForOmitted, specFor, tmuxRuntimeBlock, type Upstream } from "./agents";
 import { isProxyProfile, proxyProfileEnv } from "../../image/agent-bridge/src/proxyProfile";
 import { buildProjectLeaderboard, buildRange, buildSessionUsage, buildTotals, buildWorkHours, predictDisk, PROMPT_CHARS, PROMPT_WAIT } from "./aggregate";
 import { buildAccountViews, toCandidates } from "./accounts";
@@ -41,12 +41,8 @@ import type { SwitchAgentResult } from "./agentSwitch";
 import { isValidAccountId, profileIdentity, profileVolume, provisionProfile, removeProfile, writeProfileCredentials, type ProfileDeps, type ProfileRemoval } from "./accountProfiles";
 import { credentialsInputError, normalizeCredentialsInput, parseTierWeight, withTierLabel } from "./accountTokens";
 import type { CloneQueue } from "./clone";
-import { resolveDefaultRuntime, validateConfig, type AccountPoolSettings, type DevConfig, type InstaboxSettings } from "./config";
+import { resolveDefaultRuntime, validateConfig, type AccountPoolSettings, type DevConfig } from "./config";
 import { AccountLogin } from "./accountLogin";
-import { remoteDockerAlias } from "./dockerTarget";
-import { IbxPreconditionError, type InstaboxSessions } from "./instabox/sessions";
-import type { IbxStatus } from "./instabox/reconcile";
-import { suggestPlacement, type HostLoad } from "./placement";
 import { proxyContextRows } from "./proxyContext";
 import type { ConfigRepo } from "./configrepo";
 import { countEvents, diskHistoryEnds, distinctEventTypes, getHarvestState, getRepoAgent, getSession, insertMetrics, insertNotifyLog, isAgentName, lastMetricTs, listCriticReviews, listEvents, listNotifyLog, listRepoAgents, listSessions, logEvent, resetStats, sanitizeSessionName, setCritic, setHarvestState, setImportant, setNotifyMuted, setNotifyVerdict, setSessionName, deleteSchedule, getSchedule, insertSchedule, listSchedules, updateSchedule, deleteAccount, getAccount, insertAccount, insertLease, isLeaseClient, leaseHistory, setAccountDisabled, setAccountLabel, setAccountOrgId, setAccountQuarantined, setAccountWeight, ackPushAlert, upsertPushDevice, type AgentName, type LeaseClient, type NotifyDecision, type NotifyVerdict, type ScheduleRow, type SessionRow, type SessionRuntime } from "./db";
@@ -77,7 +73,7 @@ import { isValidTmuxName, killSessionCmd, labelSetCmd, parseProbe, probeCmd, typ
 import { sessionWorkdir, type TreeProject } from "./tree";
 import { ChangesError, collectChanges, collectFileDiff } from "./sessionChanges";
 import { FILE_LISTING_TTL_MS, listRepoFiles, matchFiles, MAX_FILE_RESULTS } from "./sessionFiles";
-import type { ChangesErrorBody, ChangesErrorCode } from "../../shared/changes";
+import type { ChangesErrorBody } from "../../shared/changes";
 import { COMMIT, VERSION } from "./version";
 import type { SelfUpdateStatus } from "./selfUpdate";
 import type { Decision } from "./criticGate";
@@ -100,7 +96,7 @@ import {
   activateApproval, parseGrantDuration, createApproval, decideApproval, getApproval,
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
-import { isApprovalAllowed, isInstaboxAddress } from "./network";
+import { isApprovalAllowed } from "./network";
 import { createShare, extendShare, isShared, lastShareId, listActiveShares, listShareHistory, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
@@ -108,8 +104,6 @@ import { createRateLimiter } from "./rateLimit";
 import type { PushResult, UnpushedReport } from "./unpushed";
 import { codexAccountsRoutes, type CodexAccounts } from "./codexAccounts";
 import { CodexSessionAccountError, type CodexSessionAccounts } from "./codexSessionAccounts";
-
-export interface IbxBaseJobView { id: string; status: "running" | "done" | "error"; step: string; error?: string; startedAt: number }
 
 /** Steps restricting a session when a share is created. */
 export interface ShareLockdown {
@@ -177,16 +171,6 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   /** Upstream keys for /api/local-env (dev local on the mac). Optional: without them
    *  all profiles report as not ready. */
   upstreamKeys?: (u: Upstream) => string | null;
-  /** InstaBox overflow. Without it (no `settings.instabox.devdUrl`) InstaBox routes report disabled. */
-  instabox?: {
-    sessions: Pick<InstaboxSessions, "startCreate" | "job" | "desktopLink" | "desktopRevoke">;
-    status: () => Promise<IbxStatus>;
-    settings: InstaboxSettings;
-    hostLoad: () => HostLoad;
-    rebuildBase: () => { jobId: string } | null;
-    baseJob: (id: string) => IbxBaseJobView | null;
-    killOrphan: (machineId: string) => Promise<boolean>;
-  };
   /** Where devd forwards /api/cliproxy/* — from the HOST's point of view, not the container's (hence
    *  not settings.cliproxyUrl, which carries host.docker.internal). In tests a fake server. */
   cliproxyLocalUrl?: string;
@@ -301,12 +285,6 @@ const validCloneUrl = (s: string) => /^(https?:\/\/|ssh:\/\/|git@)/.test(s);
 const busy = (c: { json: (b: unknown, s: 409) => Response }, e: unknown) =>
   e instanceof SessionBusyError ? c.json({ error: `operation already running: ${e.op}`, inProgress: e.op }, 409) : null;
 
-// Features that live on the VPS (Finder, port preview, inbox, critic, recreate) — for a session
-// on InstaBox 409. Returns null when the session is not InstaBox (continue normally).
-/** `code`: an optional stable name for clients that match on it (the changes routes, shared/changes.ts). */
-const ibxOnly = (c: { json: (b: unknown, s: 409) => Response }, s: { host?: string } | null | undefined, what: string, code?: string) =>
-  s?.host === "instabox" ? c.json({ error: `${what} is VPS-only (InstaBox session)`, ...(code ? { code } : {}) }, 409) : null;
-
 // Long routes (backup, restore, open with clone, manual upkeep) can take minutes.
 // Bun closes an idle connection after `idleTimeout` (max 255 s), so for them the
 // timer is disabled per request: under Bun.serve `c.env` is the real server
@@ -343,7 +321,7 @@ function scheduleRuntimeError(db: Database, folder: string, project: string, rep
   if (agent !== undefined && agent !== null && !isAgentName(agent)) return `invalid agent (${AGENT_IDS.join("|")})`;
   if (runtime !== "chat") return null;
   const effective = resolveAgent((agent ?? undefined) as AgentName | undefined, getRepoAgent(db, folder, project, repo));
-  return chatRuntimeBlock(effective, "vps");
+  return chatRuntimeBlock(effective);
 }
 
 export function createApp(d: ApiDeps): Hono {
@@ -749,7 +727,7 @@ export function createApp(d: ApiDeps): Hono {
   const approvalGate = (c: Context): Response | null => {
     const addr = d.remoteAddr?.(c);
     if (isApprovalAllowed(addr, d.sshApprovalAllowExtra ?? [])) return null;
-    console.warn(`SSH approval: denied (${c.req.method} ${c.req.path}) — address ${addr ?? "unknown"} ${isInstaboxAddress(addr) ? "belongs to an InstaBox machine" : "is not in the allowlist"}`);
+    console.warn(`SSH approval: denied (${c.req.method} ${c.req.path}) — address ${addr ?? "unknown"} is not in the allowlist`);
     return c.json({ error: "this network address has no access to SSH approvals" }, 403);
   };
 
@@ -993,8 +971,6 @@ export function createApp(d: ApiDeps): Hono {
       // Live agent state from metrics — so the manager CLI does not show an autonomously working
       // session (long subagent, no prompt) as "active X min ago". See stats.ts.
       claudeState: classifyClaudeState(lastMetricTs(d.db, s.id), s.last_active_at, now),
-      // The CLI builds `docker -H ssh://…` from it for attaching to an InstaBox session (null = local docker).
-      dockerHost: remoteDockerAlias(s.container),
     }));
     if (c.req.query("tmux") !== "1" || !d.tmuxProbe) return c.json(rows);
     const byContainer = await d.tmuxProbe(rows.filter((s) => s.status === "running").map((s) => s.container));
@@ -1055,7 +1031,6 @@ export function createApp(d: ApiDeps): Hono {
     if (prompt !== undefined) {
       // An agent in a container must not open sessions with instructions of its own: only the owner's devices may.
       if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "a first prompt can only come from the dashboard or a trusted device, not from a container" }, 403);
-      if (body.host === "instabox") return c.json({ error: "InstaBox sessions do not take a first prompt" }, 400);
       if (body.solo) return c.json({ error: "claudeSolo sessions do not take a first prompt" }, 400);
       if (body.runtime !== "tmux" && body.runtime !== "chat") return c.json({ error: "a prompt needs an explicit runtime (tmux|chat)" }, 400);
       // agent-launch passes the file as the agent CLI's last argument after `--` (so a leading '-' is text), but Claude
@@ -1084,7 +1059,7 @@ export function createApp(d: ApiDeps): Hono {
     if (prompt !== undefined && body.runtime === "tmux" && prompt.startsWith("-") && body.folder && body.project && body.repo
       && resolveAgent(agent, getRepoAgent(d.db, body.folder, body.project, body.repo)) === "antigravity")
       return c.json({ error: "an Antigravity terminal session's first prompt cannot start with '-' (agy would read it as a flag)" }, 400);
-    if (body.host !== undefined && body.host !== "vps" && body.host !== "instabox") return c.json({ error: "invalid host (vps|instabox)" }, 400);
+    if (body.host !== undefined && body.host !== "vps") return c.json({ error: "invalid host (vps)" }, 400);
     if (body.runtime !== undefined && body.runtime !== "tmux" && body.runtime !== "chat") return c.json({ error: "invalid runtime (tmux|chat)" }, 400);
     const runtime = body.runtime as SessionRuntime | undefined;
     if (runtime === "chat") {
@@ -1092,31 +1067,8 @@ export function createApp(d: ApiDeps): Hono {
       // The repo's remembered agent counts too (open resolves it when `agent` is missing).
       const remembered = body.folder && body.project && body.repo ? getRepoAgent(d.db, body.folder, body.project, body.repo) : null;
       const effective = resolveAgent(agent, remembered);
-      const blocked = chatRuntimeBlock(effective, body.host ?? "vps");
+      const blocked = chatRuntimeBlock(effective);
       if (blocked) return c.json({ error: blocked }, 400);
-    }
-    if (body.host === "instabox") {
-      if (body.solo) return c.json({ error: "claudeSolo runs only on the VPS" }, 400);
-      if (!body.folder || !body.project || !body.repo || !body.cloneUrl) return c.json({ error: "folder, project, repo and cloneUrl are required" }, 400);
-      if (!validSeg(body.folder) || !validSeg(body.project) || !validSeg(body.repo) || !validCloneUrl(body.cloneUrl)) return c.json({ error: "invalid folder/project/repo/cloneUrl" }, 400);
-      // Proxy profiles and Antigravity run only on the VPS (instaboxAgentBlock). The repo's
-      // remembered agent is checked too (startCreate uses it when `agent` is missing).
-      const effective = resolveAgent(agent, getRepoAgent(d.db, body.folder, body.project, body.repo));
-      const blocked = instaboxAgentBlock(effective);
-      if (blocked) return c.json({ error: blocked }, 400);
-      if (!d.instabox) return c.json({ error: "InstaBox is not configured" }, 503);
-      // InstaBox sessions are tmux. A request that named no runtime says so when the default is chat (S6-R4).
-      let notice: string | undefined;
-      // A broken config is this request's error, the same 400 as on the VPS path below, never a silent tmux.
-      try { if (runtime === undefined && resolveDefaultRuntime(d.configRepo.read().settings) === "chat") notice = "InstaBox sessions run in tmux"; }
-      catch (e) { return c.json({ error: (e as Error).message }, 400); }
-      try {
-        const job = await d.instabox.sessions.startCreate({ folder: body.folder, project: body.project, repo: body.repo, cloneUrl: body.cloneUrl, agent });
-        return c.json({ jobId: job.id, sessionId: job.sessionId, runtime: "tmux", ...(notice ? { runtimeNotice: notice } : {}) }, 202);
-      } catch (e) {
-        if (e instanceof IbxPreconditionError) return c.json({ error: e.message }, e.status);
-        return busy(c, e) ?? c.json({ error: (e as Error).message }, 502);
-      }
     }
     try {
       if (body.solo) {
@@ -1128,7 +1080,7 @@ export function createApp(d: ApiDeps): Hono {
       if (!body.folder || !body.project || !body.repo) return c.json({ error: "folder, project and repo are required" }, 400);
       if (!validSeg(body.folder) || !validSeg(body.project) || !validSeg(body.repo)) return c.json({ error: "invalid folder/project/repo" }, 400);
       if (body.cloneUrl && !validCloneUrl(body.cloneUrl)) return c.json({ error: "invalid cloneUrl" }, 400);
-      // `sessionId`: reopen a specific existing session of the repo (even a paused InstaBox one).
+      // `sessionId`: reopen a specific existing session of the repo.
       if (body.sessionId !== undefined) {
         if (typeof body.sessionId !== "string" || body.fresh) return c.json({ error: "sessionId must be a string and cannot be combined with fresh" }, 400);
         const s = getSession(d.db, body.sessionId);
@@ -1137,7 +1089,7 @@ export function createApp(d: ApiDeps): Hono {
         if (prompt !== undefined && storedRuntime(s) !== runtime) return c.json({ error: `${s.id} is a ${storedRuntime(s)} session; the prompt was sent for ${runtime}` }, 400);
         // The stored runtime wins over the body: a chat session never gets an agent chat cannot run.
         if (s.runtime === "chat") {
-          const blocked = chatRuntimeBlock(resolveAgent(agent, getRepoAgent(d.db, body.folder, body.project, body.repo)), "vps");
+          const blocked = chatRuntimeBlock(resolveAgent(agent, getRepoAgent(d.db, body.folder, body.project, body.repo)));
           if (blocked) return c.json({ error: blocked }, 400);
         }
       }
@@ -1163,7 +1115,7 @@ export function createApp(d: ApiDeps): Hono {
       const effective = resolveAgent(agent, getRepoAgent(d.db, body.folder, body.project, body.repo));
       const picked = runtimeForOmitted(resolveDefaultRuntime(d.configRepo.read().settings), effective, "session");
       const other: SessionRuntime = picked.runtime === "chat" ? "tmux" : "chat";
-      const otherBlocked = other === "chat" ? chatRuntimeBlock(effective, "vps") : tmuxRuntimeBlock(effective);
+      const otherBlocked = other === "chat" ? chatRuntimeBlock(effective) : tmuxRuntimeBlock(effective);
       const joinRuntimes = otherBlocked ? [picked.runtime] : [picked.runtime, other];
       const r = await d.mgr.open({ folder: body.folder, project: body.project, repo: body.repo, cloneUrl: body.cloneUrl, agent, runtime: picked.runtime, joinRuntimes, fresh: body.fresh, requestId });
       linkOpenedChat(r);
@@ -1199,7 +1151,7 @@ export function createApp(d: ApiDeps): Hono {
     const agent = requested ?? row.agent;
     if (!isAgentName(agent)) return c.json({ error: `the ended session's agent ${row.agent} is no longer known` }, 409);
     if (row.runtime === "chat") {
-      const blocked = chatRuntimeBlock(agent, "vps");
+      const blocked = chatRuntimeBlock(agent);
       if (blocked) return c.json({ error: blocked }, 409);
       if (!d.links) return c.json({ error: "chat sessions cannot take a first message here (no bridge link)" }, 503);
     } else {
@@ -1297,68 +1249,6 @@ export function createApp(d: ApiDeps): Hono {
     return c.body(null, 204);
   });
 
-  app.get("/api/instabox/jobs/:id", (c) => {
-    const j = d.instabox?.sessions.job(c.req.param("id"));
-    return j ? c.json(j) : c.json({ error: "unknown job" }, 404);
-  });
-
-  // reconcile() never throws (API outage → ok:false); the try/catch is a safeguard so the route
-  // does not return 500 even on an error outside reconcile (the dashboard would not show the panel at all).
-  app.get("/api/instabox/status", async (c) => {
-    if (!d.instabox) return c.json({ enabled: false });
-    try { return c.json(await d.instabox.status()); }
-    catch (e) { return c.json({ enabled: true, ok: false, error: (e as Error).message }); }
-  });
-
-  app.get("/api/placement", (c) => {
-    if (!d.instabox) return c.json({ suggest: "vps", reason: null });
-    const load = d.instabox.hostLoad();
-    return c.json({ ...suggestPlacement(load, d.instabox.settings), load });
-  });
-
-  app.post("/api/instabox/base/rebuild", (c) => {
-    if (!d.instabox) return c.json({ error: "InstaBox is not configured" }, 503);
-    const j = d.instabox.rebuildBase();
-    return j ? c.json(j, 202) : c.json({ error: "base rebuild is already running", inProgress: "instabox-base" }, 409);
-  });
-
-  app.get("/api/instabox/base/jobs/:id", (c) => {
-    const j = d.instabox?.baseJob(c.req.param("id"));
-    return j ? c.json(j) : c.json({ error: "unknown job" }, 404);
-  });
-
-  // Deletes ONLY an orphaned machine (devbox=1 without a session). A session's machine is deleted via End session.
-  app.delete("/api/instabox/machines/:id", async (c) => {
-    if (!d.instabox) return c.json({ error: "InstaBox is not configured" }, 503);
-    try {
-      return (await d.instabox.killOrphan(c.req.param("id"))) ? c.body(null, 204) : c.json({ error: "not an orphaned devbox machine" }, 409);
-    } catch (e) { return c.json({ error: (e as Error).message }, 502); }
-  });
-
-  app.post("/api/sessions/:id/desktop-link", async (c) => {
-    const s = getSession(d.db, c.req.param("id"));
-    if (!s || s.host !== "instabox" || !d.instabox) return c.json({ error: "desktop exists only for InstaBox sessions" }, 404);
-    if (s.status !== "running") return c.json({ error: "session is not running" }, 409);
-    const body = (await c.req.json().catch(() => ({}))) as { control?: boolean; refresh?: boolean };
-    // `refresh`: the dashboard just fetches a fresh link in advance for a possible reconnect
-    // (M7) — the open iframe keeps running, so nothing is invalidated or logged.
-    const refresh = body.refresh === true;
-    try {
-      const l = await d.instabox.sessions.desktopLink(s, body.control === true, refresh);
-      if (!refresh) logEvent(d.db, s.id, body.control === true ? "desktop_control" : "desktop_view");
-      return c.json(l);
-    } catch (e) { return c.json({ error: (e as Error).message }, 502); }
-  });
-
-  app.delete("/api/sessions/:id/desktop-link", async (c) => {
-    const s = getSession(d.db, c.req.param("id"));
-    if (!s || s.host !== "instabox" || !d.instabox) return c.json({ error: "desktop exists only for InstaBox sessions" }, 404);
-    // Pause has already invalidated the links, and an API call could wake the paused machine.
-    if (s.status !== "running") return c.body(null, 204);
-    try { await d.instabox.sessions.desktopRevoke(s); return c.body(null, 204); }
-    catch (e) { return c.json({ error: (e as Error).message }, 502); }
-  });
-
   // Marking a session as "important": its notifications (done/blocked/stuck) go out
   // as a loud persistent Pushover emergency (see index.ts notify + stuck check).
   app.post("/api/sessions/:id/important", async (c) => {
@@ -1401,7 +1291,6 @@ export function createApp(d: ApiDeps): Hono {
     const body = (await c.req.json().catch(() => ({}))) as { critic?: boolean };
     const s = getSession(d.db, c.req.param("id"));
     if (!s) return c.json({ error: "unknown session" }, 404);
-    if (body.critic) { const g = ibxOnly(c, s, "Critic"); if (g) return g; }
     setCritic(d.db, s.id, body.critic ? 1 : 0);
     logEvent(d.db, s.id, "critic_toggle", { critic: !!body.critic });
     return c.body(null, 204);
@@ -1409,10 +1298,9 @@ export function createApp(d: ApiDeps): Hono {
 
   // Changed-files card in the chat thread: the worktree's changes against the upstream / default branch.
   // Same guards for the listing and the per-file diff; `read` gets the worktree and the git dirs it must resolve to.
-  const sessionChanges = async <T,>(c: Context, read: (ws: string, expected: { gitDir: string; commonDir: string }, id: string) => Promise<T>, what = "Changed files") => {
+  const sessionChanges = async <T,>(c: Context, read: (ws: string, expected: { gitDir: string; commonDir: string }, id: string) => Promise<T>) => {
     const s = getSession(d.db, c.req.param("id") ?? "");
     if (!s) return c.json({ error: "unknown session", code: "unknown_session" } satisfies ChangesErrorBody, 404);
-    { const g = ibxOnly(c, s, what, "instabox" satisfies ChangesErrorCode); if (g) return g; }
     // safeGit would refuse anyway; this way the dashboard gets the same message as other routes.
     if (restricted(s.id)) return c.json({ error: SHARED_DENIED, code: "restricted" } satisfies ChangesErrorBody, 403);
     // The repo git must resolve to: the session's registration in the bare clone devd created
@@ -1453,7 +1341,7 @@ export function createApp(d: ApiDeps): Hono {
       }
       const { paths, capped } = await entry.listing;
       return { ...matchFiles(paths, q, Math.min(limit, MAX_FILE_RESULTS)), ...(capped ? { listingCapped: true as const } : {}) };
-    }, "File search");
+    });
   });
 
   app.get("/api/sessions/:id/reviews", (c) => {
@@ -1473,7 +1361,6 @@ export function createApp(d: ApiDeps): Hono {
     }
     const s = getSession(d.db, c.req.param("id"));
     if (!s) return c.json({ error: "unknown session" }, 404);
-    { const g = ibxOnly(c, s, "Terminal share"); if (g) return g; }
     if (s.status !== "running") return c.json({ error: "session is not running" }, 409);
     // Sharing restricts host git over the session's bare clone until a rebuild. For a session created
     // before DEVBOX-182 that is the repo's shared bare clone — it would block every new session of the repo.
@@ -1784,7 +1671,6 @@ export function createApp(d: ApiDeps): Hono {
     const denied = approvalGate(c); if (denied) return denied;
     const session = getSession(d.db, c.req.param("id"));
     if (!session) return c.json({ error: "unknown session" }, 404);
-    const vm = ibxOnly(c, session, "File inbox"); if (vm) return vm;
     if (session.status !== "running") return c.json({ error: "session is not running" }, 409);
     if (c.req.header("content-type") !== "application/octet-stream")
       return c.json({ error: "Content-Type must be application/octet-stream" }, 415);
@@ -1823,7 +1709,6 @@ export function createApp(d: ApiDeps): Hono {
     if (suffix === null || suffix.split("/").some((seg) => seg === ".." || seg === ".")) return c.json({ error: "invalid path" }, 400);
     const s = getSession(d.db, body.sessionId);
     if (!s) return c.json({ error: `unknown session ${body.sessionId}` }, 404);
-    { const g = ibxOnly(c, s, "Open in Finder"); if (g) return g; }
     // The workspace of a shared/tainted session could have been written by the terminal guest — not to the mac with it.
     if (restricted(s.id)) return c.json({ error: SHARED_DENIED }, 403);
     const hostPath = sessionWorkdir(d.root, s) + suffix;
@@ -1842,8 +1727,6 @@ export function createApp(d: ApiDeps): Hono {
     if (typeof body?.sessionId !== "string" || typeof body?.containerPort !== "number") return c.json({ error: "sessionId and containerPort required" }, 400);
     const s = getSession(d.db, body.sessionId);
     if (!s) return c.json({ error: `unknown session ${body.sessionId}` }, 404);
-    // InstaBox session ports are bound only inside the VM.
-    { const g = ibxOnly(c, s, "Preview"); if (g) return g; }
     const n = d.cfg.settings.portsPerSession;
     const containerPort = body.containerPort;
     if (!Number.isInteger(containerPort) || containerPort < CONTAINER_PORT_BASE || containerPort >= CONTAINER_PORT_BASE + n) {
@@ -2674,11 +2557,6 @@ export function createApp(d: ApiDeps): Hono {
     const kind = c.req.param("kind");
     if (kind !== "targets" && kind !== "image" && kind !== "text" && kind !== "file") return c.json({ error: "unknown kind" }, 400);
     const session = c.req.query("session") ?? "";
-    // The file inbox and the shared _inbox are directories on the VPS — a container in the VM cannot see them.
-    if (kind === "file" || c.req.query("target") === "shared") {
-      const g = ibxOnly(c, getSession(d.db, session), "File inbox");
-      if (g) return g;
-    }
     // A locked vault is detected without calling the listener — it would have nothing to authenticate with anyway.
     if (d.vault?.isLocked()) return clipboardDown(c, kind, "vault");
 
@@ -2765,7 +2643,6 @@ export function createApp(d: ApiDeps): Hono {
     const id = c.req.param("id");
     const s = getSession(d.db, id);
     if (!s) return c.json({ error: "unknown session" }, 404);
-    { const g = ibxOnly(c, s, "Recreate"); if (g) return g; }
     // `background`: answer at once and let the dashboard follow GET …/rebuild-progress — a rebuild waits for
     // the offsite backup (minutes) and the tunnel cuts a request off after ~100 s (HTTP 524).
     const body = (await c.req.json().catch(() => ({}))) as { background?: unknown };
@@ -2958,11 +2835,6 @@ export function createApp(d: ApiDeps): Hono {
     // The tmux swap launches the agent in a pane; a chat-only agent has no launcher there.
     const tmuxBlocked = tmuxRuntimeBlock(body.agent);
     if (tmuxBlocked) return c.json({ error: tmuxBlocked }, 400);
-    // I4: swapping to a proxy agent would send proxy keys into the VM (proxyEnvFor → tmux env).
-    if (getSession(d.db, c.req.param("id"))?.host === "instabox") {
-      const blocked = instaboxAgentBlock(body.agent);
-      if (blocked) return c.json({ error: blocked }, 400);
-    }
     const r = await d.switchAgent(c.req.param("id"), body.agent);
     // The inbox item carries the agent: a swap that reached the DB is published to its subscribers.
     if (r.status === "switched") d.inbox?.changedSafe(c.req.param("id"));
