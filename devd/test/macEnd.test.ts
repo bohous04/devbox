@@ -184,8 +184,8 @@ test("ending a VPS session is unchanged (endLocked path): docker removes its con
   expect(getSession(db, MAC_ROW.id)!.status).toBe("running");
 });
 
-function apiSetup(macEnd: ListenerClient["macEnd"], opts: { offline?: boolean } = {}) {
-  const base = fakeDeps();
+function apiSetup(macEnd: ListenerClient["macEnd"], opts: { offline?: boolean; remoteAddr?: string } = {}) {
+  const base = fakeDeps(opts.remoteAddr ? { remoteAddr: () => opts.remoteAddr } : {});
   tmpDirs.push(base.root, base.dashboardDir!);
   insertSession(base.db, MAC_ROW);
   const listener = { ...base.listener, macEnd };
@@ -241,4 +241,37 @@ test("POST /api/sessions/:id/end passes another listener refusal through with it
   const r = await end();
   expect(r.status).toBe(409);
   expect(await r.json()).toEqual({ error: "git status failed", code: "status-unknown" });
+});
+
+test("POST /api/sessions/:id/end with force on a Mac row from a container is refused 403 and nothing ends", async () => {
+  const calls: unknown[] = [];
+  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; }, { remoteAddr: "172.18.0.5" });
+  const r = await end({ force: true });
+  expect(r.status).toBe(403);
+  expect(await r.json()).toEqual({ error: "a Mac session's forced end comes only from the dashboard or a trusted device, not from a container" });
+  expect(calls).toEqual([]);
+  expect(getSession(db, MAC_ROW.id)!.status).toBe("running");
+});
+
+test("POST /api/sessions/:id/end with force on a Mac row from a trusted device ends it", async () => {
+  fakeDocker();
+  const calls: unknown[] = [];
+  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; }, { remoteAddr: "100.64.1.2" });
+  const r = await end({ force: true });
+  expect(r.status).toBe(204);
+  expect(calls).toEqual([[MAC_ROW.id, { force: true, keepWorktree: false }]]);
+  expect(getSession(db, MAC_ROW.id)).toBeNull();
+});
+
+test("POST /api/sessions/:id/end with force on a VPS row from a container is unchanged", async () => {
+  const dockerCalls = fakeDocker();
+  const base = fakeDeps({ remoteAddr: () => "172.18.0.5" });
+  tmpDirs.push(base.root, base.dashboardDir!);
+  insertSession(base.db, VPS_ROW);
+  const mgr = new SessionManager({ db: base.db, cfg: structuredClone(DEFAULT_CONFIG), root: base.root, image: "alpine:3", controlRoot: join(base.root, "ctl") });
+  const app = createApp({ ...base, mgr });
+  const r = await app.request(`/api/sessions/${VPS_ROW.id}/end`, { method: "POST", body: JSON.stringify({ force: true }), headers: { "content-type": "application/json" } });
+  expect(r.status).toBe(204);
+  expect(dockerCalls()).toContain(`rm -f ${VPS_ROW.id}`);
+  expect(getSession(base.db, VPS_ROW.id)).toBeNull();
 });

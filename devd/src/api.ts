@@ -414,6 +414,9 @@ export function createApp(d: ApiDeps): Hono {
   // A shared-inbox file may not take a session's id: `_inbox/<id>` is that session's chat images.
   const isSessionId = (name: string) => getSession(d.db, name) !== null;
   app.use("*", sharedContainerGuard({ db: d.db, remoteAddr: d.remoteAddr, identity, shared: sharedSessions, approvalAllowExtra: d.sshApprovalAllowExtra }));
+  /** The owner's devices (dashboard, phone, Mac app), never a container: the one trust boundary of everything that acts on
+   *  the owner's Mac (start, projects, terminal, forced end), since a Mac session runs with the owner's accounts and disk. */
+  const macTrusted = (c: Context) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []);
   /** Shared or tainted (shareTaint.ts) session — same restrictions. */
   const restricted = (sessionId: string) => sharedSessions.current().has(sessionId);
   /** Approval prompts (SSH key, prod-db, production SQL) from a shared/tainted session
@@ -1065,7 +1068,7 @@ export function createApp(d: ApiDeps): Hono {
   // POST /api/sessions with host "mac": always a new session on the owner's Mac (SessionManager.openMac). Only the
   // owner's devices may start one: it runs an agent on the owner's machine with the owner's accounts.
   const openOnMac = async (c: Context, body: SessionsBody, prompt: string | undefined, requestId: string | undefined) => {
-    if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "a Mac session can only be started from the dashboard or a trusted device, not from a container" }, 403);
+    if (!macTrusted(c)) return c.json({ error: "a Mac session can only be started from the dashboard or a trusted device, not from a container" }, 403);
     if (body.solo) return c.json({ error: "solo sessions do not run on the Mac" }, 400);
     if (body.sessionId !== undefined) return c.json({ error: "a Mac session is not reopened by sessionId: every Mac start is a new session" }, 400);
     if (body.fresh !== undefined && body.fresh !== true) return c.json({ error: "a Mac start is always a new session, so fresh cannot be false" }, 400);
@@ -1229,7 +1232,7 @@ export function createApp(d: ApiDeps): Hono {
   // The project folders on the Mac (the Mac new-session sheet) and a new local project there. The owner's devices only:
   // the list shows the owner's disk and a create writes to it.
   app.get("/api/mac/projects", async (c) => {
-    if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "Mac projects can only be listed from the dashboard or a trusted device" }, 403);
+    if (!macTrusted(c)) return c.json({ error: "Mac projects can only be listed from the dashboard or a trusted device" }, 403);
     try {
       const mac = macHostOf(d);
       mac.requireOnline();
@@ -1237,7 +1240,7 @@ export function createApp(d: ApiDeps): Hono {
     } catch (e) { return macFailure(c, e); }
   });
   app.post("/api/mac/projects", async (c) => {
-    if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "Mac projects can only be created from the dashboard or a trusted device" }, 403);
+    if (!macTrusted(c)) return c.json({ error: "Mac projects can only be created from the dashboard or a trusted device" }, 403);
     const body = (await c.req.json().catch(() => null)) as { name?: unknown } | null;
     if (typeof body?.name !== "string") return c.json({ error: "name must be a string" }, 400);
     try {
@@ -1360,6 +1363,9 @@ export function createApp(d: ApiDeps): Hono {
     const id = c.req.param("id");
     const body = (await c.req.json().catch(() => ({}))) as { soloAction?: "keep" | "delete"; force?: unknown };
     if (body.force !== undefined && typeof body.force !== "boolean") return c.json({ error: "force must be a boolean" }, 400);
+    // A forced end deletes uncommitted work on the owner's Mac.
+    if (body.force === true && isMacSession(getSession(d.db, id)) && !macTrusted(c))
+      return c.json({ error: "a Mac session's forced end comes only from the dashboard or a trusted device, not from a container" }, 403);
     const p = d.mgr.end(id, body.soloAction ?? "keep", { force: body.force ?? false });
     const first = await Promise.race([
       p.then(() => null, (e: unknown) => e as Error),
@@ -1781,6 +1787,7 @@ export function createApp(d: ApiDeps): Hono {
         if (!guard.ok) { ws.close(guard.code, guard.reason); return; }
         const mac = isMacSession(s);
         if (mac) {
+          if (!macTrusted(c)) { ws.close(1008, "a Mac session's terminal opens only from the dashboard or a trusted device"); return; }
           // A Mac session has one tmux window; the terminal needs only the Mac to be reachable, not the vault.
           const tmux = c.req.query("tmux");
           if (tmux !== undefined && tmux !== "main") { ws.close(1008, "Extra tmux windows is not available for Mac sessions"); return; }

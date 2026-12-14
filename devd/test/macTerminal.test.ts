@@ -136,3 +136,29 @@ test("a VPS terminal still uses d.spawnPty with its container", async () => {
     ws.close();
   } finally { s.stop(); }
 });
+
+test("a Mac terminal from a container address is refused and the listener is never dialled", async () => {
+  let dialled = false;
+  const s = serve({
+    remoteAddr: () => "172.18.0.5", mac: online,
+    macPty: () => { dialled = true; throw new Error("must not dial the Mac"); },
+  });
+  try {
+    const r = await closeOf(`ws://127.0.0.1:${s.server.port}/api/sessions/dev-mac-notes/terminal`);
+    expect(r).toMatchObject({ code: 1008, reason: "a Mac session's terminal opens only from the dashboard or a trusted device" });
+    expect(dialled).toBe(false);
+  } finally { s.stop(); }
+});
+
+test("a VPS terminal from a container address still opens", async () => {
+  const calls: unknown[][] = [];
+  const spawnPty: SpawnPty = (...a) => { calls.push(a); return { onData() {}, onExit() {}, write() {}, resize() {}, kill() {} }; };
+  const s = serve({ remoteAddr: () => "172.18.0.5", spawnPty, mac: online, macPty: () => { throw new Error("VPS must not use the Mac proxy"); } });
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${s.server.port}/api/sessions/dev-acme-web/terminal`);
+    await new Promise((r) => { ws.onopen = r; });
+    await waitFor(() => calls.length === 1);
+    expect(calls[0]![0]).toBe("dev-acme-web");
+    ws.close();
+  } finally { s.stop(); }
+});
