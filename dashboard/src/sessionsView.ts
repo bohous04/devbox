@@ -1,4 +1,4 @@
-import { ApiError, type OpenResult, type SessionRuntime, type SwitchAgentResponse } from "./api";
+import type { OpenResult, SessionRuntime, SwitchAgentResponse } from "./api";
 
 // Agent switch returns failure as HTTP 200 too (same as switch-account) —
 // ConfirmButton reports an error only via throw, so the response is translated into a sentence.

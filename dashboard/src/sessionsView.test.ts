@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { agentSwitchError, openedNotice } from "./sessionsView";
-import { ApiError } from "./api";
 
 // Swapping the agent returns failure as HTTP 200 too (like switch-account, see M1
 // on the Switch account button) — without translating it into an error sentence ConfirmButton would stay silent.
