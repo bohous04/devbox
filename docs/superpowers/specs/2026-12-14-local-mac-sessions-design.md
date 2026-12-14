@@ -97,7 +97,7 @@ iPhone** too.
   `watchdog.sweepIdleSessions`, `ccUpkeep`/`ccStatus`, `agentUpkeep`, `apiErrorRetry`,
   `recoverAfterRestart`, `tmuxProbe`, git stats, `sessionChanges`/critic, `stop`/`recreate`,
   `repairAccountMounts`, harvesters, share firewall/previews, `autoEnd`, `storageGuard`.
-- On the Mac today: `claude`/`codex` are aliased through `lnrt-marketplace/tools/mcp/with-secrets.sh`
+- On the Mac today: `claude`/`codex` are aliased through the owner's MCP secrets wrapper script
   (1Password `op run`). tmux is installed (`/opt/homebrew/bin/tmux`). Hooks in `~/.claude/settings.json`
   are Warp hooks + `notify.js`.
 
@@ -324,7 +324,7 @@ each with a test, and return a clear "not available for Mac sessions" where a cl
   `~/.codex-pool/accounts/<id>`) links the owner's global instructions, rules, skills and plugins
   from `~/.claude` / `~/.codex`, but **not** `settings.json` / `config.toml`: the listener generates
   those per session with the devd hooks, the stats env (`devbox.host=mac`) and the vault MCP
-  servers. Warp hooks and `notify.js` are not included. The `lnrt-mcp` plugin is disabled in these
+  servers. Warp hooks and `notify.js` are not included. The owner's MCP plugin that reads secrets from that wrapper is disabled in these
   sessions (its servers read env vars from the 1Password wrapper; the vault MCP config replaces
   them). The transcript continuity design (account switch) builds on this layout.
 - **Lifecycle in v1:** start, rename, settle, end, switch account (Claude), and **continue an

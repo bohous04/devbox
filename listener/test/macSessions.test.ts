@@ -136,7 +136,7 @@ test("start cuts a new --no-track branch from fetched origin/<default> into .dev
   const settings = JSON.parse(readFileSync(join(sessionsDir, "dev-lnrt-web-2", "settings.json"), "utf8"));
   expect(settings.hooks.Stop[0].hooks[0].command).toBe(`'${repoRoot}/image/vendor/devd-hooks/devd-hook.sh' stop`);
   expect(settings.env).toEqual({ OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-lnrt-web-2,devbox.host=mac" });
-  expect(settings.enabledPlugins).toEqual({ "lnrt-mcp@lnrt-marketplace": false, "warp@claude-code-warp": false });
+  expect(settings.enabledPlugins).toEqual({ "warp@claude-code-warp": false });
 });
 
 test("the owner's base settings are the start of the session settings; every key devd sends wins over the base env", async () => {

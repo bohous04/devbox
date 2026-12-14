@@ -230,7 +230,7 @@ key has a default and every path must be absolute:
 | `gitBin`, `pythonBin` | `/usr/bin/git`, `/usr/bin/python3` |
 | `tmuxSocket` | `devbox` |
 | `claudeSettingsBase` | `~/.claude/settings.json` (the session settings start from it, without its hooks) |
-| `disabledPlugins` | `["lnrt-mcp@lnrt-marketplace", "warp@claude-code-warp"]` |
+| `disabledPlugins` | `["warp@claude-code-warp"]`; add every plugin whose MCP servers read secrets from a wrapper (the vault MCP config replaces them) |
 | `sessionPath` | unset: the PATH of a `zsh -l` login shell, read at each start |
 
 `jq` and `curl` must be on that PATH (macOS has both in `/usr/bin`): the devd hooks need them

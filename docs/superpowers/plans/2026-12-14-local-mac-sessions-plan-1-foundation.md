@@ -24,13 +24,13 @@
 - Per-session secret: 32 random bytes hex, sent by hooks as header `x-devbox-session-secret` from env `DEVBOX_SESSION_SECRET`. devd requires it for host=mac rows only.
 - tmux: socket `-L devbox`, session name `<id>` (the session id, e.g. `dev-mac-notes`), env `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, `DEVD_SESSION_ID`, `DEVD_URL`, `DEVBOX_SESSION_SECRET`.
 - Per-session dir `~/.devbox/sessions/<id>/` (mode 0700, files 0600), removed on end.
-- Stats env includes `devbox.host=mac`. The `lnrt-mcp@lnrt-marketplace` plugin is disabled. No Warp hooks, no `notify.js`.
+- Stats env includes `devbox.host=mac`. The owner's MCP plugin that reads secrets from a wrapper is disabled (listener `disabledPlugins`). No Warp hooks, no `notify.js`.
 - Refusal text: `<What> is not available for Mac sessions` (HTTP 409, `code: "mac-session"`). Mac offline: HTTP 503, `code: "mac-offline"`, `error: "the Mac is offline: <reason>"`.
 - End: refuse on uncommitted changes (HTTP 409, `code: "uncommitted"`, `files`) unless `force: true`. The branch is kept, the transcript is kept, and container/Borg/dind/fetch-back steps are skipped.
 - No silent fallbacks anywhere: every unavailable dependency refuses with its reason.
 - VPS session behaviour does not change. Every gate has a test showing a VPS row still passes.
 - TS tests: `bun run ci` at the repo root. Swift tests: only on the build MacBook: `cd ios && xcodegen generate && xcodebuild -project DevboxApp.xcodeproj -scheme DevboxMac -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO test`.
-- Commits: `git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "<msg>"`. Code, comments and docs in English; comments explain why.
+- Commits: `git commit -m "<msg>"` (the commit identity is set by the executor). Code, comments and docs in English; comments explain why.
 
 ## Review Focus
 
@@ -128,7 +128,7 @@ test("an inbox item carries host, and hostOffline only for a Mac row", () => {
 - [ ] **Step 5: Commit**
 ```
 git add devd/src/db.ts devd/src/endedSessions.ts devd/src/sessionInbox.ts shared/ended.ts shared/thread.ts devd/test/db.test.ts devd/test/endedSessions.test.ts devd/test/sessionInbox.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): container-less Mac session rows, per-session secret table and host in payloads"
+git commit -m "feat(devd): container-less Mac session rows, per-session secret table and host in payloads"
 ```
 
 ### Task 2: Gate helper, SessionManager gates, session selection
@@ -205,7 +205,7 @@ test("busy() is true only while the id lock is held", async () => { /* hold via 
 - [ ] **Step 5: Commit**
 ```
 git add devd/src/macGate.ts devd/src/sessions.ts devd/test/macGate.test.ts devd/test/multiSession.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): one gate refuses container-only lifecycle for Mac sessions; VPS opens never join a Mac row"
+git commit -m "feat(devd): one gate refuses container-only lifecycle for Mac sessions; VPS opens never join a Mac row"
 ```
 
 ### Task 3: Gates on API routes and background loops
@@ -270,7 +270,7 @@ test("resourceBreakdown is fed VPS rows only", () => { /* index-free: vpsOnly ap
 - [ ] **Step 5: Commit**
 ```
 git add devd/src/api.ts devd/src/mirrorApi.ts devd/src/index.ts devd/src/watchdog.ts devd/src/ccUpkeep.ts devd/src/agentUpkeep.ts devd/src/apiErrorRetry.ts devd/test/macRoutes.test.ts devd/test/macLoops.test.ts devd/test/helpers/apiHarness.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): container-only routes refuse Mac sessions; background loops skip them"
+git commit -m "feat(devd): container-only routes refuse Mac sessions; background loops skip them"
 ```
 
 ### Task 4: Listener — Mac config, project list/create/clone
@@ -302,7 +302,7 @@ export interface MacConfig {
   gitBin: string;              // default /usr/bin/git
   pythonBin: string;           // default /usr/bin/python3
   claudeSettingsBase: string;  // default ~/.claude/settings.json
-  disabledPlugins: string[];   // default ["lnrt-mcp@lnrt-marketplace", "warp@claude-code-warp"]
+  disabledPlugins: string[];   // default ["warp@claude-code-warp"]; the owner adds private plugins in the config file
   sessionPath?: string;        // PATH for agents; absent = read from `/bin/zsh -lc 'printf %s "$PATH"'` at start
 }
 export interface ListenerConfig { /* existing */ mac: MacConfig }
@@ -363,7 +363,7 @@ test("project routes need the token and map MacHostError to its status", async (
 test("mac config defaults resolve under HOME", () => {
   const c = loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", "/Users/o");
   expect(c.mac).toMatchObject({ projectRoots: ["/Users/o/My-Repositories"], worktreeRoot: "/Users/o/My-Repositories/.devbox-worktrees",
-    sessionsDir: "/Users/o/.devbox/sessions", tmuxSocket: "devbox", disabledPlugins: ["lnrt-mcp@lnrt-marketplace", "warp@claude-code-warp"] });
+    sessionsDir: "/Users/o/.devbox/sessions", tmuxSocket: "devbox", disabledPlugins: ["secrets-mcp@example-marketplace", "warp@claude-code-warp"] });
 });
 ```
 - [ ] **Step 2: Run** `bun test listener/test/projects.test.ts listener/test/config.test.ts listener/test/server.test.ts`. Expected: FAIL.
@@ -376,7 +376,7 @@ test("mac config defaults resolve under HOME", () => {
 - [ ] **Step 5: Commit**
 ```
 git add shared/macHost.ts listener/src/git.ts listener/src/projects.ts listener/src/config.ts listener/src/server.ts listener/src/main.ts listener/test/projects.test.ts listener/test/config.test.ts listener/test/server.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(listener): list, create and clone Mac projects under the project roots"
+git commit -m "feat(listener): list, create and clone Mac projects under the project roots"
 ```
 
 ### Task 5: Listener — start and list Mac sessions (worktree, profile, settings, tmux)
@@ -476,16 +476,16 @@ test("list returns dev-* sessions of the devbox socket only, [] when no server r
 // listener/test/claudeSettings.test.ts
 test("session settings drop the owner's hooks, keep the rest, force session env and disable plugins", () => {
   const base = { model: "opus", hooks: { Stop: [{ hooks: [{ type: "command", command: "node notify.js" }] }] },
-    env: { OTEL_RESOURCE_ATTRIBUTES: "devbox.host=mac", FOO: "1" }, enabledPlugins: { "lnrt-mcp@lnrt-marketplace": true, "superpowers@claude-plugins-official": true } };
+    env: { OTEL_RESOURCE_ATTRIBUTES: "devbox.host=mac", FOO: "1" }, enabledPlugins: { "secrets-mcp@example-marketplace": true, "superpowers@claude-plugins-official": true } };
   const s = buildClaudeSettings(base, { hook: "/r/image/vendor/devd-hooks/devd-hook.sh",
     env: { OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-mac-notes,project=mac,repo=notes,devbox.host=mac" },
-    disabledPlugins: ["lnrt-mcp@lnrt-marketplace", "warp@claude-code-warp"] });
+    disabledPlugins: ["secrets-mcp@example-marketplace", "warp@claude-code-warp"] });
   expect(s.model).toBe("opus");
   expect(JSON.stringify(s.hooks)).not.toContain("notify.js");
   expect((s.hooks as any).Stop[0].hooks[0]).toEqual({ type: "command", command: "'/r/image/vendor/devd-hooks/devd-hook.sh' stop", timeout: 300 });
   expect((s.hooks as any).PermissionRequest).toBeUndefined();
   expect(s.env).toEqual({ OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-mac-notes,project=mac,repo=notes,devbox.host=mac", FOO: "1" });
-  expect(s.enabledPlugins).toEqual({ "lnrt-mcp@lnrt-marketplace": false, "superpowers@claude-plugins-official": true, "warp@claude-code-warp": false });
+  expect(s.enabledPlugins).toEqual({ "secrets-mcp@example-marketplace": false, "superpowers@claude-plugins-official": true, "warp@claude-code-warp": false });
 });
 test("a corrupt base settings file refuses the start instead of using {}", async () => { /* 500 code "settings-unreadable" */ });
 // listener/test/install.test.ts
@@ -527,7 +527,7 @@ test("checkMacTools names every missing binary", () => {
 - [ ] **Step 6: Commit**
 ```
 git add shared/macHost.ts listener/src/macSessions.ts listener/src/claudeSettings.ts listener/bin/mac-agent-launch.sh listener/src/server.ts listener/src/main.ts listener/install.ts listener/README.md docs/mac.md listener/test/macSessions.test.ts listener/test/claudeSettings.test.ts listener/test/install.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(listener): start Mac sessions in their own worktree and tmux with per-session hooks and pool profile"
+git commit -m "feat(listener): start Mac sessions in their own worktree and tmux with per-session hooks and pool profile"
 ```
 
 ### Task 6: Listener — end, changes, copy-mode cancel, notification click
@@ -591,7 +591,7 @@ test("notify keeps host in the session it forwards", async () => { /* /notify se
 - [ ] **Step 5: Commit**
 ```
 git add shared/macHost.ts listener/src/macSessions.ts listener/src/server.ts listener/src/actions.ts listener/test/macSessions.test.ts listener/test/server.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(listener): end Mac sessions safely, report worktree changes, open their thread on click"
+git commit -m "feat(listener): end Mac sessions safely, report worktree changes, open their thread on click"
 ```
 
 ### Task 7: Listener — WebSocket PTY on a grouped tmux session
@@ -640,7 +640,7 @@ test("closing the socket closes stdin and kills the process", async () => { /* e
 - [ ] **Step 5: Commit**
 ```
 git add shared/ptyFrame.ts listener/src/macPty.ts listener/src/server.ts listener/src/main.ts devd/src/pty.ts listener/test/macPty.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(listener): WebSocket PTY onto a grouped tmux session of a Mac session"
+git commit -m "feat(listener): WebSocket PTY onto a grouped tmux session of a Mac session"
 ```
 
 ### Task 8: devd — listener client Mac methods and start-request builders
@@ -735,7 +735,7 @@ test("leaseAccount records a mac lease with its session id; the route still answ
 - [ ] **Step 5: Commit**
 ```
 git add devd/src/listener.ts devd/src/index.ts devd/src/claudeSetup.ts devd/src/sessions.ts devd/src/accountLease.ts devd/src/api.ts devd/test/helpers/apiHarness.ts devd/test/listener.test.ts devd/test/macStartParams.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): listener client for Mac sessions and the start parameters (branch, worktree, OTEL, MCP, lease)"
+git commit -m "feat(devd): listener client for Mac sessions and the start parameters (branch, worktree, OTEL, MCP, lease)"
 ```
 
 ### Task 9: devd — create path for `host: "mac"` and the projects proxy
@@ -862,7 +862,7 @@ test("GET /api/mac/projects proxies the listener; POST creates; both need a trus
 - [ ] **Step 5: Commit**
 ```
 git add devd/src/macHost.ts devd/src/sessions.ts devd/src/api.ts devd/src/index.ts docs/configuration.md devd/test/macOpen.test.ts devd/test/macApi.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): start sessions on the Mac with a pool lease, per-session secret and full rollback"
+git commit -m "feat(devd): start sessions on the Mac with a pool lease, per-session secret and full rollback"
 ```
 
 ### Task 10: Hooks — per-session secret, Mac host in notifications
@@ -912,7 +912,7 @@ test("a Mac session's notification carries host mac", () => { /* notify spy: ext
 - [ ] **Step 5: Commit**
 ```
 git add image/vendor/devd-hooks/devd-hook.sh devd/src/macSecret.ts devd/src/api.ts devd/src/agentEvents.ts devd/test/devdHookLiveEvents.test.ts devd/test/agentEventApi.test.ts devd/test/agentEvents.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): Mac session hooks prove their session with a per-session secret"
+git commit -m "feat(devd): Mac session hooks prove their session with a per-session secret"
 ```
 
 ### Task 11: End of a Mac session
@@ -971,7 +971,7 @@ test("ending a VPS session is unchanged (endLocked path)", async () => { /* exis
 - [ ] **Step 5: Commit**
 ```
 git add devd/src/sessions.ts devd/src/api.ts devd/src/autoEnd.ts devd/src/threadApi.ts devd/src/index.ts devd/test/macEnd.test.ts devd/test/autoEnd.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): end Mac sessions on the Mac, refusing uncommitted work unless forced"
+git commit -m "feat(devd): end Mac sessions on the Mac, refusing uncommitted work unless forced"
 ```
 
 ### Task 12: Mac offline state and re-adoption after a devd restart
@@ -1018,7 +1018,7 @@ test("the inbox and live payload say hostOffline for Mac rows only", async () =>
 - [ ] **Step 5: Commit**
 ```
 git add devd/src/macHost.ts devd/src/index.ts devd/test/macHealth.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): Mac offline state from the listener health and re-adoption of Mac sessions"
+git commit -m "feat(devd): Mac offline state from the listener health and re-adoption of Mac sessions"
 ```
 
 ### Task 13: Terminal for Mac sessions through devd
@@ -1067,7 +1067,7 @@ test("a VPS terminal still uses d.spawnPty with its container", async () => { /*
 - [ ] **Step 5: Commit**
 ```
 git add devd/src/macPty.ts devd/src/api.ts devd/src/index.ts devd/test/macTerminal.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(devd): terminal of a Mac session proxied to the listener PTY"
+git commit -m "feat(devd): terminal of a Mac session proxied to the listener PTY"
 ```
 
 ### Task 14: Dashboard — Where: VPS / Mac, three sources, Mac tag, forced end
@@ -1124,7 +1124,7 @@ test("endFailure reads the uncommitted list", () => { expect(endFailure(new ApiE
 - [ ] **Step 5: Commit**
 ```
 git add dashboard/src/api.ts dashboard/src/newSession.ts dashboard/src/pages/NewSession.tsx dashboard/src/inboxView.ts dashboard/src/pages/Sessions.tsx dashboard/src/sessionsView.ts dashboard/src/newSession.test.ts dashboard/src/inboxView.test.ts dashboard/src/sessionsView.test.ts
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(dashboard): start sessions on the Mac from three sources; Mac tag and forced end"
+git commit -m "feat(dashboard): start sessions on the Mac from three sources; Mac tag and forced end"
 ```
 
 ### Task 15: Apple apps — models, Mac tag, forced end
@@ -1172,7 +1172,7 @@ func testEndBodyCarriesForceOnlyWhenSet() throws { /* EndBody(soloAction: nil, f
 - [ ] **Step 5: Commit**
 ```
 git add ios/DevboxApp/Api/Models.swift ios/DevboxApp/Stores/InboxStore.swift ios/DevboxApp/Stores/SessionActions.swift ios/DevboxApp/Screens/SessionDetailView.swift ios/DevboxMacTests/MacSessionHostTests.swift
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(apple): Mac tag on Mac sessions and a confirmed forced end"
+git commit -m "feat(apple): Mac tag on Mac sessions and a confirmed forced end"
 ```
 
 ### Task 16: Apple apps — New Session "Where: VPS / Mac" with three sources; end-to-end check
@@ -1224,14 +1224,14 @@ func testMacRequestCarriesLocalPath() {
   2. Start a Claude session on a devbox project missing on the Mac from the Mac app; it should clone and show progress.
   3. Both show "Mac" in the sidebar, the iPhone and the dashboard.
   4. Send a prompt in the Terminal tab and confirm Inbox working → done plus a notification; clicking the notification opens the thread in the Mac app.
-  5. Confirm `jq .enabledPlugins ~/.devbox/sessions/<id>/settings.json` shows `lnrt-mcp@lnrt-marketplace: false`.
+  5. Confirm `jq .enabledPlugins ~/.devbox/sessions/<id>/settings.json` shows the owner's secrets-wrapper MCP plugin as `false`.
   6. Make a file in the worktree: End is refused with the file and End anyway works; the branch is still in the repo.
   7. Stop the listener (`launchctl unload …`): "Mac offline" appears within 15 s, and Terminal and End refuse with the reason. Reload it: re-adopted.
   8. `systemctl restart devd`: the session is still running.
 - [ ] **Step 6: Commit**
 ```
 git add ios/DevboxApp/Stores/NewSessionLogic.swift ios/DevboxApp/Screens/NewSessionSheet.swift ios/DevboxMac/MacNewSession.swift ios/DevboxMacTests/MacNewSessionTests.swift
-git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(apple): New Session can start on the Mac from a new, local or devbox project"
+git commit -m "feat(apple): New Session can start on the Mac from a new, local or devbox project"
 ```
 
 ---
@@ -1256,7 +1256,7 @@ git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(app
 - `GET /api/accounts/lease` ignores `session` for `client=mac` (`api.ts`, `sessionId = client === "devbox" ? … : null`), so "lease with client=mac and the session id" does not work through the route. The plan extracts `leaseAccount` and calls it in-process with the session id. The route stays the same for the hand-run Mac shim.
 - `sessions.port_base` is `NOT NULL UNIQUE` and `container` is `NOT NULL`, so "not allocated" and "null" cannot be stored as written. The plan uses a negative unique sentinel (`macPortBase`) and `''`.
 - Session ids already start with `dev-` (`nextSessionId`), so the spec's `dev-<id>` is read as "the session id": tmux session `dev-mac-notes`, not `dev-dev-mac-notes` (owner-facing call, made by the coordinator).
-- The owner's `~/.claude/settings.json` enables `warp@claude-code-warp`, a plugin that brings Warp hooks back even with the `hooks` key removed. The spec names only `lnrt-mcp`. The plan disables both through a listener config list.
+- The owner's `~/.claude/settings.json` enables `warp@claude-code-warp`, a plugin that brings Warp hooks back even with the `hooks` key removed. The spec names only the secrets-wrapper plugin. The plan disables both through a listener config list.
 - Settings passed with `--settings` put their `env` into the agent's environment. The owner's base `env` carries a global `OTEL_RESOURCE_ATTRIBUTES`, so the per-session value must override it there and not only in the tmux env (pinned in Task 5).
 - One Codex profile home is shared by every session on that account, so a per-session `config.toml` cannot live there. The plan passes MCP servers as `-c` inline-table overrides (verified first in Task 5) and installs hooks in the account home's `hooks.json`, which the spec allows ("its hooks config in the account home").
 - The mirror is Plan 2, so ended Mac sessions are listed with `transcript: "missing"` in Plan 1.
@@ -1277,8 +1277,8 @@ git -c user.name="LNRT" -c user.email="misalenert@gmail.com" commit -m "feat(app
 - Mac rows whose tmux is gone become `stopped` (End is the only action left), and come back to `running` if the tmux reappears. That is the spec's "re-adopt" taken in both directions.
 
 ### Critical Files for Implementation
-- /Users/michallenert/My-Repositories/devbox-wt-local-mac/devd/src/sessions.ts
-- /Users/michallenert/My-Repositories/devbox-wt-local-mac/devd/src/api.ts
-- /Users/michallenert/My-Repositories/devbox-wt-local-mac/listener/src/server.ts
-- /Users/michallenert/My-Repositories/devbox-wt-local-mac/devd/src/db.ts
-- /Users/michallenert/My-Repositories/devbox-wt-local-mac/devd/src/listener.ts
+- devd/src/sessions.ts
+- devd/src/api.ts
+- listener/src/server.ts
+- devd/src/db.ts
+- devd/src/listener.ts
