@@ -93,11 +93,18 @@ struct SessionLive: Decodable {
     /// A live share link exists, so devd sends none of its notifications (devd/src/notify.ts mutedReason); nil from
     /// an older devd. The server's flag is the only rule the apps follow.
     let shared: Bool?
+    /// Where the session runs; nil from an older devd (a VPS session).
+    let host: SessionHost?
+    /// A Mac session whose Mac listener is unreachable; nil for a VPS session or from an older devd.
+    let hostOffline: Bool?
+    /// A Mac session's repo folder on the Mac; nil otherwise.
+    let local_path: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, folder, project, repo, container, port_base, status, solo, created_at,
              last_active_at, ports, claudeState, cpuPct, memBytes, workspace, important,
-             accountId, name, critic, agent, tainted, worktree, runtime, notify_muted, shared
+             accountId, name, critic, agent, tainted, worktree, runtime, notify_muted, shared,
+             host, hostOffline, local_path
     }
 
     /// Custom `init(from:)`: `cpuPct`/`memBytes` tolerantly `decodeIfPresent ?? 0` — devd
@@ -131,6 +138,9 @@ struct SessionLive: Decodable {
         runtime = try c.decodeIfPresent(InboxItem.Runtime.self, forKey: .runtime)
         notify_muted = try c.decodeIfPresent(Int.self, forKey: .notify_muted)
         shared = try c.decodeIfPresent(Bool.self, forKey: .shared)
+        host = try c.decodeIfPresent(SessionHost.self, forKey: .host)
+        hostOffline = try c.decodeIfPresent(Bool.self, forKey: .hostOffline)
+        local_path = try c.decodeIfPresent(String.self, forKey: .local_path)
     }
 }
 
@@ -1431,8 +1441,38 @@ struct InboxItem: Decodable, Equatable, Identifiable {
     var endsIn: Int? = nil
     /// Why devd's auto rule leaves this quiet session alive ("Uncommitted changes"); nil when nothing holds it.
     var autoEndHold: String? = nil
+    /// Where the session runs; nil from an older devd (a VPS session).
+    var host: SessionHost? = nil
+    /// A Mac session whose Mac listener is unreachable; nil for a VPS session or from an older devd.
+    var hostOffline: Bool? = nil
 
     var id: String { sessionId }
+}
+
+/// Where a session runs (devd `sessions.host`). A value from a later devd becomes `.unknown` and gets no tag.
+enum SessionHost: String, Decodable {
+    case vps, mac
+    case unknown
+    init(from decoder: Decoder) throws { self = try tolerant(decoder, unknown: .unknown) }
+}
+
+/// A git project folder on the Mac (`GET /api/mac/projects`, shared/macHost.ts `MacProject`).
+struct MacProject: Decodable, Equatable, Identifiable {
+    let name: String
+    let path: String
+    let origin: String?
+    var id: String { path }
+}
+
+/// `GET /api/mac/projects`: the project roots, the repos found and the folders the listener left out, with why.
+struct MacProjectsList: Decodable, Equatable {
+    struct Skipped: Decodable, Equatable {
+        let path: String
+        let reason: String
+    }
+    let roots: [String]
+    let projects: [MacProject]
+    let skipped: [Skipped]
 }
 
 /// SSE `inbox` frame: a session's current item, or `{sessionId, removed: true}` when it left the inbox.

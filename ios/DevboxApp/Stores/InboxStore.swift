@@ -165,9 +165,17 @@ enum InboxView {
         return StatusParts(mark: mark, until: a.until, ago: ago)
     }
 
-    /// The meta line's trailing parts after the state, each set off by a "·": the agent, and "tmux" for a terminal.
+    /// "Mac" for a session on the owner's Mac, "Mac offline" while its listener is unreachable; nothing for a VPS
+    /// session, an unknown host or an older devd.
+    static func hostTag(_ i: InboxItem) -> [String] {
+        guard i.host == .mac else { return [] }
+        return [i.hostOffline == true ? "Mac offline" : "Mac"]
+    }
+
+    /// The meta line's trailing parts after the state, each set off by a "·": the host tag, the agent, and "tmux"
+    /// for a terminal.
     static func metaTail(_ i: InboxItem, showAgent: Bool) -> [String] {
-        (showAgent ? [AgentProfiles.profile(for: AgentName(rawValue: i.agent)).short] : []) + (i.runtime == .tmux ? ["tmux"] : [])
+        hostTag(i) + (showAgent ? [AgentProfiles.profile(for: AgentName(rawValue: i.agent)).short] : []) + (i.runtime == .tmux ? ["tmux"] : [])
     }
 
     /// Whether the inbox mixes agents: only then does a row name its agent (inboxView.ts mixedAgents). Taken over the
