@@ -64,6 +64,7 @@ const REASON: Record<NonNullable<Attention["reason"]>, string> = {
   queued: "queued",
   "pr-checks": "waiting for CI checks",
   "ci-failed": "CI failed",
+  "end-failed": "couldn't end the session — settle it again",
 };
 
 export const reasonLabel = (r: Attention["reason"]): string => (r === null ? "" : REASON[r]);
@@ -89,6 +90,7 @@ const CHIP: Record<NonNullable<Attention["reason"]>, { label: string; tone: Stat
   disconnected: { label: "Disconnected", tone: "danger" },
   "bridge-behind": { label: "Bridge behind", tone: "danger" },
   "ci-failed": { label: "CI failed", tone: "danger" },
+  "end-failed": { label: "Couldn't end", tone: "danger" },
   completed: { label: "Done", tone: "done" },
   running: { label: "Working", tone: "busy" },
   background: { label: "Background", tone: "busy" },

@@ -127,6 +127,40 @@ test("stop: a shell in background_tasks does NOT count (otherwise bun dev & woul
   expect(seen.backgroundTasks).toBe(0);
 });
 
+// The shell does not count in backgroundTasks, but devd gets its command: a waiting shell (sleep before a retry)
+// wakes the agent when it ends, a server never does — devd tells them apart (agentEvents.ts isLongRunningShell).
+test("stop: running shells go to devd as backgroundShells with their command; ended ones and other types do not", async () => {
+  let seen: Record<string, unknown> = {};
+  const stdin = JSON.stringify({
+    session_id: "main-1",
+    background_tasks: [
+      { id: "a", type: "shell", status: "running", description: "wait", command: "sleep 480 && asc builds list" },
+      { id: "b", type: "shell", status: "completed", command: "bun test" },
+      { id: "c", type: "monitor", status: "running", command: "tail -f x" },
+      { id: "d", type: "shell", status: "pending", command: "x".repeat(400) },
+      { id: "e", type: "shell", status: "running" },
+    ],
+  });
+  await runHook("stop", stdin, async (req) => {
+    seen = await req.json() as Record<string, unknown>;
+    return Response.json({ ok: true });
+  });
+  expect(seen.backgroundTasks).toBe(1);
+  expect(seen.backgroundShells).toEqual([
+    { id: "a", command: "sleep 480 && asc builds list" },
+    { id: "d", command: "x".repeat(300) },
+  ]); // "e" has no command (older Claude Code): it stays out and holds nothing, as before
+});
+
+test("stop: no background_tasks array, no backgroundShells key", async () => {
+  let seen: Record<string, unknown> = {};
+  await runHook("stop", JSON.stringify({ session_id: "main-1" }), async (req) => {
+    seen = await req.json() as Record<string, unknown>;
+    return Response.json({ ok: true });
+  });
+  expect(seen).not.toHaveProperty("backgroundShells");
+});
+
 // Monitor was originally lumped in with `shell`, but that reasoning does not fit it. Measured live
 // on 2026-08-18 on websites/claudeSolo-2 (notify_log):
 //   22:12:16  stop        armed   backgroundTasks: 0   ← monitor was running

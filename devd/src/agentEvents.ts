@@ -1,3 +1,4 @@
+import { isLongRunningShell, SHELL_HOLD_MAX_MS } from "../../image/agent-bridge/src/longRunningShell";
 import type { Database } from "bun:sqlite";
 import { specFor } from "./agents";
 import type { Activity } from "./sessionAttention";
@@ -82,10 +83,15 @@ export interface HookMeta {
   // `undefined` = the field is missing in stdin (older Claude Code) — that must stay distinguishable
   // from 0, because it contributes to the union with zero, not with "don't know".
   backgroundTasks?: number;
+  // Running/pending `shell` items of `background_tasks` (devd-hook.sh). Not in `backgroundTasks`: a server never
+  // ends, a waiting command does and wakes the agent — the `stop` branch tells them apart (isLongRunningShell).
+  backgroundShells?: BackgroundShell[];
   /** Set when devd sends the event itself to correct its counters (ChatHub.drop), not because an agent did
    *  something; becomes the notify_log reason. */
   correction?: "drop-correction";
 }
+
+export interface BackgroundShell { id: string; command: string }
 
 // The detail in notify_log shows only the first 200 characters of the prompt, and only on the turn divider
 // user_prompt_submit — on other events the prompt is usually not even in meta (devd-hook.sh
@@ -192,6 +198,8 @@ interface SessionState {
   mainAgentSessionId: string | null; // session_id of the main loop from the last prompt
   lastBackgroundTasks: number | undefined; // last value from `stop`; undefined = unknown
   prHeldSince: number | null;    // the armed "finished" waits for the PR's pending CI checks since then
+  shellsSeen: Map<string, number>; // background shell id → the stop that first saw it running
+  shellHoldUntil: number | null; // the last stop is deferred for a background shell until then
 }
 
 export interface HubDeps {
@@ -267,7 +275,7 @@ export class AgentEventHub {
       live, waits: new Map(), openCalls: new Set(), promptId: null, completionAllowed: true,
       session, important, pendingDoneAt: null, finishedAt: null, lastBlockedAt: 0, lastHookAt: 0, lastStopAt: 0, lastPromptAt: 0,
       inflight: 0, lastSubagentAt: 0, stalled: false, deferredStopAt: null, teammates: 0, mainAgentSessionId: null, lastBackgroundTasks: undefined,
-      prHeldSince: null,
+      prHeldSince: null, shellsSeen: new Map(), shellHoldUntil: null,
     };
   }
 
@@ -327,9 +335,9 @@ export class AgentEventHub {
   private stallCheck(sessionId: string, st: SessionState): number | null {
     const now = this.now();
     let since: number | null = null;
-    // A "finished" held for CI waits on purpose: the agent's turn is over.
-    if (st.live.status === "working" && !(st.prHeldSince !== null && st.pendingDoneAt !== null)) {
-      const busy = st.openCalls.size > 0 || (st.lastBackgroundTasks ?? 0) > 0;
+    // An armed "finished" (the quiet window, a CI hold, a shell hold that ran out) waits on purpose: the turn is over.
+    if (st.live.status === "working" && st.pendingDoneAt === null) {
+      const busy = st.openCalls.size > 0 || (st.lastBackgroundTasks ?? 0) > 0 || st.shellHoldUntil !== null;
       const limit = busy ? STUCK_MS : STALLED_MS;
       if (now - st.lastHookAt > limit) {
         const lastSign = Math.max(st.lastHookAt, lastMetricTs(this.d.db, sessionId) ?? 0);
@@ -387,7 +395,7 @@ export class AgentEventHub {
     const st = this.state.get(sessionId);
     if (!st) return false;
     const bgBusy = st.lastBackgroundTasks !== undefined && st.lastBackgroundTasks > 0;
-    return st.lastPromptAt > st.lastStopAt || bgBusy || st.inflight > 0;
+    return st.lastPromptAt > st.lastStopAt || bgBusy || st.shellHoldUntil !== null || st.inflight > 0;
   }
 
   handle(s: SessionRow, event: AgentEvent, meta: HookMeta = {}): void {
@@ -436,6 +444,7 @@ export class AgentEventHub {
     };
     const resume = () => {
       st!.pendingDoneAt = null;
+      st!.shellHoldUntil = null;
       st!.waits.clear();
       st!.completionAllowed = true;
       this.live(st!, "working", "Agent is working", now);
@@ -500,6 +509,7 @@ export class AgentEventHub {
           if (event === "stop_failure") this.d.onActivity?.(s.id, "failure");
           st.pendingDoneAt = null;
           st.deferredStopAt = null;
+          st.shellHoldUntil = null;
           st.waits.clear();
           st.completionAllowed = false;
           this.live(st, event === "stop_failure" ? "failed" : "unknown",
@@ -509,6 +519,8 @@ export class AgentEventHub {
         return;
       case "user_prompt_submit": {
         const coalesced = st.pendingDoneAt !== null;
+        // The ended shell wakes the agent with a prompt (<task-notification>): the turn held for it ended at its stop.
+        if (st.shellHoldUntil !== null) this.recordInterval(st, st.lastStopAt);
         st.live.startedAt = now;
         st.promptId = meta.promptId ?? null;
         resume();
@@ -567,6 +579,7 @@ export class AgentEventHub {
         st.lastStopAt = now;
         st.lastBackgroundTasks = meta.backgroundTasks;
         st.deferredStopAt = null;
+        st.shellHoldUntil = this.shellHold(st, meta.backgroundShells, now);
         this.dropStaleInflight(st, now, "stop", meta.agentSessionId ?? null);
 
         // `background_tasks` (subagent/cloud session only) and the `inflight` counter (subagent/
@@ -589,10 +602,12 @@ export class AgentEventHub {
             detail: JSON.stringify({ backgroundTasks: bg, inflight: st.inflight }),
           });
         }
-        if (bgBusy || counterBusy) {
+        const shellBusy = st.shellHoldUntil !== null;
+        if (bgBusy || counterBusy || shellBusy) {
           // Only the counter holds the turn → sweep finishes it if the SubagentStop got lost.
-          if (!bgBusy) st.deferredStopAt = now;
-          log("deferred", bgBusy ? "busy-background-tasks" : "busy-subagents");
+          if (!bgBusy && !shellBusy) st.deferredStopAt = now;
+          if (shellBusy) this.live(st, "working", "Waiting for a background command", now);
+          log("deferred", bgBusy ? "busy-background-tasks" : shellBusy ? "busy-background-shell" : "busy-subagents");
           return;
         }
         this.finishTurn(st, now, now);
@@ -682,6 +697,19 @@ export class AgentEventHub {
     const now = this.now();
     const done: string[] = [];
     for (const [id, st] of this.state) {
+      // A stop deferred for a background shell that has not woken the agent by its deadline: finish the turn (or
+      // leave it to the subagent counter, as if the shell had never held it).
+      if (st.shellHoldUntil !== null && now >= st.shellHoldUntil && st.live.status !== "waiting") {
+        st.shellHoldUntil = null;
+        const bgBusy = (st.lastBackgroundTasks ?? 0) > 0;
+        const decision = bgBusy ? "none" : st.inflight > 0 ? "deferred" : "armed";
+        if (decision === "deferred") st.deferredStopAt = st.lastStopAt;
+        if (decision === "armed") this.finishTurn(st, st.lastStopAt, now);
+        insertNotifyLog(this.d.db, {
+          ts: now, session_id: id, event: "sweep_shell_hold", decision, reason: null,
+          inflight: st.inflight, teammates: st.teammates, agent_session_id: null, detail: null,
+        });
+      }
       // A stop deferred because of a subagent whose SubagentStop got lost: after INFLIGHT_STALE_MS
       // without a Subagent event, finish the turn, otherwise "finished" would wait for the next prompt.
       if (st.deferredStopAt !== null && st.live.status !== "waiting"
@@ -737,6 +765,22 @@ export class AgentEventHub {
     return done;
   }
 
+  /** Until when the background shells of this stop hold "finished" (null = they do not). Remembers when each
+   *  shell was first seen, so a shell running across turns holds only within its first SHELL_HOLD_MAX_MS. */
+  private shellHold(st: SessionState, shells: BackgroundShell[] | undefined, now: number): number | null {
+    if (shells === undefined) return null; // an older hook: keep what the last stop saw
+    const seen = new Map<string, number>();
+    let until: number | null = null;
+    for (const sh of shells) {
+      const first = st.shellsSeen.get(sh.id) ?? now;
+      seen.set(sh.id, first);
+      const deadline = first + SHELL_HOLD_MAX_MS;
+      if (deadline > now && !isLongRunningShell(sh.command)) until = Math.max(until ?? 0, deadline);
+    }
+    st.shellsSeen = seen;
+    return until;
+  }
+
   /** Resets the `inflight` counter when INFLIGHT_STALE_MS has passed since the last Subagent event
    *  (a lost SubagentStop). Writes it to notify_log; returns whether the reset happened. */
   private dropStaleInflight(st: SessionState, now: number, event: string, agentSessionId: string | null): boolean {
@@ -755,6 +799,13 @@ export class AgentEventHub {
   private finishTurn(st: SessionState, endedAt: number, now: number): void {
     st.deferredStopAt = null;
     st.prHeldSince = null;
+    this.recordInterval(st, endedAt);
+    st.pendingDoneAt = now + (this.d.quietMs ?? 20_000);
+    // Now, not endedAt: a stop deferred for a subagent finishes when that one did (the inbox shows it from here).
+    st.finishedAt = now;
+  }
+
+  private recordInterval(st: SessionState, endedAt: number): void {
     if (st.lastPromptAt > 0) {
       const raw = endedAt - st.lastPromptAt;
       insertWorkInterval(this.d.db, {
@@ -764,9 +815,6 @@ export class AgentEventHub {
         capped: raw > MAX_INTERVAL_MS ? 1 : 0,
       });
     }
-    st.pendingDoneAt = now + (this.d.quietMs ?? 20_000);
-    // Now, not endedAt: a stop deferred for a subagent finishes when that one did (the inbox shows it from here).
-    st.finishedAt = now;
   }
 
   private blocked(st: SessionState, kind: BlockedKind, now: number, log: (d: NotifyDecision, r?: string) => void): void {
@@ -804,6 +852,8 @@ function detailJson(meta: HookMeta, event: AgentEvent): string | null {
     // backgroundTasks is a number (not a string) — it goes into the detail whenever present, so
     // the two numbers (against the `inflight` column) can be compared at a glance (see the `stop` branch).
     else if (k === "backgroundTasks" && typeof v === "number") d[k] = v;
+    // Only the count: a command line may carry a token.
+    else if (k === "backgroundShells" && Array.isArray(v)) d[k] = v.length;
   }
   if (event === "user_prompt_submit" && meta.prompt) d.prompt = meta.prompt.slice(0, PROMPT_DETAIL_MAX);
   return Object.keys(d).length ? JSON.stringify(d) : null;

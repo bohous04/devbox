@@ -1383,6 +1383,7 @@ enum AttentionReason: String, Decodable {
     case bridgeBehind = "bridge-behind"
     case prChecks = "pr-checks"
     case ciFailed = "ci-failed"
+    case endFailed = "end-failed"
     case unknown
     init(from decoder: Decoder) throws { self = try tolerant(decoder, unknown: .unknown) }
 }

@@ -88,9 +88,10 @@ export type InboxSection = "needs_you" | "working" | "idle" | "settled" | "snooz
 /** Where a session belongs in the inbox and why; `since` is when that state began (0 = nothing happened yet). */
 export interface Attention {
   section: InboxSection;
-  /** `pr-checks`: the session's open PR waits for its CI checks; `ci-failed`: they failed (devd/src/prWatch.ts). */
+  /** `pr-checks`: the session's open PR waits for its CI checks; `ci-failed`: they failed (devd/src/prWatch.ts).
+   *  `end-failed`: the end after a settle failed, so the owner ends it again (devd/src/sessionInbox.ts). */
   reason: "request" | "failed" | "rate-limited" | "completed" | "disconnected" | "bridge-behind" | "running" | "background" | "queued"
-    | "pr-checks" | "ci-failed" | null;
+    | "pr-checks" | "ci-failed" | "end-failed" | null;
   since: number;
   /** Snoozed only: when the snooze ends (epoch ms). */
   until?: number;

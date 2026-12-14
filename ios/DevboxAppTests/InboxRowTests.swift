@@ -34,6 +34,7 @@ final class InboxRowTests: XCTestCase {
         XCTAssertEqual(try chip("needs_you", "disconnected"), .init(label: "Disconnected", tone: .danger))
         XCTAssertEqual(try chip("needs_you", "bridge-behind"), .init(label: "Bridge behind", tone: .danger))
         XCTAssertEqual(try chip("needs_you", "ci-failed"), .init(label: "CI failed", tone: .danger))
+        XCTAssertEqual(try chip("needs_you", "end-failed"), .init(label: "Couldn't end", tone: .danger))
         XCTAssertEqual(try chip("needs_you", "completed"), .init(label: "Done", tone: .done))
         XCTAssertEqual(try chip("working", "queued"), .init(label: "Queued", tone: .busy))
         XCTAssertEqual(try chip("working", "background"), .init(label: "Background", tone: .busy))

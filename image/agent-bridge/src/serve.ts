@@ -52,6 +52,7 @@ const SWEEP_MS = 30_000;
 export const ACK_TRIM_DELAY_MS = 10 * 60_000;
 // Adapter work with an `until` (a ScheduleWakeup) is dropped this long after its time: the agent was meant to
 // wake by then. A wakeup that fires during a user run is folded into it and never cleared by the adapter.
+// A background command past its hold still runs: it stays listed, it just stops holding.
 export const OVERDUE_MARGIN_MS = 60_000;
 
 type Harness = BridgeState["harness"];
@@ -452,7 +453,10 @@ export async function serve(o: ServeOptions): Promise<Bridge> {
   const scan = log.scan();
 
   let adapterWork: BackgroundWork[] = [];
-  const notOverdue = (work: BackgroundWork[]) => work.filter((w) => w.until === undefined || w.until + OVERDUE_MARGIN_MS > now());
+  const notOverdue = (work: BackgroundWork[]) => work.flatMap((w): BackgroundWork[] => {
+    if (w.until === undefined || w.until + OVERDUE_MARGIN_MS > now()) return [w];
+    return w.kind === "command" ? [{ id: w.id, kind: w.kind, label: w.label, holding: false }] : [];
+  });
   const publishBackground = () => server.publish({ type: "background.changed", work: [...adapterWork, ...waits.current()] });
   const waits = new DeclaredWaits(now, publishBackground);
 
@@ -924,7 +928,7 @@ export async function serve(o: ServeOptions): Promise<Bridge> {
     maintainLog();
     waits.sweep();
     const live = notOverdue(adapterWork);
-    if (live.length !== adapterWork.length) {
+    if (live.length !== adapterWork.length || live.some((w, i) => w !== adapterWork[i])) {
       adapterWork = live;
       publishBackground();
     }

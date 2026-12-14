@@ -103,6 +103,7 @@ test("rowStatus: a chip only when there is something to say; a settled row only 
   expect(chip("needs_you", "disconnected")).toEqual({ label: "Disconnected", tone: "danger" });
   expect(chip("needs_you", "bridge-behind")).toEqual({ label: "Bridge behind", tone: "danger" });
   expect(chip("needs_you", "ci-failed")).toEqual({ label: "CI failed", tone: "danger" });
+  expect(chip("needs_you", "end-failed")).toEqual({ label: "Couldn't end", tone: "danger" });
   expect(chip("needs_you", "completed")).toEqual({ label: "Done", tone: "done" });
   expect(chip("working", "queued")).toEqual({ label: "Queued", tone: "busy" });
   expect(chip("working", "background")).toEqual({ label: "Background", tone: "busy" });

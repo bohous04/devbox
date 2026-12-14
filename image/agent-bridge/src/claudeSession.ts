@@ -178,7 +178,7 @@ export function openClaudeSession(o: ClaudeSessionOptions, queryFn: QueryFn = qu
   }
   const now = o.now ?? Date.now;
   const input = new InputQueue();
-  const background = new BackgroundTracker();
+  const background = new BackgroundTracker(now);
   const waiting: Turn[] = [];
   const requests = new Map<string, (answer: string | null) => void>();
   const cursor = { messageId: "" };

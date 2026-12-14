@@ -380,7 +380,8 @@ struct InboxSettleNotice: View {
         card {
             Image(systemName: "checkmark").font(.subheadline.weight(.semibold)).foregroundStyle(InboxTone.doneIcon)
                 .accessibilityHidden(true)
-            Text("Settled · ending").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.C.foreground)
+            // On a narrow screen the title truncates, never the label.
+            Text("Settled · ending").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.C.foreground).fixedSize()
             Text(notice.title).font(.subheadline).foregroundStyle(Theme.C.mutedForeground).lineLimit(1)
             Spacer(minLength: 4)
             Button(action: undo) {

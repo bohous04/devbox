@@ -533,6 +533,24 @@ describe("serve", () => {
     expect(events().filter((e) => e.type === "background.changed").at(-1)).toEqual({ type: "background.changed", work: [] });
   });
 
+  test("a background command past its hold stops holding but stays listed", async () => {
+    let t = NOW;
+    const f = fakeHarness();
+    const bridge = await serve({ bridgeDir: dir, socketPath, harness: "claude", account: null, model: null, openHarness: (o) => f.open(o), resolveTarget: (x) => x, now: () => t, logError: () => {}, sweepMs: 5 });
+    closers.push(() => bridge.close());
+    const cmd = { id: "b1", kind: "command" as const, label: "sleep 480", holding: true, until: NOW + MIN };
+    f.emit({ type: "background.changed", work: [cmd] });
+    t = NOW + 2 * MIN + 1;
+    await Bun.sleep(20);
+    const released = { id: "b1", kind: "command" as const, label: "sleep 480", holding: false };
+    const bg = events().filter((e) => e.type === "background.changed");
+    expect(bg.at(-1)).toEqual({ type: "background.changed", work: [released] });
+    expect(bg.filter((e) => e.work.some((w) => !w.holding))).toHaveLength(1); // published once
+    // The adapter re-reporting it still holding does not bring the hold back.
+    f.emit({ type: "background.changed", work: [cmd] });
+    expect(events().filter((e) => e.type === "background.changed").at(-1)).toEqual({ type: "background.changed", work: [released] });
+  });
+
   test("state.json of another harness is refused", async () => {
     saveState(join(dir, "state.json"), baseState({ harness: "codex" }));
     const err = await start(fakeHarness()).catch((e) => e);

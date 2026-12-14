@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { InboxItem, InboxRemoved, InboxSection } from "../../shared/thread";
+import type { Attention, InboxItem, InboxRemoved, InboxSection } from "../../shared/thread";
 import { threadTitle } from "../../shared/threadTitle";
 import type { AgentLiveSnapshot } from "./agentEvents";
 import { chatAttention, lastEndedRun, tmuxAttention, WORKING_GRACE_MS, type LinkState, type PrHold } from "./attention";
@@ -269,18 +269,20 @@ export class Inbox {
     return snoozeActive(getSessionAttention(this.d.db, sessionId), this.now());
   }
 
-  /** A new run unsettles; a request or a failure unsettles and wakes a snooze. */
+  /** A new run unsettles and clears a failed end (the owner keeps the session); a request or a failure unsettles and
+   *  wakes a snooze. */
   activity(sessionId: string, kind: Activity): void {
     if (this.ending.has(sessionId)) return; // the end runs: its row must keep end_at for a restart
     const row = getSessionAttention(this.d.db, sessionId);
     if (!row) return;
     const wake = kind !== "run" && row.snooze_until !== null;
-    if (row.settled_at === null && !wake) return;
+    const kept = kind === "run" && row.end_error !== null;
+    if (row.settled_at === null && !wake && !kept) return;
     if (row.settled_at !== null) this.cancelEnd(sessionId);
     this.holds.delete(sessionId);
     putSessionAttention(this.d.db, {
       ...row, settled_at: null, settled_reason: null, end_at: null, end_started_at: null,
-      ...(wake ? { snooze_until: null, snooze_kind: null } : {}), updated_at: this.now(),
+      ...(wake ? { snooze_until: null, snooze_kind: null } : {}), ...(kept ? { end_error: null } : {}), updated_at: this.now(),
     });
     this.changedSafe(sessionId);
   }
@@ -301,7 +303,12 @@ export class Inbox {
     const b = this.base(s);
     const row = getSessionAttention(this.d.db, s.id);
     const now = this.now();
-    const attention = shelve(b.item.attention, row, now);
+    const shelved = shelve(b.item.attention, row, now);
+    // A settle whose end failed pops up for the owner to end it again; a new run, a snooze or a settle clears it.
+    // Not over an agent that works or asks: that state says more, and an open request must keep blocking a snooze.
+    const popUp = shelved.section === "idle" || (shelved.section === "needs_you" && shelved.reason !== "request");
+    const attention: Attention = row?.end_error != null && popUp
+      ? { section: "needs_you", reason: "end-failed", since: row.updated_at } : shelved;
     const snoozeEnd = attention.until ?? null;
     const recheckAt = b.recheckAt === null ? snoozeEnd : snoozeEnd === null ? b.recheckAt : Math.min(b.recheckAt, snoozeEnd);
     return { item: { ...b.item, attention, ...endFields(row), ending: false, autoEndHold: this.holds.get(s.id) ?? null }, recheckAt };

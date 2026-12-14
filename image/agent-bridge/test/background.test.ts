@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { BackgroundTracker } from "../src/background.ts";
+import { SHELL_HOLD_MAX_MS } from "../src/longRunningShell.ts";
 
 const msg = (m: Record<string, unknown>) => m as unknown as SDKMessage;
 
@@ -76,6 +77,21 @@ describe("BackgroundTracker", () => {
     expect(t.apply(taskStarted("b1", "local_bash", { tool_use_id: "toolu_bash" }))).toEqual([
       { id: "b1", kind: "command", label: "task b1", holding: false },
     ]);
+  });
+
+  test("a background Bash the agent waits on holds for SHELL_HOLD_MAX_MS; a server does not", () => {
+    const t = new BackgroundTracker(() => 1_000);
+    t.apply(toolUse("toolu_wait", "Bash", { command: "sleep 480 && asc builds list", run_in_background: true }));
+    t.apply(toolUse("toolu_srv", "Bash", { command: "bun dev", run_in_background: true }));
+    t.apply(taskStarted("b1", "local_bash", { tool_use_id: "toolu_wait" }));
+    expect(t.apply(taskStarted("b2", "local_bash", { tool_use_id: "toolu_srv" }))).toEqual([
+      { id: "b1", kind: "command", label: "task b1", holding: true, until: 1_000 + SHELL_HOLD_MAX_MS },
+      { id: "b2", kind: "command", label: "task b2", holding: false },
+    ]);
+    // The level signal keeps what task_started learned.
+    expect(t.apply(msg({ type: "system", subtype: "background_tasks_changed", tasks: [
+      { task_id: "b1", task_type: "local_bash", description: "task b1" },
+    ] }))).toEqual([{ id: "b1", kind: "command", label: "task b1", holding: true, until: 1_000 + SHELL_HOLD_MAX_MS }]);
   });
 
   test("a Monitor-launched shell task is a holding monitor; a workflow holds", () => {

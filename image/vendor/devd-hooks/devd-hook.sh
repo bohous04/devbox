@@ -25,7 +25,7 @@ jqr() { printf '%s' "$input" | jq -r "$1 // empty" 2>/dev/null; }
 sid="$(jqr '.session_id // .sessionId // .conversationId')"
 call_id="$(jqr '.tool_use_id // .tool_call_id // .toolUseId // .toolCallId')"
 prompt_id="$(jqr '.prompt_id // .promptId')"
-tool=""; question=""; nt=""; prompt=""; agent_type=""; task_id=""; task_subject=""; teammate=""; team=""; bg="null"; model=""
+tool=""; question=""; nt=""; prompt=""; agent_type=""; task_id=""; task_subject=""; teammate=""; team=""; bg="null"; shells="null"; model=""
 case "$event" in
   notification) nt="$(jqr '.notification_type // .notificationType')" ;;
   tool_start|tool_complete|permission_request) tool="$(jqr '.tool_name // .toolName // .tool.name')" ;;
@@ -79,6 +79,19 @@ case "$event" in
           )] | length)
       else null end' 2>/dev/null)"
     [ -n "$bg" ] || bg="null"
+    # Running shells with their command (cut to 300 chars): a shell that waits (a sleep before a retry, a build)
+    # wakes the agent when it ends, `bun dev &` never does — devd tells them apart (agentEvents.ts,
+    # isLongRunningShell). Measured 2026-12-14: Stop carries `command` for shells; after a background `sleep 90`
+    # ended, the agent was woken and stopped again with only the server left. Without a command, nothing is sent.
+    shells="$(printf '%s' "$input" | jq -n -c '
+      (first(inputs) // {}) as $d |
+      if ($d.background_tasks | type) == "array" then
+        [$d.background_tasks[] | objects | select(
+            .type == "shell" and (.status == "running" or .status == "pending")
+            and (.id | type) == "string" and (.command | type) == "string"
+          ) | {id, command: .command[0:300]}]
+      else null end' 2>/dev/null)"
+    [ -n "$shells" ] || shells="null"
     ;;
 esac
 
@@ -109,7 +122,7 @@ esac
 payload="$(jq -nc \
   --arg s "$DEVD_SESSION_ID" --arg e "$event" --arg sid "$sid" --arg nt "$nt" --arg p "$prompt" \
   --arg at "$agent_type" --arg ti "$task_id" --arg ts "$task_subject" --arg tm "$teammate" --arg tn "$team" \
-  --arg call_id "$call_id" --arg prompt_id "$prompt_id" --arg tool "$tool" --arg q "$question" --argjson bg "$bg" --arg model "$model" \
+  --arg call_id "$call_id" --arg prompt_id "$prompt_id" --arg tool "$tool" --arg q "$question" --argjson bg "$bg" --argjson shells "$shells" --arg model "$model" \
   '{sessionId: $s, event: $e}
    + (if $call_id == "" then {} else {toolCallId: $call_id} end)
    + (if $prompt_id == "" then {} else {promptId: $prompt_id} end)
@@ -124,6 +137,7 @@ payload="$(jq -nc \
    + (if $tm  == "" then {} else {teammateName: $tm} end)
    + (if $tn  == "" then {} else {teamName: $tn} end)
    + (if $bg  == null then {} else {backgroundTasks: $bg} end)
+   + (if $shells == null then {} else {backgroundShells: $shells} end)
    + (if $model == "" then {} else {agentModel: $model} end)' 2>/dev/null)"
 [ -n "$payload" ] || exit 0
 
