@@ -32,15 +32,13 @@ test("insertSession stores the runtime", () => {
   expect(getSession(db, "dev-a-b")!.runtime).toBe("chat");
 });
 
-test("chatRuntimeBlock: vps claude/codex and proxy profiles allowed, instabox and other agents blocked", () => {
-  expect(chatRuntimeBlock("claude", "vps")).toBeNull();
-  expect(chatRuntimeBlock("codex", "vps")).toBeNull();
-  expect(chatRuntimeBlock("claude", "instabox")).toBe("Chat sessions run only on the VPS");
-  for (const proxy of ["claude-gemini", "claude-openrouter"] as const) expect(chatRuntimeBlock(proxy, "vps")).toBeNull();
-  expect(chatRuntimeBlock("grok", "vps")).toBeNull();
-  expect(chatRuntimeBlock("antigravity", "vps")).toBe("Antigravity is not available in chat sessions yet");
-  expect(chatRuntimeBlock("vibe", "vps")).toBeNull();
-  expect(chatRuntimeBlock("vibe", "instabox")).toBe("Chat sessions run only on the VPS");
+test("chatRuntimeBlock: claude/codex and proxy profiles allowed, other agents blocked", () => {
+  expect(chatRuntimeBlock("claude")).toBeNull();
+  expect(chatRuntimeBlock("codex")).toBeNull();
+  for (const proxy of ["claude-gemini", "claude-openrouter"] as const) expect(chatRuntimeBlock(proxy)).toBeNull();
+  expect(chatRuntimeBlock("grok")).toBeNull();
+  expect(chatRuntimeBlock("antigravity")).toBe("Antigravity is not available in chat sessions yet");
+  expect(chatRuntimeBlock("vibe")).toBeNull();
 });
 
 function appWith(open: (t: Record<string, unknown>) => Promise<unknown>) {
@@ -71,15 +69,12 @@ test("POST /api/sessions without runtime passes the default (tmux unless set) an
   expect(seen[0]!.joinRuntimes).toEqual(["tmux", "chat"]);
 });
 
-test("POST /api/sessions chat with a non-chat agent, on instabox, with solo or bogus runtime → 400", async () => {
+test("POST /api/sessions chat with a non-chat agent, with solo or bogus runtime → 400", async () => {
   let calls = 0;
   const a = appWith(async () => { calls++; return { created: true }; });
   const agy = await post(a, { ...BASE, runtime: "chat", agent: "antigravity" });
   expect(agy.status).toBe(400);
   expect((await agy.json() as { error: string }).error).toBe("Antigravity is not available in chat sessions yet");
-  const ibx = await post(a, { ...BASE, cloneUrl: "https://git.example/x.git", runtime: "chat", host: "instabox" });
-  expect(ibx.status).toBe(400);
-  expect((await ibx.json() as { error: string }).error).toBe("Chat sessions run only on the VPS");
   expect((await post(a, { ...BASE, runtime: "chat", solo: true })).status).toBe(400);
   expect((await post(a, { ...BASE, runtime: "bogus" })).status).toBe(400);
   expect(calls).toBe(0);

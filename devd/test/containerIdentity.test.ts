@@ -8,7 +8,6 @@ import { markTainted } from "../src/shareTaint";
 import { insertSession, type SessionRow } from "../src/db";
 import { createShare, revokeShare } from "../src/shares";
 import { createApproval } from "../src/sshApprovals";
-import { addInstaboxIp, clearInstaboxIps } from "../src/network";
 import { fakeDeps } from "./helpers/apiHarness";
 
 const S = "dev-p-shared";
@@ -92,9 +91,9 @@ test("ContainerIdentity: a forced refresh is limited by minIntervalMs", async ()
 
 /* ==================== dockerContainerIps: docker inspect ==================== */
 
-test("dockerContainerIps: the session container and its dind sidecar → session; InstaBox is ignored", async () => {
+test("dockerContainerIps: the session container and its dind sidecar → session", async () => {
   const d = fakeDeps().db;
-  addSession(d, S); addSession(d, T, "instabox");
+  addSession(d, S);
   let argv: string[] = [];
   const map = await dockerContainerIps(d, async (cmd) => {
     argv = cmd;
@@ -104,7 +103,6 @@ test("dockerContainerIps: the session container and its dind sidecar → session
   expect(argv.slice(0, 4)).toEqual(["docker", "inspect", "--type", "container"]);
   expect(argv).toContain(S);
   expect(argv).toContain(`dind-${S}`);
-  expect(argv).not.toContain(T);
   expect([...map]).toEqual([[IP_S, S], ["172.18.0.2", S]]);
 });
 
@@ -172,8 +170,8 @@ const BASE: Omit<SessionRow, "id" | "repo" | "container" | "port_base" | "host">
   folder: "f", project: "p", status: "running", solo: 0, created_at: Date.now(), last_active_at: Date.now(), important: 0,
 };
 let port = 42000;
-function addSession(d: Database, id: string, host: "vps" | "instabox" = "vps") {
-  insertSession(d, { ...BASE, id, repo: id, container: id, port_base: port++, host });
+function addSession(d: Database, id: string) {
+  insertSession(d, { ...BASE, id, repo: id, container: id, port_base: port++ });
 }
 
 /** App with containers S (IP_S) and T (IP_T); `shared` = S has an active share. */
@@ -312,30 +310,10 @@ test("C1: without a restricted session an unknown IP passes as before", async ()
   expect((await setup({ ip: "172.20.0.9", shared: false }).call("/api/config")).status).toBe(200);
 });
 
-/* ==================== rereview N2: InstaBox and DEVD_APPROVAL_ALLOW during an active share ==================== */
+/* ==================== rereview N2: tailnet and DEVD_APPROVAL_ALLOW during an active share ==================== */
 
-const IBX_IP = "100.101.102.103";
-const IBX = "ibx-p-vm";
-
-test("N2: an InstaBox machine (tailnet IP registered via addInstaboxIp) still passes during an active share", async () => {
-  clearInstaboxIps();
-  addInstaboxIp(IBX_IP);
-  try {
-    const { call, deps } = setup({ ip: IBX_IP });
-    addSession(deps.db, IBX, "instabox");
-    // Hooks, SSH keys, prod-db catalog and git proxy of an InstaBox session — as before C1.
-    expect(await denied(call("/api/agent-event", { json: { sessionId: IBX, event: "stop" } }))).toBe(false);
-    expect(await denied(call("/api/op/ssh-keys", { headers: { "x-devbox-session": IBX } }))).toBe(false);
-    expect(await denied(call("/api/prod-db/catalog", { headers: { "x-devbox-session": IBX } }))).toBe(false);
-    expect(await denied(call("/git/gitea/org/repo.git/info/refs?service=git-upload-pack"))).toBe(false);
-    // Approval gates still do NOT let the InstaBox address through (isApprovalAllowed excludes it).
-    expect((await call("/api/ssh-approvals")).status).toBe(403);
-  } finally { clearInstaboxIps(); }
-});
-
-test("N2: the same tailnet address, when it is NOT an InstaBox, is loopback/tailnet and passes as before", async () => {
-  clearInstaboxIps();
-  expect((await setup({ ip: IBX_IP }).call("/api/config")).status).toBe(200);
+test("N2: a tailnet address is loopback/tailnet and passes as before", async () => {
+  expect((await setup({ ip: "100.101.102.103" }).call("/api/config")).status).toBe(200);
 });
 
 test("N2: a source from DEVD_APPROVAL_ALLOW (outside the container map) passes during an active share", async () => {

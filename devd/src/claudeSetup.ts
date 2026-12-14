@@ -41,10 +41,6 @@ const BUILTIN_MCP: Record<string, unknown> = {
   // the old bare binary with `--headless` — the exact previous behaviour. `"$@"` in a -c script reads
   // argv FROM $0 onwards, which is why `playwright-mcp` (the future $0, unused) is in 3rd position and
   // the actual flags `--browser chromium --no-sandbox` come after it.
-  // Headed/headless inside the wrapper is decided by the container env (DEVBOX_HEADED=1 only on
-  // InstaBox, see image/playwright-mcp-devbox). `env_vars` is for Codex only (Claude
-  // filters CODEX_MCP_FIELDS out) — Codex does not pass env to stdio MCP servers without an
-  // explicit allow-list; without it DISPLAY/DEVBOX_HEADED would not reach the wrapper.
   playwright: {
     command: "sh",
     args: [
@@ -52,7 +48,6 @@ const BUILTIN_MCP: Record<string, unknown> = {
       'if command -v playwright-mcp-devbox >/dev/null 2>&1; then exec playwright-mcp-devbox "$@"; else exec playwright-mcp --headless "$@"; fi',
       "playwright-mcp", "--browser", "chromium", "--no-sandbox",
     ],
-    env_vars: ["DEVBOX_HEADED", "DISPLAY"],
   },
   // serena used to be here. Removed 2026-11-16: in transcripts Claude never called it and Codex
   // only initialised it, and a benchmark on a large private Lua repo showed it saves nothing even when

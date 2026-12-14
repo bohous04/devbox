@@ -255,10 +255,9 @@ test("GET /api/sessions/:id/changes/diff: missing path 400, traversal 400, unlis
   expect((await diff(a, "a.txt", "dev-nope")).status).toBe(404);
 });
 
-test("GET /api/sessions/:id/changes/diff: restricted 403, InstaBox 409, foreign git dir 409", async () => {
+test("GET /api/sessions/:id/changes/diff: restricted 403, foreign git dir 409", async () => {
   const { root, ws } = layout();
   expect((await diff(app(root, { worktree: ws }, (db) => { createShare(db, ROW.id, 60); }), "a.txt")).status).toBe(403);
-  expect((await diff(app(root, { worktree: ws, host: "instabox" }), "a.txt")).status).toBe(409);
   const foreign = await diff(app(root, { worktree: ws, repo: "web" }), "a.txt");
   expect(foreign.status).toBe(409);
   expect(await foreign.json()).toEqual({ error: "session worktree points to a different git repository", code: "foreign_git_dir" });

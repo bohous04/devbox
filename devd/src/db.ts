@@ -9,7 +9,7 @@ import { migrateLiveActivities } from "./liveActivitiesDb";
 import { AGENTS, isAgentName, type AgentName } from "./agents";
 export { AGENTS, isAgentName, type AgentName };
 
-export type SessionHost = "vps" | "instabox";
+export type SessionHost = "vps";
 
 export function migrateDiskStats(db: Database): void {
   const cols = db.query("PRAGMA table_info(disk_stats)").all() as { name: string }[];
@@ -72,11 +72,6 @@ export interface SessionRow {
   auto_end?: 0 | 1;
   // Where the session runs. Optional only because of insert literals; DB has a NOT NULL default 'vps'.
   host?: SessionHost;
-  // InstaBox machine ID (m_…) when host='instabox', otherwise NULL. One session = one machine.
-  instabox_machine_id?: string | null;
-  // Tailnet IPv4 of the InstaBox machine (`tailscale ip -4` after `tailscale up`). Approval
-  // gates (network.ts addInstaboxIp) never let a decision through from it (C1 final review).
-  instabox_ts_ip?: string | null;
   // Optional only because of insert literals; DB has a NOT NULL default 'tmux'.
   runtime?: SessionRuntime;
 }
@@ -188,6 +183,7 @@ export function openDb(path: string): Database {
   if (!sessionCols().includes("host")) {
     db.run(`ALTER TABLE sessions ADD COLUMN host TEXT NOT NULL DEFAULT 'vps'`); // 'vps' | 'instabox'
   }
+  // instabox_machine_id, instabox_ts_ip and the instabox_base table are unused since InstaBox was removed (DEVBOX-317); kept so old and fresh DBs share one schema.
   if (!sessionCols().includes("instabox_machine_id")) {
     db.run(`ALTER TABLE sessions ADD COLUMN instabox_machine_id TEXT`); // m_… u host='instabox'
   }
@@ -203,8 +199,7 @@ export function openDb(path: string): Database {
   if (!sessionCols().includes("notify_muted")) {
     db.run(`ALTER TABLE sessions ADD COLUMN notify_muted INTEGER NOT NULL DEFAULT 0`); // 1 = the owner muted its notifications
   }
-  // Current InstaBox base snapshot (single row). image_digest = `docker image inspect` of the
-  // devbox image the snapshot was made from — the dashboard uses it to detect a stale base.
+  // Unused since InstaBox was removed (see the instabox_* columns above).
   db.run(`CREATE TABLE IF NOT EXISTS instabox_base (
     id INTEGER PRIMARY KEY CHECK(id=1), snapshot_id TEXT NOT NULL, image_digest TEXT NOT NULL, built_at INTEGER NOT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS events (
@@ -705,27 +700,9 @@ export function metricHourlyCells(db: Database, names: string[], from: number, t
 }
 
 export function insertSession(db: Database, r: SessionRow): void {
-  db.query(`INSERT INTO sessions (id,folder,project,repo,container,port_base,status,solo,created_at,last_active_at,important,agent,worktree,branch,bare,host,instabox_machine_id,runtime)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(r.id, r.folder, r.project, r.repo, r.container, r.port_base, r.status, r.solo, r.created_at, r.last_active_at, r.important, r.agent ?? "claude", r.worktree ?? null, r.branch ?? null, r.bare ?? null, r.host ?? "vps", r.instabox_machine_id ?? null, r.runtime ?? "tmux");
-}
-
-export function setSessionInstabox(db: Database, id: string, machineId: string | null): void {
-  db.query(`UPDATE sessions SET instabox_machine_id=? WHERE id=?`).run(machineId, id);
-}
-
-export function setSessionInstaboxTsIp(db: Database, id: string, ip: string | null): void {
-  db.query(`UPDATE sessions SET instabox_ts_ip=? WHERE id=?`).run(ip, id);
-}
-
-export interface InstaboxBase { snapshot_id: string; image_digest: string; built_at: number }
-export function getInstaboxBase(db: Database): InstaboxBase | null {
-  return (db.query(`SELECT snapshot_id, image_digest, built_at FROM instabox_base WHERE id=1`).get() as InstaboxBase | null) ?? null;
-}
-export function setInstaboxBase(db: Database, b: InstaboxBase): void {
-  db.query(`INSERT INTO instabox_base (id,snapshot_id,image_digest,built_at) VALUES (1,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET snapshot_id=excluded.snapshot_id, image_digest=excluded.image_digest, built_at=excluded.built_at`)
-    .run(b.snapshot_id, b.image_digest, b.built_at);
+  db.query(`INSERT INTO sessions (id,folder,project,repo,container,port_base,status,solo,created_at,last_active_at,important,agent,worktree,branch,bare,host,runtime)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(r.id, r.folder, r.project, r.repo, r.container, r.port_base, r.status, r.solo, r.created_at, r.last_active_at, r.important, r.agent ?? "claude", r.worktree ?? null, r.branch ?? null, r.bare ?? null, r.host ?? "vps", r.runtime ?? "tmux");
 }
 
 export function setSessionBranch(db: Database, id: string, branch: string): void {

@@ -48,7 +48,7 @@ function emitShareRevoked(ids: string[]): void {
 }
 
 /** Creates a new share. Validation of `minutes` (1…SHARE_MAX_MINUTES), existence and
- *  state of the session (running, not InstaBox) is done by the caller (the route in api.ts) — this
+ *  state of the session (running) is done by the caller (the route in api.ts) — this
  *  function only writes the row and returns the raw token, which is NEVER stored or returned
  *  anywhere else (neither to the agent nor into the log — see logEvent in api.ts). */
 export function createShare(db: Database, sessionId: string, minutes: number, now = Date.now()): { id: string; token: string; expiresAt: number } {
@@ -62,7 +62,7 @@ export function createShare(db: Database, sessionId: string, minutes: number, no
   return { id, token, expiresAt };
 }
 
-/** A valid share for the token: not revoked, not expired, the session is running and is NOT InstaBox.
+/** A valid share for the token: not revoked, not expired, the session is running.
  *  If any of the conditions fails → null, without distinguishing the reason (the share listener has
  *  nobody to explain why to, it just closes the connection). */
 export function resolveShare(db: Database, token: string, now = Date.now()): ShareRow | null {
@@ -70,7 +70,7 @@ export function resolveShare(db: Database, token: string, now = Date.now()): Sha
     .get(hashToken(token)) as ShareRow | null) ?? null;
   if (!row || row.revoked_at !== null || row.expires_at <= now) return null;
   const session = getSession(db, row.session_id);
-  if (!session || session.status !== "running" || session.host === "instabox") return null;
+  if (!session || session.status !== "running") return null;
   return row;
 }
 

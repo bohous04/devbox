@@ -572,7 +572,6 @@ export const SEND_MESSAGES: Record<MirrorSendError, string> = {
   "conversation-unknown": "devd could not tell which conversation the agent is on. Use the terminal.",
   "codex-send-unsupported": "This Codex doesn't show its conversation in the terminal title, so devd can't tell where a message would land. Restart it from devbox to send from chat, or reply in the terminal.",
   "unsupported-agent": "Chat view isn't supported for this agent yet.",
-  "unsupported-host": "Chat view isn't supported on InstaBox sessions yet.",
   "pane-changed": "The terminal changed while the message was being sent; nothing was typed. Check the terminal.",
   // MIRROR_SEND pasted the text, then did not press Enter, or pressed it and the prompt still holds the text.
   "not-submitted": "The message was typed into the terminal but not submitted (the terminal changed, or a popup or suggestion took the Enter); it may still be in the terminal's prompt. Check the terminal.",
@@ -830,10 +829,9 @@ export class TranscriptMirror {
   }
 
   /** `codex`: what reading the rollout found (null: it could not be read). */
-  private infoFor(id: string, s: SessionRow, pane: PaneAgent | null, codex: CodexState | null = null): MirrorInfo {
+  private infoFor(id: string, pane: PaneAgent | null, codex: CodexState | null = null): MirrorInfo {
     const base = { conversationId: null, activity: null, terminalPrompt: null } as const;
     const block = (code: MirrorSendError, message = SEND_MESSAGES[code]) => ({ code, message });
-    if ((s.host ?? "vps") === "instabox") return { ...base, state: "unsupported", agent: null, sendBlock: block("unsupported-host") };
     if (pane === null || pane.kind === "no-pane") return { ...base, state: "no-pane", agent: null, sendBlock: block("agent-not-running", "The terminal is not running.") };
     if (pane.kind === "no-agent") return { ...base, state: "agent-exited", agent: null, sendBlock: block("agent-not-running") };
     if (pane.kind === "other") {
@@ -884,7 +882,7 @@ export class TranscriptMirror {
     const { s } = r;
     const gen = this.gen(id);
     const current = () => gen === this.gen(id) && !this.ending(id);
-    const reachable = (s.host ?? "vps") !== "instabox" && s.status === "running";
+    const reachable = s.status === "running";
     const pane = reachable ? await this.locate(s) : null;
     if (!current()) return;
     // A final read that could not ask the pane (a failed or timed-out exec) is no proof the pane is gone: what it shows
@@ -902,10 +900,10 @@ export class TranscriptMirror {
     if (pane?.kind === "codex") {
       const codex = await this.readCodex(id, s, pane, current);
       if (!current()) return;
-      this.setInfo(id, this.infoFor(id, s, pane, codex));
+      this.setInfo(id, this.infoFor(id, pane, codex));
       this.panes.set(id, pane);
     } else {
-      this.setInfo(id, this.infoFor(id, s, pane));
+      this.setInfo(id, this.infoFor(id, pane));
       if (pane?.kind === "claude" && pane.sid !== null) await this.read(id, pane.sid, pane.status === "idle", current);
       if (!current()) return;
       this.panes.set(id, pane);
@@ -1154,7 +1152,6 @@ export class TranscriptMirror {
     const r = this.session(id);
     if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
     const { s } = r;
-    if ((s.host ?? "vps") === "instabox") throw new MirrorSendRefused("unsupported-host", SEND_MESSAGES["unsupported-host"]);
     if (s.status !== "running") throw new MirrorSendRefused("agent-not-running", "The session is not running.");
     if (this.sending.has(id)) throw new MirrorSendRefused("pane-changed", "Another message is being sent to this terminal.");
     this.sending.add(id);

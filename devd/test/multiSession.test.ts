@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existingSessionId, nextSessionId } from "../src/sessions";
+import { nextSessionId } from "../src/sessions";
 import { insertSession, openDb } from "../src/db";
 
 const ROW = {
@@ -46,13 +46,4 @@ test("a number with a leftover working directory is skipped", () => {
   expect(nextSessionId(db, "portal", "web", (id) => leftovers.has(id))).toBe("dev-portal-web-3");
   insertSession(db, { ...ROW, id: "dev-portal-web-3" });
   expect(nextSessionId(db, "portal", "web", (id) => leftovers.has(id))).toBe("dev-portal-web-4");
-});
-
-test("existingSessionId with a filter: a scheduled run skips the repo's InstaBox session", () => {
-  const db = openDb(":memory:");
-  insertSession(db, { ...ROW, id: "dev-portal-web", status: "stopped", host: "instabox", instabox_machine_id: "m_1" });
-  expect(existingSessionId(db, "portal", "web")).toBe("dev-portal-web");
-  expect(existingSessionId(db, "portal", "web", (s) => (s.host ?? "vps") === "vps")).toBeNull();
-  insertSession(db, { ...ROW, id: "dev-portal-web-2", port_base: 40105, status: "stopped" });
-  expect(existingSessionId(db, "portal", "web", (s) => (s.host ?? "vps") === "vps")).toBe("dev-portal-web-2");
 });

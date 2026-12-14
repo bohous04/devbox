@@ -2,7 +2,7 @@
 // shared by the CLI (attach picker, manager) and devd (/api/sessions?tmux=1). No I/O.
 
 import { isAgentName, type AgentName } from "./db";
-import { runDocker } from "./dockerTarget";
+import { run } from "./proc";
 
 export interface TmuxSession {
   name: string;          // tmux session name = identifier for attach/capture-pane
@@ -83,11 +83,11 @@ export type TmuxExec = (container: string, cmd: string, timeoutMs: number) => Pr
 
 // `docker exec` without blocking the event loop (devd is single-threaded and /api/sessions is
 // polled). Non-zero exit or exception → "" → the caller gets an empty list.
-// runDocker drains stdout while the child runs — reading it only after `exited` would deadlock
+// proc.run drains stdout while the child runs — reading it only after `exited` would deadlock
 // once the output outgrows the pipe buffer.
 const defaultExec: TmuxExec = async (container, cmd, timeoutMs) => {
   try {
-    const r = await runDocker(container, ["exec", container, "bash", "-lc", cmd], { timeoutMs });
+    const r = await run(["docker", "exec", container, "bash", "-lc", cmd], { timeoutMs });
     return r.code === 0 && !r.timedOut ? r.stdout : "";
   } catch { return ""; }
 };

@@ -120,17 +120,16 @@ export function chatHarness(a: AgentName): ChatHarness | null {
   return s.acp ?? null;
 }
 
-/** Why a chat-runtime session cannot use this agent/host (null = it may). The chat bridge runs the Claude and Codex
+/** Why a chat-runtime session cannot use this agent (null = it may). The chat bridge runs the Claude and Codex
  *  harnesses (proxy profiles are the Claude harness with another upstream) and the ACP agents that passed their live
- *  check, and runs only in VPS containers. */
-export function chatRuntimeBlock(a: AgentName, host: "vps" | "instabox"): string | null {
-  if (host === "instabox") return "Chat sessions run only on the VPS";
+ *  check. */
+export function chatRuntimeBlock(a: AgentName): string | null {
   const s = AGENTS[a];
   if (chatHarness(a) === null || (s.acp !== undefined && !s.acpLive)) return `${s.label} is not available in chat sessions yet`;
   return null;
 }
 
-/** Why a tmux session (VPS or InstaBox) cannot use this agent (null = it may). */
+/** Why a tmux session cannot use this agent (null = it may). */
 export function tmuxRuntimeBlock(a: AgentName): string | null {
   return AGENTS[a].chatOnly ? `${AGENTS[a].label} runs only in chat sessions` : null;
 }
@@ -139,21 +138,9 @@ export function tmuxRuntimeBlock(a: AgentName): string | null {
  *  agent and the other runtime can — then the other one, with a notice the clients show (never switched silently).
  *  When neither can, the default stays and its own block refuses the request later. */
 export function runtimeForOmitted(def: "tmux" | "chat", a: AgentName, what: "session" | "schedule"): { runtime: "tmux" | "chat"; notice?: string } {
-  const block = (r: "tmux" | "chat") => (r === "chat" ? chatRuntimeBlock(a, "vps") : tmuxRuntimeBlock(a));
+  const block = (r: "tmux" | "chat") => (r === "chat" ? chatRuntimeBlock(a) : tmuxRuntimeBlock(a));
   const other = def === "chat" ? "tmux" : "chat";
   const blocked = block(def);
   if (blocked === null || block(other) !== null) return { runtime: def };
   return { runtime: other, notice: `${blocked}, so this ${what} runs in ${other}` };
-}
-
-/** Why the agent must not run on an InstaBox (null = it may). Proxy profiles run via
- *  CLIProxyAPI/an upstream key on the VPS (unreachable from the VM, keys must not go into the VM); Antigravity
- *  depends on VPS-only login and the harvester (M10). Applies to create and to a live swap (I4). */
-export function instaboxAgentBlock(a: AgentName): string | null {
-  // InstaBox sessions are tmux sessions.
-  const tmux = tmuxRuntimeBlock(a);
-  if (tmux) return tmux;
-  if (usesProxy(a)) return `Agent ${a} is not supported on InstaBox (proxy agents run only on the VPS)`;
-  if (a === "antigravity") return `Agent ${a} is not supported on InstaBox (Antigravity runs only on the VPS)`;
-  return null;
 }

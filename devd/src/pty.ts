@@ -1,7 +1,6 @@
 import { existsSync } from "fs";
 import { join } from "path";
 import { run as runProc, timeoutFor } from "./proc";
-import { dockerArgv } from "./dockerTarget";
 import type { PtyLike, SpawnPty } from "./terminal";
 
 // Auto-heal for old containers: a container built from an image BEFORE
@@ -25,10 +24,10 @@ const realRunner: PtyRunner = {
 };
 
 export async function ensureDevboxPty(container: string, src = DEVBOX_PTY_SRC, r: PtyRunner = realRunner): Promise<void> {
-  if ((await r.run([...dockerArgv(container), "exec", container, "test", "-x", IN_CONTAINER_PTY])).exitCode === 0) return;
+  if ((await r.run(["docker", "exec", container, "test", "-x", IN_CONTAINER_PTY])).exitCode === 0) return;
   if (!r.exists(src)) return; // no source → let exec fail as before (no regression)
-  await r.run([...dockerArgv(container), "cp", src, `${container}:${IN_CONTAINER_PTY}`]);
-  await r.run([...dockerArgv(container), "exec", "-u", "0", container, "chmod", "755", IN_CONTAINER_PTY]);
+  await r.run(["docker", "cp", src, `${container}:${IN_CONTAINER_PTY}`]);
+  await r.run(["docker", "exec", "-u", "0", container, "chmod", "755", IN_CONTAINER_PTY]);
 }
 
 // Protocol frame for the in-container bridge `devbox-pty` (image/devbox-pty):
@@ -77,7 +76,7 @@ export const realSpawnPty: SpawnPty = (container, name, target, cols, rows) => {
   // after ensure, and keystrokes/resize are queued in the meantime (see `send` above).
   ensureDevboxPty(container).catch(() => { /* without a source let exec fail as before */ }).then(() => {
     if (closed) return; // kill() arrived before setup finished — do not spawn
-    const proc = Bun.spawn([...dockerArgv(container), "exec", "-e", "TERM=xterm-256color", "-i", container, "devbox-pty", "bash", "-lc", tmuxCmd(name, target)], {
+    const proc = Bun.spawn(["docker", "exec", "-e", "TERM=xterm-256color", "-i", container, "devbox-pty", "bash", "-lc", tmuxCmd(name, target)], {
       stdin: "pipe", stdout: "pipe", stderr: "ignore",
     });
     sink = proc.stdin as unknown as Sink;
@@ -95,7 +94,7 @@ export const realSpawnPty: SpawnPty = (container, name, target, cols, rows) => {
     })();
     proc.exited.then(() => { for (const cb of exitCbs) cb(); });
     // Close stdin first: EOF is what tells devbox-pty in the container to tear down its child
-    // (killing the local `docker exec` client alone may not propagate, notably over ssh://).
+    // (killing the local `docker exec` client alone may not propagate).
     killer = () => {
       try { sink?.end?.(); } catch { /* already closed */ }
       try { proc.kill(); } catch { /* already exited */ }

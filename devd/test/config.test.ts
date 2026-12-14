@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_CONFIG, loadConfig, loadSecrets, resolveInstaboxSettings, saveConfig, saveGiteaTokens, materializeGiteaTokens } from "../src/config";
+import { DEFAULT_CONFIG, loadConfig, loadSecrets, saveConfig, saveGiteaTokens, materializeGiteaTokens } from "../src/config";
 
 const dir = () => mkdtempSync(join(tmpdir(), "devd-cfg-"));
 
@@ -83,13 +83,4 @@ test("materializeGiteaTokens overwrites the content and permissions of an existi
   materializeGiteaTokens(p, { Portal: "secret" }, [{ name: "Portal", url: "http://198.51.100.7:3000/" }]);
   expect([0o600, 0o644]).toContain(statSync(p).mode & 0o777); // 0600 as root, otherwise 0644 fallback
   expect(JSON.parse(readFileSync(p, "utf8"))).toEqual({ "198.51.100.7:3000": "secret" });
-});
-
-test("resolveInstaboxSettings: without devdUrl → null, otherwise defaults", () => {
-  expect(resolveInstaboxSettings(undefined)).toBeNull();
-  expect(resolveInstaboxSettings({})).toBeNull();
-  expect(resolveInstaboxSettings({ devdUrl: "http://100.1.2.3:4300" })).toEqual({
-    devdUrl: "http://100.1.2.3:4300", vmPort: 4301, suggestRamPct: 80, suggestLoadPerCore: 1, desktopWidth: 1440, desktopHeight: 900,
-  });
-  expect(resolveInstaboxSettings({ devdUrl: "http://x:4300", suggestRamPct: 70 })!.suggestRamPct).toBe(70);
 });

@@ -123,7 +123,7 @@ function archivedStoreFile(archiveDir: string, sessionId: string): string | null
 
 /** Lists the ended session whose store end() archived into `archiveDir` (`<id>-<stamp>`, chatArchive.ts). Without a
  *  store, a tmux session (whose Chat view was never mirrored) is listed as ended without a transcript, so its owner
- *  sees it ended; anything else (an InstaBox session, a chat that never opened) is not listed: null. `archiveDir` null:
+ *  sees it ended; anything else (a chat that never opened) is not listed: null. `archiveDir` null:
  *  nothing was archived; `id` names the row then. `truncated`: the last read before the end stopped short
  *  (TranscriptMirror.finalRefresh). Seals the store for read-only use (ThreadStore.sealArchive). Throws when the
  *  archived store cannot be read. */

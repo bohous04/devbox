@@ -45,7 +45,6 @@ checked(lib.syscall(429, mount, b"", -100, os.fsencode(target), 4)) # move_mount
 export interface LiveAccountProfileDeps {
   docker(container: string, args: string[]): Promise<RunResult>;
   host(args: string[]): Promise<RunResult>;
-  isRemote(container: string): boolean;
 }
 
 /** Older containers do not have accounts added after their creation. Attach the
@@ -59,7 +58,6 @@ export async function ensureLiveAccountProfile(d: LiveAccountProfileDeps, contai
   const target = profilePath(account);
   if (state.mounts.some(m => m.Name === profileVolume(account) && m.Destination === target)) return;
   if (!Number.isSafeInteger(state.pid) || state.pid <= 1) throw new Error("Claude session container is not running");
-  if (d.isRemote(container)) throw new Error("The target Claude account is not mounted on the remote session host");
   const volume = await d.docker(container, ["volume", "inspect", "--format", "{{.Mountpoint}}", profileVolume(account)]);
   if (volume.code !== 0 || volume.timedOut || !volume.stdout.trim().startsWith("/"))
     throw new Error("The target Claude account volume is unavailable");

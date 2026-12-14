@@ -35,7 +35,7 @@ import { buildAccountViews } from "./accounts";
 import { switchAccount } from "./accountSwitch";
 import { ensureLiveAccountProfile } from "./liveAccountProfile";
 import { switchAgent, type SwitchAgentDeps } from "./agentSwitch";
-import { giteaTokensByHost, loadConfig, loadSecrets, materializeGiteaTokens, materializeMcpServers, readKeyFile, resolveAccountPool, resolveInstaboxSettings, saveGiteaTokens, writeKeyFile, type Secrets } from "./config";
+import { giteaTokensByHost, loadConfig, loadSecrets, materializeGiteaTokens, materializeMcpServers, readKeyFile, resolveAccountPool, saveGiteaTokens, writeKeyFile, type Secrets } from "./config";
 import { createConfigRepo } from "./configrepo";
 import { createGiteaApi } from "./gitea";
 import { giteaAuthEnv, githubAuthEnv, sshRemote, unpushedCommits, worktreeChanges } from "./git";
@@ -88,7 +88,7 @@ import { checkPrs, PR_WATCH_TICK_MS, PrWatch } from "./prWatch";
 import { chatAttention, chatBusy } from "./attention";
 import { contextLengthCached } from "./openrouterModels";
 import { parseMeminfo, resourceBreakdown } from "./resources";
-import { classifyClaudeState, collectDiskUsage, collectDockerStatsAsync, collectGitStats, collectSessionGitStat, type DockerStat, type Runner } from "./stats";
+import { classifyClaudeState, collectDiskUsage, collectDockerStatsAsync, collectSessionGitStat, type DockerStat } from "./stats";
 import { createTmuxProbe } from "./tmux";
 import { buildTree, ghLister, giteaLister, sessionWorkdir } from "./tree";
 import { AGENT_UID, setAgentGitIdentity, setAgentGitRoots, setTrustedGitRoots, setUntrustedGitRoots } from "./safeGit";
@@ -99,7 +99,6 @@ import { buildUnpushedReport, type DiscoveredRepo, unpushedOps } from "./unpushe
 import { ApiErrorRetry, retryContainers, sweep429 } from "./apiErrorRetry";
 import { defaultProbe, sweepIdleSessions } from "./watchdog";
 import { getConnInfo, websocket } from "hono/bun";
-import { vmFetch } from "./vmListener";
 import { createShareApp, createShareFetch, shareHostFromEnv, startShareServer, tcpListening } from "./shareListener";
 import { createPreview, DEFAULT_PREVIEW_DOMAIN } from "./sharePreview";
 import { isShared, onShareRevoked } from "./shares";
@@ -108,14 +107,6 @@ import { createShareFirewall, firewallOnDockerEvent } from "./shareFirewall";
 import { containerIdentity, dockerContainerSnapshot, SharedSessions, watchDockerEvents } from "./containerIdentity";
 import { realSpawnPty } from "./pty";
 import { containerState, execInContainer, execInContainerAsync, spawnWithTimeout } from "./docker";
-import { dockerArgv, loadRemoteDockers, remoteDockerAlias, runDocker, setRemoteAuthRefresher } from "./dockerTarget";
-import { createSdkClient } from "./instabox/client";
-import { InstaboxSsh } from "./instabox/ssh";
-import { InstaboxSessions, loadInstaboxIps } from "./instabox/sessions";
-import { BaseBuilder, localImageDigest } from "./instabox/base";
-import { createStatusCache, killOrphan, reconcile } from "./instabox/reconcile";
-import { IBX_PATHS } from "./instabox/runOpts";
-import { readHostLoad } from "./placement";
 import { redactArgv, run, timeoutFor } from "./proc";
 import { COMMIT } from "./version";
 import { createScheduler, scheduledNotifySession } from "./scheduler";
@@ -588,8 +579,6 @@ const placeholders = createPlaceholderStore(db);
 // like `accountPollRunning`/`ccUpkeepRunning` above, just this per-session set.
 // SessionManager shares it too (open/stop/end/recreate/restart).
 const accountSwitchInFlight = new Set<string>();
-// One source for session mounts and for InstaBox (volume copies, credentials sync, R1) —
-// if the filter diverged, the VM would get different accounts than the container mounts.
 const poolAccountIds = () => ({
   claude: listAccounts(db).map((a) => a.id),
   codex: listCodexAccounts(db).filter((a) => a.id !== "default" && a.status === "ready").map((a) => a.id),
@@ -644,55 +633,6 @@ const mgr = new SessionManager({
   settings: () => freshCfg().settings,
   inFlight: accountSwitchInFlight,
 });
-// InstaBox overflow (opt-in via settings.instabox.devdUrl). Keys from files, not from the vault
-// (decision in the plan, Task 1): pause/resume must work even with a vault locked after a restart.
-const ibxResolved = resolveInstaboxSettings(cfg.settings.instabox);
-// VM listener port (C1): `DEVD_VM_PORT` overrides config — one value for the listener and for
-// DEVD_URL/OTel/git proxy that containers in the VM receive (vmDevdUrl).
-const ibxSettings = ibxResolved ? { ...ibxResolved, vmPort: Number(env("DEVD_VM_PORT", String(ibxResolved.vmPort))) } : null;
-const ibxKeyPath = env("DEVD_INSTABOX_KEY_FILE", "/etc/devd/instabox/api-key");
-const ibxTsKeyPath = env("DEVD_INSTABOX_TS_KEY_FILE", "/etc/devd/instabox/tailscale-auth-key");
-const ibxImage = env("DEVD_IMAGE", "devbox:latest");
-const ibxClient = ibxSettings ? createSdkClient(() => readKeyFile(ibxKeyPath)) : null;
-const ibxSsh = ibxClient ? new InstaboxSsh(ibxClient) : null;
-// The real gitea tokens (credentialsForUrl) DELIBERATELY do NOT go here — they must not reach the VM (Task 8).
-// ghConfigDir and placeholder revoke are the SAME as for SessionManager.
-const ibxSessions = ibxClient && ibxSsh && ibxSettings ? new InstaboxSessions({
-  db, cfg, root, controlRoot, client: ibxClient, ssh: ibxSsh, settings: ibxSettings,
-  tailscaleAuthKey: () => readKeyFile(ibxTsKeyPath),
-  image: ibxImage, mgr, ghConfigDir,
-  revokePlaceholder: (session) => placeholders.revoke(session),
-  accountIds: poolAccountIds, notify: (title, message) => notify(title, message),
-}) : null;
-if (ibxSessions) mgr.attachInstabox(ibxSessions);
-// Single instance per process: two builders would overwrite each other's instabox_base.
-const baseBuilder = ibxClient && ibxSsh ? new BaseBuilder({ db, client: ibxClient, ssh: ibxSsh, image: ibxImage }) : null;
-// Aliases of running InstaBox sessions must be known before startupRecovery, the watchdog
-// or the terminal touch their container (otherwise they would go to local docker → "missing").
-loadRemoteDockers(db);
-// C1: tailnet IPs of known InstaBox machines back into the approval-gate ban list (network.ts).
-loadInstaboxIps(db);
-setRemoteAuthRefresher(ibxSsh ? async (container) => {
-  const s = listSessions(db).find((x) => x.container === container);
-  if (s?.instabox_machine_id) await ibxSsh.ensure(s.instabox_machine_id, true);
-} : null);
-// Create interrupted by a devd restart: a row without a finished machine would otherwise hang as "running".
-if (ibxSessions) void ibxSessions.sweepInterruptedCreates().catch((e) => console.error("instabox sweep failed:", e));
-const runningIbx = () => listSessions(db).filter((s) => s.host === "instabox" && s.status === "running" && s.instabox_machine_id);
-// reconcile() does not throw (API outage → ok:false). The dashboard gets status up to 30 s old,
-// otherwise freshly recomputed; the 10-min timer below keeps the cache warm.
-const ibxStatus = ibxClient ? createStatusCache(() => reconcile(db, ibxClient, () => localImageDigest(ibxImage), { buildRunning: () => baseBuilder?.isRunning() ?? false }), 30_000) : null;
-const ibxMetrics = new Map<string, { cpuPct: number; memBytes: number }>();
-const refreshIbxMetrics = async () => {
-  if (!ibxClient) return;
-  const running = runningIbx();
-  const live = new Set(running.map((s) => s.container));
-  for (const c of ibxMetrics.keys()) if (!live.has(c)) ibxMetrics.delete(c);
-  for (const s of running) {
-    try { const m = await ibxClient.metrics(s.instabox_machine_id!); if (m) ibxMetrics.set(s.container, m); }
-    catch { /* next round; status will show the API outage */ }
-  }
-};
 // Per-session ssh-agent on the host (see sshAgent.ts) — the key is read from 1P only on
 // activation, not at devd startup. `sshAgents` is both here and in ApiDeps: the interval
 // below (cleanup of expired grants) needs it too.
@@ -777,16 +717,14 @@ function liveStats() {
   if (taints.size) void containerIdentity.refreshIfStale().catch(() => {});
   const shared = restrictedView.active();
   const sessions = listSessions(db).map((s) => {
-    const ibx = s.host === "instabox";
-    const ws = ibx ? IBX_PATHS.ws(s.id) : sessionWorkdir(root, s);
-    const dstat = ibx ? ibxMetrics.get(s.container) : dockerStatsCache.find((x) => x.container === s.container);
+    const ws = sessionWorkdir(root, s);
+    const dstat = dockerStatsCache.find((x) => x.container === s.container);
     return {
       ...s,
       ports: Array.from({ length: cfg.settings.portsPerSession }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
       claudeState: classifyClaudeState(lastMetricTs(db, s.id), s.last_active_at, now),
       cpuPct: dstat?.cpuPct ?? 0, memBytes: dstat?.memBytes ?? 0, workspace: ws,
       accountId: leaseBySession.get(s.id) ?? null,
-      dockerHost: remoteDockerAlias(s.container),
       // The container was shared and has not been rebuilt yet → restricted (shareTaint.ts); the UI offers a rebuild.
       tainted: taints.has(s.id) && restrictedView.tainted(s.id),
       // A live share link — its notifications are off meanwhile (notify.ts mutedReason).
@@ -896,14 +834,14 @@ const refreshAccount = (id: string): Promise<void> => {
 // Shared by ccUpkeep (nightly upgrade restart) and accountSwitch (`dev switch`
 // restart) — both need the same docker exec + real waiting, just for a different purpose.
 const dockerExec = (container: string, cmd: string[], timeoutMs: number) =>
-  runDocker(container, ["exec", container, ...cmd], { timeoutMs });
+  run(["docker", "exec", container, ...cmd], { timeoutMs });
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 // The Chat view of tmux sessions. `-i` only when the command reads stdin (the message typed into the pane).
 const transcriptMirror: TranscriptMirror = new TranscriptMirror({
   db, root, bus, isEnding: (id) => mgr.isEnding(id), live: (id) => agentEvents.liveSnapshot(id),
   containerState,
   exec: (container, cmd, timeoutMs, stdin) =>
-    runDocker(container, ["exec", ...(stdin === undefined ? [] : ["-i"]), container, ...cmd], stdin === undefined ? { timeoutMs } : { timeoutMs, stdin }),
+    run(["docker", "exec", ...(stdin === undefined ? [] : ["-i"]), container, ...cmd], stdin === undefined ? { timeoutMs } : { timeoutMs, stdin }),
 });
 
 // cc upkeep: once a day in the night window. Run state is only in memory — after a devd
@@ -975,9 +913,8 @@ const agentUpkeep = {
 const accountSwitchDeps = () => ({
   db, exec: dockerExec, sleep: realSleep,
   ensureProfile: (container: string, account: string) => ensureLiveAccountProfile({
-    docker: (id, args) => runDocker(id, args, { timeoutMs: 15_000 }),
+    docker: (_id, args) => run(["docker", ...args], { timeoutMs: 15_000 }),
     host: args => run(args, { timeoutMs: 15_000 }),
-    isRemote: id => remoteDockerAlias(id) !== null,
   }, container, account),
   settings: () => resolveAccountPool(freshCfg().settings),
   now: () => Date.now(),
@@ -992,7 +929,7 @@ const chatSwitch = new ChatSwitch({
   codexAccounts,
   ensureClaudeProfile: accountSwitchDeps().ensureProfile,
   codexAccountMounted: async (container, accountId) => {
-    const r = await runDocker(container, ["inspect", "--format", "{{json .Mounts}}", container], { timeoutMs: 15_000 });
+    const r = await run(["docker", "inspect", "--format", "{{json .Mounts}}", container], { timeoutMs: 15_000 });
     if (r.code !== 0 || r.timedOut) throw new Error(`docker inspect ${container} failed`);
     return codexAccountMounted(JSON.parse(r.stdout) as { Name?: string; Destination: string }[], accountId);
   },
@@ -1103,7 +1040,7 @@ const sessionGitRoots = (s: SessionRow): string[] => {
 };
 const restrictedGitRoots = (): string[] => [...restrictedView.current()].flatMap((id) => {
   const s = getSession(db, id);
-  return !s || s.host === "instabox" ? [] : sessionGitRoots(s);
+  return !s ? [] : sessionGitRoots(s);
 });
 setUntrustedGitRoots(restrictedGitRoots);
 // Every agent-writable repo (workspaces, bare clones, session worktrees) lives under `root`:
@@ -1130,15 +1067,6 @@ const syncShareFirewallSoon = () => {
   if (shareFirewall) void shareFirewall.sync().catch((e) => console.error(`share firewall: ${(e as Error).message}`));
 };
 const apiDeps: ApiDeps = {
-  instabox: ibxSessions && ibxSettings && baseBuilder && ibxClient && ibxStatus ? {
-    sessions: ibxSessions, settings: ibxSettings, hostLoad: readHostLoad,
-    status: () => ibxStatus.get(),
-    rebuildBase: () => { const j = baseBuilder.start(); return j ? { jobId: j.id } : null; },
-    baseJob: (id) => baseBuilder.job(id),
-    // Only machines that reconcile reports as orphaned (devbox=1 without a session) — never
-    // a bare kill(id): a base build or other machines of the account cannot be deleted this way.
-    killOrphan: (machineId) => killOrphan(db, ibxClient, machineId, { buildRunning: () => baseBuilder.isRunning() }),
-  } : undefined,
   gitProxy,
   dbTargets,
   dbProxyHost: dbProxyPort ? `${DB_PROXY_BIND}:${dbProxyPort}` : undefined,
@@ -1201,9 +1129,9 @@ const apiDeps: ApiDeps = {
   prodCatalog, prodDbAccess, readProdSecret, execProdWrite,
   previewHost: process.env.DEVD_BIND_IP,
   tmuxProbe: createTmuxProbe(),
-  // runDocker drains the pipes while the child runs (no 64 KB pipe deadlock) and kills it at the cap.
+  // proc.run drains the pipes while the child runs (no 64 KB pipe deadlock) and kills it at the cap.
   tmuxExec: async (container, cmd) => {
-    const r = await runDocker(container, ["exec", container, "bash", "-lc", cmd], { timeoutMs: timeoutFor("DOCKER_QUERY") });
+    const r = await run(["docker", "exec", container, "bash", "-lc", cmd], { timeoutMs: timeoutFor("DOCKER_QUERY") });
     return { code: r.code, stdout: r.stdout };
   },
   agentUpkeep,
@@ -1313,12 +1241,6 @@ const stopDockerEvents = watchDockerEvents(firewallOnDockerEvent(() => container
 // Bun allows for `idleTimeout`; long routes additionally disable the timer themselves
 // per request via `server.timeout(req, 0)`.
 const httpServer = Bun.serve({ hostname: env("DEVD_HOST", "127.0.0.1"), port: Number(env("DEVD_PORT", "4300")), fetch: app.fetch, websocket, idleTimeout: 255 });
-// C1: the InstaBox VM talks to devd only through this port (hooks, OTel, git proxy, health, lease —
-// see vmListener.ts); the VM cannot see the main port with the dashboard and approvals. Same host as
-// the main listener, port `ibxSettings.vmPort` (DEVD_VM_PORT / config, default 4301).
-const vmServer = ibxSettings
-  ? Bun.serve({ hostname: env("DEVD_HOST", "127.0.0.1"), port: ibxSettings.vmPort, fetch: vmFetch(app.fetch), idleTimeout: 255 })
-  : null;
 // Shared terminal: the guest's public entry via a Cloudflare tunnel (DEVD_SHARE_HOST and p0…p9.<DEVD_PREVIEW_DOMAIN>
 // → localhost:4302). ALWAYS loopback only (not DEVD_HOST) and a separate app — it shares nothing
 // with `app` from api.ts, no gate trusting loopback (cloudflared comes from localhost). See shareListener.ts.
@@ -1372,7 +1294,6 @@ const checkpointBeforeShutdown = () => {
   startupRecovery.cancel();
   stopDockerEvents();
   httpServer.stop();
-  vmServer?.stop();
   shareServer?.stop();
   // Host-side ssh tunnels/agents and decrypted prod keys must not outlive devd: outside a
   // systemd cgroup (or with KillMode≠control-group) an orphaned `ssh -L` keeps the port and
@@ -1568,15 +1489,6 @@ setInterval(guardedTick("stats collect", async () => {
   // Repos one after another, not Promise.all, so the machine load stays as it is today.
   const untrustedGit = new Set(restrictedGitRoots());
   for (const s of listSessions(db)) {
-    if (s.host === "instabox") {
-      // A paused machine is not woken up for statistics; without an alias (create still running)
-      // docker would go local and write zeros.
-      if (s.status !== "running" || !remoteDockerAlias(s.container)) continue;
-      // collectGitStats calls run(dir, "git", …) → we run it in the container in the VM.
-      const remote: Runner = (cwd, ...cmd) => runDocker(s.container, ["exec", "-w", cwd, s.container, ...cmd], { timeoutMs: timeoutFor("DOCKER_QUERY") });
-      await collectSessionGitStat(db, s, "/workspace", (dir) => collectGitStats(dir, remote));
-      continue;
-    }
     // Shared/tainted session (and a sibling sharing its bare clone): no host git
     // over its repo (rereview N3) — safeGit would reject it anyway; this way, additionally,
     // zeros are not written over the last known stats.
@@ -1602,17 +1514,6 @@ setInterval(guardedTick("stats collect", async () => {
     lastDiskWarnTs = now;
   }
 }), 2 * 60_000);
-if (ibxClient && ibxSsh && ibxSessions && ibxStatus) {
-  // The certificate is valid for 24 h, renewal below 2 h — a 10-min cadence has headroom even after an outage.
-  const sshRefresh = guardedTick("instabox ssh refresh", () => ibxSsh.refreshAll(runningIbx().map((s) => s.instabox_machine_id!)));
-  sshRefresh();
-  setInterval(sshRefresh, 10 * 60_000);
-  setInterval(guardedTick("instabox creds sync", () => ibxSessions.syncAllCreds()), 2 * 60_000);
-  const statusTick = guardedTick("instabox status", async () => { await ibxStatus.refresh(); });
-  statusTick();
-  setInterval(statusTick, 10 * 60_000);
-  setInterval(guardedTick("instabox metrics", refreshIbxMetrics), 30_000);
-}
 // "Claude finished work" is sent EXCLUSIVELY by AgentEventHub (Stop hook → 20s silence →
 // sweep). That is reliable and cannot fire in the middle of work. The former
 // telemetry-based "done" inference (working→waiting from metrics) was removed:

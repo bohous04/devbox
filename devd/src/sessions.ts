@@ -13,13 +13,11 @@ import { chatRuntimeBlock, specFor, tmuxRuntimeBlock, usesProxy, type Upstream }
 import { parseProcTree, PS_TREE_CMD } from "./ccUpkeep";
 import { insteadOfEnv } from "./gitProxy";
 import { dindCleanupPlan, dindEnsurePlan, dindName, dindNetwork, dindNetworkCreate, dindSubnetCandidates, dockerHostFor } from "./dind";
-import { IBX_PATHS, toRemoteRunOpts } from "./instabox/runOpts";
 import { BRIDGE_SECRET_ENV, newBridgeSecret } from "../../image/agent-bridge/src/binding";
 import type { DevConfig, Settings } from "./config";
 import { deleteGitStat, deleteSession, getRepoAgent, setBridgeSecret, getSession, insertSession, listSessions, logEvent, releaseLeasesForSession, setAutoEnd, setRepoAgent, setSessionAgent, setSessionBare, setSessionBranch, updateSession, type AgentName, type SessionRow, type SessionRuntime } from "./db";
 import { deleteEndInFlight, putEndInFlight } from "./endsInFlight";
 import { containerEnv, containerMountDestinations, containerState, execInContainer, removeContainer, runContainer, startContainer, stopContainer, type RunOpts } from "./docker";
-import { dockerArgv } from "./dockerTarget";
 import { inspectCanonicalWorkspace, removeStoppedWorkspaceContainer, type CanonicalWorkspaceContainer } from "./canonicalWorkspace";
 import { adoptWorktree, adoptedInto, agentOwnedDir, releaseAdoptedRegistrations, archiveBranch, cloneBare, cloneRepo, conflictPrompt, type CloneProgress, createSessionBare, defaultBranch, ensureWorktree, fetchBackBranches, fetchBare, pullWithRebase, removeWorktree, sh, trackRemote, worktreeBranch, type PullResult } from "./git";
 import { agentChownArgv } from "./agentRepos";
@@ -67,10 +65,8 @@ export class FirstPromptRefused extends Error {
 
 /** Why a tmux first prompt (the prompt file, read once by agent-launch when the agent starts) cannot reach the session
  *  open() resolved to, or null. A running container's agent already started, so the file would wait for some later
- *  restart; an InstaBox session runs elsewhere and never reads devd's control mount; a chat session takes its first
- *  prompt through the bridge link instead (POST /api/sessions routes it there). */
+ *  restart; a chat session takes its first prompt through the bridge link instead (POST /api/sessions routes it there). */
 export function firstPromptRefusal(existing: SessionRow | null | undefined, runtime: SessionRuntime | undefined, containerState: string, recoveryJournal: boolean): string | null {
-  if (existing?.host === "instabox") return "InstaBox sessions do not take a first prompt";
   if ((existing ? storedRuntime(existing) : (runtime ?? "tmux")) !== "tmux") return "a chat session takes its first prompt through the bridge, not the prompt file";
   if (existing && containerState === "running") return `${existing.id} is already running, so a first prompt would not reach its agent: open it without one, or create another session`;
   // A recovery launch skips the prompt file (agent-launch: DEVD_RECOVERY_LAUNCH), which would then fire later in
@@ -81,15 +77,6 @@ export function firstPromptRefusal(existing: SessionRow | null | undefined, runt
 
 export class RestartError extends Error {
   constructor(message: string, public kind: "unknown" | "not-solo" | "not-stopped") { super(message); }
-}
-
-/** Lifecycle of an InstaBox session as the SessionManager calls it (implemented by
- *  instabox/sessions.ts InstaboxSessions). Interface only, so sessions.ts does not have to
- *  import the InstaBox module at runtime. */
-export interface InstaboxLifecycle {
-  resume(s: SessionRow): Promise<void>;
-  pause(s: SessionRow, reason: "manual" | "idle"): Promise<void>;
-  end(s: SessionRow): Promise<void>;
 }
 
 export interface SessionDeps {
@@ -145,7 +132,6 @@ export interface SessionDeps {
   /** Keys of currently running operations, SHARED with accountSwitch/agentSwitch (index.ts
    *  `accountSwitchInFlight`). Without sharing, lifecycle and an account switch could
    *  restart the same container at once. Tests supply their own Set. */
-  instabox?: InstaboxLifecycle;
   inFlight?: Set<string>;
   /** Offsite backup of the session before its container is deleted (storageGuard.ts). It can take
    *  tens of minutes — End must wait for it, otherwise the storage guard refuses `docker rm`. */
@@ -356,11 +342,10 @@ export function existingSessionId(db: Database, project: string, repo: string, a
 
 /** The existing session `open` joins among the `runtimes` it may join: a running one first (in runtime order), so a
  *  repo never gets a second container next to a live session (S6-R17); else the first runtime in order that has
- *  one, picked by existingSessionId. A scheduled run (`scheduled`) never joins an InstaBox session: its prompt channel
- *  is in the VM and resume does not write the prompt — the work would silently not get done. The scheduler is VPS-only. */
-export function joinableSessionId(db: Database, project: string, repo: string, runtimes: SessionRuntime[], scheduled: boolean): string | null {
+ *  one, picked by existingSessionId. */
+export function joinableSessionId(db: Database, project: string, repo: string, runtimes: SessionRuntime[]): string | null {
   const pick = (runtime: SessionRuntime, runningOnly: boolean) => existingSessionId(db, project, repo, (s) =>
-    storedRuntime(s) === runtime && (!runningOnly || s.status === "running") && (!scheduled || (s.host ?? "vps") === "vps"));
+    storedRuntime(s) === runtime && (!runningOnly || s.status === "running"));
   for (const runningOnly of [true, false]) {
     for (const runtime of runtimes) {
       const id = pick(runtime, runningOnly);
@@ -643,29 +628,9 @@ export class SessionManager {
     finally { for (const k of keys) { set.delete(k); this.opNames.delete(k); } }
   }
 
-  /** Lock for operations outside the SessionManager (InstaBox create). Same semantics as
+  /** Lock for operations outside the SessionManager (share create). Same semantics as
    *  locked(): the keys are taken synchronously, a second attempt gets SessionBusyError. */
   withLock<T>(keys: string[], op: string, fn: () => Promise<T>): Promise<T> { return this.locked(keys, op, fn); }
-
-  /** InstaBox is wired in only after the SessionManager exists (InstaboxSessions needs
-   *  mgr.remoteRunOpts and withLock, see index.ts). */
-  attachInstabox(i: InstaboxLifecycle): void { this.d.instabox = i; }
-
-  private instaboxOrThrow(): InstaboxLifecycle {
-    if (!this.d.instabox) throw new Error("InstaBox is not configured on this devd");
-    return this.d.instabox;
-  }
-
-  // Existing InstaBox session: no pull, no docker inspect (SSH to a paused machine
-  // would wake it before we decide to) — just resume, or attach to the running one.
-  private async openInstabox(s: SessionRow, t: { folder: string; project: string; repo: string; agent?: AgentName }): Promise<{ session: SessionRow; pull: PullResult; created: boolean; claudePrompt?: string }> {
-    // An explicit agent choice is remembered just like on the VPS path. The container in the VM is not
-    // rebuilt because of it (there is no recreate on InstaBox v1) — it applies to the repo's next session.
-    if (t.agent) setRepoAgent(this.d.db, t.folder, t.project, t.repo, t.agent, this.now());
-    if (s.status !== "running") await this.instaboxOrThrow().resume(s);
-    else updateSession(this.d.db, s.id, { last_active_at: this.now() });
-    return { session: getSession(this.d.db, s.id)!, pull: { status: "clean" } as PullResult, created: false };
-  }
 
   private controlDir(id: string) {
     return join(this.d.controlRoot ?? DEFAULT_CONTROL_ROOT, id);
@@ -806,10 +771,10 @@ export class SessionManager {
   /** Writes a file with the DUMMY into the session's control dir and returns its path. Without
    *  placeholders configured there is no token mount at all — the shared file with the REAL tokens
    *  never goes into a container (there is no config switch that would want it). */
-  private gitTokensFor(id: string, devdUrl?: string): string | undefined {
+  private gitTokensFor(id: string): string | undefined {
     if (!this.d.issuePlaceholder || !this.d.giteaInstances) return undefined;
     const tokens = sessionGitTokens(
-      this.d.giteaInstances(), id, this.d.issuePlaceholder, devdUrl ?? this.d.devdUrl ?? DEFAULT_DEVD_URL,
+      this.d.giteaInstances(), id, this.d.issuePlaceholder, this.d.devdUrl ?? DEFAULT_DEVD_URL,
     );
     const dir = this.controlDir(id);
     this.ensureControlDir(id);
@@ -1051,20 +1016,18 @@ export class SessionManager {
 
   // `bare` != null only for a worktree session (see worktreeMounts). A repo in the old form
   // does not have it and gets exactly the same mounts as before.
-  // `remote` = the container will run on an InstaBox VM: no dind (R2), no prod-db keys, no
-  // local mkdir of transcripts and with a devd address reachable from the VM (Tailscale).
-  private async runOpts(id: string, ws: string, portBase: number, project: string, repo: string, agent: AgentName, runtime: SessionRuntime, git?: SessionGit | null, remote?: { devdUrl: string }): Promise<RunOpts> {
-    const projectsDir = remote ? this.claudeProjectsDir(id) : await this.ensureClaudeProjectsDir(id);
+  private async runOpts(id: string, ws: string, portBase: number, project: string, repo: string, agent: AgentName, runtime: SessionRuntime, git?: SessionGit | null): Promise<RunOpts> {
+    const projectsDir = await this.ensureClaudeProjectsDir(id);
     if (git?.own) ensureCheckoutSlots(git.main);
-    const prod = remote ? [] : await this.prodMounts(project, repo);
-    const dind = !!this.d.dind && !remote;
-    const devdUrl = remote?.devdUrl ?? this.d.devdUrl ?? DEFAULT_DEVD_URL;
+    const prod = await this.prodMounts(project, repo);
+    const dind = !!this.d.dind;
+    const devdUrl = this.d.devdUrl ?? DEFAULT_DEVD_URL;
     return {
       name: id, image: this.d.image, workspace: ws,
       ...(dind ? { network: dindNetwork(id) } : {}),
       portBase, portsPerSession: this.d.cfg.settings.portsPerSession,
       bindIp: this.d.bindIp,
-      extraMounts: [...(this.d.extraMounts ?? []), `${this.controlDir(id)}:/run/devd`, `${this.d.root}/_inbox:/inbox:ro`, `${projectsDir}:/home/dev/.claude/projects/-workspace`, ...(git ? gitMounts(git, ws) : []), ...credentialMounts(this.d.ghConfigDir && existsSync(this.d.ghConfigDir) ? this.d.ghConfigDir : undefined, this.gitTokensFor(id, remote?.devdUrl)), ...prod, ...this.accountMounts(), ...codexV2Mounts(runtime)],
+      extraMounts: [...(this.d.extraMounts ?? []), `${this.controlDir(id)}:/run/devd`, `${this.d.root}/_inbox:/inbox:ro`, `${projectsDir}:/home/dev/.claude/projects/-workspace`, ...(git ? gitMounts(git, ws) : []), ...credentialMounts(this.d.ghConfigDir && existsSync(this.d.ghConfigDir) ? this.d.ghConfigDir : undefined, this.gitTokensFor(id)), ...prod, ...this.accountMounts(), ...codexV2Mounts(runtime)],
       cmd: this.d.cmd,
       env: {
         DEVD_SESSION_ID: id,
@@ -1099,19 +1062,12 @@ export class SessionManager {
       // DEVBOX-54: every new chat container gets its own secret, which its agent bridge proves the session with
       // (bridgeLink.ts); stored by runContainer once the container runs. A kept container (docker start) keeps the
       // secret it was created with.
-      ...(runtime === "chat" && !remote ? { secretEnv: { [BRIDGE_SECRET_ENV]: newBridgeSecret() } } : {}),
+      ...(runtime === "chat" ? { secretEnv: { [BRIDGE_SECRET_ENV]: newBridgeSecret() } } : {}),
     };
   }
 
-  /** RunOpts for an InstaBox session container: paths inside the VM, no dind, with a desktop. */
-  async remoteRunOpts(id: string, portBase: number, project: string, repo: string, agent: AgentName, devdUrl: string): Promise<RunOpts> {
-    const base = await this.runOpts(id, IBX_PATHS.ws(id), portBase, project, repo, agent, "tmux" /* InstaBox sessions are tmux-only (chatRuntimeBlock) */, null, { devdUrl });
-    return toRemoteRunOpts(base, { id, controlDir: this.controlDir(id), claudeProjectsDir: this.claudeProjectsDir(id), ghConfigDir: this.d.ghConfigDir });
-  }
-
   /** `sessionId`: open (resume/attach) EXACTLY this existing session of the repo, not the one
-   *  existingSessionId would pick — e.g. a paused InstaBox session when the repo also has a VPS
-   *  session (smoke test, M8). Never creates a new one. */
+   *  existingSessionId would pick. Never creates a new one. */
   async open(t: { folder: string; project: string; repo: string; cloneUrl?: string; prompt?: string; firstPrompt?: string; agent?: AgentName; runtime?: SessionRuntime; joinRuntimes?: SessionRuntime[]; fresh?: boolean; sessionId?: string; requestId?: string; resume?: ResumeSeed; handoff?: string }) {
     // The repo key while the id is not known (a new session only gets it here); then also the id,
     // so open does not collide with stop/end/recreate of the same existing session.
@@ -1128,7 +1084,7 @@ export class SessionManager {
       const joinable = t.joinRuntimes ?? [t.runtime ?? "tmux"];
       const id = t.sessionId ?? (t.fresh
         ? nextSessionId(this.d.db, t.project, t.repo, leftover)
-        : (joinableSessionId(this.d.db, t.project, t.repo, joinable, t.prompt !== undefined || t.firstPrompt !== undefined) ?? nextSessionId(this.d.db, t.project, t.repo, leftover)));
+        : (joinableSessionId(this.d.db, t.project, t.repo, joinable) ?? nextSessionId(this.d.db, t.project, t.repo, leftover)));
       try {
         const r = await this.locked([id], "open", () => this.openWithEarlyDind(t, id));
         // The steps' times, the last one ended now. An open that entered no step (it rejoined a running session) sends
@@ -1174,12 +1130,11 @@ export class SessionManager {
     if (refusedEarly) throw new FirstPromptRefused(refusedEarly);
     // A resume seeds the conversation before the agent's first start: only a session created now has one ahead.
     if ((t.resume || t.handoff !== undefined) && existing) throw new Error(`session ${id} already exists; continuing an ended session needs a new one`);
-    if (existing?.host === "instabox") return this.openInstabox(existing, t);
     const agent = resolveAgent(t.agent, getRepoAgent(this.d.db, t.folder, t.project, t.repo));
     // The stored runtime wins over the request: a chat session must not be handed an agent the chat
     // bridge cannot run (given or remembered). Before any agent write or container action.
     if (existing && storedRuntime(existing) === "chat") {
-      const blocked = chatRuntimeBlock(agent, "vps");
+      const blocked = chatRuntimeBlock(agent);
       if (blocked) throw new Error(blocked);
     }
     // Likewise a tmux session (stored or new) never gets a chat-only agent.
@@ -1455,14 +1410,7 @@ export class SessionManager {
   // otherwise a vanished session looks as if someone stopped it manually.
   async stop(id: string, reason: "manual" | "idle" = "manual") {
     return this.locked([id], "stop", async () => {
-      const s = getSession(this.d.db, id);
       this.d.releaseThread?.(id);
-      if (s?.host === "instabox") {
-        await this.instaboxOrThrow().pause(s, reason);
-        try { releaseLeasesForSession(this.d.db, id, this.now()); }
-        catch (e) { console.error(`release lease for ${id} failed:`, e); }
-        return;
-      }
       await this.checkpointRecovery(id);
       this.markManualStop(id);
       // Desired stopped state is durable before awaiting Docker. A host crash
@@ -1509,7 +1457,6 @@ export class SessionManager {
   private async recreateUnlocked(id: string, reason: string, given?: RebuildEntry) {
     const s = getSession(this.d.db, id);
     if (!s) throw new Error(`Unknown session ${id}`);
-    if (s.host === "instabox") throw new Error("Recreate is not supported for InstaBox sessions (v1)");
     const ws = workspacePath(this.d.root, s.folder, s.project, s.repo);
     const dir = s.worktree ?? ws;
     const agent = s.agent ?? "claude";
@@ -1571,7 +1518,7 @@ export class SessionManager {
   /** Recreate an idle running container whose baked account mounts are behind the catalog. */
   async repairAccountMounts(id: string): Promise<boolean> {
     const s = getSession(this.d.db, id);
-    if (!s || s.status !== "running" || s.host === "instabox") return false;
+    if (!s || s.status !== "running") return false;
     if (!await this.accountMountsStale(id)) return false;
     if (await this.hasLiveAgent(id)) return false;
     await this.recreate(id, "account-mounts");
@@ -1598,7 +1545,7 @@ export class SessionManager {
   private async checkpointRecovery(id: string): Promise<void> {
     // Older images have no helper. A failed best-effort checkpoint never causes
     // a destructive repair or discards a previous valid journal.
-    await sh(this.d.root, ...dockerArgv(id), "exec", id, "sh", "-c",
+    await sh(this.d.root, "docker", "exec", id, "sh", "-c",
       "if [ -x /usr/local/bin/devbox-recovery ]; then timeout 10 /usr/local/bin/devbox-recovery snapshot; fi");
   }
 
@@ -1614,13 +1561,12 @@ export class SessionManager {
   }
 
   async checkpointRunning(): Promise<void> {
-    // InstaBox: the VM does not shut down with devd, a checkpoint over SSH would only use up the 15s shutdown budget.
-    await Promise.allSettled(this.list().filter(s => s.status === "running" && s.host !== "instabox")
+    await Promise.allSettled(this.list().filter(s => s.status === "running")
       .map(s => this.checkpointRecovery(s.id)));
   }
 
   private async requireRecoveryReady(id: string): Promise<void> {
-    const result = await sh(this.d.root, ...dockerArgv(id), "exec", id, "sh", "-c",
+    const result = await sh(this.d.root, "docker", "exec", id, "sh", "-c",
       "if [ -x /usr/local/bin/devbox-recovery ]; then /usr/local/bin/devbox-recovery check-ready; fi");
     if (result.code !== 0) throw new Error("Container is running but its tmux/Docker recovery is still pending");
   }
@@ -1629,7 +1575,6 @@ export class SessionManager {
    * No git operations, account selection, prompt injection or activity bump. */
   async recoverAfterRestart(id: string): Promise<void> {
     return this.locked([id], "recovery", async () => {
-      if (getSession(this.d.db, id)?.host === "instabox") return; // the container in the VM has --restart unless-stopped, a devd restart does not affect it
       const workspace = (s: SessionRow) => s.worktree ?? workspacePath(this.d.root, s.folder, s.project, s.repo);
       await recoverManagedSession({
         get: () => getSession(this.d.db, id),
@@ -1792,7 +1737,7 @@ export class SessionManager {
         // (a resumed end's session was skipped by startup recovery, so nothing else would correct it).
         // Only a container docker reports as exited: "missing" is also any failed inspect (docker down, a timeout).
         // Reading it must not replace the end's own error.
-        if (s.host !== "instabox" && getSession(this.d.db, id)) {
+        if (getSession(this.d.db, id)) {
           try { if (await containerState(s.container) === "exited") updateSession(this.d.db, id, { status: "stopped" }); }
           catch (inspectErr) { console.error(`after the failed end of ${id}, reading its container failed:`, inspectErr); }
         }
@@ -1807,20 +1752,6 @@ export class SessionManager {
       // Sharing belongs to the session, not the container — it ends with it (end/delete), but survives
       // stop/restart (that goes through stop(), not end()).
       this.revokeShares(id);
-      if (s.host === "instabox") {
-        await this.instaboxOrThrow().end(s);
-        this.d.revokePlaceholder?.(id);
-        await this.killSshAgent(id);
-        rmSync(this.controlDir(id), { recursive: true, force: true });
-        this.d.releaseThread?.(id, true);
-        this.keepChats(id);
-        deleteGitStat(this.d.db, id);
-        try { releaseLeasesForSession(this.d.db, id, this.now()); }
-        catch (e) { console.error(`release lease for ${id} failed:`, e); }
-        deleteSession(this.d.db, id);
-        logEvent(this.d.db, id, "end", { host: "instabox" });
-        return;
-      }
       // Native history may resume after end(): retain its exact files, including uncommitted work.
       // Validate authority BEFORE removing Docker or files; malformed registry fails closed.
       const keepRemote = retainRemoteWorkspace(s, this.d.root);

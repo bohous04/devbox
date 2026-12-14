@@ -38,11 +38,11 @@ test("joinableSessionId: tries the runtimes in order, ignores runtimes not liste
     id, folder: "f", project: "p", repo: "r", container: id, port_base: port, status: "running", solo: 0,
     created_at: 0, last_active_at: 0, important: 0, runtime });
   mk("dev-p-r", "tmux", 40100);
-  expect(joinableSessionId(db, "p", "r", ["chat", "tmux"], false)).toBe("dev-p-r");
-  expect(joinableSessionId(db, "p", "r", ["chat"], false)).toBeNull();
+  expect(joinableSessionId(db, "p", "r", ["chat", "tmux"])).toBe("dev-p-r");
+  expect(joinableSessionId(db, "p", "r", ["chat"])).toBeNull();
   mk("dev-p-r-2", "chat", 40200);
-  expect(joinableSessionId(db, "p", "r", ["chat", "tmux"], false)).toBe("dev-p-r-2");
-  expect(joinableSessionId(db, "p", "r", ["tmux", "chat"], false)).toBe("dev-p-r");
+  expect(joinableSessionId(db, "p", "r", ["chat", "tmux"])).toBe("dev-p-r-2");
+  expect(joinableSessionId(db, "p", "r", ["tmux", "chat"])).toBe("dev-p-r");
 });
 
 test("joinableSessionId: a running session of any listed runtime wins over a stopped one of the preferred runtime (S6-R17)", () => {
@@ -52,13 +52,13 @@ test("joinableSessionId: a running session of any listed runtime wins over a sto
     created_at: 0, last_active_at: 0, important: 0, runtime });
   mk("dev-x-r", "tmux", "running", 40100);
   mk("dev-x-r-2", "chat", "stopped", 40200);
-  expect(joinableSessionId(db, "x", "r", ["chat", "tmux"], false)).toBe("dev-x-r");
+  expect(joinableSessionId(db, "x", "r", ["chat", "tmux"])).toBe("dev-x-r");
   // Nothing running: runtime order decides.
   db.run("UPDATE sessions SET status = 'stopped' WHERE id = 'dev-x-r'");
-  expect(joinableSessionId(db, "x", "r", ["chat", "tmux"], false)).toBe("dev-x-r-2");
+  expect(joinableSessionId(db, "x", "r", ["chat", "tmux"])).toBe("dev-x-r-2");
   // Both running: runtime order decides too.
   db.run("UPDATE sessions SET status = 'running'");
-  expect(joinableSessionId(db, "x", "r", ["chat", "tmux"], false)).toBe("dev-x-r-2");
+  expect(joinableSessionId(db, "x", "r", ["chat", "tmux"])).toBe("dev-x-r-2");
 });
 
 type OpenArgs = Record<string, unknown>;
@@ -66,7 +66,6 @@ function harness(initial: DevConfig, created = true) {
   let cfg = initial;
   const opens: OpenArgs[] = [];
   const solos: unknown[][] = [];
-  const ibx: OpenArgs[] = [];
   const configRepo: ConfigRepo = { read: () => cfg, write: async (c) => { cfg = c; } };
   const db = openDb(":memory:");
   const mgr = {
@@ -76,13 +75,10 @@ function harness(initial: DevConfig, created = true) {
     },
     openSolo: async (...a: unknown[]) => { solos.push(a); return { created: true, pull: { status: "clean" }, session: { id: "dev-p-claudeSolo-1", status: "stopped", runtime: "tmux" } }; },
   };
-  const app = createApp(fakeDeps({
-    db, mgr: mgr as never, configRepo,
-    instabox: { sessions: { startCreate: async (t: OpenArgs) => { ibx.push(t); return { id: "job-1", sessionId: "dev-p-r" }; } } } as never,
-  }));
+  const app = createApp(fakeDeps({ db, mgr: mgr as never, configRepo }));
   const post = (path: string, body: unknown) =>
     app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  return { app, db, opens, solos, ibx, post, flip: (r: SessionRuntime) => { cfg = withDefault(r); } };
+  return { app, db, opens, solos, post, flip: (r: SessionRuntime) => { cfg = withDefault(r); } };
 }
 const BASE = { folder: "f", project: "p", repo: "r" };
 
@@ -161,21 +157,6 @@ test("POST /api/sessions: solo stays tmux without a notice under default chat", 
   expect((await r.json() as { runtimeNotice?: string }).runtimeNotice).toBeUndefined();
 });
 
-test("POST /api/sessions host=instabox: 202 carries runtime tmux, plus runtimeNotice when the default is chat", async () => {
-  const h = harness(withDefault("tmux"));
-  const ibx = { ...BASE, cloneUrl: "https://git.example/x.git", host: "instabox" };
-  const plain = await h.post("/api/sessions", ibx);
-  expect(plain.status).toBe(202);
-  expect(await plain.json()).toEqual({ jobId: "job-1", sessionId: "dev-p-r", runtime: "tmux" });
-  h.flip("chat");
-  const flipped = await h.post("/api/sessions", ibx);
-  expect(flipped.status).toBe(202);
-  expect(await flipped.json()).toEqual({ jobId: "job-1", sessionId: "dev-p-r", runtime: "tmux", runtimeNotice: "InstaBox sessions run in tmux" });
-  // An explicit tmux asked for exactly that: no notice.
-  const explicit = await h.post("/api/sessions", { ...ibx, runtime: "tmux" });
-  expect(await explicit.json()).toEqual({ jobId: "job-1", sessionId: "dev-p-r", runtime: "tmux" });
-});
-
 const SCHEDULE = { name: "nightly", cron: "0 3 * * *", ...BASE, cloneUrl: "https://git.example/x.git", prompt: "run" };
 
 test("POST /api/schedules without runtime stores the default at creation; explicit runtime wins", async () => {
@@ -208,13 +189,11 @@ test("an invalid defaultRuntime in the config repo → 400 with the config error
   const configRepo = { read: () => validateConfig(bad), write: async () => {} };
   const app = createApp(fakeDeps({
     db: h.db, configRepo, mgr: { open: async () => { throw new Error("must not open"); } } as never,
-    instabox: { sessions: { startCreate: async () => { throw new Error("must not create"); } } } as never,
   }));
   const post = (path: string, body: unknown) =>
     app.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   for (const [path, body] of [
     ["/api/sessions", BASE],
-    ["/api/sessions", { ...BASE, cloneUrl: "https://git.example/x.git", host: "instabox" }],
     ["/api/schedules", SCHEDULE],
   ] as const) {
     const r = await post(path, body);

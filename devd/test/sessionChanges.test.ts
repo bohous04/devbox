@@ -372,13 +372,6 @@ test("GET /api/sessions/:id/changes: a shared session is 403", async () => {
   expect(await res.json()).toEqual({ error: "session is shared — access restricted" });
 });
 
-test("GET /api/sessions/:id/changes: an InstaBox session is 409", async () => {
-  const { root, ws } = layout();
-  const res = await changes(app(root, { worktree: ws, host: "instabox" }));
-  expect(res.status).toBe(409);
-  expect(await res.json()).toEqual({ error: "Changed files is VPS-only (InstaBox session)", code: "instabox" });
-});
-
 test("diff output pairs status and counts by position, so names that are not UTF-8 cannot collide", () => {
   // Two different byte names that both decode to "�.txt".
   const raw = ":100644 100644 aaa bbb M\0�.txt\0:000000 100644 000 ccc A\0�.txt\0:100644 100644 ddd eee R090\0old.txt\0new.txt\0";
@@ -432,16 +425,13 @@ test("GET /api/sessions/:id/files: a symlink to a directory outside the repo is 
   expect(await (await files(a, "?q=secret")).json()).toEqual({ files: [] });
 });
 
-test("GET /api/sessions/:id/files has the changes routes' guards: another repo's git dir, unknown, shared and InstaBox sessions", async () => {
+test("GET /api/sessions/:id/files has the changes routes' guards: another repo's git dir, unknown and shared sessions", async () => {
   const { root, ws } = layout();
   const foreign = await files(app(root, { worktree: ws, repo: "web" }));
   expect(foreign.status).toBe(409);
   expect(await foreign.json()).toEqual({ error: "session worktree points to a different git repository", code: "foreign_git_dir" });
   expect((await files(app(root, { worktree: ws }), "", "dev-nope")).status).toBe(404);
   expect((await files(app(root, { worktree: ws }, (db) => { createShare(db, ROW.id, 60); }))).status).toBe(403);
-  const ibx = await files(app(root, { worktree: ws, host: "instabox" }));
-  expect(ibx.status).toBe(409);
-  expect(await ibx.json()).toEqual({ error: "File search is VPS-only (InstaBox session)", code: "instabox" });
 });
 
 test("GET /api/sessions/:id/files works in a repository without commits", async () => {

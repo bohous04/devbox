@@ -33,7 +33,7 @@ export interface SessionChanges {
 /** Why a changes route (or the files route) refused. `error` is for people and may be reworded; `code` is stable. A refusal
  *  from a guard in front of every route (the shared-session guard, 403) comes without a code. */
 export type ChangesErrorCode =
-  | "unknown_session" | "instabox" | "restricted"
+  | "unknown_session" | "restricted"
   | "worktree_missing" | "not_a_repo" | "foreign_git_dir" | "no_commits" | "root_owned"
   | "invalid_path" | "not_changed" | "unreadable_file" | "invalid_limit"
   | "git_failed" | "read_failed";

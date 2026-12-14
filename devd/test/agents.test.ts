@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { AGENTS, AGENT_IDS, AGENT_RUNTIMES, chatHarness, instaboxAgentBlock, isAgentName, RUNTIME_BIN, specFor, tmuxRuntimeBlock, usesProxy } from "../src/agents";
+import { AGENTS, AGENT_IDS, AGENT_RUNTIMES, chatHarness, isAgentName, RUNTIME_BIN, specFor, tmuxRuntimeBlock, usesProxy } from "../src/agents";
 import { isAgentName as fromDb, type AgentName } from "../src/db";
 
 test("seven profiles, each with a label and a known runtime", () => {
@@ -90,10 +90,9 @@ test("chatHarness: claude/codex runtimes (proxy profiles included), else the pro
   expect(chatHarness("vibe")).toBe("vibe");
 });
 
-// Mistral Vibe has no tmux launcher: it is offered in chat sessions only, and InstaBox sessions are tmux sessions.
-test("tmuxRuntimeBlock: only chat-only profiles (vibe) are refused, also on InstaBox", () => {
+// Mistral Vibe has no tmux launcher: it is offered in chat sessions only.
+test("tmuxRuntimeBlock: only chat-only profiles (vibe) are refused", () => {
   for (const id of AGENT_IDS) expect(tmuxRuntimeBlock(id)).toBe(id === "vibe" ? "Mistral Vibe runs only in chat sessions" : null);
-  expect(instaboxAgentBlock("vibe")).toBe("Mistral Vibe runs only in chat sessions");
   expect(AGENTS.vibe.anthropicAccount).toBe(false);
   expect(usesProxy("vibe")).toBe(false);
 });

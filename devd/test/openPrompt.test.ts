@@ -129,7 +129,7 @@ test("an empty or whitespace prompt is the same as none", async () => {
   expect(a.turns).toEqual([]);
 });
 
-test("refused explicitly, before anything opens: type, controls, size, runtime, InstaBox, solo, tmux one word", async () => {
+test("refused explicitly, before anything opens: type, controls, size, runtime, solo, tmux one word", async () => {
   let calls = 0;
   const a = appWith(async () => { calls++; return tmuxOpened; });
   const cases: [unknown, number, string][] = [
@@ -142,7 +142,6 @@ test("refused explicitly, before anything opens: type, controls, size, runtime, 
     // Bytes, not characters: 4-byte emoji cross the cap at a quarter of the length.
     [{ ...BASE, runtime: "chat", prompt: "😀".repeat(MAX_FIRST_PROMPT_BYTES / 4 + 1) }, 413, `prompt is larger than ${MAX_FIRST_PROMPT_BYTES} bytes`],
     [{ ...BASE, prompt: "hi there" }, 400, "a prompt needs an explicit runtime (tmux|chat)"],
-    [{ ...BASE, runtime: "tmux", host: "instabox", cloneUrl: "https://git.example/x.git", prompt: "hi there" }, 400, "InstaBox sessions do not take a first prompt"],
     [{ folder: "f", project: "p", solo: true, runtime: "tmux", prompt: "hi there" }, 400, "claudeSolo sessions do not take a first prompt"],
     // A single word is the CLI's subcommand (`logout`, `update`, `mcp`, …), not a prompt.
     [{ ...BASE, runtime: "tmux", prompt: "logout" }, 400, "a terminal session's first prompt must be more than one word (the agent CLI would run a single word as its subcommand)"],
@@ -265,7 +264,6 @@ test("firstPromptRefusal: only a tmux session whose agent launches now (new, or 
   expect(firstPromptRefusal(row({}), "tmux", "stopped", false)).toBeNull();
   expect(firstPromptRefusal(row({}), "tmux", "missing", false)).toBeNull();
   expect(firstPromptRefusal(row({}), "tmux", "running", false)).toContain("already running");
-  expect(firstPromptRefusal(row({ host: "instabox" }), "tmux", "missing", false)).toBe("InstaBox sessions do not take a first prompt");
   expect(firstPromptRefusal(row({ runtime: "chat" }), "tmux", "stopped", false)).toContain("bridge");
   expect(firstPromptRefusal(null, "chat", "missing", false)).toContain("bridge");
   // A recovery journal makes agent-launch skip the prompt file; it would fire later in another agent window.

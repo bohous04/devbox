@@ -25,12 +25,12 @@ const BASE: Omit<SessionRow, "id" | "repo" | "container" | "port_base" | "host">
   folder: "f", project: "p", status: "running", solo: 0, created_at: T0, last_active_at: T0, important: 0,
 };
 
-/** Creates a running session (VPS, or InstaBox via `host`) and returns its id.
+/** Creates a running session and returns its id.
  *  `port_base` is UNIQUE — the counter gives each call its own port, so several
  *  sessions can be created in one test (see sessions.port_base UNIQUE in db.ts). */
 let portCounter = 41000;
-function running(d: Database, id = "dev-p-app", host: "vps" | "instabox" = "vps"): string {
-  insertSession(d, { ...BASE, id, repo: "app", container: id, port_base: portCounter++, host });
+function running(d: Database, id = "dev-p-app"): string {
+  insertSession(d, { ...BASE, id, repo: "app", container: id, port_base: portCounter++ });
   return id;
 }
 
@@ -69,13 +69,6 @@ test("resolveShare: unknown token, revoked or non-running session → null; vali
   expect(resolveShare(d, token, T0)).toBeNull();
   updateSession(d, "dev-p-app", { status: "running" });
   expect(resolveShare(d, token, T0)).not.toBeNull();
-});
-
-test("resolveShare: an InstaBox session is never valid, even with a valid unrevoked token", () => {
-  const d = db();
-  running(d, "dev-p-ibx", "instabox");
-  const { token } = createShare(d, "dev-p-ibx", 30, T0);
-  expect(resolveShare(d, token, T0)).toBeNull();
 });
 
 test("revokeShare invalidates the token, returns session_id, is idempotent and emits onShareRevoked", () => {
@@ -297,14 +290,6 @@ test("POST /api/sessions/:id/shares: unknown session → 404", async () => {
   const { app } = harness();
   const res = await app.request("/api/sessions/dev-missing/shares", post({ minutes: 30 }));
   expect(res.status).toBe(404);
-});
-
-test("POST /api/sessions/:id/shares: InstaBox session → 409", async () => {
-  const { app, db: d } = harness();
-  running(d, "dev-p-ibx", "instabox");
-  const res = await app.request("/api/sessions/dev-p-ibx/shares", post({ minutes: 30 }));
-  expect(res.status).toBe(409);
-  expect(listActiveShares(d)).toEqual([]);
 });
 
 test("POST /api/sessions/:id/shares: stopped (not running) session → 409", async () => {

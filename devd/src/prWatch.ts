@@ -134,7 +134,7 @@ export class PrWatch {
 
   pending(sessionId: string): boolean { return this.hold(sessionId)?.checks === "pending"; }
 
-  /** InstaBox sessions are left out: their worktree lives in the VM, not on this host. */
+  /** Only sessions whose worktree lives on this host (host column 'vps'). */
   private watchable(s: SessionRow): boolean { return s.host === "vps" && (!!s.branch || !!s.worktree); }
 
   async tick(): Promise<void> {

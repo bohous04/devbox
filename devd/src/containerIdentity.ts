@@ -10,7 +10,7 @@ import type { Context, MiddlewareHandler } from "hono";
 import { listSessions } from "./db";
 import { dindName } from "./dind";
 import { parseOtlpMetrics } from "./metrics";
-import { isAddressInCidr, isApprovalAllowed, isInstaboxAddress } from "./network";
+import { isAddressInCidr, isApprovalAllowed } from "./network";
 import { run, timeoutFor, type RunOpts, type RunResult } from "./proc";
 import { isTainted, sessionsWithTaint } from "./shareTaint";
 import { listActiveShares, onShareRevoked } from "./shares";
@@ -125,8 +125,7 @@ export function sessionForSourceIp(ip: string): string | null {
 }
 
 /** IPs of all running VPS session containers and their dind sidecars (containers the
- *  agent launches in dind go out via the sidecar's IP). InstaBox sessions go to :4301 over the
- *  tailnet and cannot be shared — left out. One `docker inspect` for all names; missing
+ *  agent launches in dind go out via the sidecar's IP). One `docker inspect` for all names; missing
  *  (stopped) containers are reported by docker on stderr with a nonzero code, the rest are printed. */
 export async function dockerContainerIps(
   db: Database,
@@ -143,7 +142,6 @@ export async function dockerContainerSnapshot(
 ): Promise<ContainerSnapshot> {
   const byName = new Map<string, { session: string; main: boolean }>();
   for (const s of listSessions(db)) {
-    if ((s.host ?? "vps") === "instabox") continue;
     byName.set(s.container, { session: s.id, main: true });
     byName.set(dindName(s.id), { session: s.id, main: false });
   }
@@ -252,7 +250,7 @@ const RULES: { methods: readonly string[]; re: RegExp; session: "required" | "no
  *  the session the request acts for (from body / header / query / DB row); null =
  *  the request names none. */
 export function sharedContainerAllowed(method: string, path: string, callerSession: string, targetSession: string | null): boolean {
-  // Encoded dots/slashes and `..` could give two different readings of the path (like vmListener).
+  // Encoded dots/slashes and `..` could give two different readings of the path.
   if (/%(2e|2f|5c)/i.test(path) || path.includes("\\") || path.split("/").some((seg) => seg === ".." || seg === ".")) return false;
   const rule = RULES.find((r) => r.re.test(path) && r.methods.includes(method.toUpperCase()));
   if (!rule) return false;
@@ -366,21 +364,19 @@ export interface SharedGuardDeps {
   approvalAllowExtra?: readonly string[];
 }
 
-/** An address missing from the container map that is NOT unknown: an InstaBox machine (the VM calls via
- *  :4301 into the same app and will never be in the VPS docker container map) and sources
- *  from `DEVD_APPROVAL_ALLOW`. Before C1 such addresses passed (`!caller → next()`) and they must
- *  keep doing so — otherwise one shared/tainted session would lock hooks, SSH, prod-db and git proxy
- *  for all InstaBox sessions (rereview N2). A container the map DOES know is not overridden by this. */
+/** An address missing from the container map that is NOT unknown: sources from `DEVD_APPROVAL_ALLOW`.
+ *  Before C1 such addresses passed (`!caller → next()`) and they must keep doing so (rereview N2).
+ *  A container the map DOES know is not overridden by this. */
 function trustedNonContainer(addr: string, extra: readonly string[]): boolean {
-  return isInstaboxAddress(addr) || extra.some((cidr) => isAddressInCidr(addr, cidr));
+  return extra.some((cidr) => isAddressInCidr(addr, cidr));
 }
 
 /** Middleware for the whole app (before the git proxy and /api routes). Loopback and tailnet
- *  (dashboard, mac, iOS, InstaBox VM on :4301) are not containers and pass straight on;
+ *  (dashboard, mac, iOS) are not containers and pass straight on;
  *  without a restricted (shared / tainted) session nothing more is done. Otherwise fail-closed:
  *  a missing address or a container map not loaded yet → 403; an address that is not in the map
  *  (even after a fresh inspect) is treated as a restricted session (final review C1) —
- *  except InstaBox machines and sources from `DEVD_APPROVAL_ALLOW` (rereview N2);
+ *  except sources from `DEVD_APPROVAL_ALLOW` (rereview N2);
  *  only a known container of an UNrestricted session passes. */
 export function sharedContainerGuard(d: SharedGuardDeps): MiddlewareHandler {
   return async (c, next) => {

@@ -5,7 +5,7 @@ import type { ThreadSnapshot } from "./thread";
  *  reason, next to Open terminal. */
 export type MirrorSendError =
   | "agent-not-running" | "agent-waiting-in-terminal" | "codex-send-unsupported" | "terminal-has-draft" | "terminal-not-ready" | "terminal-scrolled"
-  | "conversation-unknown" | "unsupported-agent" | "unsupported-host" | "pane-changed" | "not-submitted";
+  | "conversation-unknown" | "unsupported-agent" | "pane-changed" | "not-submitted";
 
 /** What the mirror of a tmux session's `main` pane knows (devd/src/transcriptMirror.ts).
  *  - `live`: the pane runs Claude Code or Codex and its transcript (Codex: rollout) is being read;
@@ -13,7 +13,7 @@ export type MirrorSendError =
  *  - `no-pane`: no `main` pane (stopped container, killed tmux session);
  *  - `unresolved`: Claude or Codex runs, but devd could not tell which conversation it is on (Codex: until a hook
  *    event of it names one);
- *  - `unsupported`: another agent (Grok, Antigravity, …) or an InstaBox session: no mirror yet. */
+ *  - `unsupported`: another agent (Grok, Antigravity, …): no mirror yet. */
 export interface MirrorInfo {
   state: "live" | "agent-exited" | "no-pane" | "unresolved" | "unsupported";
   /** The pane agent's label ("Claude Code", "Codex"); null when none runs. */

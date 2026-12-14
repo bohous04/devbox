@@ -159,9 +159,6 @@ test("buildCodexSyncCommands: marketplaces, plugins, MCP; untranslatable ones re
   expect(flat).toContain("codex plugin marketplace add anthropics/claude-plugins-official");
   expect(flat).toContain("codex plugin add typescript-lsp@claude-plugins-official");
   expect(cmds.some((c) => c.join(" ").includes("mcp add playwright"))).toBe(true);
-  // Codex passes env into an stdio MCP server only per the `env_vars` allow-list — without
-  // it DISPLAY/DEVBOX_HEADED would not reach playwright-mcp-devbox on InstaBox.
-  expect(cmds.some((c) => c.join(" ").includes('env_vars = ["DEVBOX_HEADED", "DISPLAY"]'))).toBe(true);
   expect(skipped).toEqual(["broken"]);
 });
 
