@@ -1888,20 +1888,26 @@ export class SessionManager {
   /** `keepWorktree`: do NOT delete the session's working directory. Passed by endSessionKeepingWork (autoEnd.ts: the
    *  cleanup after a scheduled run, and a settle's end) when uncommitted work remained in the directory; the ended
    *  transcript records where it stayed. It is not passed on a manual End (F9, `dev end`): there a human is in the
-   *  loop and the text tells them what will happen. */
-  async end(id: string, soloAction: "keep" | "delete" = "keep", opts: { keepWorktree?: boolean } = {}) {
+   *  loop and the text tells them what will happen.
+   *  `force` (Mac rows only): end even though the Mac worktree has uncommitted changes; without it the listener
+   *  refuses them (ListenerError 409 "uncommitted"). The record of an end cut short by a restart does not keep it,
+   *  so a resumed forced end runs unforced and fails loudly on such changes. */
+  async end(id: string, soloAction: "keep" | "delete" = "keep", opts: { keepWorktree?: boolean; force?: boolean } = {}) {
     return this.locked([id], "end", async () => {
       const s = getSession(this.d.db, id);
       if (!s) throw new Error(`Unknown session ${id}`);
       // Written down for the next devd: a restart mid-end (a deploy) leaves it behind and startup finishes it (endsInFlight.ts).
       putEndInFlight(this.d.db, id, soloAction, opts.keepWorktree ?? false, this.now());
-      try { await this.endLocked(s, soloAction, opts); }
+      try {
+        if (isMacSession(s)) await this.endMacLocked(s, opts);
+        else await this.endLocked(s, soloAction, opts);
+      }
       catch (e) {
         // The backup stops the container before archiving: a failed end must not leave the row saying "running"
         // (a resumed end's session was skipped by startup recovery, so nothing else would correct it).
         // Only a container docker reports as exited: "missing" is also any failed inspect (docker down, a timeout).
-        // Reading it must not replace the end's own error.
-        if (getSession(this.d.db, id)) {
+        // Reading it must not replace the end's own error. A Mac row has no container: it stays as it was.
+        if (!isMacSession(s) && getSession(this.d.db, id)) {
           try { if (await containerState(s.container) === "exited") updateSession(this.d.db, id, { status: "stopped" }); }
           catch (inspectErr) { console.error(`after the failed end of ${id}, reading its container failed:`, inspectErr); }
         }
@@ -1909,6 +1915,29 @@ export class SessionManager {
       }
       finally { deleteEndInFlight(this.d.db, id); }
     });
+  }
+
+  /** A Mac session ends on the Mac: the listener stops its tmux session and removes the worktree (unless kept), and
+   *  refuses uncommitted changes unless forced. Only then does devd let go of its side: the transcript record, the
+   *  lease, the row and its hook secret. There is no container, Borg backup, dind or own bare clone to handle. A
+   *  refusal (or the Mac not answering) leaves everything as it was, so the owner can commit, force or retry. */
+  private async endMacLocked(s: SessionRow, opts: { keepWorktree?: boolean; force?: boolean }) {
+    const id = s.id;
+    const mac = this.d.mac;
+    if (!mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
+    mac.requireOnline();
+    const force = opts.force ?? false;
+    const r = await mac.end(id, { force, keepWorktree: opts.keepWorktree ?? false });
+    this.revokeShares(id);
+    await this.killSshAgent(id);
+    this.d.releaseThread?.(id, true);
+    this.keepTranscript(s, this.keepChats(id), false, r.keptWorktree);
+    deleteGitStat(this.d.db, id);
+    // As on the VPS: the Mac side is already gone, so a failed release must not leave an orphaned row.
+    try { releaseLeasesForSession(this.d.db, id, this.now()); }
+    catch (e) { console.error(`release lease for ${id} failed:`, e); }
+    deleteSession(this.d.db, id);
+    logEvent(this.d.db, id, "end", { host: "mac", force });
   }
 
   private async endLocked(s: SessionRow, soloAction: "keep" | "delete", opts: { keepWorktree?: boolean }) {

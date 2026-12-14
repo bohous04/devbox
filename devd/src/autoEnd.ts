@@ -1,12 +1,15 @@
 import type { Database } from "bun:sqlite";
 import { getSession, logEvent, type SessionRow } from "./db";
 import { worktreeChanges } from "./git";
+import { isMacSession } from "./macGate";
 
 export interface AutoEndDeps {
   db: Database;
   end: (id: string, soloAction?: "keep" | "delete", opts?: { keepWorktree?: boolean }) => Promise<void>;
   /** Working tree status; injectable only for tests, production code keeps the default. */
   changes?: (dir: string) => Promise<string[] | null>;
+  /** A Mac session's worktree state, read on the Mac (null: unreadable). Not given = unknown, so the worktree stays. */
+  macChanges?: (s: SessionRow) => Promise<string[] | null>;
 }
 
 // Cleanup after scheduled runs. The input is the ids of sessions that have just been sent
@@ -29,18 +32,27 @@ export interface AutoEndDeps {
 /** Ends one session the way cron cleanup does: a worktree with changes (or one whose state is unknown) is kept.
  *  Throws when `end` fails. Also used by the scheduler for a run that could not start. */
 export async function endSessionKeepingWork(d: AutoEndDeps, s: SessionRow, reason: string): Promise<void> {
-  const changes = d.changes ?? worktreeChanges;
   // `null` = the state could not be determined. Treated as "something may be left": a needlessly
   // kept directory is a nuisance, silently deleted work is a loss.
-  const dirt = s.worktree ? await changes(s.worktree) : [];
-  const keepWorktree = s.worktree != null && (dirt === null || dirt.length > 0);
+  let dirt: string[] | null, keepWorktree: boolean, worktree: string | null | undefined;
+  if (isMacSession(s)) {
+    // Every Mac session has a worktree of its own, on the Mac.
+    worktree = s.local_worktree;
+    dirt = await (d.macChanges?.(s) ?? Promise.resolve(null));
+    keepWorktree = dirt === null || dirt.length > 0;
+  } else {
+    const changes = d.changes ?? worktreeChanges;
+    worktree = s.worktree;
+    dirt = s.worktree ? await changes(s.worktree) : [];
+    keepWorktree = s.worktree != null && (dirt === null || dirt.length > 0);
+  }
   // Log BEFORE ending: `end` deletes the session row, but events survive, so the Log
   // then shows that cron, not a human, was behind the session's disappearance.
   logEvent(d.db, s.id, "auto_end", { project: s.project, repo: s.repo, reason });
   if (keepWorktree) {
     // Without this row a scheduled run would leave behind a directory nobody knows about.
     logEvent(d.db, s.id, "auto_end_kept", {
-      worktree: s.worktree,
+      worktree,
       reason: dirt === null ? "status-unknown" : "dirty",
       // A sample of the changes, so the Log shows what it is about; the full listing can be long.
       changes: dirt?.length ?? null, sample: dirt?.slice(0, 10) ?? null,

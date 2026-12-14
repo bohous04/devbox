@@ -1354,10 +1354,13 @@ export function createApp(d: ApiDeps): Hono {
   // End may wait tens of minutes for the offsite backup (storageGuard.ts). The client must not
   // hang: after endSyncWaitMs() it gets 202 and End finishes in the background — it keeps holding the "end"
   // lock (second click = "end already running"), the result arrives as a notification.
+  // `force` ends a Mac session whose worktree has uncommitted changes; without it they are a 409 "uncommitted" with
+  // the files, for the clients to ask about.
   app.post("/api/sessions/:id/end", async (c) => {
     const id = c.req.param("id");
-    const body = (await c.req.json().catch(() => ({}))) as { soloAction?: "keep" | "delete" };
-    const p = d.mgr.end(id, body.soloAction ?? "keep");
+    const body = (await c.req.json().catch(() => ({}))) as { soloAction?: "keep" | "delete"; force?: unknown };
+    if (body.force !== undefined && typeof body.force !== "boolean") return c.json({ error: "force must be a boolean" }, 400);
+    const p = d.mgr.end(id, body.soloAction ?? "keep", { force: body.force ?? false });
     const first = await Promise.race([
       p.then(() => null, (e: unknown) => e as Error),
       Bun.sleep(endSyncWaitMs()).then(() => "pending" as const),
@@ -1367,6 +1370,10 @@ export function createApp(d: ApiDeps): Hono {
         (e: Error) => { console.error(`background end ${id} failed:`, e); d.notify("Ending session failed", `${id}: ${e.message}`); });
       return c.json({ pending: true }, 202);
     }
+    if (first instanceof ListenerError && first.status === 409 && first.code === "uncommitted" && first.files) {
+      return c.json({ error: `${id} has uncommitted changes`, code: "uncommitted", files: first.files, message: first.files.join("\n") }, 409);
+    }
+    if (first instanceof ListenerError || first instanceof MacOfflineError || first instanceof MacUnavailableError) return macFailure(c, first);
     if (first) return busy(c, first) ?? c.json({ error: first.message }, 404);
     return c.body(null, 204);
   });

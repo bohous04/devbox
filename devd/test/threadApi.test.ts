@@ -702,6 +702,17 @@ test("a working session with uncommitted changes asks one question naming both",
   });
 });
 
+test("settling a Mac session with uncommitted changes asks first, naming its worktree on the Mac", async () => {
+  const seen: string[] = [];
+  const t = setup({ worktree: async (s) => { seen.push(s.id); return { changes: ["?? a.txt"], unpushed: null }; } });
+  t.db.run("UPDATE sessions SET host='mac', local_worktree=?, branch=? WHERE id=?",
+    ["/Users/o/My-Repositories/.devbox-worktrees/tmux-1", "session/tmux-1", TMUX.id]);
+  const r = await t.a.fetch(req("POST", `/api/sessions/${TMUX.id}/settle`));
+  expect(r.status).toBe(409);
+  expect(await r.json()).toEqual({ error: "uncommitted-changes", message: "Uncommitted changes stay on disk at /Users/o/My-Repositories/.devbox-worktrees/tmux-1. End it?" });
+  expect(seen).toEqual([TMUX.id]);
+});
+
 test("a snoozed session whose agent works still asks before a settle ends it (the shelf does not hide the run)", async () => {
   const t = setup();
   t.inbox.snooze(CHAT.id, 1_000_000 + 86_400_000, "time");

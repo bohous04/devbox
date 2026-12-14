@@ -471,13 +471,13 @@ const inbox: Inbox = new Inbox({
   end: async (id, reason) => {
     const s = getSession(db, id);
     if (!s) throw new Error(`session ${id} no longer exists`);
-    try { await endSessionKeepingWork({ db, end: (i, soloAction, opts) => mgr.end(i, soloAction, opts) }, s, `settled-${reason}`); }
+    try { await endSessionKeepingWork({ db, end: (i, soloAction, opts) => mgr.end(i, soloAction, opts), macChanges: macWorktreeChanges }, s, `settled-${reason}`); }
     catch (e) {
       notify(`${s.project}/${s.repo}`, `Ending the settled session failed, it is back in the inbox: ${(e as Error).message}`);
       throw e;
     }
   },
-  worktreeChanges: (s) => (s.worktree ? worktreeChanges(s.worktree) : Promise.resolve([])),
+  worktreeChanges: (s) => (isMacSession(s) ? macWorktreeChanges(s) : s.worktree ? worktreeChanges(s.worktree) : Promise.resolve([])),
 });
 // PR watch (prWatch.ts): the PR of each session's pushed branch, GitHub through the host's `gh`, Gitea through its API.
 const prWatch: PrWatch = new PrWatch({
@@ -607,6 +607,13 @@ const macHost = new MacHost({
   codexSelect: () => codexAccounts.select(),
   log: (sessionId, type, data) => logEvent(db, sessionId, type, data),
 });
+// A Mac worktree's uncommitted changes, read on the Mac. Like worktreeChanges on the VPS (a failed git status), a Mac
+// that cannot say (offline, a listener refusal) is logged and answers null, "unknown": the inbox holds an automatic
+// settle, a settle asks first, and a settle's end keeps the worktree. Never "clean".
+const macWorktreeChanges = async (s: SessionRow): Promise<string[] | null> => {
+  try { macHost.requireOnline(); return await macHost.changes(s.id); }
+  catch (e) { console.error(`reading the Mac worktree of ${s.id} failed: ${(e as Error).message}`); return null; }
+};
 const mgr = new SessionManager({
   mac: macHost,
   // Session time zone: DEVD_TZ, otherwise the host zone (not UTC — see sessions.ts).
@@ -1142,7 +1149,9 @@ const apiDeps: ApiDeps = {
   links: bridgeLinks, threads: threadStore, bus, inbox, switcher: chatSwitch, bridgeVersion: (id) => chatSwitch.bridgeVersion(id),
   mirror: transcriptMirror,
   untilReset: (s) => untilReset(s, resetDeps({ db, threads: threadStore, codexAccounts }), Date.now()),
-  worktree: async (s) => s.worktree
+  // A Mac worktree's unpushed commits are not read: null leaves them out of the settle's question.
+  worktree: async (s) => isMacSession(s) ? { changes: await macWorktreeChanges(s), unpushed: null }
+    : s.worktree
     ? { changes: await worktreeChanges(s.worktree), unpushed: await unpushedCommits(s.worktree) }
     : { changes: [], unpushed: null },
   codexUsage: { view: () => buildCodexView(db) },
