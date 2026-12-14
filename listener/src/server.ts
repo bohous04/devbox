@@ -2,6 +2,8 @@ import { existsSync } from "node:fs";
 import type { DbRequestReq } from "./dbPrompt";
 import { mapPath, type Actions, type NotifySession } from "./actions";
 import type { ListenerConfig } from "./config";
+import { MacHostError, type Runner } from "./git";
+import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
 
 // Allowed target for /open-url: only http(s) to a tailnet/private/loopback host
@@ -39,9 +41,19 @@ export function parseSession(v: unknown): NotifySession | undefined {
 // Bun.serve also passes the server object to the handler — the source address of the
 // request can be read from it (requestIP). The type is narrowed to the one thing we need from it, so it can
 // be faked in tests without a whole Bun server.
-export interface RequestSource { requestIP?(req: Request): { address: string } | null }
+export interface RequestSource { requestIP?(req: Request): { address: string } | null; timeout?(req: Request, seconds: number): void }
 
-export function createListener(cfg: ListenerConfig, actions: Actions) {
+export interface MacOps { run: Runner }
+
+function macError(e: unknown): Response {
+  if (e instanceof MacHostError) {
+    return Response.json({ error: e.message, code: e.code, ...(e.files ? { files: e.files } : {}) }, { status: e.status });
+  }
+  throw e;
+}
+
+export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacOps) {
+  const notConfigured = () => Response.json({ error: "Mac sessions are not configured on this listener", code: "not-configured" }, { status: 503 });
   return {
     async fetch(req: Request, server?: RequestSource): Promise<Response> {
       const url = new URL(req.url);
@@ -79,11 +91,32 @@ export function createListener(cfg: ListenerConfig, actions: Actions) {
         }
         return new Response(null, { status: 404 });
       }
+      if (req.method === "GET" && (url.pathname === "/projects" || url.pathname.startsWith("/sessions"))) {
+        if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
+          return Response.json({ error: "unauthorized" }, { status: 401 });
+        }
+        if (!mac || url.pathname !== "/projects") return notConfigured();
+        try { return Response.json(await listProjects(cfg.mac, mac.run)); } catch (e) { return macError(e); }
+      }
       if (req.method !== "POST") return new Response(null, { status: 405 });
       if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
       const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+      if (url.pathname === "/projects" || url.pathname === "/projects/clone") {
+        if (!mac) return notConfigured();
+        try {
+          if (url.pathname === "/projects") {
+            if (typeof body?.name !== "string") throw new MacHostError(400, "bad-request", "missing name");
+            return Response.json(await createProject(cfg.mac, mac.run, body.name), { status: 201 });
+          }
+          if (typeof body?.repo !== "string" || typeof body.cloneUrl !== "string") {
+            throw new MacHostError(400, "bad-request", "missing repo or cloneUrl");
+          }
+          server?.timeout?.(req, 0); // a first clone can outlast Bun's idle timeout
+          return Response.json(await ensureClone(cfg.mac, mac.run, body.repo, body.cloneUrl));
+        } catch (e) { return macError(e); }
+      }
       if (url.pathname === "/open") {
         if (!body || typeof body.path !== "string") return Response.json({ error: "missing path" }, { status: 400 });
         const mapped = mapPath(cfg.mappings, body.path);

@@ -3,15 +3,50 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export interface Mapping { from: string; to: string }
-export interface ListenerConfig { token: string; host: string; port: number; mappings: Mapping[]; dashboardUrl?: string }
+export interface MacConfig {
+  projectRoots: string[];
+  worktreeRoot: string;
+  sessionsDir: string;
+  claudePoolDir: string;
+  codexPoolDir: string;
+  tmuxBin: string;
+  tmuxSocket: string;
+  claudeBin: string;
+  codexBin: string;
+  gitBin: string;
+  pythonBin: string;
+  claudeSettingsBase: string;
+  disabledPlugins: string[];
+  sessionPath?: string; // absent = read from the login shell at start
+}
+export interface ListenerConfig { token: string; host: string; port: number; mappings: Mapping[]; dashboardUrl?: string; mac: MacConfig }
 export class ListenerConfigError extends Error {}
 
 const DEFAULT_PATH = join(homedir(), ".config", "devbox-listener", "config.json");
 const DEFAULT_MAPPINGS: Mapping[] = [{ from: "/srv/dev", to: "/Volumes/dev" }];
 
+function macDefaults(home: string): MacConfig {
+  return {
+    projectRoots: [join(home, "My-Repositories")],
+    worktreeRoot: join(home, "My-Repositories", ".devbox-worktrees"),
+    sessionsDir: join(home, ".devbox", "sessions"),
+    claudePoolDir: join(home, ".claude-pool", "accounts"),
+    codexPoolDir: join(home, ".codex-pool", "accounts"),
+    tmuxBin: "/opt/homebrew/bin/tmux",
+    tmuxSocket: "devbox",
+    claudeBin: "/opt/homebrew/bin/claude",
+    codexBin: "/opt/homebrew/bin/codex",
+    gitBin: "/usr/bin/git",
+    pythonBin: "/usr/bin/python3",
+    claudeSettingsBase: join(home, ".claude", "settings.json"),
+    disabledPlugins: ["lnrt-mcp@lnrt-marketplace", "warp@claude-code-warp"],
+  };
+}
+
 export function loadListenerConfig(
   env: Record<string, string | undefined> = process.env,
   filePath: string = DEFAULT_PATH,
+  home: string = homedir(),
 ): ListenerConfig {
   let file: Partial<ListenerConfig> = {};
   if (existsSync(filePath)) {
@@ -30,5 +65,6 @@ export function loadListenerConfig(
     port,
     mappings: Array.isArray(file.mappings) ? file.mappings : DEFAULT_MAPPINGS,
     dashboardUrl: env.DEVBOX_DASHBOARD_URL || file.dashboardUrl || undefined,
+    mac: { ...macDefaults(home), ...file.mac },
   };
 }

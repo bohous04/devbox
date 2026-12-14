@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { loadListenerConfig } from "../src/config";
 import { createListener, allowedPreviewUrl } from "../src/server";
 import type { Actions } from "../src/actions";
 import type { SshApprovalAnswer, SshApprovalReq } from "../src/sshPrompt";
 
-const cfg = { token: "secret", host: "127.0.0.1", port: 7777, mappings: [{ from: "/srv/dev", to: "/Volumes/dev" }] };
+const cfg = { token: "secret", host: "127.0.0.1", port: 7777, mappings: [{ from: "/srv/dev", to: "/Volumes/dev" }],
+  mac: loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", "/Users/o").mac };
 function fixture() {
   const opened: string[] = []; const notified: [string, string, unknown][] = [];
   const threads: string[] = []; const focused: string[] = []; const attached: string[] = []; let dashboardOpened = 0;
@@ -283,4 +285,31 @@ test("ssh-approval passes custom, 960-minute and permanent decisions through", a
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(answer);
   }
+});
+
+test("project routes need the token and map MacHostError to its status", async () => {
+  const { app } = fixture();
+  const auth = { authorization: "Bearer secret" };
+  expect((await app.fetch(new Request("http://l/projects"))).status).toBe(401);
+  expect((await app.fetch(new Request("http://l/sessions/x"))).status).toBe(401);
+  const off = await app.fetch(new Request("http://l/projects", { headers: auth }));
+  expect(off.status).toBe(503);
+  expect(await off.json()).toMatchObject({ code: "not-configured" });
+
+  // /Users/o/My-Repositories does not exist, so listing and cloning refuse with 409 no-project-root.
+  const mac = createListener(cfg, { ...({} as Actions) }, { run: async () => { throw new Error("git must not run"); } });
+  const post = (path: string, body: unknown, server?: { timeout: (r: Request, s: number) => void }) =>
+    mac.fetch(new Request(`http://l${path}`, { method: "POST", headers: auth, body: JSON.stringify(body) }), server);
+  const list = await mac.fetch(new Request("http://l/projects", { headers: auth }));
+  expect(list.status).toBe(409);
+  expect(await list.json()).toMatchObject({ code: "no-project-root" });
+  const noName = await post("/projects", {});
+  expect(noName.status).toBe(400);
+  expect(await noName.json()).toMatchObject({ code: "bad-request" });
+  const unsafe = await post("/projects", { name: "a b" });
+  expect(unsafe.status).toBe(400);
+  const timeouts: number[] = [];
+  const clone = await post("/projects/clone", { repo: "web", cloneUrl: "https://github.com/o/web.git" }, { timeout: (_r, s) => timeouts.push(s) });
+  expect(clone.status).toBe(409);
+  expect(timeouts).toEqual([0]);
 });

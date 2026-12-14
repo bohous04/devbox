@@ -41,3 +41,17 @@ test("dashboardUrl is read from file and env, default undefined", () => {
   writeFileSync(p, JSON.stringify({ token: "t" }));
   expect(loadListenerConfig({}, p).dashboardUrl).toBeUndefined();
 });
+
+test("mac config defaults resolve under HOME", () => {
+  const c = loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", "/Users/o");
+  expect(c.mac).toMatchObject({ projectRoots: ["/Users/o/My-Repositories"], worktreeRoot: "/Users/o/My-Repositories/.devbox-worktrees",
+    sessionsDir: "/Users/o/.devbox/sessions", tmuxSocket: "devbox", disabledPlugins: ["lnrt-mcp@lnrt-marketplace", "warp@claude-code-warp"] });
+});
+
+test("a mac block in the file overrides single fields only", () => {
+  const p = join(dir(), "config.json");
+  writeFileSync(p, JSON.stringify({ token: "t", mac: { projectRoots: ["/x"] } }));
+  const c = loadListenerConfig({}, p, "/Users/o");
+  expect(c.mac.projectRoots).toEqual(["/x"]);
+  expect(c.mac.tmuxSocket).toBe("devbox");
+});
