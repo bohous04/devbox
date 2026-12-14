@@ -5,6 +5,10 @@ import SwiftUI
 /// picking a repo), then Open/Start (+ "New session", only when the repo already has a session). Pure functions are
 /// in `NewSessionLogic.swift`, the network calls in `SessionActions.tree/openSession/openSolo`.
 ///
+/// Where: VPS (the cascade above) or Mac, mirroring the dashboard's New session page. On the Mac the source is a new
+/// local project, a folder already on the Mac, or a devbox repo (the same cascade, cloned onto the Mac on first use);
+/// a Mac session is always new and always tmux, and runs Claude or Codex only (`SessionActions.openMacSession`).
+///
 /// Unlike the web (where `NewSession` stays permanently mounted and fetches the tree only once
 /// per page lifetime) this sheet refetches the tree on EVERY open — SwiftUI `.sheet`
 /// creates a new view instance on each presentation, so `@State` would not persist anyway, and
@@ -27,6 +31,17 @@ struct NewSessionSheet: View {
     @State private var chatId: String?
     @State private var err: String?
     @State private var busy = false
+    @State private var host: SessionHost = .vps
+    /// The Mac's project folders, read when Mac is picked; devd's or the listener's refusal otherwise.
+    @State private var mac: MacProjectsList?
+    @State private var macErr: String?
+    /// The folder on the Mac picked as the source; picking a devbox repo clears it, and the other way round.
+    @State private var macPath: String?
+    @State private var newName = ""
+    @State private var creating = false
+    @State private var createErr: String?
+    /// Why the preselected agent is not the remembered one (the Mac runs Claude and Codex only).
+    @State private var agentNotice: String?
 
     private var folders: [String] {
         tree.map(NewSessionLogic.folderChoices) ?? []
@@ -39,7 +54,16 @@ struct NewSessionSheet: View {
 
     private var repos: [NewSessionLogic.RepoChoice] {
         guard let tree, !folder.isEmpty, !project.isEmpty else { return [] }
-        return NewSessionLogic.repoChoices(tree, folder: folder, project: project)
+        let all = NewSessionLogic.repoChoices(tree, folder: folder, project: project)
+        // devd runs no scratch workspace on the Mac.
+        return host == .mac ? all.filter { $0.value != NewSessionLogic.SOLO } : all
+    }
+
+    /// What a Mac start runs on; nil until a folder on the Mac or a devbox repo is picked.
+    private var macSource: MacSource? {
+        if let macPath { return .local(path: macPath) }
+        guard !repo.isEmpty else { return nil }
+        return .devbox(folder: folder, project: project, repo: repo, cloneUrl: selected?.cloneUrl)
     }
 
     private var selected: NewSessionLogic.RepoChoice? {
@@ -49,13 +73,30 @@ struct NewSessionSheet: View {
     /// Solo has no repo of its own and the server does not accept `fresh` for it (`openSolo`) — "New session"
     /// therefore makes sense only for a real repo, same as on the web.
     private var existing: [SessionLive] {
-        guard !repo.isEmpty, repo != NewSessionLogic.SOLO else { return [] }
+        guard host == .vps, !repo.isEmpty, repo != NewSessionLogic.SOLO else { return [] }
         return NewSessionLogic.sessionsFor(store.live?.sessions ?? [], project: project, repo: repo)
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("Where", selection: $host) {
+                        Text("VPS").tag(SessionHost.vps)
+                        Text("Mac").tag(SessionHost.mac)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(busy)
+                } footer: {
+                    Text(host == .mac ? "A terminal session on your Mac, with Claude or Codex." : "The agent runs in a container on the server.")
+                }
+                .onChange(of: host) { _, newHost in
+                    (folder, project, repo, macPath, msg, chatId, err, agentNotice) = ("", "", "", nil, nil, nil, nil, nil)
+                    if newHost == .mac { useOnMac(agent) }
+                }
+
+                if host == .mac { macSections }
+
                 Section {
                     Picker("Folder", selection: $folder) {
                         Text("—").tag("")
@@ -85,21 +126,50 @@ struct NewSessionSheet: View {
                     }
                     .disabled(project.isEmpty)
                     .onChange(of: repo) { _, newRepo in
-                        agent = NewSessionLogic.defaultAgentFor(tree ?? [], folder: folder, project: project, repo: newRepo)
+                        let remembered = NewSessionLogic.defaultAgentFor(tree ?? [], folder: folder, project: project, repo: newRepo)
+                        guard host == .mac else { agent = remembered; return }
+                        // Emptied by another folder or project, or by picking a folder on the Mac: nothing to preselect.
+                        guard !newRepo.isEmpty else { return }
+                        macPath = nil
+                        useOnMac(remembered)
                     }
 
-                    Picker("Agent", selection: $agent) {
-                        ForEach(AgentProfiles.ids, id: \.self) { id in
-                            let profile = AgentProfiles.profile(for: id)
-                            Text(profile.label + (profile.yolo ? " (yolo)" : "")).tag(id)
+                    if host == .vps {
+                        Picker("Agent", selection: $agent) {
+                            ForEach(AgentProfiles.ids, id: \.self) { id in
+                                let profile = AgentProfiles.profile(for: id)
+                                Text(profile.label + (profile.yolo ? " (yolo)" : "")).tag(id)
+                            }
                         }
+                        .disabled(repo.isEmpty)
                     }
-                    .disabled(repo.isEmpty)
+                } header: {
+                    if host == .mac { Text("devbox projects") }
+                } footer: {
+                    if host == .mac { Text("Cloned onto the Mac the first time a session starts there.") }
+                }
+
+                if host == .mac {
+                    Section {
+                        Picker("Agent", selection: Binding(get: { agent }, set: { agent = $0; agentNotice = nil })) {
+                            ForEach(NewSessionLogic.macAgents, id: \.self) { id in
+                                Text(AgentProfiles.profile(for: id).label).tag(id)
+                            }
+                        }
+                        .disabled(macSource == nil)
+                    } footer: {
+                        if let agentNotice { Text(agentNotice) }
+                    }
                 }
 
                 Section {
-                    Button(existing.isEmpty ? "Start" : "Open") { start(fresh: nil) }
-                        .disabled(repo.isEmpty || busy)
+                    if host == .mac {
+                        Button("Start on the Mac", action: startMac)
+                            .disabled(macSource == nil || busy)
+                    } else {
+                        Button(existing.isEmpty ? "Start" : "Open") { start(fresh: nil) }
+                            .disabled(repo.isEmpty || busy)
+                    }
                     if !existing.isEmpty {
                         Button("New session") { start(fresh: true) }
                             .disabled(repo.isEmpty || busy)
@@ -135,6 +205,55 @@ struct NewSessionSheet: View {
                 }
             }
             .task { await loadTree() }
+            .task(id: host) { if host == .mac { await loadMac() } }
+        }
+    }
+
+    /// A new local project and the folders already on the Mac. Picking one clears the devbox repo below.
+    @ViewBuilder private var macSections: some View {
+        Section {
+            TextField("Name", text: $newName, prompt: Text("my-project"))
+                .plainEntry()
+                .disabled(creating || busy)
+            Button(creating ? "Creating…" : "Create", action: createProject)
+                .disabled(creating || busy || mac == nil || newName.trimmingCharacters(in: .whitespaces).isEmpty)
+            if let createErr {
+                Text("Error: \(createErr)").font(.caption).foregroundStyle(.red)
+            }
+        } header: {
+            Text("New local project")
+        } footer: {
+            Text("A git folder on your Mac with one empty commit and no remote. Letters, digits, _ and - only.")
+        }
+
+        Section("On this Mac") {
+            if let macErr {
+                Text("Error: \(macErr)").font(.caption).foregroundStyle(.red)
+                Button("Retry") { Task { await loadMac() } }
+            } else if let mac {
+                if mac.projects.isEmpty {
+                    Text("No git folders in \(mac.roots.joined(separator: ", ")).").foregroundStyle(.secondary)
+                }
+                ForEach(NewSessionLogic.macChoices(mac), id: \.value) { c in
+                    Button { pickLocal(c.value) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(c.title).foregroundStyle(.primary)
+                                Text(c.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if macPath == c.value { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                        }
+                    }
+                    .disabled(busy)
+                    .accessibilityAddTraits(macPath == c.value ? .isSelected : [])
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Reading the Mac…").foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -146,6 +265,69 @@ struct NewSessionSheet: View {
             tree = try await actions.tree()
         } catch {
             err = errorText(error)
+        }
+    }
+
+    private func loadMac() async {
+        (mac, macErr) = (nil, nil)
+        do {
+            mac = try await actions.macProjects()
+        } catch {
+            macErr = errorText(error)
+        }
+    }
+
+    /// The agent a Mac start uses; a replaced one is named under the picker, never swapped silently.
+    private func useOnMac(_ wanted: AgentName) {
+        let r = NewSessionLogic.macAgentFor(wanted)
+        (agent, agentNotice) = (r.agent, r.notice)
+    }
+
+    private func pickLocal(_ path: String) {
+        macPath = path
+        folder = ""
+        useOnMac(agent)
+    }
+
+    private func createProject() {
+        let name = newName.trimmingCharacters(in: .whitespaces)
+        guard let list = mac, !name.isEmpty, !creating else { return }
+        (creating, createErr) = (true, nil)
+        Task {
+            do {
+                let made = try await actions.createMacProject(name: name)
+                mac = MacProjectsList(roots: list.roots, projects: list.projects + [made], skipped: list.skipped)
+                newName = ""
+                pickLocal(made.path)
+            } catch {
+                createErr = errorText(error)
+            }
+            creating = false
+        }
+    }
+
+    /// Always a new tmux session (devd refuses anything else for the Mac).
+    private func startMac() {
+        guard let source = macSource, !busy else { return }
+        (err, msg, chatId, busy) = (nil, nil, nil, true)
+        let capturedAgent = agent
+        Task {
+            do {
+                // The first start of a devbox repo on the Mac clones it there, which runs for minutes before devd answers.
+                let result = try await actions.openMacSession(source: source, agent: capturedAgent, timeout: 900)
+                (macPath, repo) = (nil, "")
+                await onStarted()
+                switch NewSessionLogic.afterOpen(result) {
+                case .openChat(let id):
+                    openChat(id)
+                case .show(let text, let id):
+                    msg = text
+                    chatId = id
+                }
+            } catch {
+                err = errorText(error)
+            }
+            busy = false
         }
     }
 

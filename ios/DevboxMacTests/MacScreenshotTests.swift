@@ -269,7 +269,8 @@ final class MacScreenshotTests: XCTestCase {
     }
 
     /// New Session (MacNewSession.swift) on synthetic data: each page (a flat folder skips Project), devd's progress
-    /// mid-checkout and mid-clone, a refusal from devd on the Agent page, and the folders failing to load.
+    /// mid-checkout and mid-clone, a refusal from devd on the Agent page, and the folders failing to load. On the Mac:
+    /// the sources, a local folder's Agent page and its progress, and the Mac's folders failing to load.
     func testNewSessionSheet() throws {
         let state = MacAppState(isTestRun: false, isFixtureRun: true)
         state.appModel.reloadConfiguration()
@@ -288,10 +289,21 @@ final class MacScreenshotTests: XCTestCase {
              {"folder":"lumen","project":"lumen","soloAgent":null,"repos":[]}]
             """#.utf8))
         let actions = SessionActions(client: try XCTUnwrap(state.appModel.client))
+        let macList = MacProjectsList(roots: ["/Users/me/My-Repositories"], projects: [
+            MacProject(name: "devbox", path: "/Users/me/My-Repositories/devbox", origin: "https://github.com/me/devbox.git"),
+            MacProject(name: "notes", path: "/Users/me/My-Repositories/notes", origin: nil),
+        ], skipped: [])
         func sheet(_ picks: MacNewSession.Picks, _ phase: MacNewSession.Phase = .form) -> some View {
-            MacNewSessionSheet(actions: actions, onStarted: {}, onOpen: { _ in }, tree: tree, picks: picks, phase: phase)
+            MacNewSessionSheet(actions: actions, onStarted: {}, onOpen: { _ in }, tree: tree, mac: macList, picks: picks, phase: phase)
                 .environmentObject(live)
         }
+        var macSource = MacNewSession.Picks()
+        macSource.pick("mac", tree: tree, mac: macList)
+        var macLocal = macSource
+        macLocal.pick("/Users/me/My-Repositories/notes", tree: tree, mac: macList)
+        macLocal.agent = .codex
+        var macCheckout = MacNewSession.Tracker()
+        macCheckout.apply(OpenProgress(step: "worktree", phases: [.init(step: "worktree", startedAt: 0)], now: 1_400))
         // devd's step times: the fetch took 1.2 s, the checkout has run 3.4 s; the clone 47.8 s so far.
         var checkout = MacNewSession.Tracker()
         checkout.apply(OpenProgress(step: "fetch"))
@@ -310,7 +322,13 @@ final class MacScreenshotTests: XCTestCase {
         let failing = SessionActions(client: DevdClient(endpoints: DevdEndpoints(cfBase: nil, cfId: nil, cfSecret: nil,
                                                                                  tailnetBase: URL(string: "http://127.0.0.1:9")!)))
         for look in ["light", "dark"] {
-            try shootView(sheet(.init()), name: "new-session-folder-\(look)", look: look)
+            try shootView(sheet(.init()), name: "new-session-where-\(look)", look: look)
+            try shootView(sheet(.init(folder: "", project: "", page: .folder)), name: "new-session-folder-\(look)", look: look)
+            try shootView(sheet(macSource), name: "new-session-mac-source-\(look)", look: look)
+            try shootView(sheet(macLocal), name: "new-session-mac-agent-\(look)", look: look)
+            try shootView(sheet(macLocal, .working(macCheckout)), name: "new-session-mac-progress-\(look)", look: look)
+            try shootView(MacNewSessionSheet(actions: failing, onStarted: {}, onOpen: { _ in }, tree: tree, picks: macSource).environmentObject(live),
+                          name: "new-session-mac-failed-\(look)", look: look, settle: 3)
             try shootView(sheet(.init(folder: "acme", project: "", page: .project)), name: "new-session-project-\(look)", look: look)
             try shootView(sheet(.init(folder: "orchard", project: "orchard", page: .repo)), name: "new-session-repo-\(look)", look: look)
             try shootView(sheet(agent), name: "new-session-agent-\(look)", look: look)

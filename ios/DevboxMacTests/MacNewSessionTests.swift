@@ -22,11 +22,26 @@ final class MacNewSessionTests: XCTestCase {
 
     private struct Live: RepoKeyed { let id: String; let project: String; let repo: String }
 
-    /// A folder with projects: Folder → Project → Repo → Agent, and Back retraces each page.
+    /// The Mac's project folders (`GET /api/mac/projects`): one pushed to a remote, one local only.
+    private let list = MacProjectsList(roots: ["/r"], projects: [
+        MacProject(name: "male-ja", path: "/r/male-ja", origin: "git@github.com:me/male-ja.git"),
+        MacProject(name: "notes", path: "/r/notes", origin: nil),
+    ], skipped: [])
+
+    /// "Where" answered VPS: the Folder page, as the sheet was before it had a Where page.
+    private func vps() -> N.Picks {
+        var p = N.Picks()
+        p.pick("vps", tree: tree)
+        return p
+    }
+
+    /// A folder with projects: Where → Folder → Project → Repo → Agent, and Back retraces each page.
     func testPagesWithAProjectStep() {
         var p = N.Picks()
-        XCTAssertEqual(p.page, .folder)
+        XCTAssertEqual(p.page, .host)
         XCTAssertFalse(p.back(tree: tree), "Back on the first page is the sheet's Cancel")
+        p.pick("vps", tree: tree)
+        XCTAssertEqual(p.page, .folder)
         p.pick("acme", tree: tree)
         XCTAssertEqual(p.page, .project)
         XCTAssertEqual(p.project, "")
@@ -42,11 +57,14 @@ final class MacNewSessionTests: XCTestCase {
         XCTAssertTrue(p.back(tree: tree))
         XCTAssertEqual(p.page, .folder)
         XCTAssertEqual(p.folder, "acme", "Back keeps what was picked, so its row is highlighted again")
+        XCTAssertTrue(p.back(tree: tree))
+        XCTAssertEqual(p.page, .host, "the VPS's Folder page goes back to Where")
+        XCTAssertFalse(p.back(tree: tree))
     }
 
     /// A folder whose only project is itself (a flat folder) skips the Project page, forward and back.
     func testFlatFolderSkipsTheProjectPage() {
-        var p = N.Picks()
+        var p = vps()
         p.pick("orchard", tree: tree)
         XCTAssertEqual(p.page, .repo)
         XCTAssertEqual(p.project, "orchard")
@@ -60,7 +78,7 @@ final class MacNewSessionTests: XCTestCase {
 
     /// Picking another folder forgets the project and repo picked under the old one.
     func testAnotherFolderStartsOver() {
-        var p = N.Picks()
+        var p = vps()
         p.pick("acme", tree: tree)
         p.pick("shop", tree: tree)
         p.pick("web", tree: tree)
@@ -75,7 +93,7 @@ final class MacNewSessionTests: XCTestCase {
 
     /// Each repo says whether it is cloned and how many sessions it has; the old layout says sessions share its files.
     func testRepoRowsCarryTheirContext() {
-        var p = N.Picks()
+        var p = vps()
         p.pick("acme", tree: tree)
         p.pick("shop", tree: tree)
         let sessions = [Live(id: "dev-shop-web", project: "shop", repo: "web"), Live(id: "dev-shop-web-2", project: "shop", repo: "web")]
@@ -84,12 +102,12 @@ final class MacNewSessionTests: XCTestCase {
             .init(value: "web", title: "web", detail: "Cloned · 2 sessions"),
             .init(value: NewSessionLogic.SOLO, title: "Scratch workspace", detail: "No repo, an empty workspace"),
         ])
-        var o = N.Picks()
+        var o = vps()
         o.pick("orchard", tree: tree)
         XCTAssertEqual(N.choices(o, tree: tree, sessions: [Live(id: "dev-orchard-sync", project: "orchard", repo: "sync")]).first,
                        .init(value: "sync", title: "sync", detail: "Cloned · 1 session · shares its working directory"))
-        XCTAssertEqual(N.choices(N.Picks(), tree: tree, sessions: [Live]()).map(\.detail), ["2 projects", "1 repo"])
-        var a = N.Picks()
+        XCTAssertEqual(N.choices(vps(), tree: tree, sessions: [Live]()).map(\.detail), ["2 projects", "1 repo"])
+        var a = vps()
         a.pick("orchard", tree: tree)
         a.pick("sync", tree: tree)
         XCTAssertEqual(N.choices(a, tree: tree, sessions: [Live]()).compactMap(\.detail), [], "nothing remembered: Claude is only the default")
@@ -101,7 +119,7 @@ final class MacNewSessionTests: XCTestCase {
     /// The values picked on the pages are the ones sent, and a session is always created: `fresh: true`, never the
     /// unset `fresh` with which devd rejoins the repo's existing session.
     func testCreateSendsThePicksAndAlwaysCreates() async throws {
-        var p = N.Picks()
+        var p = vps()
         p.pick("acme", tree: tree)
         p.pick("shop", tree: tree)
         p.pick("api", tree: tree)
@@ -120,7 +138,7 @@ final class MacNewSessionTests: XCTestCase {
                                                           "cloneUrl": "https://git.example/acme/api.git", "fresh": true,
                                                           "requestId": "r1"] as NSDictionary)
 
-        var s = N.Picks()
+        var s = vps()
         s.pick("acme", tree: tree)
         s.pick("tools", tree: tree)
         s.pick(NewSessionLogic.SOLO, tree: tree)
@@ -130,6 +148,196 @@ final class MacNewSessionTests: XCTestCase {
                        ["folder": "acme", "project": "tools", "agent": "claude", "solo": true] as NSDictionary,
                        "a scratch workspace is always a new one; devd takes no fresh for it")
         XCTAssertNil(N.request(N.Picks(), tree: tree), "nothing to send before the Agent page")
+    }
+
+    /// On the Mac, Picks that chose the local folder "notes" and Codex.
+    private var macLocalPicks: N.Picks {
+        var p = N.Picks()
+        p.pick("mac", tree: tree, mac: list)
+        p.pick("/r/notes", tree: tree, mac: list)
+        p.agent = .codex
+        return p
+    }
+
+    private let openResult = Data(#"""
+        {"session":{"id":"dev-mac-notes","folder":"mac","project":"mac","repo":"notes","container":"","status":"running","solo":0},"created":true}
+        """#.utf8)
+
+    func testMacFlowStartsWithWhereAndOffersThreeSources() {
+        var p = MacNewSession.Picks()
+        XCTAssertEqual(p.page, .host)
+        XCTAssertEqual(N.choices(p, tree: tree, sessions: [Live]()).map(\.title), ["VPS", "Mac"])
+        XCTAssertEqual(p.value(on: .host), "vps", "VPS stays the highlighted default")
+        p.pick("mac", tree: tree, mac: list)
+        XCTAssertEqual(p.page, .source)
+        XCTAssertEqual(p.host, .mac)
+        let choices = MacNewSession.choices(p, tree: tree, sessions: [SessionLive](), mac: list)
+        XCTAssertEqual(choices.map(\.title), ["New local project…", "male-ja", "notes", "devbox projects…"])
+        XCTAssertEqual(choices[1].detail, "/r/male-ja · git@github.com:me/male-ja.git")
+        XCTAssertEqual(choices[2].detail, "/r/notes · no remote", "a folder without an origin says so")
+        XCTAssertEqual(choices.map(\.value), [N.newLocalProject, "/r/male-ja", "/r/notes", N.devboxProjects])
+        XCTAssertEqual(N.choices(p, tree: tree, sessions: [Live]()), [], "no rows until the Mac's list is read")
+        XCTAssertTrue(p.back(tree: tree))
+        XCTAssertEqual(p.page, .host)
+    }
+
+    /// The new-project row opens the sheet's name field; it is not a pick. A path the Mac did not list is not one either.
+    func testSourcePageIgnoresTheNewProjectRowAndUnknownPaths() {
+        var p = N.Picks()
+        p.pick("mac", tree: tree, mac: list)
+        p.pick(N.newLocalProject, tree: tree, mac: list)
+        XCTAssertEqual(p.page, .source)
+        p.pick("/r/elsewhere", tree: tree, mac: list)
+        XCTAssertEqual(p.page, .source)
+        XCTAssertNil(p.macSource)
+        p.pick("/r/notes", tree: tree, mac: nil)
+        XCTAssertEqual(p.page, .source, "nothing is picked from a list not read yet")
+    }
+
+    func testLocalPickGoesToAgentWithOnlyClaudeAndCodex() {
+        var p = N.Picks()
+        p.pick("mac", tree: tree, mac: list)
+        p.pick("/r/notes", tree: tree, mac: list)
+        XCTAssertEqual(p.page, .agent)
+        XCTAssertEqual(p.macSource, .local(path: "/r/notes"))
+        XCTAssertEqual(N.choices(p, tree: tree, sessions: [Live](), mac: list).map(\.title), ["Claude Code", "Codex"])
+        XCTAssertEqual(NewSessionLogic.macAgents, [.claude, .codex])
+        XCTAssertEqual(p.agent, .claude)
+        XCTAssertNil(p.agentNotice)
+        XCTAssertEqual(p.value(on: .source), "/r/notes")
+        XCTAssertTrue(p.back(tree: tree))
+        XCTAssertEqual(p.page, .source, "a local folder's Agent page goes back to the Mac's list")
+        XCTAssertEqual(p.value(on: .source), "/r/notes", "its row is highlighted again")
+    }
+
+    func testDevboxPickOnMacWalksFolderProjectRepoThenAgent() throws {
+        var p = N.Picks()
+        p.pick("mac", tree: tree, mac: list)
+        p.pick(N.devboxProjects, tree: tree, mac: list)
+        XCTAssertEqual(p.page, .folder)
+        XCTAssertNil(p.macSource)
+        p.pick("acme", tree: tree)
+        XCTAssertEqual(p.page, .project)
+        p.pick("shop", tree: tree)
+        XCTAssertEqual(p.page, .repo)
+        XCTAssertEqual(N.choices(p, tree: tree, sessions: [Live]()).map(\.value), ["api", "web"],
+                       "no scratch workspace: devd runs no solo session on the Mac")
+        p.pick(NewSessionLogic.SOLO, tree: tree)
+        XCTAssertEqual(p.page, .repo, "the scratch workspace is not a pick on the Mac")
+        p.pick("web", tree: tree)
+        XCTAssertEqual(p.page, .agent)
+        XCTAssertEqual(p.macSource, .devbox(folder: "acme", project: "shop", repo: "web", cloneUrl: "https://git.example/acme/web.git"))
+        // web remembers Grok, which the Mac cannot run: Claude is picked and the sheet says so.
+        XCTAssertEqual(p.agent, .claude)
+        XCTAssertEqual(p.agentNotice, "Grok can't run on the Mac — picked Claude Code.")
+        XCTAssertEqual(N.choices(p, tree: tree, sessions: [Live]()).map(\.title), ["Claude Code", "Codex"])
+        XCTAssertEqual(try XCTUnwrap(N.request(p, tree: tree)),
+                       .init(folder: "acme", project: "shop", repo: "web", cloneUrl: "https://git.example/acme/web.git", agent: .claude,
+                             host: .mac, localPath: nil))
+        p.agent = .codex
+        XCTAssertNil(p.agentNotice, "the user's own pick needs no explanation")
+        XCTAssertTrue(p.back(tree: tree))
+        XCTAssertTrue(p.back(tree: tree))
+        XCTAssertTrue(p.back(tree: tree))
+        XCTAssertEqual(p.page, .folder)
+        XCTAssertTrue(p.back(tree: tree))
+        XCTAssertEqual(p.page, .source, "the Mac's Folder page goes back to the Mac's sources")
+        XCTAssertEqual(p.value(on: .source), N.devboxProjects)
+        p.pick("/r/notes", tree: tree, mac: list)
+        XCTAssertEqual([p.folder, p.project, p.repo], ["", "", ""], "a local folder forgets the devbox repo")
+        XCTAssertEqual(p.macSource, .local(path: "/r/notes"))
+    }
+
+    /// Changing Where starts over: nothing picked for one host carries to the other.
+    func testAnotherHostStartsOver() {
+        var p = vps()
+        p.pick("acme", tree: tree)
+        p.pick("shop", tree: tree)
+        p.pick("web", tree: tree)
+        XCTAssertEqual(p.agent, .grok)
+        for _ in 0..<4 { XCTAssertTrue(p.back(tree: tree)) }
+        XCTAssertEqual(p.page, .host)
+        p.pick("mac", tree: tree, mac: list)
+        XCTAssertEqual([p.folder, p.project, p.repo], ["", "", ""])
+        XCTAssertEqual(p.agent, .claude)
+        XCTAssertNil(p.macSource)
+        var u = N.Picks()
+        u.pick("unknown", tree: tree)
+        XCTAssertEqual(u.page, .host, "only VPS and Mac are places to run")
+    }
+
+    func testVpsFlowIsUnchangedAfterWhere() async throws {
+        var p = N.Picks()
+        p.pick("vps", tree: tree, mac: list)
+        XCTAssertEqual(p.page, .folder)
+        p.pick("orchard", tree: tree)
+        p.pick("sync", tree: tree)
+        p.agent = .grok
+        XCTAssertEqual(N.choices(p, tree: tree, sessions: [Live]()).count, AgentProfiles.ids.count, "the VPS offers every agent")
+        let request = try XCTUnwrap(N.request(p, tree: tree))
+        XCTAssertEqual(request.host, .vps)
+        XCTAssertNil(request.localPath)
+        MockURLProtocol.capturedRequests = []
+        MockURLProtocol.handler = { _ in .init(statusCode: 200, data: Data(#"""
+            {"session":{"id":"dev-orchard-sync","folder":"orchard","project":"orchard","repo":"sync","container":"c1","status":"running","solo":0},"created":true}
+            """#.utf8)) }
+        _ = try await N.create(request, actions: mockActions(), requestId: "r1")
+        XCTAssertEqual(MockURLProtocol.capturedRequests.count, 1)
+        // openSession's body: no host, no runtime, no localPath (openMacSession always sends host "mac" and runtime "tmux").
+        XCTAssertEqual(Self.body(try XCTUnwrap(MockURLProtocol.capturedRequests.first)) as NSDictionary,
+                       ["folder": "orchard", "project": "orchard", "repo": "sync", "agent": "grok",
+                        "cloneUrl": "https://git.example/orchard/sync.git", "fresh": true, "requestId": "r1"] as NSDictionary)
+        XCTAssertEqual(N.stages(p), N.Stage.allCases)
+    }
+
+    func testMacRequestCarriesLocalPath() async throws {
+        XCTAssertEqual(MacNewSession.request(macLocalPicks, tree: tree),
+                       .init(folder: "mac", project: "mac", repo: "notes", cloneUrl: nil, agent: .codex, host: .mac, localPath: "/r/notes"))
+        MockURLProtocol.capturedRequests = []
+        MockURLProtocol.handler = { [openResult] _ in .init(statusCode: 201, data: openResult) }
+        _ = try await N.create(try XCTUnwrap(N.request(macLocalPicks, tree: tree)), actions: mockActions(), requestId: "r1")
+        let sent = try XCTUnwrap(MockURLProtocol.capturedRequests.first)
+        XCTAssertEqual(sent.url?.path, "/api/sessions")
+        XCTAssertEqual(Self.body(sent) as NSDictionary, ["host": "mac", "localPath": "/r/notes", "agent": "codex", "runtime": "tmux",
+                                                          "fresh": true, "requestId": "r1"] as NSDictionary,
+                       "a local folder sends its path only: devd refuses a body naming two sources")
+    }
+
+    /// A devbox project on the Mac sends its folder, project, repo and clone URL with host "mac".
+    func testMacDevboxCreateSendsTheRepo() async throws {
+        let request = N.Request(folder: "acme", project: "shop", repo: "api", cloneUrl: "https://git.example/acme/api.git", agent: .claude,
+                                host: .mac, localPath: nil)
+        MockURLProtocol.capturedRequests = []
+        MockURLProtocol.handler = { [openResult] _ in .init(statusCode: 201, data: openResult) }
+        _ = try await N.create(request, actions: mockActions(), requestId: "r2")
+        XCTAssertEqual(Self.body(try XCTUnwrap(MockURLProtocol.capturedRequests.first)) as NSDictionary,
+                       ["host": "mac", "folder": "acme", "project": "shop", "repo": "api", "cloneUrl": "https://git.example/acme/api.git",
+                        "agent": "claude", "runtime": "tmux", "fresh": true, "requestId": "r2"] as NSDictionary)
+    }
+
+    /// devd refusing because the Mac is offline reaches the sheet with devd's own words, and is not an unknown outcome
+    /// (Create stays available once the Mac is back).
+    func testMacOfflineShowsDevdsReason() async throws {
+        MockURLProtocol.handler = { _ in .init(statusCode: 503, data: Data(#"{"error":"the Mac is offline: connection refused","code":"mac-offline"}"#.utf8)) }
+        do {
+            _ = try await N.create(try XCTUnwrap(N.request(macLocalPicks, tree: tree)), actions: mockActions(), requestId: "r3")
+            XCTFail("devd refused")
+        } catch {
+            XCTAssertEqual(errorText(error), "the Mac is offline: connection refused")
+            XCTAssertFalse(N.outcomeUnknown(error))
+        }
+    }
+
+    /// The progress page lists the steps devd takes for the host: a Mac start has no pull and no container, and a local
+    /// folder is not cloned.
+    func testMacProgressShowsOnlyTheMacSteps() {
+        XCTAssertEqual(N.stages(macLocalPicks), [.checkout, .ready])
+        var d = N.Picks()
+        d.pick("mac", tree: tree, mac: list)
+        d.pick(N.devboxProjects, tree: tree, mac: list)
+        d.pick("orchard", tree: tree)
+        d.pick("sync", tree: tree)
+        XCTAssertEqual(N.stages(d), [.repo, .checkout, .ready])
     }
 
     /// Arrows move the highlight among the visible rows and stop at the ends; the filter keeps the rows that match.
@@ -312,6 +520,11 @@ final class MacNewSessionTests: XCTestCase {
     func testKeysWalkThePages() throws {
         let h = try Host(tree: tree)
         defer { h.close() }
+        XCTAssertEqual(h.seen.page, .host)
+        // VPS is the first row and highlighted: Return picks it.
+        try h.press("\r", 36)
+        XCTAssertEqual(h.seen.page, .folder)
+        XCTAssertEqual(h.seen.host, .vps)
         // Folders sort acme, orchard: ↓ highlights orchard, the flat folder.
         try h.down()
         try h.press("\r", 36)
@@ -347,6 +560,7 @@ final class MacNewSessionTests: XCTestCase {
         let h = try Host(tree: many)
         defer { h.close() }
         try h.press("\r", 36)
+        try h.press("\r", 36)
         XCTAssertEqual(h.seen.page, .project)
         try h.press("7", 26)
         try h.press("\u{1b}", 53)
@@ -362,6 +576,7 @@ final class MacNewSessionTests: XCTestCase {
         }.joined(separator: ",") + "]").utf8))
         let h = try Host(tree: many)
         defer { h.close() }
+        try h.press("\r", 36)
         try h.press("\r", 36)
         XCTAssertEqual(h.seen.page, .project)
         try h.press("7", 26)
