@@ -148,14 +148,16 @@ payload="$(jq -nc \
 # a firewall silently drops SYN (2026-09-05, a session on a dind-net-* network), without it the hook hung
 # for the full 290 s and the agent looked busy after finishing. An overloaded devd does not trip this,
 # the kernel completes the handshake from the backlog even without the application.
+# Mac sessions prove themselves with a per-session secret; VPS containers never set it, so their request is unchanged.
+secret_h=(); [ -z "${DEVBOX_SESSION_SECRET:-}" ] || secret_h=(-H "x-devbox-session-secret: $DEVBOX_SESSION_SECRET")
 if [ "$event" = "stop" ]; then
-  resp="$(curl -sS --connect-timeout 3 -m 290 -X POST -H 'content-type: application/json' \
+  resp="$(curl -sS --connect-timeout 3 -m 290 -X POST -H 'content-type: application/json' "${secret_h[@]}" \
     -d "$payload" "${DEVD_URL%/}/api/agent-event" 2>/dev/null)" || exit 0
   # We print ONLY a blocking decision — neither {"ok":true} nor an error body belongs on stdout.
   printf '%s' "$resp" | jq -ce 'select(.decision == "block")' 2>/dev/null || true
   exit 0
 fi
 
-curl -sS -m 2 -X POST -H 'content-type: application/json' \
+curl -sS -m 2 -X POST -H 'content-type: application/json' "${secret_h[@]}" \
   -d "$payload" "${DEVD_URL%/}/api/agent-event" >/dev/null 2>&1 || true
 exit 0

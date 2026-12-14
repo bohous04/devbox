@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createApp } from "../src/api";
 import { AgentEventHub } from "../src/agentEvents";
-import { getHarvestState, insertSession, openDb, setHarvestState, type SessionRow } from "../src/db";
+import { getHarvestState, insertSession, openDb, setHarvestState, setMacSessionSecret, type SessionRow } from "../src/db";
 
 const ROW: SessionRow = {
   id: "dev-shop-cms", folder: "acme", project: "shop", repo: "cms", container: "dev-shop-cms",
@@ -18,7 +18,12 @@ const AGY_ROW: SessionRow = {
   ...ROW, id: "dev-g-h", container: "dev-g-h", project: "g", repo: "h", port_base: 40300, agent: "antigravity",
 };
 
-function app(extra: SessionRow[] = []) {
+const MAC_ROW: SessionRow = {
+  id: "dev-mac-notes", folder: "mac", project: "mac", repo: "notes", container: "", port_base: -1, status: "running", solo: 0,
+  created_at: 0, last_active_at: 0, important: 0, agent: "claude", host: "mac", local_path: "/Users/o/My-Repositories/notes", branch: "session/notes-1",
+};
+
+function app(extra: SessionRow[] = [], mirror?: { poke: (id: string) => void }) {
   const db = openDb(":memory:");
   insertSession(db, ROW);
   for (const r of extra) insertSession(db, r);
@@ -26,13 +31,16 @@ function app(extra: SessionRow[] = []) {
   const a = createApp({
     db, mgr: {} as never, cfg: { version: 1, settings: { autoStopHours: 4, portRangeStart: 40100, portsPerSession: 10, diskWarnPercent: 80 }, folders: {} },
     root: "/tmp", tree: async () => [], listener: {} as never, notify: () => {}, stats: () => ({ sessions: [], disk: {} }),
-    cloneQueue: {} as never, configRepo: {} as never, dashboardDir: "/tmp", agentEvents: hub,
+    cloneQueue: {} as never, configRepo: {} as never, dashboardDir: "/tmp", agentEvents: hub, mirror,
   } as never);
   return { a, db };
 }
 
 const post = (path: string, body: unknown) =>
   new Request(`http://x${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+const postH = (path: string, body: unknown, headers: Record<string, string>) =>
+  new Request(`http://x${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
 
 const SID = "01a0aaaa-bbbb-7ccc-8ddd-eeeeffff0000";
 
@@ -136,4 +144,46 @@ test("hook events of a chat session are ignored before metrics, critic and the h
   } finally {
     console.warn = origWarn;
   }
+});
+
+const SECRET = "f".repeat(64);
+const withSecret = (s: string) => ({ "x-devbox-session-secret": s });
+
+test("a Mac session's event needs its secret (403 without or with a wrong one); with it the hub gets the event", async () => {
+  const { a, db } = app([MAC_ROW]);
+  setMacSessionSecret(db, MAC_ROW.id, SECRET);
+  const ev = { sessionId: MAC_ROW.id, event: "stop" };
+  expect((await a.fetch(post("/api/agent-event", ev))).status).toBe(403);
+  expect((await a.fetch(postH("/api/agent-event", ev, withSecret("0".repeat(64))))).status).toBe(403);
+  expect((await a.fetch(postH("/api/agent-event", ev, withSecret("short")))).status).toBe(403);
+  expect((await a.fetch(postH("/api/agent-event", ev, withSecret(SECRET)))).status).toBe(200);
+});
+
+test("session_start of a Mac session is checked too", async () => {
+  const { a, db } = app([MAC_ROW]);
+  setMacSessionSecret(db, MAC_ROW.id, SECRET);
+  const ev = { sessionId: MAC_ROW.id, event: "session_start" };
+  expect((await a.fetch(post("/api/agent-event", ev))).status).toBe(403);
+  expect((await a.fetch(postH("/api/agent-event", ev, withSecret(SECRET)))).status).toBe(200);
+});
+
+test("a VPS session's event still needs no secret", async () => {
+  const { a } = app();
+  expect((await a.fetch(post("/api/agent-event", { sessionId: ROW.id, event: "stop" }))).status).toBe(200);
+});
+
+test("a Mac session without a stored secret is refused, never let through", async () => {
+  const { a } = app([MAC_ROW]);
+  expect((await a.fetch(post("/api/agent-event", { sessionId: MAC_ROW.id, event: "stop" }))).status).toBe(403);
+  expect((await a.fetch(postH("/api/agent-event", { sessionId: MAC_ROW.id, event: "stop" }, withSecret(SECRET)))).status).toBe(403);
+});
+
+test("a Mac event does not poke the transcript mirror; a VPS event does", async () => {
+  const poked: string[] = [];
+  const { a, db } = app([MAC_ROW], { poke: (id) => { poked.push(id); } });
+  setMacSessionSecret(db, MAC_ROW.id, SECRET);
+  await a.fetch(postH("/api/agent-event", { sessionId: MAC_ROW.id, event: "stop" }, withSecret(SECRET)));
+  expect(poked).toEqual([]);
+  await a.fetch(post("/api/agent-event", { sessionId: ROW.id, event: "stop" }));
+  expect(poked).toEqual([ROW.id]);
 });

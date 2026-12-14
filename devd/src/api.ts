@@ -22,6 +22,7 @@ import { addDatabase, type Engine } from "./prodDb";
 import { getOperation, listOperations, proposeOperation, setOperationStatus } from "./operationStore";
 import type { Database } from "bun:sqlite";
 import { registerMirrorRoutes } from "./mirrorApi";
+import { macHookRefusal, SESSION_SECRET_HEADER } from "./macSecret";
 import type { TranscriptMirror } from "./transcriptMirror";
 import { createBridge, terminalGuard, terminalTarget, type Bridge, type SpawnPty } from "./terminal";
 import { execInContainer } from "./docker";
@@ -67,7 +68,7 @@ import { createProposal, listProposals, getProposal, setStatus, type WriteStatus
 import { ListenerError, type ListenerClient } from "./listener";
 import { MacOfflineError, MacUnavailableError, type MacHost } from "./macHost";
 import { sh } from "./git";
-import { MacSessionError, macRefusal, vpsOnly } from "./macGate";
+import { isMacSession, MacSessionError, macRefusal, vpsOnly } from "./macGate";
 import { agentContextTokens, ExternalStartError, FirstPromptRefused, MAX_FIRST_PROMPT_BYTES, resolveAgent, RestartError, SessionBusyError, sessionGit, storedRuntime, type MacOpenRequest, type SessionManager } from "./sessions";
 import { localEnvProfiles } from "./localEnv";
 import { parseOtlpMetrics, pointsToRows } from "./metrics";
@@ -1902,6 +1903,8 @@ export function createApp(d: ApiDeps): Hono {
     if (!body || typeof body.sessionId !== "string") {
       return c.json({ error: "sessionId and a valid event are required" }, 400);
     }
+    const refusal = macHookRefusal(d.db, getSession(d.db, body.sessionId), c.req.header(SESSION_SECRET_HEADER));
+    if (refusal) return c.json({ error: refusal }, 403);
     // session_start is not a notification event (AGENT_EVENTS) — it serves ONLY attribution
     // of grok usage: sid from hook stdin → devbox session, read by grokHarvester.
     if (body.event === "session_start") {
@@ -1986,7 +1989,8 @@ export function createApp(d: ApiDeps): Hono {
       }
     }
     d.agentEvents.handle(s, body.event as AgentEvent, hookMeta(body));
-    d.mirror?.poke(s.id);
+    // A Mac session has no container transcript to mirror.
+    if (!isMacSession(s)) d.mirror?.poke(s.id);
     d.liveActivities?.request();
     d.inbox?.changedSafe(s.id);
     return c.json({ ok: true });
