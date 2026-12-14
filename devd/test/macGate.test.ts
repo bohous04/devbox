@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG } from "../src/config";
@@ -33,9 +33,16 @@ test("macRefusal names the action for a Mac row and is null for VPS or an unknow
 
 // Fake `docker` in PATH that logs its argv, so the tests never touch the host's real docker.
 const savedPath = process.env.PATH;
-afterEach(() => { process.env.PATH = savedPath; });
+const savedRoutes = process.env.DEVD_CODEX_ROUTES_FILE;
+const tmpDirs: string[] = [];
+afterEach(() => {
+  process.env.PATH = savedPath;
+  if (savedRoutes === undefined) delete process.env.DEVD_CODEX_ROUTES_FILE; else process.env.DEVD_CODEX_ROUTES_FILE = savedRoutes;
+  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+});
 function fakeDocker(): () => string[] {
   const dir = mkdtempSync(join(tmpdir(), "fake-docker-"));
+  tmpDirs.push(dir);
   const log = join(dir, "log");
   writeFileSync(log, "");
   writeFileSync(join(dir, "docker"), `#!/bin/sh\necho "$*" >> "${log}"\nexit 1\n`);
@@ -51,11 +58,13 @@ for (const [name, call, passed] of [
   ["recreate", (m: SessionManager, id: string) => m.recreate(id), (o: Outcome) => o.docker.some((l) => l.includes(VPS_ROW.id))],
   ["restartSolo", (m: SessionManager, id: string) => m.restartSolo(id), (o: Outcome) => (o.error as Error).message.includes("is not a claudeSolo session")],
   ["repairAccountMounts", (m: SessionManager, id: string) => m.repairAccountMounts(id), (o: Outcome) => o.error === null && o.value === false],
-  ["resumeRemote", (m: SessionManager, id: string) => m.resumeRemote(id), (o: Outcome) => o.error instanceof Error && !(o.error instanceof MacSessionError)],
+  ["resumeRemote", (m: SessionManager, id: string) => m.resumeRemote(id), (o: Outcome) => (o.error as Error).message === "Cannot read the trusted Remote registry"],
   ["markExternallyStarted", (m: SessionManager, id: string) => m.markExternallyStarted(id), (o: Outcome) => o.docker.some((l) => l.includes(VPS_ROW.container))],
 ] as const) {
   test(`${name} refuses a Mac row with MacSessionError and leaves it as it was; a VPS row passes the gate`, async () => {
     const docker = fakeDocker();
+    // A test-owned, missing registry: the host's /etc/codex-devbox/routes.json is never read.
+    process.env.DEVD_CODEX_ROUTES_FILE = join(tmpdir(), "devd-mac-gate-no-such-routes.json");
     const { mgr, db } = managerWith([MAC_ROW, VPS_ROW]);
     const e = await call(mgr, MAC_ROW.id).then(() => null, (x) => x);
     expect(e).toBeInstanceOf(MacSessionError);
@@ -79,6 +88,8 @@ test("recoverAfterRestart is a no-op for a Mac row", async () => {
 });
 
 test("open with the sessionId of a Mac row is refused", async () => {
+  const docker = fakeDocker();
   const { mgr } = managerWith([MAC_ROW]);
   await expect(mgr.open({ folder: "mac", project: "mac", repo: "notes", sessionId: "dev-mac-notes" })).rejects.toThrow("Reopening is not available for Mac sessions");
+  expect(docker()).toEqual([]);
 });
