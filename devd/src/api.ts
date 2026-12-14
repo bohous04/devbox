@@ -29,7 +29,7 @@ import { Readable } from "node:stream";
 import { liveActivitiesRoutes, type LiveActivities } from "./liveActivities";
 import { USER_FIRST_PROMPT_TAG } from "./bridgeLink";
 import { CLAUDE_EFFORT_LEVELS } from "../../shared/effort";
-import { AGENT_EVENTS, type AgentEvent, type AgentEventHub, type HookMeta, type NotifyFn } from "./agentEvents";
+import { AGENT_EVENTS, type AgentEvent, type AgentEventHub, type BackgroundShell, type HookMeta, type NotifyFn } from "./agentEvents";
 import { AGENT_IDS, AGENTS, chatRuntimeBlock, instaboxAgentBlock, runtimeForOmitted, specFor, tmuxRuntimeBlock, type Upstream } from "./agents";
 import { isProxyProfile, proxyProfileEnv } from "../../image/agent-bridge/src/proxyProfile";
 import { buildProjectLeaderboard, buildRange, buildSessionUsage, buildTotals, buildWorkHours, predictDisk, PROMPT_CHARS, PROMPT_WAIT } from "./aggregate";
@@ -330,10 +330,17 @@ function hookMeta(b: Record<string, unknown>): HookMeta {
   // let a notification through in the middle of work (see agentEvents.ts, stop branch).
   const bg = b.backgroundTasks;
   const backgroundTasks = typeof bg === "number" && Number.isFinite(bg) && bg >= 0 ? bg : undefined;
+  // Not an array = unknown (undefined); entries without a string id and command are dropped.
+  const shells = b.backgroundShells;
+  const backgroundShells = Array.isArray(shells)
+    ? shells.filter((x): x is BackgroundShell => typeof x?.id === "string" && x.id !== "" && typeof x.command === "string")
+      .map(({ id, command }) => ({ id, command }))
+    : undefined;
   return {
     notificationType: s("notificationType"), agentSessionId: s("agentSessionId"), agentType: s("agentType"),
     taskId: s("taskId"), taskSubject: s("taskSubject"), teammateName: s("teammateName"), teamName: s("teamName"),
     prompt: s("prompt"), toolName: s("toolName"), toolCallId: s("toolCallId"), promptId: s("promptId"), question: s("question"), backgroundTasks,
+    backgroundShells,
   };
 }
 

@@ -661,6 +661,22 @@ test("agent-event stop: malformed backgroundTasks (string, negative, infinite) i
   expect(rows.every((r) => !(r.detail ?? "").includes("backgroundTasks"))).toBe(true);
 });
 
+test("agent-event stop: a waiting background shell defers; malformed entries are dropped", async () => {
+  const { a, db } = app();
+  insertSession(db, {
+    id: "dev-shop-cms", folder: "acme", project: "shop", repo: "cms", container: "dev-shop-cms",
+    port_base: 40200, status: "running", solo: 0, created_at: 1, last_active_at: 1, important: 0,
+  });
+  const post = (backgroundShells: unknown) => a.request("/api/agent-event", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: "dev-shop-cms", event: "stop", backgroundTasks: 0, backgroundShells }),
+  });
+  expect((await post([{ id: 7, command: "sleep 60" }, { id: "b", command: null }, "x"])).status).toBe(200);
+  expect((await post([{ id: "b1", command: "sleep 480 && asc builds list" }])).status).toBe(200);
+  const rows = listNotifyLog(db, { session: "dev-shop-cms" }).filter((r) => r.event === "stop");
+  expect(rows.map((r) => [r.decision, r.reason])).toEqual([["deferred", "busy-background-shell"], ["armed", "unknown-main-id"]]);
+});
+
 const giteaRow = {
   name: "rp", fullName: "bob/rp", owner: "bob", description: "",
   isPrivate: true, isArchived: false, updatedAt: "2026-07-01T10:00:00Z",

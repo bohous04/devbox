@@ -3,7 +3,7 @@ import { AGENT_IDS, AGENTS } from "../src/agents";
 import {
   getAgentLiveState, insertMetrics, insertSession, listNotifyLog, listWorkIntervals, openDb, updateSession, type SessionRow,
 } from "../src/db";
-import { AgentEventHub, blockedText, doneText, sessionTitle, stuckText, type NotifyExtra } from "../src/agentEvents";
+import { AgentEventHub, blockedText, doneText, isLongRunningShell, sessionTitle, stuckText, type NotifyExtra } from "../src/agentEvents";
 
 function fixture(quietMs = 20_000, coalesceMs = 30_000, muted?: () => string | null) {
   const db = openDb(":memory:");
@@ -1070,4 +1070,176 @@ test("a block while muted does not start the coalescing window: the first block 
   tick(5_000);
   hub.handle(row, "permission_request");
   expect(notified).toHaveLength(1);
+});
+
+// A background Bash shell wakes the agent when it exits (measured 2026-12-14: `sleep 90` in the background, Stop,
+// then a second Stop after the shell ended with only the server left). A shell that waits — a sleep before a retry,
+// a build, `gh run watch` — therefore holds "finished"; a server never exits, so it must not.
+test("isLongRunningShell: servers and watchers vs. commands that end", () => {
+  for (const c of [
+    "bun dev", "bun run dev", "npm run dev", "pnpm dev --port 3001", "yarn start", "npx vite", "next dev",
+    "python3 -m http.server 8765", "uvicorn app:app --reload", "tail -f /var/log/app.log", "docker compose up",
+    "cd web && npm run dev > /tmp/dev.log 2>&1", "tsc --watch", "kubectl port-forward svc/db 5432",
+    "pnpm --filter web dev", "npm --prefix web run dev:api", "yarn workspace web dev", "turbo dev", "make dev",
+    "deno task dev", "bun --hot src/index.ts", "npx serve dist", "ng serve", "wrangler dev", "tsc -p . -w",
+    "tail -n 100 -f app.log", "tail --follow app.log", "docker logs -f api", "journalctl -fu devd",
+    "gh pr checkout 5 && bun dev",
+  ]) expect([c, isLongRunningShell(c)]).toEqual([c, true]);
+  for (const c of [
+    "sleep 480 && asc builds list --app 123", "gh run watch 42 --exit-status", "gh pr checks 7 --watch",
+    "bun test", "npm run build", "docker compose up -d", "until curl -sf localhost:3000; do sleep 2; done",
+    "cargo build --release", "npm run preview-build", "timeout 300 tail -f app.log", "docker compose up --wait",
+    "kubectl rollout status deploy/api --watch",
+  ]) expect([c, isLongRunningShell(c)]).toEqual([c, false]);
+});
+
+const sleeper = { id: "b1", command: "sleep 480 && asc builds list" };
+
+test("a stop with a waiting background shell defers \"finished\" and says what it waits for", () => {
+  const { row, hub, notified, tick, db } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
+  tick(10 * 60_000);
+  hub.sweep();
+  expect(notified).toHaveLength(0);
+  expect(hub.turnInProgress(row.id)).toBe(true);
+  expect(hub.liveSnapshot(row.id)).toMatchObject({ status: "working", body: "Waiting for a background command" });
+  expect(hub.liveSnapshot(row.id)?.finishedAt).toBeUndefined();
+  const stop = listNotifyLog(db).find((r) => r.event === "stop")!;
+  expect([stop.decision, stop.reason]).toEqual(["deferred", "busy-background-shell"]);
+  expect(stop.detail).not.toContain("asc"); // commands may carry secrets: only their count is logged
+});
+
+test("the shell ends, the agent wakes and stops again without it: \"finished\" goes out", () => {
+  const { row, hub, notified, tick } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
+  tick(8 * 60_000);
+  hub.handle(row, "tool_start", { ...MAIN, toolName: "Bash", toolCallId: "c1" });
+  hub.handle(row, "tool_complete", { ...MAIN, toolName: "Bash", toolCallId: "c1" });
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [] });
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+});
+
+test("a server in the background does not hold \"finished\"", () => {
+  const { row, hub, notified, tick } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [{ id: "s1", command: "bun dev" }] });
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+});
+
+test("a shell holds at most 15 min from the stop that first saw it; then sweep finishes the turn", () => {
+  const { row, hub, notified, tick, now, db } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
+  tick(15 * 60_000 - 1);
+  hub.sweep();
+  expect(notified).toHaveLength(0);
+  tick(1);
+  hub.sweep();
+  const armedAt = now();
+  expect(hub.liveSnapshot(row.id)).toMatchObject({ status: "working", finishedAt: armedAt });
+  expect(hub.turnInProgress(row.id)).toBe(false);
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+  expect(listNotifyLog(db).some((r) => r.event === "sweep_shell_hold" && r.decision === "armed")).toBe(true);
+});
+
+test("a shell already past its 15 min (an unrecognised server) does not hold a later turn", () => {
+  const { row, hub, notified, tick } = fixture();
+  const server = { id: "s1", command: "./run-my-thing.sh" };
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [server] });
+  tick(15 * 60_000);
+  hub.sweep();
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+  hub.handle(row, "user_prompt_submit", MAIN);
+  tick(60_000);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [server] });
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(2);
+});
+
+test("the agent working again drops the hold: the deadline does not finish a turn in progress", () => {
+  const { row, hub, notified, tick } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
+  tick(5 * 60_000);
+  hub.handle(row, "tool_start", { ...MAIN, toolName: "Bash", toolCallId: "c1" });
+  tick(15 * 60_000);
+  hub.sweep();
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(0);
+  expect(hub.liveSnapshot(row.id)?.status).not.toBe("done");
+});
+
+test("a held shell with a running subagent: the deadline leaves the turn to the subagent counter", () => {
+  const { row, hub, notified, tick } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "subagent_start", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
+  tick(15 * 60_000);
+  hub.handle(row, "subagent_start", { agentSessionId: "child" }); // the subagent is alive: inflight not stale
+  hub.sweep();
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(0);
+  hub.handle(row, "subagent_stop", MAIN);
+  hub.handle(row, "subagent_stop", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] }); // past its 15 min: no hold
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+});
+
+test("the real wake (a <task-notification> prompt) keeps the worked time of the held turn", () => {
+  const { row, hub, tick, db } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  tick(30 * 60_000);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
+  tick(8 * 60_000);
+  hub.handle(row, "user_prompt_submit", { ...MAIN, prompt: "<task-notification>…</task-notification>" });
+  expect(hub.liveSnapshot(row.id)?.body).toBe("Agent is working");
+  tick(60_000);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [] });
+  tick(20_000);
+  hub.sweep();
+  expect(listWorkIntervals(db, 0, Number.MAX_SAFE_INTEGER).map((w) => w.seconds).sort((a, b) => a - b)).toEqual([60, 30 * 60]);
+});
+
+test("a wait for the user during the hold is not overridden by the deadline", () => {
+  const { row, hub, notified, tick } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
+  tick(60_000);
+  hub.handle(row, "notification", { ...MAIN, notificationType: "agent_needs_input" });
+  expect(notified).toHaveLength(1);
+  tick(15 * 60_000);
+  hub.sweep();
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+  expect(hub.liveSnapshot(row.id)?.status).toBe("waiting");
+});
+
+test("an interrupt during the hold drops it", () => {
+  const { row, hub, notified, tick } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
+  hub.handle(row, "interrupted", MAIN);
+  expect(hub.turnInProgress(row.id)).toBe(false);
+  tick(15 * 60_000);
+  hub.sweep();
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(0);
 });
