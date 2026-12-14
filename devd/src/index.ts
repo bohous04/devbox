@@ -478,6 +478,7 @@ const inbox: Inbox = new Inbox({
     }
   },
   worktreeChanges: (s) => (isMacSession(s) ? macWorktreeChanges(s) : s.worktree ? worktreeChanges(s.worktree) : Promise.resolve([])),
+  hostOffline: () => macHost.hostOffline(),
 });
 // PR watch (prWatch.ts): the PR of each session's pushed branch, GitHub through the host's `gh`, Gitea through its API.
 const prWatch: PrWatch = new PrWatch({
@@ -614,6 +615,7 @@ const macWorktreeChanges = async (s: SessionRow): Promise<string[] | null> => {
   try { macHost.requireOnline(); return await macHost.changes(s.id); }
   catch (e) { console.error(`reading the Mac worktree of ${s.id} failed: ${(e as Error).message}`); return null; }
 };
+macHost.onChange = (ids) => { for (const id of ids) inbox.changedSafe(id); };
 const mgr = new SessionManager({
   mac: macHost,
   // Session time zone: DEVD_TZ, otherwise the host zone (not UTC — see sessions.ts).
@@ -665,6 +667,9 @@ const mgr = new SessionManager({
   settings: () => freshCfg().settings,
   inFlight: accountSwitchInFlight,
 });
+// The first poll re-adopts the Mac sessions after a restart; startup recovery leaves Mac rows alone.
+setInterval(guardedTick("mac poll", () => macHost.poll((id) => mgr.busy(id))), 15_000);
+void macHost.poll((id) => mgr.busy(id)).catch((e) => console.error(`mac poll failed: ${(e as Error).message}`));
 // Per-session ssh-agent on the host (see sshAgent.ts) — the key is read from 1P only on
 // activation, not at devd startup. `sshAgents` is both here and in ApiDeps: the interval
 // below (cleanup of expired grants) needs it too.
@@ -762,6 +767,7 @@ function liveStats() {
       tainted: taints.has(s.id) && restrictedView.tainted(s.id),
       // A live share link — its notifications are off meanwhile (notify.ts mutedReason).
       shared: shared.has(s.id),
+      ...(mac ? { hostOffline: macHost.hostOffline() } : {}),
     };
   });
   const usedBytes = diskHistoryEnds(db).at(-1)?.bytes ?? 0;

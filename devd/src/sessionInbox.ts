@@ -226,7 +226,7 @@ export class Inbox {
   private async autoEndHold(s: SessionRow): Promise<string | null> {
     const changes = await this.d.worktreeChanges(s);
     const hold = changes === null ? AUTO_END_HOLDS.unknown : changes.length > 0 ? AUTO_END_HOLDS.dirty : null;
-    this.setHold(s.id, hold, changes === null ? "its worktree state could not be read" : `${changes.length} uncommitted change(s) in ${s.worktree}`);
+    this.setHold(s.id, hold, changes === null ? "its worktree state could not be read" : `${changes.length} uncommitted change(s) in ${s.host === "mac" ? s.local_worktree : s.worktree}`);
     return hold;
   }
 

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
-import type { MacAgent, MacEndResult, MacProject, MacProjectsList, MacStartRequest, MacStartResult } from "../../shared/macHost";
+import { macTmuxName, type MacAgent, type MacEndResult, type MacProject, type MacProjectsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
+import { listSessions, updateSession } from "./db";
 import { macClaudeMcpConfig, macCodexMcpOverrides } from "./claudeSetup";
 import { ListenerError, type ListenerClient } from "./listener";
 import { macOtelResourceAttributes } from "./sessions";
@@ -52,11 +53,58 @@ export interface MacHostDeps {
 
 type Health = { online: true } | { online: false; reason: string };
 
+/** Brings the Mac rows in line with the tmux sessions the listener reports: a running row without its tmux session
+ *  becomes stopped, a stopped row with one becomes running (this is also how a devd restart re-adopts them).
+ *  Rows under an open/end (`busy`), and rows created at or after `startedAt`, are left alone: `present` was listed
+ *  before such an open finished, so it cannot know the row. Returns the changed ids. */
+export function reconcileMacRows(
+  db: Database, present: ReadonlySet<string>, busy: (id: string) => boolean,
+  log: (id: string, type: string) => void, startedAt = Infinity,
+): string[] {
+  const changed: string[] = [];
+  for (const s of listSessions(db)) {
+    if (s.host !== "mac" || busy(s.id) || s.created_at >= startedAt) continue;
+    const live = present.has(macTmuxName(s.id));
+    if (s.status === "running" && !live) { updateSession(db, s.id, { status: "stopped" }); log(s.id, "mac-tmux-gone"); changed.push(s.id); }
+    else if (s.status === "stopped" && live) { updateSession(db, s.id, { status: "running" }); log(s.id, "mac-readopted"); changed.push(s.id); }
+  }
+  return changed;
+}
+
 export class MacHost implements MacOps {
   /** null = not known yet: nothing has asked the listener. */
   protected health: Health | null = null;
 
+  /** Called with the Mac row ids whose state (row status, hostOffline) just changed. */
+  onChange?: (ids: string[]) => void;
+
   constructor(private readonly d: MacHostDeps) {}
+
+  hostOffline(): boolean { return this.online() === false; }
+
+  /** Asks the listener for its tmux sessions: a failure marks the Mac offline with the reason, an answer marks it
+   *  online and reconciles the Mac rows. A no-op while Mac sessions are not configured. */
+  async poll(busy: (id: string) => boolean): Promise<void> {
+    if (!this.d.devdUrl || !this.d.listenerConfigured()) return;
+    const startedAt = Date.now();
+    const macIds = () => listSessions(this.d.db).filter((s) => s.host === "mac").map((s) => s.id);
+    const busyAtStart = new Set(macIds().filter(busy));
+    const wasOffline = this.hostOffline();
+    let list;
+    try { list = await this.d.listener.macSessions(); }
+    catch (e) {
+      this.health = { online: false, reason: e instanceof Error ? e.message : String(e) };
+      if (!wasOffline) this.onChange?.(macIds());
+      return;
+    }
+    this.health = { online: true };
+    const changed = reconcileMacRows(
+      this.d.db, new Set(list.sessions.map((x) => x.tmux)), (id) => busyAtStart.has(id) || busy(id),
+      (id, type) => this.d.log?.(id, type, {}), startedAt,
+    );
+    const ids = wasOffline ? macIds() : changed;
+    if (ids.length) this.onChange?.(ids);
+  }
 
   online(): boolean | null { return this.health ? this.health.online : null; }
   offlineReason(): string | null { return this.health && !this.health.online ? this.health.reason : null; }
