@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, continueTakesPrompt, defaultAgentFor, folderChoices, profileFor, projectChoices, repoChoices, runningInOtherRuntime, continueDetail, MAC_AGENTS, macAgentBlock, macSourceChoices, macStartBody, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, soleProject, tmuxRuntimeBlock,
+  AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, continueTakesPrompt, defaultAgentFor, folderChoices, profileFor, projectChoices, repoChoices, runningInOtherRuntime, continueDetail, MAC_AGENTS, macAgentBlock, macAgentFor, macSourceChoices, macStartBody, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, soleProject, tmuxRuntimeBlock,
 } from "./newSession";
 import type { TreeProject } from "./api";
 // Only this test may import devd — it ensures the manual mirror in newSession.ts
@@ -193,6 +193,11 @@ test("only Claude and Codex run on the Mac", () => {
   expect(macAgentBlock("grok")).toBe("Mac sessions run Claude or Codex");
   expect(macAgentBlock("codex")).toBeNull();
   expect(MAC_AGENTS).toEqual(["claude", "codex"]);
+});
+
+test("a remembered agent the Mac cannot run is replaced by Claude, and the notice names it", () => {
+  expect(macAgentFor("grok")).toEqual({ agent: "claude", notice: "Grok can't run on the Mac — picked Claude Code." });
+  expect(macAgentFor("codex")).toEqual({ agent: "codex", notice: null });
 });
 
 test("local project rows say when there is no remote", () => {

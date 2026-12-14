@@ -172,15 +172,25 @@ export function macAgentBlock(agent: AgentName): string | null {
   return MAC_AGENTS.includes(agent) ? null : "Mac sessions run Claude or Codex";
 }
 
-/** What a Mac session starts from: a devbox project (cloned on the Mac on first use) or a folder already there. A devbox
- *  source without `cloneUrl` is resolved by devd from the VPS clone (a repo the tree lists as not cloned has no URL here). */
+/** The agent a Mac start uses for `wanted`, and the line saying why it differs (never a silent substitution). */
+export function macAgentFor(wanted: AgentName): { agent: AgentName; notice: string | null } {
+  if (macAgentBlock(wanted) === null) return { agent: wanted, notice: null };
+  return { agent: "claude", notice: `${profileFor(wanted).short} can't run on the Mac — picked ${AGENT_PROFILES.claude.label}.` };
+}
+
+/** What a Mac session starts from: a devbox project (cloned on the Mac on first use) or a folder already there. The
+ *  dashboard always sends the tree's `cloneUrl`; devd resolves it from the VPS clone only for clients that omit it. */
 export type MacSource =
   | { kind: "devbox"; folder: string; project: string; repo: string; cloneUrl?: string }
   | { kind: "local"; path: string };
 
+export type MacStartBody =
+  & ({ localPath: string } | { folder: string; project: string; repo: string; cloneUrl?: string })
+  & { host: "mac"; agent: AgentName; runtime: "tmux"; fresh: true; prompt?: string; requestId?: string };
+
 /** The POST /api/sessions body of a Mac start. devd takes exactly one source (localPath, or folder/project/repo), and a
  *  Mac start is always a new tmux session, hence `fresh` and `runtime`. */
-export function macStartBody(src: MacSource, agent: AgentName, prompt: string, requestId?: string): Record<string, unknown> {
+export function macStartBody(src: MacSource, agent: AgentName, prompt: string, requestId?: string): MacStartBody {
   const source = src.kind === "local"
     ? { localPath: src.path }
     : { folder: src.folder, project: src.project, repo: src.repo, ...(src.cloneUrl ? { cloneUrl: src.cloneUrl } : {}) };

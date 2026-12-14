@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, FolderGit2, Laptop, Plus, Search } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
-import { api, ApiError, type AgentName, type SessionLive, type SessionRuntime, type TreeProject } from "../api";
+import { api, type AgentName, type SessionLive, type SessionRuntime, type TreeProject } from "../api";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 import {
   AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, defaultAgentFor, repoChoices, runningInOtherRuntime,
   continueDetail, continueTakesPrompt, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, tmuxRuntimeBlock,
-  MAC_AGENTS, macAgentBlock, macSourceChoices, macStartBody, type MacSource, type Where as Host,
+  MAC_AGENTS, macAgentBlock, macAgentFor, macSourceChoices, macStartBody, type MacSource, type Where as Host,
 } from "../newSession";
 import type { MacProjectsList } from "../../../shared/macHost";
 import { Input } from "@/components/ui/input";
@@ -34,6 +34,7 @@ export function NewSession() {
   const [project, setProject] = useState("");
   const [repo, setRepo] = useState("");
   const [agent, setAgent] = useState<AgentName>("claude");
+  const [agentNotice, setAgentNotice] = useState<string | null>(null);
   // The runtime the user wants: null until they pick or the configured default arrives (start waits for it, so
   // nothing starts in a guessed runtime); `choice` below is what actually starts.
   const [runtime, setRuntime] = useState<SessionRuntime | null>(null);
@@ -98,17 +99,23 @@ export function NewSession() {
     const [f, p, r] = JSON.parse(key) as [string, string, string];
     setFolder(f); setProject(p); setRepo(r); setMacPath(null);
     const remembered = defaultAgentFor(tree ?? [], f, p, r);
-    setAgent(isMac && macAgentBlock(remembered) !== null ? "claude" : remembered);
+    if (isMac) applyMacAgent(remembered); else setAgent(remembered);
+  }
+
+  // The agent a Mac start uses; a replaced one is named under the box, never swapped silently.
+  function applyMacAgent(wanted: AgentName) {
+    const r = macAgentFor(wanted);
+    setAgent(r.agent); setAgentNotice(r.notice);
   }
 
   function pickMacPath(path: string) {
     setMacPath(path); setFolder(""); setProject(""); setRepo("");
-    if (macAgentBlock(agent) !== null) setAgent("claude");
+    applyMacAgent(agent);
   }
 
   function pickHost(next: Host) {
-    setHost(next); setErr(null);
-    if (next === "mac" && macAgentBlock(agent) !== null) setAgent("claude");
+    setHost(next); setErr(null); setAgentNotice(null);
+    if (next === "mac") applyMacAgent(agent);
   }
 
   // Every session opens on its own page, a terminal session on Chat (SessionPage). Its tab is remembered by its row in
@@ -210,6 +217,8 @@ export function NewSession() {
     : macBlock ? { text: macBlock, tone: "warn" as const }
     : textBlock ? { text: textBlock, tone: "warn" as const }
     : effortBlock ? { text: effortBlock, tone: "warn" as const }
+    : isMac && agentNotice ? { text: agentNotice, tone: "warn" as const }
+    : isMac && busy ? { text: "The first start of a devbox project on the Mac clones the repository there and can take a few minutes.", tone: "status" as const }
     : repo && choice?.notice ? { text: choice.notice, tone: "warn" as const }
     : !tree ? { text: "Loading workspaces…", tone: "status" as const }
     : summary ? { text: summary, tone: "status" as const } : null;
@@ -241,7 +250,7 @@ export function NewSession() {
             chatDisabled={chatDisabled} tmuxDisabled={tmuxDisabled}
             onRuntime={setRuntime}
           />
-          <AgentMenu agent={agent} disabled={(isMac ? !macSourceReady : !repo) || busy} onPick={setAgent} agents={isMac ? MAC_AGENTS : AGENT_IDS} effort={effort} effortChoices={effortChoices} onEffort={setEffort} />
+          <AgentMenu agent={agent} disabled={(isMac ? !macSourceReady : !repo) || busy} onPick={(a) => { setAgent(a); setAgentNotice(null); }} agents={isMac ? MAC_AGENTS : AGENT_IDS} effort={effort} effortChoices={effortChoices} onEffort={setEffort} />
         </>}
       />
 
@@ -611,19 +620,19 @@ function MacLocalPicker({ value, disabled, onPick }: { value: string | null; dis
             className="flex min-h-9 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent max-sm:min-h-11"
           ><Plus className="size-4 shrink-0" aria-hidden="true" />New local project…</button>
           <p className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground">On this Mac</p>
-          <div role="listbox" aria-label="Folders on this Mac" className="max-h-[min(20rem,50dvh)] overflow-y-auto">
+          <div role="group" aria-label="Folders on this Mac" className="max-h-[min(20rem,50dvh)] overflow-y-auto">
             {listErr && <p role="alert" className="px-2 py-2 text-sm text-destructive">{listErr}</p>}
             {!listErr && !list && <p className="px-2 py-2 text-sm text-muted-foreground">Reading the Mac…</p>}
             {list && choices.length === 0 && <p className="px-2 py-2 text-sm text-muted-foreground">No git folders in {list.roots.join(", ")}.</p>}
             {choices.map((c) => (
-              <div
-                key={c.key} role="option" aria-selected={c.key === value}
+              <button
+                key={c.key} type="button" aria-pressed={c.key === value}
                 onClick={() => { onPick(c.key); setOpen(false); }}
-                className="flex min-h-9 cursor-pointer items-center gap-2 rounded-md px-2 text-sm hover:bg-accent max-sm:min-h-11"
+                className="flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent max-sm:min-h-11"
               >
                 <span className="min-w-0 flex-1"><span className="block truncate">{c.label}</span><span className="block truncate text-xs text-muted-foreground">{c.detail}</span></span>
                 {c.key === value && <Check className="size-4 shrink-0" aria-hidden="true" />}
-              </div>
+              </button>
             ))}
           </div>
         </PopoverContent>
@@ -642,7 +651,7 @@ function NewLocalProject({ onCancel, onCreated }: { onCancel: () => void; onCrea
     if (busy || name.trim() === "") return;
     setBusy(true); setErr(null);
     try { onCreated((await api.macCreateProject(name.trim())).path); }
-    catch (e) { setErr(e instanceof ApiError || e instanceof Error ? e.message : String(e)); setBusy(false); }
+    catch (e) { setErr(e instanceof Error ? e.message : String(e)); setBusy(false); }
   }
   return (
     <Dialog.Root open onOpenChange={(next) => { if (!next && !busy) onCancel(); }}>

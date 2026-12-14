@@ -5,6 +5,7 @@ import type { OpRow } from "./operationsView";
 import { normalizeForm, type DbCandidate, type DbDiscovery, type DbRequestRow, type ProvisionForm } from "./dbRequestsView";
 import type { MirrorResponse } from "../../shared/mirror";
 import type { InboxItem, ThreadSnapshot } from "../../shared/thread";
+import type { MacStartBody } from "./newSession";
 import type { MacProject, MacProjectsList } from "../../shared/macHost";
 import type { ContinueRequest, ContinueResult, EndedSession } from "../../shared/ended";
 
@@ -581,7 +582,7 @@ export const api = {
    *  `effort`: a new (`fresh`) Claude chat session only, with a prompt; set right before that first message. */
   openSession: (t: { folder: string; project: string; repo: string; cloneUrl?: string; agent?: AgentName; fresh?: boolean; runtime?: SessionRuntime; prompt?: string; effort?: string; sessionId?: string }) => j<OpenResult>("/api/sessions", post(t)),
   /** A Mac start (newSession.ts macStartBody): devd takes either localPath or folder/project/repo. */
-  openMacSession: (body: Record<string, unknown>) => j<OpenResult>("/api/sessions", post(body)),
+  openMacSession: (body: MacStartBody) => j<OpenResult>("/api/sessions", post(body)),
   macProjects: () => j<MacProjectsList>("/api/mac/projects"),
   macCreateProject: (name: string) => j<MacProject>("/api/mac/projects", post({ name })),
   openSolo: (t: { folder: string; project: string; agent?: AgentName }) => j<OpenResult>("/api/sessions", post({ ...t, solo: true })),
@@ -597,8 +598,7 @@ export const api = {
   rebuildProgress: (id: string) => j<{ progress: RebuildProgress | null }>(`/api/sessions/${encodeURIComponent(id)}/rebuild-progress`),
   stop: (id: string) => j<void>(`/api/sessions/${id}/stop`, { method: "POST" }),
   restart: (id: string) => j<void>(`/api/sessions/${id}/restart`, { method: "POST" }),
-  /** `force`: end a Mac session although its worktree has uncommitted changes (devd refuses them with 409 "uncommitted"). */
-  end: (id: string, soloAction?: "keep" | "delete", force?: boolean) => j<void>(`/api/sessions/${id}/end`, post({ soloAction, ...(force ? { force: true } : {}) })),
+  end: (id: string, soloAction?: "keep" | "delete") => j<void>(`/api/sessions/${id}/end`, post({ soloAction })),
   setImportant: (id: string, important: boolean) => j<void>(`/api/sessions/${id}/important`, post({ important })),
   setCritic: (id: string, critic: boolean) => j<void>(`/api/sessions/${id}/critic`, post({ critic })),
   switchAccount: (sessionId: string) =>

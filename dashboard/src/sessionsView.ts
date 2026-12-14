@@ -22,12 +22,3 @@ export function openedNotice(pull: OpenResult["pull"], runtime: SessionRuntime):
   if (runtime === "chat") return conflict ? "The agent is resolving a pull conflict." : null;
   return conflict ? "Session started. The agent is resolving a pull conflict." : "Session is ready.";
 }
-
-/** A refused end of a Mac session: devd answers 409 code "uncommitted" with the files the worktree would lose. Null for
- *  any other failure, which the caller shows as it is. */
-export function endFailure(e: unknown): { uncommitted: string[] } | null {
-  if (!(e instanceof ApiError) || e.status !== 409) return null;
-  const body = e.body as { code?: unknown; files?: unknown } | null;
-  if (body?.code !== "uncommitted" || !Array.isArray(body.files) || !body.files.every((f) => typeof f === "string")) return null;
-  return { uncommitted: body.files };
-}

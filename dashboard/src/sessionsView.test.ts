@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { agentSwitchError, endFailure, openedNotice } from "./sessionsView";
+import { agentSwitchError, openedNotice } from "./sessionsView";
 import { ApiError } from "./api";
 
 // Swapping the agent returns failure as HTTP 200 too (like switch-account, see M1
@@ -24,11 +24,4 @@ test("openedNotice: a pull conflict is reported for both runtimes; a clean chat 
   expect(openedNotice({ status: "conflict", files: ["a.ts"] }, "chat")).toBe("The agent is resolving a pull conflict.");
   expect(openedNotice({ status: "clean" }, "chat")).toBeNull();
   expect(openedNotice(undefined, "chat")).toBeNull();
-});
-
-test("endFailure reads the uncommitted list and ignores other failures", () => {
-  expect(endFailure(new ApiError("x", 409, { error: "x", code: "uncommitted", files: ["?? a"] }))).toEqual({ uncommitted: ["?? a"] });
-  expect(endFailure(new ApiError("x", 503, { error: "x", code: "mac-offline" }))).toBeNull();
-  expect(endFailure(new ApiError("x", 409, { error: "x", code: "uncommitted" }))).toBeNull();
-  expect(endFailure(new Error("x"))).toBeNull();
 });
