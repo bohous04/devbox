@@ -27,14 +27,22 @@ export function claudeHooks(hook: string): Record<string, unknown> {
   };
 }
 
-// The caller checked that base.env and base.enabledPlugins, when present, are objects.
+// The caller checked that base.env, base.enabledPlugins and base.permissions, when present, are objects
+// and base.permissions.deny a string list.
 // `env` wins over the base env as a whole: settings env overrides the process env, so any key devd
 // sends (OTEL endpoint, resource attributes) must not be shadowed by the owner's Stats block.
+// `denyTools` (the Plane delete tools) join the owner's deny rules; disableAllHooks is forced off, since
+// without the devd hooks the session never reports to the Inbox.
 export function buildClaudeSettings(
   base: Record<string, unknown>,
-  o: { hook: string; env: Record<string, string>; disabledPlugins: string[] },
+  o: { hook: string; env: Record<string, string>; disabledPlugins: string[]; denyTools: string[] },
 ): Record<string, unknown> {
   const plugins = { ...(base.enabledPlugins as Record<string, unknown> | undefined) };
   for (const p of o.disabledPlugins) plugins[p] = false;
-  return { ...base, hooks: claudeHooks(o.hook), env: { ...(base.env as Record<string, unknown> | undefined), ...o.env }, enabledPlugins: plugins };
+  const permissions = base.permissions as { deny?: string[] } | undefined;
+  const deny = [...new Set([...(permissions?.deny ?? []), ...o.denyTools])];
+  return {
+    ...base, disableAllHooks: false, hooks: claudeHooks(o.hook), env: { ...(base.env as Record<string, unknown> | undefined), ...o.env },
+    enabledPlugins: plugins, permissions: { ...permissions, deny },
+  };
 }

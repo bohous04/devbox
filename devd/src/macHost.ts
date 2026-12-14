@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { macTmuxName, type MacAgent, type MacEndResult, type MacProject, type MacProjectsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
 import { listSessions, updateSession } from "./db";
-import { macClaudeMcpConfig, macCodexMcpOverrides } from "./claudeSetup";
+import { isPlaneServer, macClaudeMcpConfig, macCodexMcpOverrides, macMcpServers, PLANE_DELETE_TOOLS } from "./claudeSetup";
 import { ListenerError, type ListenerClient } from "./listener";
 import { macOtelResourceAttributes } from "./sessions";
 
@@ -154,7 +154,14 @@ export class MacHost implements MacOps {
     };
     const servers = this.d.mcpServers();
     let agentConfig: Pick<MacStartRequest, "claude" | "codex">;
-    if (x.agent === "claude") agentConfig = { claude: { mcpConfig: macClaudeMcpConfig(servers) } };
+    if (x.agent === "claude") {
+      const mcpConfig = macClaudeMcpConfig(servers);
+      // The VPS blocks these with deny rules in the shared Claude settings, which a Mac session does not read.
+      const denyTools = Object.entries(macMcpServers(servers))
+        .filter(([, def]) => isPlaneServer((def as { args?: unknown }).args))
+        .flatMap(([name]) => PLANE_DELETE_TOOLS.map((t) => `mcp__${name}__${t}`));
+      agentConfig = { claude: { mcpConfig, denyTools } };
+    }
     else {
       const { overrides, skipped } = macCodexMcpOverrides(servers);
       if (skipped.length) this.d.log?.(x.id, "mac-mcp-skipped", { names: skipped });

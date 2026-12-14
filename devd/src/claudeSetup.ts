@@ -264,14 +264,14 @@ try {
 // Plane MCP delete tools. Claude blocks them with deny rules in settings.json; Codex has no
 // such layer, so the server entry gets them as disabled_tools (Codex 0.169 honours the key,
 // `codex mcp get --json` lists it). Must match the deny list in the Claude settings.
-const PLANE_DELETE_TOOLS = ["cycle", "epic", "initiative", "intake_work_item", "label", "milestone", "module",
+export const PLANE_DELETE_TOOLS = ["cycle", "epic", "initiative", "intake_work_item", "label", "milestone", "module",
   "project", "project_estimate", "project_estimate_point", "state", "work_item", "work_item_attachment",
   "work_item_comment", "work_item_link", "work_item_property", "work_item_property_option",
   "work_item_property_value", "work_item_type", "work_log"].map((t) => `delete_${t}`);
 
 /** A Plane server runs the `plane-mcp-server` package, directly (`uvx plane-mcp-server@x`) or as a
  *  dependency (`uv run --with plane-mcp-server shim.py`). */
-const isPlaneServer = (args: unknown) =>
+export const isPlaneServer = (args: unknown) =>
   Array.isArray(args) && args.some((a) => typeof a === "string" && /^plane-mcp-server(@|$)/.test(a));
 
 export function codexMcpCommands(name: string, def: unknown): string[][] | null {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MacAgent, MacEndResult, MacStartRequest, MacStartResult } from "../../shared/macHost";
 import { leaseAccount } from "../src/accountLease";
+import { PLANE_DELETE_TOOLS } from "../src/claudeSetup";
 import { ACCOUNT_POOL_DEFAULTS, DEFAULT_CONFIG } from "../src/config";
 import { activeLeases, getMacSessionSecret, getRepoAgent, getSession, insertAccount, insertLease, insertSession, listEvents, openDb, upsertAccountUsage, type SessionRow } from "../src/db";
 import type { Database } from "bun:sqlite";
@@ -336,8 +337,23 @@ test("the start request carries devd's OTEL env and the vault's MCP servers for 
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://100.64.0.1:4300", OTEL_METRIC_EXPORT_INTERVAL: "10000",
       OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-mac-notes,project=mac,repo=notes,devbox.host=mac,devbox.account=a@x.cz (Org  s.r.o.)",
     },
-    claude: { mcpConfig: JSON.stringify({ mcpServers: { plane: { command: "uvx", args: ["plane-mcp-server@1"] } } }) },
+    claude: {
+      mcpConfig: JSON.stringify({ mcpServers: { plane: { command: "uvx", args: ["plane-mcp-server@1"] } } }),
+      denyTools: PLANE_DELETE_TOOLS.map((t) => `mcp__plane__${t}`),
+    },
   });
+});
+
+test("a Claude start request denies the Plane delete tools of every Plane server in the session's set, and nothing else", () => {
+  const host = new MacHost(hostDeps({ mcpServers: () => ({
+    lnrt: { command: "uv", args: ["run", "--with", "plane-mcp-server", "shim.py"] }, ctx: { url: "https://c7" }, phd: { command: "uvx", args: ["plane-mcp-server"] },
+  }) }));
+  const deny = host.startRequest({ ...startArgs, agent: "claude" }).claude!.denyTools;
+  expect(deny).toHaveLength(2 * PLANE_DELETE_TOOLS.length);
+  expect(deny).toContain("mcp__lnrt__delete_work_item");
+  expect(deny).toContain("mcp__phd__delete_project");
+  expect(deny.some((t) => t.startsWith("mcp__ctx__"))).toBe(false);
+  expect(new MacHost(hostDeps()).startRequest({ ...startArgs, agent: "claude" }).claude!.denyTools).toEqual([]);
 });
 
 test("a Codex start request carries -c overrides and logs the servers Codex cannot take", () => {

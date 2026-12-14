@@ -8,7 +8,7 @@ export interface MacStartRequest {
   id: string; repoPath: string; worktreeName: string; branch: string; agent: MacAgent;
   accountId: string; secret: string; devdUrl: string;
   env: Record<string, string>;                 // OTEL_* and friends from devd
-  claude?: { mcpConfig: string };              // JSON for --mcp-config (argv, no disk)
+  claude?: { mcpConfig: string; denyTools: string[] }; // JSON for --mcp-config (argv, no disk); tools denied in settings
   codex?: { configOverrides: string[] };       // each passed as `-c <value>`
   prompt?: string;
 }

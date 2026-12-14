@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { macTmuxName, type MacEndResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
 import { buildClaudeSettings } from "./claudeSettings";
@@ -14,7 +14,9 @@ const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // Set by the listener from the request's own fields; devd's `env` must not replace them.
 const OWN_ENV = new Set(["PATH", "LANG", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEVD_SESSION_ID", "DEVD_URL", "DEVBOX_SESSION_SECRET",
   "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"]);
-const NO_SERVER = /no server running|error connecting to/;
+// Only a socket that is missing or has no server behind it means "no sessions"; any other connect error
+// (Permission denied, …) is a broken tmux that must not read as every session gone.
+const NO_SERVER = /no server running|error connecting to .*\((No such file or directory|Connection refused)\)/;
 const GROUPED_NAME = /^web-[A-Za-z0-9._-]+$/;
 
 type Undo = () => unknown;
@@ -47,6 +49,8 @@ function validate(r: MacStartRequest): MacStartRequest {
   }
   if (!isSafeName(r.worktreeName)) throw bad(`"${r.worktreeName}" is not a safe worktree name (letters, digits, . _ -, no leading dot)`);
   if (!BRANCH.test(r.branch) || r.branch.includes("..") || r.branch.startsWith("-")) throw bad(`"${r.branch}" is not a safe branch name`);
+  // The start renames a leftover branch of the same name (setAsideBranch), so it must never be the owner's own.
+  if (!r.branch.startsWith("session/")) throw bad(`"${r.branch}" is not a session branch (session/...)`);
   if (r.agent !== "claude" && r.agent !== "codex") throw bad(`agent ${String(r.agent)} cannot run on the Mac (claude or codex)`);
   if (!isSafeName(r.accountId)) throw bad(`"${r.accountId}" is not a safe account id`);
   if (!isObject(r.env)) throw bad("env must be an object");
@@ -57,6 +61,7 @@ function validate(r: MacStartRequest): MacStartRequest {
   if (r.agent === "claude") {
     if (typeof r.claude?.mcpConfig !== "string") throw bad("missing claude.mcpConfig");
     try { JSON.parse(r.claude.mcpConfig); } catch { throw bad("claude.mcpConfig is not JSON"); }
+    if (!Array.isArray(r.claude.denyTools) || !r.claude.denyTools.every((t) => typeof t === "string")) throw bad("claude.denyTools must be a list of tool names");
   }
   if (r.agent === "codex" && !(Array.isArray(r.codex?.configOverrides) && r.codex.configOverrides.every((o) => typeof o === "string"))) {
     throw bad("missing codex.configOverrides");
@@ -80,13 +85,20 @@ function readSettingsBase(path: string): Record<string, unknown> {
   if (!isObject(v) || (v.env !== undefined && !isObject(v.env)) || (v.enabledPlugins !== undefined && !isObject(v.enabledPlugins))) {
     throw unreadable("not a settings object");
   }
+  const p = v.permissions;
+  if (p !== undefined && (!isObject(p) || (p.deny !== undefined && !(Array.isArray(p.deny) && p.deny.every((d) => typeof d === "string"))))) {
+    throw unreadable("permissions is not an object with a list of deny rules");
+  }
   return v;
 }
 
-function hasDevdStopHook(file: string): boolean {
+// `quoted` is the hook path as seed-codex-hooks.sh quotes it (printf %q); the command mirrors its cmd(). Only this
+// checkout's hook counts: a stale entry of another checkout would report to nothing.
+function hasDevdStopHook(file: string, quoted: string): boolean {
   let v: { hooks?: { Stop?: { hooks?: { command?: string }[] }[] } };
   try { v = JSON.parse(readFileSync(file, "utf8")); } catch { return false; } // missing or corrupt: the caller refuses
-  return (v.hooks?.Stop ?? []).some((g) => (g.hooks ?? []).some((h) => h.command?.includes("/devd-hook.sh stop")));
+  const own = `[ -x ${quoted} ] && ${quoted} stop || true`;
+  return (v.hooks?.Stop ?? []).some((g) => (g.hooks ?? []).some((h) => h.command === own));
 }
 
 export class MacSessionHost {
@@ -197,7 +209,9 @@ export class MacSessionHost {
         if (files.length > 0) throw new MacHostError(409, "uncommitted", `${wt} has uncommitted changes`, files);
       }
       await this.killTmux(macTmuxName(id));
-      if (present && !o.keepWorktree) {
+      // A folder the owner deleted by hand is still registered with its branch, which would refuse every later start on
+      // this slot (branch-in-use); remove clears it. Never `worktree prune`: that drops the owner's other missing worktrees.
+      if (!o.keepWorktree && (present || (existsSync(session.repoPath) && (await this.registered(session.repoPath, wt))))) {
         const r = await this.d.run(this.git(session.repoPath, "worktree", "remove", "--force", wt));
         // Never fall back to rm: a worktree git still tracks must not be deleted behind its back.
         if (r.code !== 0) throw new MacHostError(500, "worktree-remove-failed", `git worktree remove ${wt} failed: ${r.stderr.trim()}`);
@@ -205,6 +219,10 @@ export class MacSessionHost {
       rmSync(dir, { recursive: true, force: true });
       return { keptWorktree: present && o.keepWorktree ? wt : null };
     });
+  }
+
+  private async registered(repo: string, wt: string): Promise<boolean> {
+    return (await this.mustGit(repo, "worktree", "list", "--porcelain")).split("\n").includes(`worktree ${wt}`);
   }
 
   changes(id: string): Promise<string[] | null> {
@@ -288,9 +306,11 @@ export class MacSessionHost {
   private async seedCodexHooks(profile: string, hook: string): Promise<void> {
     const r = await this.d.run(["/bin/bash", join(this.d.repoRoot, "image", "seed-codex-hooks.sh")],
       { env: { CODEX_HOME: profile, DEVD_HOOK: hook, WARP_HOOK: "/nonexistent" } });
+    const q = await this.d.run(["/bin/bash", "-c", 'printf %q "$1"', "quote", hook]);
+    if (q.code !== 0) throw new MacHostError(500, "hooks-failed", `quoting the hook path ${hook} failed: ${q.stderr.trim()}`);
     const file = join(profile, "hooks.json");
     // The seed script exits 0 without writing when jq is missing or the hook is not executable.
-    if (r.code !== 0 || !hasDevdStopHook(file)) {
+    if (r.code !== 0 || !hasDevdStopHook(file, q.stdout)) {
       throw new MacHostError(500, "hooks-failed",
         `the devd hooks were not written to ${file} (is jq on the listener's PATH and ${hook} executable?) ${r.stderr.trim()}`.trim());
     }
@@ -309,7 +329,11 @@ export class MacSessionHost {
     const dir = join(cfg.sessionsDir, req.id);
     if (taken(dir)) throw new MacHostError(409, "session-exists", `${dir} is left from an earlier session ${req.id}`);
     const hook = join(this.d.repoRoot, "image", "vendor", "devd-hooks", "devd-hook.sh");
-    // Once devd stopped waiting, nothing may start: it can no longer record the session.
+    // Both agents' hooks run it; without it the session would never report to the Inbox.
+    try { accessSync(hook, constants.X_OK); }
+    catch (e) { throw new MacHostError(500, "hooks-failed", `the devd hook ${hook} is not executable: ${(e as Error).message}`); }
+    // Once devd stopped waiting, nothing may start: it can no longer record the session. 499 is nginx's "client closed
+    // request": devd already hung up, so no client reads this answer, and no real HTTP status says "the caller left".
     const live = () => {
       if (signal?.aborted) throw new MacHostError(499, "aborted", `devd cancelled the start of ${req.id}; nothing was started`);
     };
@@ -318,6 +342,9 @@ export class MacSessionHost {
     try {
       live();
       const base = await this.base(repo);
+      if (req.branch === base || `origin/${req.branch}` === base) {
+        throw new MacHostError(409, "default-branch", `${req.branch} is the base branch of ${repo}; a session never works on it`);
+      }
       live();
       const archivedBranch = await this.setAsideBranch(repo, req.branch, undos);
       live();
@@ -336,8 +363,10 @@ export class MacSessionHost {
       write("session.json", { id: req.id, repoPath: repo, worktree: wt, branch: req.branch, tmux: tmuxName, agent: req.agent, accountId: req.accountId });
       const settings = join(dir, "settings.json");
       if (req.agent === "claude") {
-        write("settings.json", buildClaudeSettings(readSettingsBase(cfg.claudeSettingsBase), { hook, env: req.env, disabledPlugins: cfg.disabledPlugins }));
+        write("settings.json", buildClaudeSettings(readSettingsBase(cfg.claudeSettingsBase), { hook, env: req.env, disabledPlugins: cfg.disabledPlugins, denyTools: req.claude!.denyTools }));
       } else {
+        // Not rolled back: the account profile is shared with the owner's other Codex sessions, and the seed only
+        // replaces devd's own entries.
         await this.seedCodexHooks(profile, hook);
       }
       live();

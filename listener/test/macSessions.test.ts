@@ -87,7 +87,7 @@ afterEach(() => {
 const req = (o: Partial<MacStartRequest> = {}): MacStartRequest => ({
   id: "dev-lnrt-web-2", repoPath: repo, worktreeName: "web-2", branch: "session/web-2", agent: "claude", accountId: "acc1",
   secret: "s".repeat(64), devdUrl: "http://100.64.0.1:4300", env: { OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-lnrt-web-2,devbox.host=mac" },
-  claude: { mcpConfig: '{"mcpServers":{}}' }, ...o,
+  claude: { mcpConfig: '{"mcpServers":{}}', denyTools: [] }, ...o,
 });
 
 // new-session flags are pairs except -d; the command starts at the first word that is not a flag.
@@ -148,6 +148,15 @@ test("the owner's base settings are the start of the session settings; every key
   expect(s.model).toBe("opus");
   expect(s.env).toEqual({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://devd", KEEP: "1", OTEL_RESOURCE_ATTRIBUTES: "devbox.host=mac" });
   expect(JSON.stringify(s.hooks)).not.toContain("notify.js");
+});
+
+test("devd's denied tools join the owner's deny rules and the devd hooks cannot be switched off by the base", async () => {
+  mkdirSync(join(tmp, "home", ".claude"), { recursive: true });
+  writeFileSync(cfg.claudeSettingsBase, JSON.stringify({ disableAllHooks: true, permissions: { allow: ["Bash(ls:*)"], deny: ["Bash(rm:*)"] } }));
+  await host.start(req({ claude: { mcpConfig: '{"mcpServers":{}}', denyTools: ["mcp__plane__delete_work_item", "Bash(rm:*)"] } }));
+  const s = JSON.parse(readFileSync(join(sessionsDir, "dev-lnrt-web-2", "settings.json"), "utf8"));
+  expect(s.permissions).toEqual({ allow: ["Bash(ls:*)"], deny: ["Bash(rm:*)", "mcp__plane__delete_work_item"] });
+  expect(s.disableAllHooks).toBe(false);
 });
 
 test("a corrupt base settings file refuses the start instead of using {}", async () => {
@@ -213,6 +222,24 @@ test("a branch checked out in another worktree refuses with branch-in-use and cr
   expect(git(repo, "branch", "--list", "ended/*").trim()).toBe("");
 });
 
+test("a session branch that is the base branch refuses (default-branch) and renames nothing", async () => {
+  // A local-only project whose checked-out (default) branch is itself named like a session branch.
+  const local = join(root, "notes");
+  mkdirSync(local);
+  git(local, "init", "-q", "-b", "session/notes-1"); git(local, "commit", "-q", "--allow-empty", "-m", "one");
+  await expect(host.start(req({ repoPath: local, worktreeName: "notes-1", branch: "session/notes-1" })))
+    .rejects.toMatchObject({ status: 409, code: "default-branch" });
+  expect(git(local, "rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("session/notes-1");
+  expect(git(local, "branch", "--list", "ended/*").trim()).toBe("");
+  expect(existsSync(join(wtRoot, "notes-1"))).toBe(false);
+  // The same with origin: origin/<branch> is the base.
+  git(origin, "branch", "-m", "main", "session/web-2");
+  git(tmp, "clone", "-q", origin, join(root, "web9"));
+  await expect(host.start(req({ repoPath: join(root, "web9"), worktreeName: "web9-2", branch: "session/web-2" })))
+    .rejects.toMatchObject({ status: 409, code: "default-branch" });
+  expect(existsSync(join(wtRoot, "web9-2"))).toBe(false);
+});
+
 test("a missing pool profile refuses naming the account and creates nothing", async () => {
   await expect(host.start(req({ accountId: "acc9" }))).rejects.toMatchObject({ status: 409, code: "profile-missing",
     message: `account acc9 is not logged in on this Mac: expected ${join(claudePool, "acc9")} (docs/mac.md, section 8)` });
@@ -244,7 +271,8 @@ test("start refuses unsafe names, an unknown agent, a missing agent block and en
   const bad: Partial<MacStartRequest>[] = [
     { id: "dev-x/../y" }, { id: "dev-mac-next.js-1" }, { id: "web-2" }, { worktreeName: "../web-2" }, { worktreeName: ".hidden" },
     { branch: "session/../main" }, { branch: "session web" }, { branch: "-delete" }, { accountId: "../acc1" },
-    { agent: "grok" as never }, { claude: undefined }, { agent: "codex", claude: undefined }, { secret: "" }, { devdUrl: 5 as never },
+    { agent: "grok" as never }, { claude: undefined }, { claude: { mcpConfig: "{}" } as never }, { claude: { mcpConfig: "{}", denyTools: [5] } as never },
+    { branch: "main" }, { branch: "feature/x" }, { agent: "codex", claude: undefined }, { secret: "" }, { devdUrl: 5 as never },
     { env: { DEVD_SESSION_ID: "dev-other" } }, { env: { PATH: "/tmp/evil" } }, { env: { "A=B": "1" } }, { env: { X: 1 as never } }, { prompt: 5 as never },
   ];
   for (const b of bad) await expect(host.start(req(b))).rejects.toMatchObject({ status: 400, code: "bad-request" });
@@ -355,6 +383,46 @@ test("codex: a seeding that leaves no devd Stop hook refuses (hooks-failed) and 
   expect(newSession()).toBeUndefined();
 });
 
+test("codex: a devd Stop hook of another checkout does not count as seeded (hooks-failed)", async () => {
+  // This checkout's hook is executable, but its seed script writes nothing; hooks.json still holds another checkout's entry.
+  const fakeRoot = join(tmp, "fake repo");
+  const hookDir = join(fakeRoot, "image", "vendor", "devd-hooks");
+  mkdirSync(hookDir, { recursive: true });
+  writeFileSync(join(hookDir, "devd-hook.sh"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(fakeRoot, "image", "seed-codex-hooks.sh"), "exit 0\n");
+  writeFileSync(join(codexPool, "acc1", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command",
+    command: "[ -x /Users/o/old-devbox/image/vendor/devd-hooks/devd-hook.sh ] && /Users/o/old-devbox/image/vendor/devd-hooks/devd-hook.sh stop || true" }] }] } }));
+  const h = makeHost({ repoRoot: fakeRoot });
+  await expect(h.start(req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } }))).rejects.toMatchObject({ status: 500, code: "hooks-failed" });
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+  expect(newSession()).toBeUndefined();
+});
+
+test("codex: a repo root with a space gets its quoted hook seeded and recognised", async () => {
+  const fakeRoot = join(tmp, "my repo");
+  const hookDir = join(fakeRoot, "image", "vendor", "devd-hooks");
+  mkdirSync(hookDir, { recursive: true });
+  writeFileSync(join(hookDir, "devd-hook.sh"), "#!/bin/sh\n", { mode: 0o755 });
+  copyFileSync(join(repoRoot, "image", "seed-codex-hooks.sh"), join(fakeRoot, "image", "seed-codex-hooks.sh"));
+  await makeHost({ repoRoot: fakeRoot }).start(req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } }));
+  const hooks = JSON.parse(readFileSync(join(codexPool, "acc1", "hooks.json"), "utf8")).hooks;
+  const quoted = join(hookDir, "devd-hook.sh").replaceAll(" ", "\\ ");
+  expect(hooks.Stop[0].hooks[0].command).toBe(`[ -x ${quoted} ] && ${quoted} stop || true`);
+});
+
+test("a devd hook that is not executable refuses a Claude or Codex start (hooks-failed) before anything is made", async () => {
+  const fakeRoot = join(tmp, "fake-repo");
+  const hookDir = join(fakeRoot, "image", "vendor", "devd-hooks");
+  mkdirSync(hookDir, { recursive: true });
+  writeFileSync(join(hookDir, "devd-hook.sh"), "#!/bin/sh\n", { mode: 0o644 });
+  const h = makeHost({ repoRoot: fakeRoot });
+  for (const r of [req(), req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } })]) {
+    await expect(h.start(r)).rejects.toMatchObject({ status: 500, code: "hooks-failed" });
+  }
+  expect(calls.some((c) => c.includes("fetch"))).toBe(false);
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+});
+
 test("list returns dev-* sessions of the devbox socket only, [] when no server runs", async () => {
   tmuxList = "dev-mac-notes\nother\ndev-lnrt-web-2\n";
   expect(await host.list()).toEqual({ sessions: [{ id: "dev-mac-notes", tmux: "dev-mac-notes" }, { id: "dev-lnrt-web-2", tmux: "dev-lnrt-web-2" }] });
@@ -375,6 +443,17 @@ test("tmux errors other than a missing server or session refuse instead of readi
   const h = makeHost({ run: broken });
   await expect(h.list()).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
   await expect(h.has("dev-mac-notes")).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
+});
+
+test("a socket tmux cannot open (permission denied) is an error, not an empty server; a missing or refused socket is no server", async () => {
+  const denied = makeHost({ run: async () => ({ code: 1, stdout: "", stderr: "error connecting to /private/tmp/tmux-501/devbox (Permission denied)\n" }) });
+  await expect(denied.list()).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
+  await expect(denied.has("dev-mac-notes")).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
+  for (const why of ["No such file or directory", "Connection refused"]) {
+    const gone = makeHost({ run: async () => ({ code: 1, stdout: "", stderr: `error connecting to /private/tmp/tmux-501/devbox (${why})\n` }) });
+    expect(await gone.list()).toEqual({ sessions: [] });
+    expect(await gone.has("dev-mac-notes")).toBe(false);
+  }
 });
 
 test("realRunner kills a command at its timeout and says so", async () => {
@@ -451,6 +530,22 @@ describe("end, changes, copyModeCancel", () => {
     await expect(failing.end(id, { force: true, keepWorktree: false })).rejects.toMatchObject({ status: 500, code: "worktree-remove-failed" });
     expect(existsSync(wt)).toBe(true);
     expect(existsSync(join(sessionsDir, id))).toBe(true);
+  });
+
+  test("end of a session whose worktree folder is already gone clears git's registration, so the next start on the slot works", async () => {
+    rmSync(wt, { recursive: true, force: true });
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(git(repo, "worktree", "list", "--porcelain")).not.toContain(wt);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+    const r = await host.start(req());
+    expect(r.archivedBranch).toBe("ended/session/web-2-20261214-120000");
+  });
+
+  test("end of a session whose worktree is gone and no longer registered (pruned by the owner) still ends", async () => {
+    rmSync(wt, { recursive: true, force: true });
+    git(repo, "worktree", "prune");
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
   });
 
   test("end refuses an id that is not a Mac session id", async () => {

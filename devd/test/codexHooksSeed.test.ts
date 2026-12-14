@@ -28,7 +28,8 @@ test("empty state → hooks.json with events under .hooks, pointing to devd-hook
   const j = JSON.parse(readFileSync(join(dir, "hooks.json"), "utf8")) as HooksFile;
   expect(Object.keys(j.hooks).sort()).toEqual(["Interrupt", "PermissionRequest", "PostToolUse", "PreToolUse", "SessionEnd", "Stop", "UserPromptSubmit"]);
   expect(j.description).toBeTruthy();   // we set our own description because there was none
-  expect(j.hooks.Stop[0].hooks[0].command).toContain("stop");
+  // A plain path (the container's) is written unquoted, exactly as before the hook path was %q-quoted.
+  expect(j.hooks.Stop[0].hooks[0].command).toBe(`[ -x ${hook} ] && ${hook} stop || true`);
   expect(j.hooks.Stop[0].hooks[0].timeout).toBe(300);   // devd waits on Stop for the critic's verdict
   expect(j.hooks.UserPromptSubmit[0].hooks[0].command).toContain("user_prompt_submit");
   expect(j.hooks.PermissionRequest[0].hooks[0].command).toContain("permission_request");
