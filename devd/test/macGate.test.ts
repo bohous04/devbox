@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { afterEach, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG } from "../src/config";
@@ -31,29 +31,51 @@ test("macRefusal names the action for a Mac row and is null for VPS or an unknow
   expect(vpsOnly([{ host: "mac" }, { host: "vps" }, {}])).toEqual([{ host: "vps" }, {}]);
 });
 
-for (const [name, call] of [
-  ["stop", (m: SessionManager, id: string) => m.stop(id)],
-  ["recreate", (m: SessionManager, id: string) => m.recreate(id)],
-  ["restartSolo", (m: SessionManager, id: string) => m.restartSolo(id)],
-  ["repairAccountMounts", (m: SessionManager, id: string) => m.repairAccountMounts(id)],
-  ["resumeRemote", (m: SessionManager, id: string) => m.resumeRemote(id)],
-  ["markExternallyStarted", (m: SessionManager, id: string) => m.markExternallyStarted(id)],
+// Fake `docker` in PATH that logs its argv, so the tests never touch the host's real docker.
+const savedPath = process.env.PATH;
+afterEach(() => { process.env.PATH = savedPath; });
+function fakeDocker(): () => string[] {
+  const dir = mkdtempSync(join(tmpdir(), "fake-docker-"));
+  const log = join(dir, "log");
+  writeFileSync(log, "");
+  writeFileSync(join(dir, "docker"), `#!/bin/sh\necho "$*" >> "${log}"\nexit 1\n`);
+  chmodSync(join(dir, "docker"), 0o755);
+  process.env.PATH = `${dir}:${savedPath}`;
+  return () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+}
+
+type Outcome = { value: unknown; error: unknown; docker: string[] };
+// `passed` = the observable effect showing a VPS row got past the gate.
+for (const [name, call, passed] of [
+  ["stop", (m: SessionManager, id: string) => m.stop(id), (o: Outcome) => o.docker.some((l) => l.includes(VPS_ROW.id))],
+  ["recreate", (m: SessionManager, id: string) => m.recreate(id), (o: Outcome) => o.docker.some((l) => l.includes(VPS_ROW.id))],
+  ["restartSolo", (m: SessionManager, id: string) => m.restartSolo(id), (o: Outcome) => (o.error as Error).message.includes("is not a claudeSolo session")],
+  ["repairAccountMounts", (m: SessionManager, id: string) => m.repairAccountMounts(id), (o: Outcome) => o.error === null && o.value === false],
+  ["resumeRemote", (m: SessionManager, id: string) => m.resumeRemote(id), (o: Outcome) => o.error instanceof Error && !(o.error instanceof MacSessionError)],
+  ["markExternallyStarted", (m: SessionManager, id: string) => m.markExternallyStarted(id), (o: Outcome) => o.docker.some((l) => l.includes(VPS_ROW.container))],
 ] as const) {
   test(`${name} refuses a Mac row with MacSessionError and leaves it as it was; a VPS row passes the gate`, async () => {
+    const docker = fakeDocker();
     const { mgr, db } = managerWith([MAC_ROW, VPS_ROW]);
     const e = await call(mgr, MAC_ROW.id).then(() => null, (x) => x);
     expect(e).toBeInstanceOf(MacSessionError);
     expect(getSession(db, MAC_ROW.id)!.status).toBe("running");
-    const v = await call(mgr, VPS_ROW.id).then(() => null, (x) => x);
-    expect(v instanceof MacSessionError).toBe(false);
+    expect(docker()).toEqual([]);
+    const o: Outcome = { value: undefined, error: null, docker: [] };
+    try { o.value = await call(mgr, VPS_ROW.id); } catch (x) { o.error = x; }
+    o.docker = docker();
+    expect(o.error instanceof MacSessionError).toBe(false);
+    expect(passed(o)).toBe(true);
   });
 }
 
 test("recoverAfterRestart is a no-op for a Mac row", async () => {
+  const docker = fakeDocker();
   const { mgr, db } = managerWith([MAC_ROW]);
   const before = getSession(db, MAC_ROW.id);
   await mgr.recoverAfterRestart(MAC_ROW.id);
   expect(getSession(db, MAC_ROW.id)).toEqual(before);
+  expect(docker()).toEqual([]);
 });
 
 test("open with the sessionId of a Mac row is refused", async () => {
