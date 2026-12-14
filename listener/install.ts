@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
-import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { defaultClipreadBin, defaultNotifierBin } from "./src/actions";
+import { loadListenerConfig, type MacConfig } from "./src/config";
 
 export function renderPlist(template: string, bunPath: string, repoRoot: string): string {
   return template.replaceAll("__BUN__", bunPath).replaceAll("__REPO__", repoRoot);
@@ -65,6 +66,34 @@ export function installQuickAction(home: string, installDir: string): void {
   }
 }
 
+// Binaries a Mac session needs. jq and curl are looked up on the session PATH: devd-hook.sh needs both
+// and exits silently without them, so the session would never reach the Inbox.
+export function checkMacTools(mac: MacConfig, exists: (p: string) => boolean = existsSync, path = mac.sessionPath ?? process.env.PATH ?? ""): string[] {
+  const missing: string[] = [];
+  const bins: [string, string][] = [["tmux", mac.tmuxBin], ["claude", mac.claudeBin], ["codex", mac.codexBin], ["git", mac.gitBin], ["python3", mac.pythonBin]];
+  for (const [name, bin] of bins) if (!exists(bin)) missing.push(`${name} (${bin})`);
+  for (const name of ["jq", "curl"]) {
+    if (!path.split(":").some((dir) => dir && exists(join(dir, name)))) missing.push(`${name} (not on PATH ${path})`);
+  }
+  return missing;
+}
+
+function reportMacTools(): void {
+  let mac: MacConfig;
+  try { mac = loadListenerConfig().mac; }
+  catch (e) { console.log(`Mac session tools not checked: ${(e as Error).message}`); return; }
+  let path = mac.sessionPath;
+  if (path === undefined) {
+    // Same PATH the listener gives a session when the config has no sessionPath.
+    const r = Bun.spawnSync(["/bin/zsh", "-l", "-c", 'printf %s "$PATH"']);
+    path = r.stdout.toString().trim();
+    if (r.exitCode !== 0 || !path) { console.log("Mac session tools not checked: the login shell PATH could not be read (zsh -l)"); return; }
+  }
+  const missing = checkMacTools(mac, existsSync, path);
+  if (missing.length === 0) console.log("Mac sessions: tmux, claude, codex, git, python3, jq and curl found.");
+  else for (const m of missing) console.log(`Mac sessions need: ${m} (see docs/mac.md, section 8)`);
+}
+
 if (import.meta.main) {
   const bunPath = Bun.which("bun");
   if (!bunPath) { console.error("bun is not in PATH"); process.exit(1); }
@@ -78,6 +107,7 @@ if (import.meta.main) {
     console.log(`Written: ${join(laDir, name)}`);
   }
   installNotifier(repoRoot);
+  reportMacTools();
   installClipread(repoRoot);
   installQuickAction(homedir(), join(repoRoot, "listener", "install"));
   for (const name of names) {

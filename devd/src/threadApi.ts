@@ -7,6 +7,7 @@ import { AgentDisconnected, CommandFailed, CommandTimeout, type BridgeLinks } fr
 import { SwitchRefused, type ChatSwitch, type SwitchRequest } from "./chatSwitch";
 import { getSession, type SessionRow } from "./db";
 import type { BusTopic, EventBus } from "./eventBus";
+import { isMacSession } from "./macGate";
 import { REQUEST_OPEN, settleConfirmation, type ResetTarget } from "./sessionAttention";
 import type { Inbox } from "./sessionInbox";
 import { storedRuntime } from "./sessions";
@@ -35,7 +36,8 @@ export interface ThreadApiDeps {
   /** The session's bridge version from its latest handshake (chatSwitch.ts); null before one or for a 1.0.0 bridge. */
   bridgeVersion: (sessionId: string) => string | null;
   /** The session worktree's uncommitted changes (null: unreadable) and unpushed commits (null: unknown), for the
-   *  settle's question; a session without a worktree of its own has none to lose. Without it settle answers 503. */
+   *  settle's question; a session without a worktree of its own has none to lose. A Mac session's worktree is on the
+   *  Mac (`local_worktree`), read there. Without it settle answers 503. */
   worktree?: (s: SessionRow) => Promise<{ changes: string[] | null; unpushed: number | null }>;
 }
 
@@ -278,9 +280,10 @@ export function registerThreadRoutes(app: Hono, d: ThreadApiDeps | null): void {
     }
     if (!confirm) {
       if (!d.worktree) return c.json({ error: "the worktree check is not configured" }, 503);
-      const w = r.s.worktree ? await d.worktree(r.s) : { changes: [], unpushed: null };
+      const worktree = (isMacSession(r.s) ? r.s.local_worktree : r.s.worktree) ?? null;
+      const w = worktree ? await d.worktree(r.s) : { changes: [], unpushed: null };
       // The session's own attention, not its shelf: a snoozed or settled session may be working.
-      const ask = settleConfirmation({ attention: d.inbox.liveAttention(r.s), worktree: r.s.worktree ?? null, ...w, branch: r.s.branch ?? null });
+      const ask = settleConfirmation({ attention: d.inbox.liveAttention(r.s), worktree, ...w, branch: r.s.branch ?? null });
       if (ask) return c.json(ask, 409);
     }
     d.inbox.settle(r.s.id, "manual", { confirmed: confirm });

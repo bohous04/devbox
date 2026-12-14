@@ -17,6 +17,7 @@ import { agoLabel, bytes, compactNumber, czCurrency, durationLabel, stateLabel }
 import { AGENT_IDS, AGENT_PROFILES, agentNameFor, profileFor, tmuxRuntimeBlock } from "../newSession";
 import { CC_EVENT_TYPES, fleetBadge, historyLine, rowState, type HistoryTone } from "../ccUpkeepView";
 import { agentSwitchError } from "../sessionsView";
+import { hostTag } from "../inboxView";
 import { settleAsking } from "../inboxSettle";
 import { terminalTabUrl } from "../terminalRoute";
 import { useNow, useStore } from "../store";
@@ -163,7 +164,7 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
           <StatusDot kind={running ? s.claudeState : "stopped"} />
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-2"><span className="truncate text-sm font-semibold">{nick ?? s.repo}</span>{important && <Star className="size-3.5 shrink-0 text-muted-foreground" aria-label="Important" />}{critic && <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-label="Critic enabled" />}{notifyOff && <BellOff className="size-3.5 shrink-0 text-muted-foreground" aria-label={notifyOff === "shared" ? NOTIFY_SHARED_NOTE : "Notifications off"} />}</span>
-            <span className="mt-1 block truncate text-xs text-muted-foreground">{s.project} · {profileFor(s.agent).short}{s.accountId ? ` · ${s.accountId}` : ""}</span>
+            <span className="mt-1 block truncate text-xs text-muted-foreground">{s.project} · {[...hostTag(s), profileFor(s.agent).short].join(" · ")}{s.accountId ? ` · ${s.accountId}` : ""}</span>
           </span>
           <span className="hidden shrink-0 text-xs text-muted-foreground sm:block">{running ? stateLabel(s.claudeState) : "Stopped"}</span>
           {ccState === "outdated" && <Badge variant="outline" className="hidden text-[10px] sm:inline-flex">CC update</Badge>}

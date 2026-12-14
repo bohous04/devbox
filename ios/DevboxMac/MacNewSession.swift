@@ -5,34 +5,70 @@ import os
 /// `GET /api/open-progress`, polled while `POST /api/sessions` runs, exactly as the CLI's spinner does
 /// (cli/src/main.ts, cli/src/format.ts `openProgressPercent`/`formatOpenProgress`). Nothing advances on a timer.
 enum MacNewSession {
-    /// The sheet's pages, one choice each. Project is skipped when the folder has one (a flat folder is one project
-    /// named after it): `NewSessionLogic.soleProject`, the rule the web and the iPhone use to fill it in.
+    /// The sheet's pages, one choice each. Where comes first: the VPS goes on to Folder; the Mac to Source (a new local
+    /// project, a folder already on the Mac, or the devbox projects, which go on to Folder). Project is skipped when
+    /// the folder has one (a flat folder is one project named after it): `NewSessionLogic.soleProject`, the rule the web
+    /// and the iPhone use to fill it in.
     enum Page: Int, Comparable {
-        case folder, project, repo, agent
+        case host, source, folder, project, repo, agent
         static func < (a: Page, b: Page) -> Bool { a.rawValue < b.rawValue }
     }
 
+    /// The Source page's row that opens the sheet's name field for a new local project.
+    static let newLocalProject = "new-local-project"
+    /// The Source page's row that goes on to the devbox projects (Folder, Project, Repo).
+    static let devboxProjects = "devbox-projects"
+
     /// What has been picked so far and the page showing. Back keeps the picks, so the page shows its row highlighted
-    /// again; another folder or project forgets what was picked under the old one.
+    /// again; another host, folder or project forgets what was picked under the old one.
     struct Picks: Equatable {
-        private(set) var page: Page = .folder
+        private(set) var page: Page = .host
+        private(set) var host: SessionHost = .vps
+        /// The Mac's source, once it is complete: a local folder, or a devbox repo picked on the Repo page.
+        private(set) var macSource: MacSource?
+        /// The row picked on the Source page (a local folder's path or `devboxProjects`), highlighted again on Back.
+        private(set) var source = ""
         private(set) var folder = ""
         private(set) var project = ""
         private(set) var repo = ""
-        var agent: AgentName = .claude
+        /// Picking an agent clears the line that said why the preselected one replaced the remembered one.
+        var agent: AgentName = .claude { didSet { agentNotice = nil } }
+        /// The remembered agent cannot run on the Mac: which one was picked instead (`NewSessionLogic.macAgentFor`).
+        private(set) var agentNotice: String?
 
         init() {}
 
-        /// A sheet already on `page` (the screenshot test).
+        /// A VPS sheet already on `page` (the screenshot test).
         init(folder: String, project: String, repo: String = "", agent: AgentName = .claude, page: Page) {
             (self.folder, self.project, self.repo, self.agent, self.page) = (folder, project, repo, agent, page)
         }
 
-        /// Picks `value` on a Folder, Project or Repo page and goes on to the next page. The agent is picked in place.
-        mutating func pick(_ value: String, tree: [TreeProject]) {
+        /// Picks `value` on a Where, Source, Folder, Project or Repo page and goes on to the next page. The agent is
+        /// picked in place. `mac`: the Mac's folders, which a Source pick must be one of. The new-project row is not a
+        /// pick: the sheet asks for its name and picks the folder it creates.
+        mutating func pick(_ value: String, tree: [TreeProject], mac: MacProjectsList? = nil) {
             switch page {
+            case .host:
+                guard let h = SessionHost(rawValue: value), h != .unknown else { return }
+                if h != host { self = Picks(); host = h }
+                page = h == .mac ? .source : .folder
+            case .source:
+                if value == MacNewSession.devboxProjects {
+                    if source != value { (macSource, folder, project, repo) = (nil, "", "", "") }
+                    source = value
+                    page = .folder
+                    return
+                }
+                guard mac?.projects.contains(where: { $0.path == value }) == true else { return }
+                if source != value {
+                    (folder, project, repo) = ("", "", "")
+                    useOnMac(agent)
+                }
+                source = value
+                macSource = .local(path: value)
+                page = .agent
             case .folder:
-                if value != folder { (project, repo) = ("", "") }
+                if value != folder { (project, repo, macSource) = ("", "", nil) }
                 folder = value
                 if let sole = NewSessionLogic.soleProject(tree, folder: value) {
                     project = sole
@@ -41,25 +77,43 @@ enum MacNewSession {
                     page = .project
                 }
             case .project:
-                if value != project { repo = "" }
+                if value != project { (repo, macSource) = ("", nil) }
                 project = value
                 page = .repo
             case .repo:
-                if value != repo { agent = NewSessionLogic.defaultAgentFor(tree, folder: folder, project: project, repo: value) }
+                // devd runs no scratch workspace on the Mac, so its row is not offered there.
+                if host == .mac, value == NewSessionLogic.SOLO { return }
+                if value != repo {
+                    let remembered = NewSessionLogic.defaultAgentFor(tree, folder: folder, project: project, repo: value)
+                    if host == .mac { useOnMac(remembered) } else { agent = remembered }
+                }
                 repo = value
+                if host == .mac {
+                    let cloneUrl = NewSessionLogic.repoChoices(tree, folder: folder, project: project).first { $0.value == value }?.cloneUrl
+                    macSource = .devbox(folder: folder, project: project, repo: value, cloneUrl: cloneUrl)
+                }
                 page = .agent
             case .agent:
                 return
             }
         }
 
+        private mutating func useOnMac(_ wanted: AgentName) {
+            let r = NewSessionLogic.macAgentFor(wanted)
+            agent = r.agent
+            agentNotice = r.notice
+        }
+
         /// One page back, skipping a Project page the folder did not need. false on the first page.
         mutating func back(tree: [TreeProject]) -> Bool {
             switch page {
-            case .folder: return false
+            case .host: return false
+            case .source: page = .host
+            case .folder: page = host == .mac ? .source : .host
             case .project: page = .folder
             case .repo: page = NewSessionLogic.soleProject(tree, folder: folder) == nil ? .project : .folder
-            case .agent: page = .repo
+            case .agent:
+                if case .local = macSource { page = .source } else { page = .repo }
             }
             return true
         }
@@ -67,6 +121,8 @@ enum MacNewSession {
         /// The value picked on `p`, highlighted when the page shows again.
         func value(on p: Page) -> String {
             switch p {
+            case .host: return host.rawValue
+            case .source: return source
             case .folder: return folder
             case .project: return project
             case .repo: return repo
@@ -85,11 +141,20 @@ enum MacNewSession {
 
     private static func count(_ n: Int, _ noun: String) -> String { n == 0 ? "No \(noun)s" : n == 1 ? "1 \(noun)" : "\(n) \(noun)s" }
 
-    static func choices<T: RepoKeyed>(_ p: Picks, tree: [TreeProject], sessions: [T]) -> [Choice] {
+    /// `mac`: the Mac's folders; the Source page has no rows until they are read.
+    static func choices<T: RepoKeyed>(_ p: Picks, tree: [TreeProject], sessions: [T], mac: MacProjectsList? = nil) -> [Choice] {
         func repoCount(_ folder: String, _ project: String) -> Int {
             tree.first { $0.folder == folder && $0.project == project }?.repos.count ?? 0
         }
         switch p.page {
+        case .host:
+            return [Choice(value: SessionHost.vps.rawValue, title: "VPS", detail: "The agent runs in a container on the server"),
+                    Choice(value: SessionHost.mac.rawValue, title: "Mac", detail: "A terminal session on your Mac, with Claude or Codex")]
+        case .source:
+            guard let mac else { return [] }
+            return [Choice(value: newLocalProject, title: "New local project…", detail: "A git folder on your Mac with one empty commit and no remote")]
+                + NewSessionLogic.macChoices(mac).map { Choice(value: $0.value, title: $0.title, detail: $0.detail) }
+                + [Choice(value: devboxProjects, title: "devbox projects…", detail: "A devbox repo, cloned onto the Mac the first time")]
         case .folder:
             return NewSessionLogic.folderChoices(tree).map { f in
                 let detail = NewSessionLogic.soleProject(tree, folder: f).map { count(repoCount(f, $0), "repo") }
@@ -101,7 +166,12 @@ enum MacNewSession {
                 Choice(value: $0, title: $0, detail: count(repoCount(p.folder, $0), "repo"))
             }
         case .repo:
-            return NewSessionLogic.repoChoices(tree, folder: p.folder, project: p.project).map { r in
+            let repos = NewSessionLogic.repoChoices(tree, folder: p.folder, project: p.project)
+            // The repo's clone and sessions on the VPS say nothing about the Mac, where devd clones it on first use.
+            guard p.host == .vps else {
+                return repos.filter { $0.value != NewSessionLogic.SOLO }.map { Choice(value: $0.value, title: $0.value, detail: nil) }
+            }
+            return repos.map { r in
                 guard r.value != NewSessionLogic.SOLO else {
                     return Choice(value: r.value, title: "Scratch workspace", detail: "No repo, an empty workspace")
                 }
@@ -116,7 +186,7 @@ enum MacNewSession {
             // Only an agent the tree remembers is "last used"; without one Claude is preselected as the default.
             let proj = tree.first { $0.folder == p.folder && $0.project == p.project }
             let remembered = p.repo == NewSessionLogic.SOLO ? proj?.soloAgent : proj?.repos.first { $0.name == p.repo }?.agent
-            return AgentProfiles.ids.map { id in
+            return (p.host == .mac ? NewSessionLogic.macAgents : AgentProfiles.ids).map { id in
                 Choice(value: id.rawValue, title: AgentProfiles.profile(for: id).label,
                        detail: id == remembered ? "Last used here" : nil)
             }
@@ -149,27 +219,51 @@ enum MacNewSession {
         }
     }
 
-    /// What Create sends.
+    /// What Create sends. `folder`/`project`/`repo` are also devd's progress key for the open: a local folder on the
+    /// Mac is keyed "mac"/"mac"/<folder name> (devd/src/sessions.ts `openMac`), and sent as `localPath` alone.
     struct Request: Equatable {
         let folder: String
         let project: String
         let repo: String
         let cloneUrl: String?
         let agent: AgentName
+        var host: SessionHost = .vps
+        var localPath: String? = nil
     }
 
     /// nil until the Agent page.
     static func request(_ p: Picks, tree: [TreeProject]) -> Request? {
-        guard p.page == .agent, !p.folder.isEmpty, !p.project.isEmpty, !p.repo.isEmpty else { return nil }
-        let cloneUrl = NewSessionLogic.repoChoices(tree, folder: p.folder, project: p.project).first { $0.value == p.repo }?.cloneUrl
-        return Request(folder: p.folder, project: p.project, repo: p.repo, cloneUrl: cloneUrl, agent: p.agent)
+        guard p.page == .agent else { return nil }
+        switch p.host {
+        case .vps:
+            guard !p.folder.isEmpty, !p.project.isEmpty, !p.repo.isEmpty else { return nil }
+            let cloneUrl = NewSessionLogic.repoChoices(tree, folder: p.folder, project: p.project).first { $0.value == p.repo }?.cloneUrl
+            return Request(folder: p.folder, project: p.project, repo: p.repo, cloneUrl: cloneUrl, agent: p.agent)
+        case .mac:
+            switch p.macSource {
+            case let .local(path)?:
+                return Request(folder: "mac", project: "mac", repo: (path as NSString).lastPathComponent, cloneUrl: nil, agent: p.agent,
+                               host: .mac, localPath: path)
+            case let .devbox(folder, project, repo, cloneUrl)?:
+                return Request(folder: folder, project: project, repo: repo, cloneUrl: cloneUrl, agent: p.agent, host: .mac)
+            case nil:
+                return nil
+            }
+        case .unknown:
+            return nil
+        }
     }
 
     /// New Session always makes a new session: `fresh: true`, as devd otherwise rejoins the repo's existing one. A
-    /// scratch workspace takes no `fresh` (devd does not know it for solo).
+    /// scratch workspace takes no `fresh` (devd does not know it for solo). A Mac start is always new (devd's openMac).
     static func create(_ r: Request, actions: SessionActions, requestId: String) async throws -> OpenResult {
+        // The first clone of a large repo runs for minutes before devd answers, on the VPS and onto the Mac alike.
+        if r.host == .mac {
+            let source: MacSource = r.localPath.map { .local(path: $0) }
+                ?? .devbox(folder: r.folder, project: r.project, repo: r.repo, cloneUrl: r.cloneUrl)
+            return try await actions.openMacSession(source: source, agent: r.agent, requestId: requestId, timeout: 900)
+        }
         guard r.repo != NewSessionLogic.SOLO else { return try await actions.openSolo(folder: r.folder, project: r.project, agent: r.agent) }
-        // The first clone of a large repo runs for minutes before devd answers.
         return try await actions.openSession(folder: r.folder, project: r.project, repo: r.repo, cloneUrl: r.cloneUrl, agent: r.agent,
                                              fresh: true, requestId: requestId, timeout: 900)
     }
@@ -178,6 +272,14 @@ enum MacNewSession {
     enum Stage: Int, CaseIterable, Comparable {
         case repo, checkout, pull, container, ready
         static func < (a: Stage, b: Stage) -> Bool { a.rawValue < b.rawValue }
+    }
+
+    /// The stages the progress page lists for `p`: a Mac start has no pull and no container, and a folder already on
+    /// the Mac is not cloned (devd/src/sessions.ts `openMacUnlocked` reports only `clone` and `worktree`).
+    static func stages(_ p: Picks) -> [Stage] {
+        guard p.host == .mac else { return Stage.allCases }
+        if case .local = p.macSource { return [.checkout, .ready] }
+        return [.repo, .checkout, .ready]
     }
 
     static func stage(for step: String) -> Stage? {
@@ -429,8 +531,9 @@ enum MacNewSession {
 }
 
 
-/// New Session on the Mac as pages, one choice each: Folder, Project (only when the folder has several), Repo, Agent;
-/// then devd's progress, stage by stage, in the same sheet, and the session opens when devd answers. A click or Return
+/// New Session on the Mac as pages, one choice each: Where (VPS or Mac); on the Mac a Source (a new local project, a
+/// folder already on the Mac, or the devbox projects); Folder, Project (only when the folder has several), Repo; Agent.
+/// Then devd's progress, stage by stage, in the same sheet, and the session opens when devd answers. A click or Return
 /// on a row picks it and goes on; on the Agent page a click picks the agent and Create (Return, or a double click)
 /// starts. Arrows move the highlight, a long list filters as you type, Esc goes back (Cancel on the first page).
 /// The iPhone keeps its own sheet (NewSessionSheet); the cascade rules are shared (NewSessionLogic).
@@ -449,6 +552,15 @@ struct MacNewSessionSheet: View {
 
     @State private var tree: [TreeProject]?
     @State private var treeError: String?
+    /// The Mac's project folders, read when the Source page first shows; devd's or the listener's refusal otherwise.
+    @State private var mac: MacProjectsList?
+    @State private var macError: String?
+    /// The Source page asks for a new local project's name.
+    @State private var naming = false
+    @State private var newName = ""
+    @State private var creatingProject = false
+    @State private var createError: String?
+    @FocusState private var nameFocused: Bool
     @State private var picks: MacNewSession.Picks
     @State private var cursor: MacNewSession.Cursor
     /// The last page change went forward: the side the next page slides in from.
@@ -462,9 +574,9 @@ struct MacNewSessionSheet: View {
     @State private var anyInput = OpenOnAnyInput()
     @FocusState private var listFocused: Bool
 
-    /// `tree`, `picks` and `phase` preset the sheet for the screenshot test; the app passes none.
+    /// `tree`, `mac`, `picks` and `phase` preset the sheet for the screenshot test; the app passes none.
     init(actions: SessionActions, onStarted: @escaping () async -> Void, onOpen: @escaping (String) -> Void,
-         tree: [TreeProject]? = nil, picks: MacNewSession.Picks = .init(), phase: MacNewSession.Phase = .form,
+         tree: [TreeProject]? = nil, mac: MacProjectsList? = nil, picks: MacNewSession.Picks = .init(), phase: MacNewSession.Phase = .form,
          onPicks: ((MacNewSession.Picks) -> Void)? = nil, holdSeconds: TimeInterval = MacNewSession.holdSeconds) {
         self.actions = actions
         self.holdSeconds = holdSeconds
@@ -472,13 +584,14 @@ struct MacNewSessionSheet: View {
         self.onOpen = onOpen
         self.onPicks = onPicks
         _tree = State(initialValue: tree)
+        _mac = State(initialValue: mac)
         _picks = State(initialValue: picks)
         _cursor = State(initialValue: .init(highlight: picks.value(on: picks.page)))
         _phase = State(initialValue: phase)
     }
 
     private var choices: [MacNewSession.Choice] {
-        tree.map { MacNewSession.choices(picks, tree: $0, sessions: live.live?.sessions ?? []) } ?? []
+        tree.map { MacNewSession.choices(picks, tree: $0, sessions: live.live?.sessions ?? [], mac: mac) } ?? []
     }
 
     private var working: Bool {
@@ -497,7 +610,8 @@ struct MacNewSessionSheet: View {
                     .onAppear { anyInput.start { open(id) } }
                     .onDisappear { anyInput.stop() }
             case .done(let message, let id): done(message, id: id).padding(20)
-            case .form, .failed: pages
+            // Not inside the pages: their container takes the keys, and the name field needs its own.
+            case .form, .failed: if naming { namePage } else { pages }
             }
             Divider()
             footer
@@ -505,6 +619,7 @@ struct MacNewSessionSheet: View {
         .frame(width: 500)
         .background(Theme.C.background)
         .task { await loadTree() }
+        .task(id: picks.page == .source) { if picks.page == .source { await loadMac() } }
         .onDisappear { work?.cancel() }
         .onChange(of: picks) { old, new in
             if old.page != new.page {
@@ -533,15 +648,22 @@ struct MacNewSessionSheet: View {
 
     private var repoName: String { picks.repo == NewSessionLogic.SOLO ? "Scratch workspace" : picks.repo }
 
+    /// The local folder picked on the Mac, by name; nil for a devbox repo.
+    private var localName: String? {
+        if case .local(let path)? = picks.macSource { return (path as NSString).lastPathComponent }
+        return nil
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(heldSession != nil ? "Session Created" : working ? "Creating Session" : "New Session").font(.title3.weight(.semibold))
             Group {
                 switch phase {
                 case .working, .created, .done:
-                    Text("\(picks.project)/\(repoName) · \(AgentProfiles.profile(for: picks.agent).label)")
+                    Text("\(localName ?? "\(picks.project)/\(repoName)") · \(AgentProfiles.profile(for: picks.agent).label)"
+                         + (picks.host == .mac ? " · on the Mac" : ""))
                 case .form, .failed:
-                    Text(breadcrumb ?? "Pick a folder, a repo and an agent. devd clones the repo if needed and starts a new session in its own container.")
+                    Text(breadcrumb ?? "Pick where it runs, a repo and an agent. devd clones the repo if needed and starts a new session.")
                 }
             }
             .font(.callout)
@@ -555,9 +677,14 @@ struct MacNewSessionSheet: View {
     /// What the earlier pages picked; a flat folder's project is the folder itself, so it shows once.
     private var breadcrumb: String? {
         var parts: [String] = []
-        if picks.page > .folder { parts.append(picks.folder) }
-        if picks.page > .project, picks.project != picks.folder { parts.append(picks.project) }
-        if picks.page > .repo { parts.append(repoName) }
+        if picks.page > .host { parts.append(picks.host == .mac ? "Mac" : "VPS") }
+        if picks.page > .source, let localName {
+            parts.append(localName)
+        } else {
+            if picks.page > .folder { parts.append(picks.folder) }
+            if picks.page > .project, picks.project != picks.folder { parts.append(picks.project) }
+            if picks.page > .repo { parts.append(repoName) }
+        }
         return parts.isEmpty ? nil : parts.joined(separator: "  ›  ")
     }
 
@@ -565,6 +692,8 @@ struct MacNewSessionSheet: View {
 
     private var prompt: String {
         switch picks.page {
+        case .host: return "Where should it run?"
+        case .source: return naming ? "Name the new project" : "Choose a project on the Mac"
         case .folder: return "Choose a folder"
         case .project: return "Choose a project"
         case .repo: return "Choose a repo"
@@ -600,19 +729,51 @@ struct MacNewSessionSheet: View {
             if let treeError {
                 problem(treeError) { self.treeError = nil; Task { await loadTree() } }
             } else if tree == nil {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading folders and repos…").foregroundStyle(Theme.C.mutedForeground)
-                }
+                loading("Loading folders and repos…")
+            } else if picks.page == .source, let macError {
+                problem(macError) { self.macError = nil; Task { await loadMac() } }
+            } else if picks.page == .source, mac == nil {
+                loading("Reading the projects on the Mac…")
             } else {
                 let all = choices
                 if MacNewSession.filters(all) { filterLine }
                 list(all)
+                if picks.page == .agent, let notice = picks.agentNotice {
+                    Text(notice).font(.callout).foregroundStyle(Theme.C.mutedForeground).fixedSize(horizontal: false, vertical: true)
+                }
                 if picks.page == .agent, let failure { problem(failure, retry: nil) }
             }
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func loading(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(text).foregroundStyle(Theme.C.mutedForeground)
+        }
+    }
+
+    /// The new local project's name; Create Project (Return) and Cancel (Esc) are in the footer. devd and the listener
+    /// check the name, and their refusal shows here as they word it.
+    private var namePage: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(prompt).font(.headline)
+            TextField("Project name", text: $newName, prompt: Text("my-project"))
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFocused)
+                .disabled(creatingProject)
+                .onAppear { nameFocused = true }
+            Text("Creates a git folder on your Mac with one empty commit and no remote. Letters, digits, _ and - only.")
+                .font(.caption)
+                .foregroundStyle(Theme.C.mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+            if let createError { problem(createError, retry: nil) }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(height: 380, alignment: .topLeading)
     }
 
     private var filterLine: some View {
@@ -643,7 +804,8 @@ struct MacNewSessionSheet: View {
             }
             .overlay {
                 if visible.isEmpty {
-                    Text(all.isEmpty ? "devd has no folders configured." : "Nothing matches “\(cursor.filter)”.")
+                    Text(!all.isEmpty ? "Nothing matches “\(cursor.filter)”."
+                         : picks.page == .repo ? "This project has no repos." : "devd has no folders configured.")
                         .foregroundStyle(Theme.C.mutedForeground)
                 }
             }
@@ -746,7 +908,11 @@ struct MacNewSessionSheet: View {
             cursor.highlight = c.value
             return
         }
-        go { $0.pick(c.value, tree: tree) }
+        if picks.page == .source, c.value == MacNewSession.newLocalProject {
+            (naming, newName, createError) = (true, "", nil)
+            return
+        }
+        go { $0.pick(c.value, tree: tree, mac: mac) }
     }
 
     /// No double click is still under way from the last page change.
@@ -781,7 +947,9 @@ struct MacNewSessionSheet: View {
         var next = picks
         change(&next)
         // An error, or a "may still be creating", belongs to the repo it was about.
-        if (next.folder, next.project, next.repo) != (picks.folder, picks.project, picks.repo) { phase = .form }
+        if (next.host, next.macSource, next.folder, next.project, next.repo) != (picks.host, picks.macSource, picks.folder, picks.project, picks.repo) {
+            phase = .form
+        }
         forward = next.page > picks.page
         if next.page != picks.page { pageChangedAt = ProcessInfo.processInfo.systemUptime }
         DispatchQueue.main.async {
@@ -815,7 +983,7 @@ struct MacNewSessionSheet: View {
 
     private func stages(_ t: MacNewSession.Tracker, at uptime: TimeInterval) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(MacNewSession.Stage.allCases, id: \.self) { s in
+            ForEach(MacNewSession.stages(picks), id: \.self) { s in
                 let state: Int = t.stage.map { s < $0 ? 0 : s == $0 ? 1 : 2 } ?? 2
                 let done = state == 0 || (state == 1 && s == .ready)
                 HStack(spacing: 8) {
@@ -878,8 +1046,15 @@ struct MacNewSessionSheet: View {
                 Spacer()
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Open Session") { open(id) }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+            case .form where naming, .failed where naming:
+                Spacer()
+                Button("Cancel", action: stopNaming).keyboardShortcut(.cancelAction).disabled(creatingProject)
+                Button(creatingProject ? "Creating…" : "Create Project", action: createProject)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(creatingProject || newName.trimmingCharacters(in: .whitespaces).isEmpty)
             case .form, .failed:
-                let first = picks.page == .folder
+                let first = picks.page == .host
                 if !first {
                     Button(action: goBack) { Label("Back", systemImage: "chevron.left") }
                         .keyboardShortcut(cursor.filter.isEmpty ? .cancelAction : nil)
@@ -904,6 +1079,35 @@ struct MacNewSessionSheet: View {
     private func loadTree() async {
         guard tree == nil else { return }
         do { tree = try await actions.tree() } catch { treeError = "Can't load the folders and repos: \(errorText(error))" }
+    }
+
+    /// The first time the Source page shows, and on Retry.
+    private func loadMac() async {
+        guard mac == nil, macError == nil else { return }
+        do { mac = try await actions.macProjects() } catch { macError = "Can't read the projects on the Mac: \(errorText(error))" }
+    }
+
+    private func stopNaming() {
+        (naming, createError) = (false, nil)
+    }
+
+    /// The new folder joins the list and is picked: the Agent page follows.
+    private func createProject() {
+        let name = newName.trimmingCharacters(in: .whitespaces)
+        guard let tree, let list = mac, !name.isEmpty, !creatingProject else { return }
+        (creatingProject, createError) = (true, nil)
+        Task {
+            defer { creatingProject = false }
+            do {
+                let made = try await actions.createMacProject(name: name)
+                let updated = MacProjectsList(roots: list.roots, projects: list.projects + [made], skipped: list.skipped)
+                mac = updated
+                stopNaming()
+                go { $0.pick(made.path, tree: tree, mac: updated) }
+            } catch {
+                createError = errorText(error)
+            }
+        }
     }
 
     /// Once: the hold's end and a key or click can both ask.

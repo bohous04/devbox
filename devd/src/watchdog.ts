@@ -3,6 +3,7 @@ import { AGENT_RUNTIMES, AGENTS, RUNTIME_BIN } from "./agents";
 import type { Settings } from "./config";
 import { listSessions, type SessionRow } from "./db";
 import { execInContainer } from "./docker";
+import { vpsOnly } from "./macGate";
 import type { SessionManager } from "./sessions";
 
 export type ActivityProbe = (s: SessionRow) => Promise<boolean>;
@@ -41,7 +42,7 @@ export async function sweepIdleSessions(
   mgr: SessionManager, db: Database, settings: Settings, probe: ActivityProbe, now = Date.now()
 ): Promise<string[]> {
   const stopped: string[] = [];
-  for (const s of listSessions(db).filter((x) => x.status === "running")) {
+  for (const s of vpsOnly(listSessions(db)).filter((x) => x.status === "running")) {
     let active = false;
     try { active = await probe(s); } catch { /* container unreachable → treat as inactive */ }
     // `active` (an attached tmux client / running claude) is only a VETO against auto-stop —

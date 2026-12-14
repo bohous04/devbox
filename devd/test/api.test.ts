@@ -1,3 +1,4 @@
+import { macListenerStub } from "./helpers/apiHarness";
 import { expect, test } from "bun:test";
 import { ContainerIdentity } from "../src/containerIdentity";
 import { createShare } from "../src/shares";
@@ -29,7 +30,7 @@ function app(github?: ApiDeps["github"], gitea?: ApiDeps["gitea"], listenerOverr
   const root = mkdtempSync(join(tmpdir(), "devd-api-"));
   const mgr = new SessionManager({ db, cfg: DEFAULT_CONFIG, root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"] });
   const opened: string[] = [];
-  const listener = listenerOverride ?? { open: async (p: string) => { opened.push(p); }, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} };
+  const listener = listenerOverride ?? { ...macListenerStub, open: async (p: string) => { opened.push(p); }, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} };
   const stats = () => ({ sessions: [], disk: { usedBytes: 0, totalBytes: 100 } });
   const cloneQueue = new CloneQueue({ db, root, tree: async () => [] });
   const configRepo: ConfigRepo = { read: () => DEFAULT_CONFIG, write: async () => {} };
@@ -630,7 +631,7 @@ test("agent-event: permission immediately, stop after sweep, with payloads", asy
   expect((await aePost(a, { sessionId: "dev-shop-cms", event: "stop" })).status).toBe(200);
   agentEvents.sweep(); // quietMs 0 → the window elapsed immediately
   expect(notified[1].title).toBe("shop/cms");
-  expect(notified[1].extra?.session).toEqual({ id: "dev-shop-cms", project: "shop", repo: "cms", agent: "claude", name: null, runtime: "tmux" });
+  expect(notified[1].extra?.session).toEqual({ id: "dev-shop-cms", project: "shop", repo: "cms", agent: "claude", name: null, runtime: "tmux", host: "vps" });
 });
 
 test("agent-event stop: malformed backgroundTasks (string, negative, infinite) is ignored, neither crashes nor believes busy", async () => {
@@ -750,7 +751,7 @@ test("gitea endpoints without the dep answer 503", async () => {
 test("clipboard endpoint proxies the listener and audits image/text", async () => {
   const kinds: string[] = [];
   const { a, db } = app(undefined, undefined, {
-    open: async () => {}, notify: () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {},
     clipboard: async (kind: string) => {
       kinds.push(kind);
       if (kind === "image") return { status: 200, contentType: "image/png", body: new Uint8Array([1, 2]) };
@@ -777,7 +778,7 @@ test("clipboard endpoint proxies the listener and audits image/text", async () =
 test("clipboard image?target=shared saves the PNG into the shared _inbox and returns an /inbox path", async () => {
   const png = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
   const { a, db, root } = app(undefined, undefined, {
-    open: async () => {}, notify: () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {},
     clipboard: async (kind: string) =>
       kind === "image"
         ? { status: 200, contentType: "image/png", body: png }
@@ -804,7 +805,7 @@ test("clipboard image?target=shared saves the PNG into the shared _inbox and ret
 // silently did nothing. Now it is a 503 with a bare sentence the shim inserts into the prompt.
 test("clipboard endpoint: unknown kind 400, unavailable listener 503 with a message to paste", async () => {
   const { a } = app(undefined, undefined, {
-    open: async () => {}, notify: () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {},
     clipboard: async () => { throw new Error("listener returned 500"); },
     openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
   });
@@ -822,7 +823,7 @@ test("clipboard endpoint: unknown kind 400, unavailable listener 503 with a mess
 
 test("clipboard endpoint: listener answers with an error status → also a message, not silence", async () => {
   const { a } = app(undefined, undefined, {
-    open: async () => {}, notify: () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {},
     clipboard: async () => ({ status: 500, contentType: null, body: new Uint8Array() }),
     openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
   });
@@ -835,7 +836,7 @@ test("clipboard endpoint: a locked vault has its own message and the listener is
   let called = 0;
   const vault = { isLocked: () => true, unlock: () => {}, lock: () => {}, secrets: () => ({}), update: () => {} } as unknown as ApiDeps["vault"];
   const { a } = app(undefined, undefined, {
-    open: async () => {}, notify: () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {},
     clipboard: async () => { called++; return { status: 204, contentType: null, body: new Uint8Array() }; },
     openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
   }, { vault });
@@ -852,7 +853,7 @@ test("clipboard endpoint: a locked vault has its own message and the listener is
 
 test("clipboard/file: saves into the session workspace, returns the container path + logs", async () => {
   const listener: ApiDeps["listener"] = {
-    open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
     clipboard: async (kind: string) =>
       kind === "file"
         ? { status: 200, contentType: "application/octet-stream", filename: "faktura.pdf", body: new Uint8Array([1, 2, 3]) }
@@ -874,7 +875,7 @@ test("clipboard/file: saves into the session workspace, returns the container pa
 
 test("clipboard/file?target=shared: saves into <root>/_inbox, returns an /inbox path, WITHOUT a session", async () => {
   const listener: ApiDeps["listener"] = {
-    open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
     clipboard: async (kind: string) =>
       kind === "file"
         ? { status: 200, contentType: "application/octet-stream", filename: "sdileny.pdf", body: new Uint8Array([9, 9]) }
@@ -891,7 +892,7 @@ test("clipboard/file?target=shared: saves into <root>/_inbox, returns an /inbox 
 
 test("clipboard/file: unknown session → 400, empty → 204, over the cap → 413", async () => {
   const filey = (status: number, extra: object = {}): ApiDeps["listener"] => ({
-    open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
     clipboard: async () => ({ status, contentType: null, body: new Uint8Array(), ...extra }),
   });
   // unknown session (no row in the db) — 204/413 propagate even before the session lookup
@@ -903,7 +904,7 @@ test("clipboard/file: unknown session → 400, empty → 204, over the cap → 4
 test("POST /api/preview: range, URL, path, 404/403/400/502", async () => {
   const urls: string[] = [];
   const listener: ApiDeps["listener"] = {
-    open: async () => {}, notify: () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {},
     clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }),
     openUrl: async (u) => { urls.push(u); }, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
   };
@@ -928,7 +929,7 @@ test("POST /api/preview: range, URL, path, 404/403/400/502", async () => {
 test("POST /api/preview: shared session → publicPreview + port, no token and no Tailscale URL", async () => {
   const urls: string[] = [];
   const listener: ApiDeps["listener"] = {
-    open: async () => {}, notify: () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {},
     clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }),
     openUrl: async (u) => { urls.push(u); }, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
   };
@@ -951,7 +952,7 @@ test("POST /api/preview: shared session → publicPreview + port, no token and n
 
 test("POST /api/preview: listener crashes → 502 with url", async () => {
   const bad: ApiDeps["listener"] = {
-    open: async () => {}, notify: () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {},
     clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }),
     openUrl: async () => { throw new Error("listener down"); }, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
   };

@@ -1,3 +1,4 @@
+import { macListenerStub } from "./helpers/apiHarness";
 // Cross-seam integration test: the real image/xclip shim (spawned as a subprocess)
 // against a real devd `createApp` instance (via Bun.serve), with a fake Mac listener
 // returning the file bytes. Verifies the whole chain shim → devd → disk — unlike the
@@ -34,7 +35,7 @@ test("shim → devd → disk: ⌘V with a file stores it in .inbox and returns t
   });
 
   const listener: ApiDeps["listener"] = {
-    open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
     clipboard: async (kind: string) =>
       kind === "targets"
         ? { status: 200, contentType: "text/plain", body: new TextEncoder().encode("application/x-devbox-file\ntext/plain\n") }

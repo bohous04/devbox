@@ -1,3 +1,4 @@
+import { macListenerStub } from "./helpers/apiHarness";
 // /api/auth/claude/login/* — Claude sign-in from the dashboard. Operator addresses only: a session
 // container must not be able to replace the claude-home credentials every session shares.
 import { expect, test } from "bun:test";
@@ -36,7 +37,7 @@ function setup(addr: string) {
     sleep: async () => {},
   };
   const listener: ApiDeps["listener"] = {
-    open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
+    ...macListenerStub, open: async () => {}, notify: () => {}, openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {},
     clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }),
   };
   const mgr = new SessionManager({ db, cfg: DEFAULT_CONFIG, root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"] });

@@ -10,6 +10,20 @@ import { SessionManager } from "../../src/sessions";
 import { AgentEventHub } from "../../src/agentEvents";
 import { VaultLocked, type Vault } from "../../src/vault";
 import type { Secrets } from "../../src/config";
+import type { ListenerClient } from "../../src/listener";
+
+/** Mac methods of ListenerClient for tests that build a listener literal and never touch Mac sessions. */
+export const macListenerStub: Pick<ListenerClient, "macProjects" | "macCreateProject" | "macClone" | "macStart" | "macSessions" | "macEnd" | "macChanges" | "macCopyModeCancel" | "macPty"> = {
+  macProjects: async () => ({ roots: [], projects: [], skipped: [] }),
+  macCreateProject: async (name) => ({ name, path: `/mac/${name}`, origin: null }),
+  macClone: async (repo) => ({ path: `/mac/${repo}`, cloned: true }),
+  macStart: async (req) => ({ worktree: `/mac/wt/${req.worktreeName}`, branch: req.branch, base: "main", archivedBranch: null, tmux: req.id }),
+  macSessions: async () => ({ sessions: [] }),
+  macEnd: async () => ({ keptWorktree: null }),
+  macChanges: async () => [],
+  macCopyModeCancel: async () => {},
+  macPty: () => null,
+};
 
 /** Minimal ApiDeps for route tests that do not work with sessions. The shape is copied
  *  from `app()` in api.test.ts — that one stays where it is so existing tests do not move. */
@@ -29,6 +43,7 @@ export function fakeDeps(extra: Partial<ApiDeps> = {}): ApiDeps {
       openUrl: async () => {},
       proxyBridge: async () => {},
       dbRequest: async () => {}, sshApproval: async () => {},
+      ...macListenerStub,
     },
     notify: () => {},
     stats: () => ({ sessions: [], disk: { usedBytes: 0, totalBytes: 100 } }),

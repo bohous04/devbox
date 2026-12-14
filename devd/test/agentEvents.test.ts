@@ -1223,3 +1223,12 @@ test("an interrupt during the hold drops it", () => {
   hub.sweep();
   expect(notified).toHaveLength(0);
 });
+
+test("a Mac session's notification carries host mac", () => {
+  const { row, hub, notified, tick } = fixture();
+  hub.handle({ ...row, host: "mac" }, "stop");
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+  expect(notified[0].extra?.session?.host).toBe("mac");
+});

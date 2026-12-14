@@ -11,6 +11,7 @@ import type { NotifyFn } from "./agentEvents";
 import type { Settings } from "./config";
 import { specFor } from "./agents";
 import { listSessions, logEvent, type SessionRow } from "./db";
+import { vpsOnly } from "./macGate";
 
 // `claude --version` returns "2.1.202 (Claude Code)", `npm view … version` a bare "2.1.220".
 export function parseCcVersion(raw: string): string | null {
@@ -906,7 +907,7 @@ export async function runCcUpkeep(deps: UpkeepDeps, only?: string[]): Promise<Up
     }
   }
 
-  for (const s of listSessions(deps.db).filter((x) => x.status === "running" && (!only || only.includes(x.id)))) {
+  for (const s of vpsOnly(listSessions(deps.db)).filter((x) => x.status === "running" && (!only || only.includes(x.id)))) {
     try {
       const cur = await deps.exec(s.container, ["claude", "--version"], 30_000);
       const have = cur.code === 0 ? parseCcVersion(cur.stdout) : null;
@@ -1068,7 +1069,7 @@ export async function ccStatus(deps: UpkeepDeps): Promise<CcStatus> {
       return r.code === 0 && !r.timedOut ? parseCcVersion(r.stdout) : null;
     } catch { return null; }
   };
-  const rows = listSessions(deps.db).filter((s) => s.status === "running");
+  const rows = vpsOnly(listSessions(deps.db)).filter((s) => s.status === "running");
   const [latest, image, sessions] = await Promise.all([
     hostVersion(["docker", "run", "--rm", deps.image, "npm", "view", "@anthropic-ai/claude-code", "version"]),
     hostVersion(["docker", "run", "--rm", deps.image, "claude", "--version"]),

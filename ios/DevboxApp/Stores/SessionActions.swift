@@ -143,6 +143,56 @@ struct SessionActions {
         ), timeout: timeout)
     }
 
+    /// `.local` encodes only `localPath`: devd refuses a body that names two sources. `.devbox` omits a nil `cloneUrl`
+    /// and devd resolves it or answers 400. Mac sessions are always tmux and always a fresh worktree.
+    struct MacOpenBody: Encodable {
+        let host = "mac"
+        let folder: String?
+        let project: String?
+        let repo: String?
+        let cloneUrl: String?
+        let localPath: String?
+        let agent: String
+        let runtime = "tmux"
+        let fresh = true
+        let requestId: String?
+
+        init(source: MacSource, agent: AgentName, requestId: String? = nil) {
+            switch source {
+            case let .devbox(folder, project, repo, cloneUrl):
+                self.folder = folder
+                self.project = project
+                self.repo = repo
+                self.cloneUrl = cloneUrl
+                self.localPath = nil
+            case let .local(path):
+                self.folder = nil
+                self.project = nil
+                self.repo = nil
+                self.cloneUrl = nil
+                self.localPath = path
+            }
+            self.agent = agent.rawValue
+            self.requestId = requestId
+        }
+    }
+
+    func openMacSession(source: MacSource, agent: AgentName, requestId: String? = nil, timeout: TimeInterval? = nil) async throws -> OpenResult {
+        try await client.post("/api/sessions", body: MacOpenBody(source: source, agent: agent, requestId: requestId), timeout: timeout)
+    }
+
+    /// The project folders on the Mac. devd answers 503 `mac-offline` while the listener is unreachable.
+    func macProjects() async throws -> MacProjectsList {
+        try await client.get("/api/mac/projects")
+    }
+
+    private struct CreateMacProjectBody: Encodable { let name: String }
+
+    /// A new local project (`git init` plus an empty first commit) in the Mac's project root.
+    func createMacProject(name: String) async throws -> MacProject {
+        try await client.post("/api/mac/projects", body: CreateMacProjectBody(name: name))
+    }
+
     /// `solo: true` is always present (unlike `agent`) — mirrors `post({ ...t, solo: true })`
     /// in api.ts. The server does not know `fresh` for solo (see the newSession.ts comment), so the body lacks it.
     private struct OpenSoloBody: Encodable {
@@ -168,6 +218,12 @@ struct SessionActions {
             folder: folder, project: project, agent: agent?.rawValue, solo: true
         ))
     }
+}
+
+/// Where a Mac session starts: a devbox project (cloned on the Mac on first use) or a folder already on the Mac.
+enum MacSource: Equatable {
+    case devbox(folder: String, project: String, repo: String, cloneUrl: String?)
+    case local(path: String)
 }
 
 /// An agent swap returns failure as HTTP 200 too (same as switch-account) — the caller reports

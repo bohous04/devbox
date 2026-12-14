@@ -1,4 +1,5 @@
 import { listSessions } from "./db";
+import { vpsOnly } from "./macGate";
 import { isNewer, parseProcTree, PS_TREE_CMD, type UpkeepDeps } from "./ccUpkeep";
 import type { AgentUpkeepResult, AgentUpkeepStatus, UpkeepProvider } from "../../shared/agentUpkeep";
 
@@ -27,7 +28,7 @@ async function latestVersion(d: UpkeepDeps, provider: LaunchProvider): Promise<s
   } catch { return null; }
 }
 export async function launchAgentStatus(d: UpkeepDeps, provider: LaunchProvider): Promise<AgentUpkeepStatus> {
-  const rows = listSessions(d.db).filter((s) => s.status === "running");
+  const rows = vpsOnly(listSessions(d.db)).filter((s) => s.status === "running");
   const [latest, image, sessions] = await Promise.all([
     latestVersion(d, provider),
     (async () => { try { const r = await d.host(["docker", "run", "--rm", d.image, provider, "--version"], 15_000); return good(r) ? parseAgentVersion(r.stdout) : null; } catch { return null; } })(),
@@ -60,7 +61,7 @@ export async function updateLaunchAgent(d: UpkeepDeps, provider: LaunchProvider,
   if (provider === "agy") return {...result, error: "Antigravity is updated by rebuilding the devbox image; running sessions were not changed."};
   const latest = await latestVersion(d, provider);
   if (!latest) return {...result,error:"Latest stable version is unavailable; nothing was changed."};
-  for (const s of listSessions(d.db).filter((s) => s.status === "running" && (!only || only.includes(s.id)))) {
+  for (const s of vpsOnly(listSessions(d.db)).filter((s) => s.status === "running" && (!only || only.includes(s.id)))) {
     try {
       const before = await d.exec(s.container,[provider,"--version"],15_000);
       const installed = good(before) ? parseAgentVersion(before.stdout) : null;

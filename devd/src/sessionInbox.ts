@@ -87,6 +87,8 @@ export class Inbox {
     /** The session worktree's uncommitted and untracked changes (git status), [] for none or no worktree of its own,
      *  null when they could not be read. An automatic settle ends only a session with none: an end deletes them. */
     worktreeChanges: (s: SessionRow) => Promise<string[] | null>;
+    /** Whether a Mac session's listener is unreachable; only asked for Mac rows. */
+    hostOffline?: (s: SessionRow) => boolean;
   }) {
     this.coalesceMs = d.coalesceMs ?? INBOX_COALESCE_MS;
     this.timers = d.timers ?? { set: (fn, ms) => setTimeout(fn, ms), clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>) };
@@ -224,7 +226,7 @@ export class Inbox {
   private async autoEndHold(s: SessionRow): Promise<string | null> {
     const changes = await this.d.worktreeChanges(s);
     const hold = changes === null ? AUTO_END_HOLDS.unknown : changes.length > 0 ? AUTO_END_HOLDS.dirty : null;
-    this.setHold(s.id, hold, changes === null ? "its worktree state could not be read" : `${changes.length} uncommitted change(s) in ${s.worktree}`);
+    this.setHold(s.id, hold, changes === null ? "its worktree state could not be read" : `${changes.length} uncommitted change(s) in ${s.host === "mac" ? s.local_worktree : s.worktree}`);
     return hold;
   }
 
@@ -318,7 +320,8 @@ export class Inbox {
   private base(s: SessionRow): { item: InboxItem; recheckAt: number | null } {
     const runtime = storedRuntime(s);
     // `agent` is optional in SessionRow only for insert literals; the column is NOT NULL.
-    const base = { sessionId: s.id, runtime, title: s.name || `${s.project}/${s.repo}`, project: s.project, repo: s.repo, agent: s.agent!, branch: s.branch ?? null };
+    const base = { sessionId: s.id, runtime, title: s.name || `${s.project}/${s.repo}`, project: s.project, repo: s.repo, agent: s.agent!, branch: s.branch ?? null,
+      host: s.host ?? "vps", ...(s.host === "mac" ? { hostOffline: this.d.hostOffline?.(s) ?? false } : {}) };
     // Read outside the store's try: a failing DB read is not an unreadable thread store.
     const pr = this.d.prHold?.(s.id) ?? null;
     if (runtime === "tmux") {

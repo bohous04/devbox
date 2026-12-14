@@ -24,7 +24,7 @@ const completed = (runId: string): BridgeEvent => ({ type: "run.completed", runI
 const said = (runId: string, text: string): BridgeEvent => ({ type: "message.final", runId, itemId: `m-${runId}`, role: "assistant", text });
 const asked = (runId: string, text: string): BridgeEvent => ({ type: "run.queued", runId, text, attachments: [] });
 
-function setup(opts: { link?: LinkState | null; now?: () => number; coalesceMs?: number } = {}) {
+function setup(opts: { link?: LinkState | null; now?: () => number; coalesceMs?: number; hostOffline?: (s: SessionRow) => boolean } = {}) {
   const db = openDb(":memory:");
   const dir = mkdtempSync(join(tmpdir(), "inbox-"));
   const stores = new Map<string, ThreadStore>();
@@ -41,7 +41,7 @@ function setup(opts: { link?: LinkState | null; now?: () => number; coalesceMs?:
     db, sessions: () => listSessions(db), session: (id) => getSession(db, id), threads,
     chatLink: () => link, tmuxLive: (id) => hub.liveSnapshot(id), bus,
     now: opts.now ?? (() => 1_000_000), coalesceMs: opts.coalesceMs,
-    end: async () => {}, worktreeChanges: async () => [],
+    end: async () => {}, worktreeChanges: async () => [], hostOffline: opts.hostOffline,
   });
   const published: InboxItem[] = [];
   bus.subscribe(["inbox"], (_t, data) => published.push(data as InboxItem));
@@ -76,7 +76,7 @@ test("chat item: attention from the thread and the link, lastText is the newest 
   chat(t, BASE, [started("r1"), said("r1", long), completed("r1")]);
   const it = t.inbox.item(getSession(t.db, BASE.id)!);
   expect(it).toEqual({
-    sessionId: BASE.id, runtime: "chat", title: "a/chat", project: "a", repo: "chat", agent: "claude", branch: null,
+    sessionId: BASE.id, runtime: "chat", title: "a/chat", project: "a", repo: "chat", agent: "claude", branch: null, host: "vps",
     attention: { section: "needs_you", reason: "completed", since: 3000 }, lastText: `${"x".repeat(LAST_TEXT_MAX)}…`, topic: null, endsAt: null, endError: null, ending: false, autoEndHold: null,
   });
 });
@@ -311,4 +311,15 @@ test("T11: a removed session leaves no re-check timer behind", () => {
   expect(t.published.at(-1) as unknown).toEqual({ sessionId: BASE.id, removed: true });
   // Only the new coalesce window is left; the re-check of the removed session is gone.
   expect(pending.size).toBe(1);
+});
+
+test("an inbox item carries host, and hostOffline only for a Mac row", () => {
+  const t = setup({ hostOffline: (s) => s.host === "mac" });
+  const macRow: SessionRow = { ...TMUX, id: "dev-mac-notes", folder: "mac", project: "mac", repo: "notes", container: "", port_base: -1, host: "mac" };
+  insertSession(t.db, TMUX);
+  insertSession(t.db, macRow);
+  const vps = t.inbox.item(getSession(t.db, TMUX.id)!);
+  expect(vps).toMatchObject({ host: "vps" });
+  expect(vps.hostOffline).toBeUndefined();
+  expect(t.inbox.item(getSession(t.db, macRow.id)!)).toMatchObject({ host: "mac", hostOffline: true });
 });

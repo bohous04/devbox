@@ -30,7 +30,9 @@ import { executeWrite } from "./prodWrites";
 import { buildBackupTar, restoreBackup } from "./backup";
 import { CloneQueue } from "./clone";
 import { alertedSessions, alertNotifyExtra, pinAlerts, switchAlerts } from "./accountAlerts";
-import { accountsBySession } from "./accountLease";
+import { accountsBySession, leaseAccount } from "./accountLease";
+import { MacHost } from "./macHost";
+import { macPtyFor } from "./macPty";
 import { buildAccountViews } from "./accounts";
 import { switchAccount } from "./accountSwitch";
 import { ensureLiveAccountProfile } from "./liveAccountProfile";
@@ -98,6 +100,7 @@ import { selfUpdateStatus, startSelfUpdate, type SelfUpdateDeps } from "./selfUp
 import { buildUnpushedReport, type DiscoveredRepo, unpushedOps } from "./unpushed";
 import { ApiErrorRetry, retryContainers, sweep429 } from "./apiErrorRetry";
 import { defaultProbe, sweepIdleSessions } from "./watchdog";
+import { isMacSession, vpsOnly } from "./macGate";
 import { getConnInfo, websocket } from "hono/bun";
 import { createShareApp, createShareFetch, shareHostFromEnv, startShareServer, tcpListening } from "./shareListener";
 import { createPreview, DEFAULT_PREVIEW_DOMAIN } from "./sharePreview";
@@ -156,6 +159,15 @@ const listener: ListenerClient = {
   clipboard: (k) => listenerInner.clipboard(k),
   dbRequest: (row, decide) => listenerInner.dbRequest(row, decide),
   sshApproval: (row, decide) => listenerInner.sshApproval(row, decide),
+  macProjects: () => listenerInner.macProjects(),
+  macCreateProject: (n) => listenerInner.macCreateProject(n),
+  macClone: (r, u) => listenerInner.macClone(r, u),
+  macStart: (r) => listenerInner.macStart(r),
+  macSessions: () => listenerInner.macSessions(),
+  macEnd: (id, o) => listenerInner.macEnd(id, o),
+  macChanges: (id) => listenerInner.macChanges(id),
+  macCopyModeCancel: (id, n) => listenerInner.macCopyModeCancel(id, n),
+  macPty: (id, n, c, r) => listenerInner.macPty(id, n, c, r),
 };
 let pushoverInner = createPushover(secrets.pushover?.token, secrets.pushover?.user);
 const pushoverChannel: Pushover = {
@@ -460,13 +472,14 @@ const inbox: Inbox = new Inbox({
   end: async (id, reason) => {
     const s = getSession(db, id);
     if (!s) throw new Error(`session ${id} no longer exists`);
-    try { await endSessionKeepingWork({ db, end: (i, soloAction, opts) => mgr.end(i, soloAction, opts) }, s, `settled-${reason}`); }
+    try { await endSessionKeepingWork({ db, end: (i, soloAction, opts) => mgr.end(i, soloAction, opts), macChanges: macWorktreeChanges }, s, `settled-${reason}`); }
     catch (e) {
       notify(`${s.project}/${s.repo}`, `Ending the settled session failed, it is back in the inbox: ${(e as Error).message}`);
       throw e;
     }
   },
-  worktreeChanges: (s) => (s.worktree ? worktreeChanges(s.worktree) : Promise.resolve([])),
+  worktreeChanges: (s) => (isMacSession(s) ? macWorktreeChanges(s) : s.worktree ? worktreeChanges(s.worktree) : Promise.resolve([])),
+  hostOffline: () => macHost.hostOffline(),
 });
 // PR watch (prWatch.ts): the PR of each session's pushed branch, GitHub through the host's `gh`, Gitea through its API.
 const prWatch: PrWatch = new PrWatch({
@@ -583,7 +596,29 @@ const poolAccountIds = () => ({
   claude: listAccounts(db).map((a) => a.id),
   codex: listCodexAccounts(db).filter((a) => a.id !== "default" && a.status === "ready").map((a) => a.id),
 });
+// Sessions on the owner's Mac. Everything is read per call: the vault is unlocked, and the listener token arrives,
+// while devd runs. `codexAccounts` is created below; a Mac start never runs before startup finishes.
+const macHost = new MacHost({
+  db, listener,
+  devdUrl: process.env.DEVD_MAC_URL,
+  listenerConfigured: () => !!process.env.DEVD_LISTENER_URL && !!secrets.listenerToken,
+  vaultReady: () => !vault || !vault.isLocked(),
+  mcpServers: () => (secrets.mcpServers as Record<string, unknown>) ?? {},
+  claudeLease: (sessionId, label, project, repo) =>
+    leaseAccount(db, resolveAccountPool(freshCfg().settings), { client: "mac", sessionId, label, project, repo }, Date.now()),
+  codexSelect: () => codexAccounts.select(),
+  log: (sessionId, type, data) => logEvent(db, sessionId, type, data),
+});
+// A Mac worktree's uncommitted changes, read on the Mac. Like worktreeChanges on the VPS (a failed git status), a Mac
+// that cannot say (offline, a listener refusal) is logged and answers null, "unknown": the inbox holds an automatic
+// settle, a settle asks first, and a settle's end keeps the worktree. Never "clean".
+const macWorktreeChanges = async (s: SessionRow): Promise<string[] | null> => {
+  try { macHost.requireOnline(); return await macHost.changes(s.id); }
+  catch (e) { console.error(`reading the Mac worktree of ${s.id} failed: ${(e as Error).message}`); return null; }
+};
+macHost.onChange = (ids) => { for (const id of ids) inbox.changedSafe(id); };
 const mgr = new SessionManager({
+  mac: macHost,
   // Session time zone: DEVD_TZ, otherwise the host zone (not UTC — see sessions.ts).
   tz: env("DEVD_TZ", Intl.DateTimeFormat().resolvedOptions().timeZone),
   dind: dindEnabled,
@@ -633,6 +668,9 @@ const mgr = new SessionManager({
   settings: () => freshCfg().settings,
   inFlight: accountSwitchInFlight,
 });
+// The first poll re-adopts the Mac sessions after a restart; startup recovery leaves Mac rows alone.
+setInterval(guardedTick("mac poll", () => macHost.poll((id) => mgr.busy(id))), 15_000);
+void macHost.poll((id) => mgr.busy(id)).catch((e) => console.error(`mac poll failed: ${(e as Error).message}`));
 // Per-session ssh-agent on the host (see sshAgent.ts) — the key is read from 1P only on
 // activation, not at devd startup. `sshAgents` is both here and in ApiDeps: the interval
 // below (cleanup of expired grants) needs it too.
@@ -662,7 +700,7 @@ const tree = () => treeCache.get();
 // background: the API serves the last report at once (the first scan after a restart answers
 // "scanning"), so a slow repo never holds a request.
 // Own bare clones of live sessions (DEVBOX-182): their branches are there, not in the repo's bare clone, until the end.
-const sessionRepos = (): DiscoveredRepo[] => listSessions(db).flatMap((s) =>
+const sessionRepos = (): DiscoveredRepo[] => vpsOnly(listSessions(db)).flatMap((s) =>
   s.bare && existsSync(s.bare) ? [{ folder: s.folder, project: s.project, repo: s.repo, path: s.bare, bare: true }] : []);
 const unpushedCache = backgroundSnapshot(() => buildUnpushedReport(root, { giteaHosts: getGiteaInstances().map((i) => i.url), sessionRepos: sessionRepos() }), 60_000);
 // Push / Create PR from the page: git auth for Gitea same as for clone (credentialsForUrl),
@@ -717,11 +755,12 @@ function liveStats() {
   if (taints.size) void containerIdentity.refreshIfStale().catch(() => {});
   const shared = restrictedView.active();
   const sessions = listSessions(db).map((s) => {
-    const ws = sessionWorkdir(root, s);
-    const dstat = dockerStatsCache.find((x) => x.container === s.container);
+    const mac = isMacSession(s);
+    const ws = mac ? s.local_worktree ?? "" : sessionWorkdir(root, s);
+    const dstat = mac ? undefined : dockerStatsCache.find((x) => x.container === s.container);
     return {
       ...s,
-      ports: Array.from({ length: cfg.settings.portsPerSession }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
+      ports: mac ? [] : Array.from({ length: cfg.settings.portsPerSession }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
       claudeState: classifyClaudeState(lastMetricTs(db, s.id), s.last_active_at, now),
       cpuPct: dstat?.cpuPct ?? 0, memBytes: dstat?.memBytes ?? 0, workspace: ws,
       accountId: leaseBySession.get(s.id) ?? null,
@@ -729,6 +768,7 @@ function liveStats() {
       tainted: taints.has(s.id) && restrictedView.tainted(s.id),
       // A live share link — its notifications are off meanwhile (notify.ts mutedReason).
       shared: shared.has(s.id),
+      ...(mac ? { hostOffline: macHost.hostOffline() } : {}),
     };
   });
   const usedBytes = diskHistoryEnds(db).at(-1)?.bytes ?? 0;
@@ -1040,7 +1080,7 @@ const sessionGitRoots = (s: SessionRow): string[] => {
 };
 const restrictedGitRoots = (): string[] => [...restrictedView.current()].flatMap((id) => {
   const s = getSession(db, id);
-  return !s ? [] : sessionGitRoots(s);
+  return !s || isMacSession(s) ? [] : sessionGitRoots(s);
 });
 setUntrustedGitRoots(restrictedGitRoots);
 // Every agent-writable repo (workspaces, bare clones, session worktrees) lives under `root`:
@@ -1067,6 +1107,7 @@ const syncShareFirewallSoon = () => {
   if (shareFirewall) void shareFirewall.sync().catch((e) => console.error(`share firewall: ${(e as Error).message}`));
 };
 const apiDeps: ApiDeps = {
+  mac: macHost,
   gitProxy,
   dbTargets,
   dbProxyHost: dbProxyPort ? `${DB_PROXY_BIND}:${dbProxyPort}` : undefined,
@@ -1111,11 +1152,13 @@ const apiDeps: ApiDeps = {
       setTimeout(() => process.kill(process.pid, "SIGTERM"), 1000);
     },
   },
-  agentEvents, liveActivities, gitea, spawnPty: realSpawnPty, scheduler, critic, codexAuth,
+  agentEvents, liveActivities, gitea, spawnPty: realSpawnPty, macPty: macPtyFor((id, n, c, r) => listener.macPty(id, n, c, r)), scheduler, critic, codexAuth,
   links: bridgeLinks, threads: threadStore, bus, inbox, switcher: chatSwitch, bridgeVersion: (id) => chatSwitch.bridgeVersion(id),
   mirror: transcriptMirror,
   untilReset: (s) => untilReset(s, resetDeps({ db, threads: threadStore, codexAccounts }), Date.now()),
-  worktree: async (s) => s.worktree
+  // A Mac worktree's unpushed commits are not read: null leaves them out of the settle's question.
+  worktree: async (s) => isMacSession(s) ? { changes: await macWorktreeChanges(s), unpushed: null }
+    : s.worktree
     ? { changes: await worktreeChanges(s.worktree), unpushed: await unpushedCommits(s.worktree) }
     : { changes: [], unpushed: null },
   codexUsage: { view: () => buildCodexView(db) },
@@ -1274,7 +1317,7 @@ shareListenerUp = shareServer !== null;
 // A session whose end a restart cut short is not brought back: its end is finished below (resumeEnds, armEnds).
 const ending = endingIds(db);
 const startupRecovery = startRecovery({
-  ids: listSessions(db).filter(s => s.status === "running" && !ending.has(s.id)).map(s => s.id),
+  ids: vpsOnly(listSessions(db)).filter(s => s.status === "running" && !ending.has(s.id)).map(s => s.id),
   recover: async id => {
     await mgr.recoverAfterRestart(id);
     inbox.changedSafe(id);
@@ -1488,7 +1531,7 @@ startUsagePoll("Codex usage", () => harvestCodexAccounts(usagePollerDeps()), 60_
 setInterval(guardedTick("stats collect", async () => {
   // Repos one after another, not Promise.all, so the machine load stays as it is today.
   const untrustedGit = new Set(restrictedGitRoots());
-  for (const s of listSessions(db)) {
+  for (const s of vpsOnly(listSessions(db))) {
     // Shared/tainted session (and a sibling sharing its bare clone): no host git
     // over its repo (rereview N3) — safeGit would reject it anyway; this way, additionally,
     // zeros are not written over the last known stats.
@@ -1548,7 +1591,7 @@ setInterval(() => {
         // repo "portal/web" is the same thing twice, and with an EMERGENCY notification that rings
         // for a whole hour you cannot tell which one to go unblock. The session nickname
         // is carried by `s.name` — `listSessions` returns the whole row, so it is at hand.
-        const sess = { id: s.id, project: s.project, repo: s.repo, name: s.name, agent: s.agent, runtime: s.runtime };
+        const sess = { id: s.id, project: s.project, repo: s.repo, name: s.name, agent: s.agent, runtime: s.runtime, host: s.host };
         const t = stuckText(sess);
         notify(t.title, t.message, { session: sess, important: true, sound: true });
         logEvent(db, s.id, "agent_stuck", { at: now });

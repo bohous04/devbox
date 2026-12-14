@@ -1,3 +1,4 @@
+import { macListenerStub } from "./helpers/apiHarness";
 import { expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ function app(view: CodexView | null | undefined) {
   const db = openDb(":memory:");
   const root = mkdtempSync(join(tmpdir(), "devd-subs-"));
   const mgr = new SessionManager({ db, cfg: DEFAULT_CONFIG, root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"] });
-  const listener = { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} };
+  const listener = { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} };
   const cloneQueue = new CloneQueue({ db, root, tree: async () => [] });
   const configRepo: ConfigRepo = { read: () => DEFAULT_CONFIG, write: async () => {} };
   const dashboardDir = mkdtempSync(join(tmpdir(), "devd-dash-"));

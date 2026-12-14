@@ -1,4 +1,5 @@
 import type { AgentName, TreeProject } from "./api";
+import type { MacProjectsList } from "../../shared/macHost";
 
 // The "New session" cascade (mirrors cli/src/picker.ts, without recents — the dashboard has none).
 export const SOLO = "claudeSolo";
@@ -159,4 +160,44 @@ export function continueDetail(takesPrompt: boolean, effortChosen: boolean): str
  *  (devd refuses one there). */
 export function continueTakesPrompt(s: { status: "running" | "stopped" }, runtime: "tmux" | "chat"): boolean {
   return !(runtime === "tmux" && s.status === "running");
+}
+
+/** Where a new session runs: the VPS container, or the owner's Mac (a tmux session in a worktree there). */
+export type Where = "vps" | "mac";
+
+/** Mirrors devd's openOnMac: the Mac runs these two agents only. */
+export const MAC_AGENTS: AgentName[] = ["claude", "codex"];
+
+export function macAgentBlock(agent: AgentName): string | null {
+  return MAC_AGENTS.includes(agent) ? null : "Mac sessions run Claude or Codex";
+}
+
+/** The agent a Mac start uses for `wanted`, and the line saying why it differs (never a silent substitution). */
+export function macAgentFor(wanted: AgentName): { agent: AgentName; notice: string | null } {
+  if (macAgentBlock(wanted) === null) return { agent: wanted, notice: null };
+  return { agent: "claude", notice: `${profileFor(wanted).short} can't run on the Mac — picked ${AGENT_PROFILES.claude.label}.` };
+}
+
+/** What a Mac session starts from: a devbox project (cloned on the Mac on first use) or a folder already there. The
+ *  dashboard always sends the tree's `cloneUrl`; devd resolves it from the VPS clone only for clients that omit it. */
+export type MacSource =
+  | { kind: "devbox"; folder: string; project: string; repo: string; cloneUrl?: string }
+  | { kind: "local"; path: string };
+
+export type MacStartBody =
+  & ({ localPath: string } | { folder: string; project: string; repo: string; cloneUrl?: string })
+  & { host: "mac"; agent: AgentName; runtime: "tmux"; fresh: true; prompt?: string; requestId?: string };
+
+/** The POST /api/sessions body of a Mac start. devd takes exactly one source (localPath, or folder/project/repo), and a
+ *  Mac start is always a new tmux session, hence `fresh` and `runtime`. */
+export function macStartBody(src: MacSource, agent: AgentName, prompt: string, requestId?: string): MacStartBody {
+  const source = src.kind === "local"
+    ? { localPath: src.path }
+    : { folder: src.folder, project: src.project, repo: src.repo, ...(src.cloneUrl ? { cloneUrl: src.cloneUrl } : {}) };
+  return { host: "mac", ...source, agent, runtime: "tmux", fresh: true, ...(prompt ? { prompt } : {}), ...(requestId ? { requestId } : {}) };
+}
+
+/** The "On this Mac" list's rows; a folder without an origin says so, since only a devbox project can be pushed. */
+export function macSourceChoices(list: MacProjectsList): { key: string; label: string; detail: string }[] {
+  return list.projects.map((p) => ({ key: p.path, label: p.name, detail: `${p.path} · ${p.origin ?? "no remote"}` }));
 }

@@ -33,7 +33,8 @@ mkdir -p "$(dirname "$HOOKS_FILE")"
 
 # Guard `[ -x … ]`: hooks.json is on a SHARED volume, so a container from an older image
 # (without /opt/devd-hooks) must not fail on these hooks.
-cmd() { printf '[ -x %s ] && %s %s || true' "$HOOK" "$HOOK" "$1"; }
+# %q keeps a hook path with a space one word (a Mac checkout); a plain path prints unchanged.
+cmd() { printf '[ -x %q ] && %q %s || true' "$HOOK" "$HOOK" "$1"; }
 desired="$(jq -nc \
   --arg pretool "$(cmd tool_start)" \
   --arg complete "$(cmd tool_complete)" \

@@ -9,6 +9,7 @@ import type { Database } from "bun:sqlite";
 import type { Context, MiddlewareHandler } from "hono";
 import { listSessions } from "./db";
 import { dindName } from "./dind";
+import { vpsOnly } from "./macGate";
 import { parseOtlpMetrics } from "./metrics";
 import { isAddressInCidr, isApprovalAllowed } from "./network";
 import { run, timeoutFor, type RunOpts, type RunResult } from "./proc";
@@ -141,7 +142,7 @@ export async function dockerContainerSnapshot(
   exec: (cmd: string[], opts: RunOpts) => Promise<RunResult> = run,
 ): Promise<ContainerSnapshot> {
   const byName = new Map<string, { session: string; main: boolean }>();
-  for (const s of listSessions(db)) {
+  for (const s of vpsOnly(listSessions(db))) {
     byName.set(s.container, { session: s.id, main: true });
     byName.set(dindName(s.id), { session: s.id, main: false });
   }

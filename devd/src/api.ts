@@ -4,6 +4,7 @@ import { buildWeeklyUsage, weeklyUsageRange } from "./weeklyUsage";
 import { safeOperationError } from "./operationExec";
 import { RemoteRestoreError } from "../../infra/codex-remote/restoreSession";
 import { Hono, type Context } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { OpRateLimited } from "./opRateLimit";
 import { upgradeWebSocket } from "hono/bun";
 import { dashboardOrigins, originGuard, stateChangingGetGuard } from "./originGuard";
@@ -21,10 +22,11 @@ import { addDatabase, type Engine } from "./prodDb";
 import { getOperation, listOperations, proposeOperation, setOperationStatus } from "./operationStore";
 import type { Database } from "bun:sqlite";
 import { registerMirrorRoutes } from "./mirrorApi";
+import { macHookRefusal, SESSION_SECRET_HEADER } from "./macSecret";
 import type { TranscriptMirror } from "./transcriptMirror";
 import { createBridge, terminalGuard, terminalTarget, type Bridge, type SpawnPty } from "./terminal";
 import { execInContainer } from "./docker";
-import { createReadStream, mkdtempSync, openSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdtempSync, openSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { liveActivitiesRoutes, type LiveActivities } from "./liveActivities";
 import { USER_FIRST_PROMPT_TAG } from "./bridgeLink";
@@ -33,9 +35,8 @@ import { AGENT_EVENTS, type AgentEvent, type AgentEventHub, type BackgroundShell
 import { AGENT_IDS, AGENTS, chatRuntimeBlock, runtimeForOmitted, specFor, tmuxRuntimeBlock, type Upstream } from "./agents";
 import { isProxyProfile, proxyProfileEnv } from "../../image/agent-bridge/src/proxyProfile";
 import { buildProjectLeaderboard, buildRange, buildSessionUsage, buildTotals, buildWorkHours, predictDisk, PROMPT_CHARS, PROMPT_WAIT } from "./aggregate";
-import { buildAccountViews, toCandidates } from "./accounts";
-import { currentAccount, lastSwitchAt } from "./accountLease";
-import { chooseAccount } from "./accountPolicy";
+import { buildAccountViews } from "./accounts";
+import { leaseAccount } from "./accountLease";
 import type { SwitchAccountResult } from "./accountSwitch";
 import type { SwitchAgentResult } from "./agentSwitch";
 import { isValidAccountId, profileIdentity, profileVolume, provisionProfile, removeProfile, writeProfileCredentials, type ProfileDeps, type ProfileRemoval } from "./accountProfiles";
@@ -45,13 +46,13 @@ import { resolveDefaultRuntime, validateConfig, type AccountPoolSettings, type D
 import { AccountLogin } from "./accountLogin";
 import { proxyContextRows } from "./proxyContext";
 import type { ConfigRepo } from "./configrepo";
-import { countEvents, diskHistoryEnds, distinctEventTypes, getHarvestState, getRepoAgent, getSession, insertMetrics, insertNotifyLog, isAgentName, lastMetricTs, listCriticReviews, listEvents, listNotifyLog, listRepoAgents, listSessions, logEvent, resetStats, sanitizeSessionName, setCritic, setHarvestState, setImportant, setNotifyMuted, setNotifyVerdict, setSessionName, deleteSchedule, getSchedule, insertSchedule, listSchedules, updateSchedule, deleteAccount, getAccount, insertAccount, insertLease, isLeaseClient, leaseHistory, setAccountDisabled, setAccountLabel, setAccountOrgId, setAccountQuarantined, setAccountWeight, ackPushAlert, upsertPushDevice, type AgentName, type LeaseClient, type NotifyDecision, type NotifyVerdict, type ScheduleRow, type SessionRow, type SessionRuntime } from "./db";
+import { countEvents, diskHistoryEnds, distinctEventTypes, getHarvestState, getRepoAgent, getSession, insertMetrics, insertNotifyLog, isAgentName, lastMetricTs, listCriticReviews, listEvents, listNotifyLog, listRepoAgents, listSessions, logEvent, resetStats, sanitizeSessionName, setCritic, setHarvestState, setImportant, setNotifyMuted, setNotifyVerdict, setSessionName, deleteSchedule, getSchedule, insertSchedule, listSchedules, updateSchedule, deleteAccount, getAccount, insertAccount, isLeaseClient, setAccountDisabled, setAccountLabel, setAccountOrgId, setAccountQuarantined, setAccountWeight, ackPushAlert, upsertPushDevice, type AgentName, type LeaseClient, type NotifyDecision, type NotifyVerdict, type ScheduleRow, type SessionRow, type SessionRuntime } from "./db";
 import { validCron } from "./cron";
 import { memoAsync, type Snapshot } from "./cache";
 import { GithubError, listOwners, listRepos, listSharedRepos, validOwner, type GithubOwner, type GithubRepo } from "./github";
 import { GiteaAuthError, GiteaError, GiteaUnknownInstanceError, type GiteaApi } from "./gitea";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, posix } from "node:path";
 import { readUpload, UploadError } from "./uploads";
 import { InboxNameError, stageFile, stageShared } from "./inbox";
 import { registerThreadRoutes, type ThreadApiDeps } from "./threadApi";
@@ -64,13 +65,16 @@ import { resolveSshTarget, type SshServer } from "./sshServers";
 import { createScopeGrant, keyCovered, listScopeGrants, liveScopeGrant, revokeScopeGrant, scopeIssue, scopeLabel } from "./sshScopeGrants";
 import { dbEntry, roUrl, entitledDbs, type Catalog, type Access, type DbEntry, type ServerRef } from "./prodDb";
 import { createProposal, listProposals, getProposal, setStatus, type WriteStatus, type WriteScope } from "./prodWrites";
-import type { ListenerClient } from "./listener";
-import { agentContextTokens, ExternalStartError, FirstPromptRefused, MAX_FIRST_PROMPT_BYTES, resolveAgent, RestartError, SessionBusyError, sessionGit, storedRuntime, type SessionManager } from "./sessions";
+import { ListenerError, type ListenerClient } from "./listener";
+import { MacOfflineError, MacUnavailableError, type MacHost } from "./macHost";
+import { sh } from "./git";
+import { isMacSession, MacSessionError, macRefusal, vpsOnly } from "./macGate";
+import { agentContextTokens, ExternalStartError, FirstPromptRefused, MAX_FIRST_PROMPT_BYTES, resolveAgent, RestartError, SessionBusyError, sessionGit, storedRuntime, type MacOpenRequest, type SessionManager } from "./sessions";
 import { localEnvProfiles } from "./localEnv";
 import { parseOtlpMetrics, pointsToRows } from "./metrics";
 import { classifyClaudeState } from "./stats";
 import { isValidTmuxName, killSessionCmd, labelSetCmd, parseProbe, probeCmd, type TmuxSession } from "./tmux";
-import { sessionWorkdir, type TreeProject } from "./tree";
+import { barePath, sessionWorkdir, workspacePath, type TreeProject } from "./tree";
 import { ChangesError, collectChanges, collectFileDiff } from "./sessionChanges";
 import { FILE_LISTING_TTL_MS, listRepoFiles, matchFiles, MAX_FILE_RESULTS } from "./sessionFiles";
 import type { ChangesErrorBody } from "../../shared/changes";
@@ -137,8 +141,10 @@ export function reportPrunedFirstPrompts(d: Parameters<typeof reportFirstPromptF
   }
 }
 
-export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; root: string; tree: () => Promise<TreeProject[]>; listener: ListenerClient; notify: NotifyFn; stats: () => unknown; resources?: () => unknown; cloneQueue: CloneQueue; configRepo: ConfigRepo; dashboardDir?: string; previewHost?: string; backup: { build: () => Promise<string>; restore: (tarPath: string) => Promise<void> }; github?: { owners: () => GithubOwner[] | Promise<GithubOwner[]>; repos: (owner: string) => GithubRepo[] | Promise<GithubRepo[]>; sharedRepos?: () => GithubRepo[] | Promise<GithubRepo[]> }; gitea?: GiteaApi; opToken?: string; vault?: Vault; gitProxy?: Hono; prodCatalogPath?: string; prodAccessPath?: string; sshKeyTitles?: () => Promise<string[]>; coolifyInstances?: () => Record<string, CoolifyInstance>; execOperation?: (op: string, params: Record<string, string>) => Promise<string>; dbTargets?: DbTargets; dbProxyHost?: string; agentEvents?: AgentEventHub; spawnPty?: SpawnPty; scheduler?: { fireNow: (id: string) => Promise<boolean> }; prodCatalog?: Catalog; prodDbAccess?: Record<string, Access>; readProdSecret?: (opItem: string) => string | Promise<string>; execProdWrite?: (opts: { entry: DbEntry; server: ServerRef; sql: string; preview: boolean; scope?: WriteScope }) => Promise<{ rows: number; note: string }>; tmuxProbe?: (containers: string[], now?: number) => Promise<Record<string, TmuxSession[]>>; onConfigWritten?: () => void;
+export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; root: string; tree: () => Promise<TreeProject[]>; listener: ListenerClient; notify: NotifyFn; stats: () => unknown; resources?: () => unknown; cloneQueue: CloneQueue; configRepo: ConfigRepo; dashboardDir?: string; previewHost?: string; backup: { build: () => Promise<string>; restore: (tarPath: string) => Promise<void> }; github?: { owners: () => GithubOwner[] | Promise<GithubOwner[]>; repos: (owner: string) => GithubRepo[] | Promise<GithubRepo[]>; sharedRepos?: () => GithubRepo[] | Promise<GithubRepo[]> }; gitea?: GiteaApi; opToken?: string; vault?: Vault; gitProxy?: Hono; prodCatalogPath?: string; prodAccessPath?: string; sshKeyTitles?: () => Promise<string[]>; coolifyInstances?: () => Record<string, CoolifyInstance>; execOperation?: (op: string, params: Record<string, string>) => Promise<string>; dbTargets?: DbTargets; dbProxyHost?: string; agentEvents?: AgentEventHub; spawnPty?: SpawnPty; macPty?: (sessionId: string) => SpawnPty; scheduler?: { fireNow: (id: string) => Promise<boolean> }; prodCatalog?: Catalog; prodDbAccess?: Record<string, Access>; readProdSecret?: (opItem: string) => string | Promise<string>; execProdWrite?: (opts: { entry: DbEntry; server: ServerRef; sql: string; preview: boolean; scope?: WriteScope }) => Promise<{ rows: number; note: string }>; tmuxProbe?: (containers: string[], now?: number) => Promise<Record<string, TmuxSession[]>>; onConfigWritten?: () => void;
   liveActivities?: LiveActivities;
+  /** Sessions on the owner's Mac (macHost.ts); absent = Mac sessions are not set up here. */
+  mac?: MacHost;
   /** Dashboard origins allowed to mutate the API from a browser; default see originGuard.ts (+ DEVD_DASHBOARD_ORIGINS). */
   dashboardOrigins?: string[];
   /** Container IP → session for restricting a shared session (containerIdentity.ts);
@@ -283,7 +289,49 @@ const validCloneUrl = (s: string) => /^(https?:\/\/|ssh:\/\/|git@)/.test(s);
 // The dashboard and `dev` show the message via their usual error path (ApiError /
 // `err.error`), just like today's "switch for this session is already running".
 const busy = (c: { json: (b: unknown, s: 409) => Response }, e: unknown) =>
-  e instanceof SessionBusyError ? c.json({ error: `operation already running: ${e.op}`, inProgress: e.op }, 409) : null;
+  e instanceof SessionBusyError ? c.json({ error: `operation already running: ${e.op}`, inProgress: e.op }, 409)
+  : e instanceof MacSessionError ? c.json({ error: e.message, code: e.code }, 409) : null;
+
+// A container-only route on a Mac row (no container) answers 409 mac-session; null = the row may pass.
+const macOnly = (c: { json: (b: unknown, s: 409) => Response }, s: Parameters<typeof macRefusal>[0], what: string) => {
+  const r = macRefusal(s, what);
+  return r ? c.json({ error: r, code: "mac-session" }, 409) : null;
+};
+
+// A Mac start or project call that failed, answered with the status that says why: the Mac did not answer or Mac sessions
+// cannot run here (503), the listener's own refusal (its status, code and files), a busy id, then any error carrying
+// a status (a Codex AccountError). What is left is devd's own failure.
+const macFailure = (c: Context, e: unknown) => {
+  if (e instanceof MacOfflineError || e instanceof MacUnavailableError) return c.json({ error: e.message, code: e.code }, 503);
+  if (e instanceof ListenerError) {
+    return c.json({ error: e.message, ...(e.code ? { code: e.code } : {}), ...(e.files ? { files: e.files } : {}) }, e.status as ContentfulStatusCode);
+  }
+  const b = busy(c, e); if (b) return b;
+  const { status, code } = (e ?? {}) as { status?: unknown; code?: unknown };
+  const message = e instanceof Error ? e.message : String(e);
+  if (typeof status !== "number" || status < 400 || status > 599) return c.json({ error: message }, 500);
+  return c.json({ error: message, ...(typeof code === "string" ? { code } : {}) }, status as ContentfulStatusCode);
+};
+
+type SessionsBody = { folder?: string; project?: string; repo?: string; cloneUrl?: string; solo?: boolean; agent?: string; fresh?: boolean; host?: string; sessionId?: string; runtime?: unknown; prompt?: unknown; effort?: unknown; requestId?: unknown; localPath?: unknown };
+
+const macHostOf = (d: ApiDeps): MacHost => {
+  if (!d.mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
+  return d.mac;
+};
+
+/** The VPS clone's origin of a devbox repo, so a Mac clone needs no URL from the client; null when there is no clone
+ *  or it has no origin. */
+async function vpsOriginUrl(root: string, folder: string, project: string, repo: string): Promise<string | null> {
+  for (const dir of [barePath(root, folder, project, repo), workspacePath(root, folder, project, repo)]) {
+    if (!existsSync(dir)) continue;
+    const r = await sh(dir, "git", "-C", dir, "-c", `safe.directory=${dir}`, "config", "--get", "remote.origin.url");
+    // 1 = the key is missing; anything else is a broken or refused repo, reported as itself.
+    if (r.code !== 0 && r.code !== 1) throw new Error(`reading the remote of ${dir} failed: ${r.stderr.trim()}`);
+    return r.stdout.trim() || null;
+  }
+  return null;
+}
 
 // Long routes (backup, restore, open with clone, manual upkeep) can take minutes.
 // Bun closes an idle connection after `idleTimeout` (max 255 s), so for them the
@@ -366,6 +414,9 @@ export function createApp(d: ApiDeps): Hono {
   // A shared-inbox file may not take a session's id: `_inbox/<id>` is that session's chat images.
   const isSessionId = (name: string) => getSession(d.db, name) !== null;
   app.use("*", sharedContainerGuard({ db: d.db, remoteAddr: d.remoteAddr, identity, shared: sharedSessions, approvalAllowExtra: d.sshApprovalAllowExtra }));
+  /** The owner's devices (dashboard, phone, Mac app), never a container: the one trust boundary of everything that acts on
+   *  the owner's Mac (start, projects, terminal, forced end), since a Mac session runs with the owner's accounts and disk. */
+  const macTrusted = (c: Context) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []);
   /** Shared or tainted (shareTaint.ts) session — same restrictions. */
   const restricted = (sessionId: string) => sharedSessions.current().has(sessionId);
   /** Approval prompts (SSH key, prod-db, production SQL) from a shared/tainted session
@@ -974,13 +1025,14 @@ export function createApp(d: ApiDeps): Hono {
       tainted: taints.has(s.id) && isTainted(d.db, s.id, identity.containerIdFor(s.id)),
       // A live share link — its notifications are off meanwhile (notify.ts mutedReason).
       shared: shared.has(s.id),
-      ports: Array.from({ length: n }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
+      // A Mac row has no container and no port block (port_base -1).
+      ports: s.host === "mac" ? [] : Array.from({ length: n }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
       // Live agent state from metrics — so the manager CLI does not show an autonomously working
       // session (long subagent, no prompt) as "active X min ago". See stats.ts.
       claudeState: classifyClaudeState(lastMetricTs(d.db, s.id), s.last_active_at, now),
     }));
     if (c.req.query("tmux") !== "1" || !d.tmuxProbe) return c.json(rows);
-    const byContainer = await d.tmuxProbe(rows.filter((s) => s.status === "running").map((s) => s.container));
+    const byContainer = await d.tmuxProbe(vpsOnly(rows).filter((s) => s.status === "running").map((s) => s.container));
     return c.json(rows.map((s) => ({ ...s, tmux: byContainer[s.container] ?? [] })));
   });
 
@@ -1013,9 +1065,54 @@ export function createApp(d: ApiDeps): Hono {
     catch (e) { console.error(`bridge link of opened session ${s.id} failed:`, e); onDone?.(e as Error); }
     d.inbox?.changedSafe(s.id);
   };
+  // POST /api/sessions with host "mac": always a new session on the owner's Mac (SessionManager.openMac). Only the
+  // owner's devices may start one: it runs an agent on the owner's machine with the owner's accounts.
+  const openOnMac = async (c: Context, body: SessionsBody, prompt: string | undefined, requestId: string | undefined) => {
+    if (!macTrusted(c)) return c.json({ error: "a Mac session can only be started from the dashboard or a trusted device, not from a container" }, 403);
+    if (body.solo) return c.json({ error: "solo sessions do not run on the Mac" }, 400);
+    if (body.sessionId !== undefined) return c.json({ error: "a Mac session is not reopened by sessionId: every Mac start is a new session" }, 400);
+    if (body.fresh !== undefined && body.fresh !== true) return c.json({ error: "a Mac start is always a new session, so fresh cannot be false" }, 400);
+    if (body.effort !== undefined && body.effort !== null) return c.json({ error: "effort is set only for a chat session, and Mac sessions run in tmux" }, 400);
+    if (body.runtime !== undefined && body.runtime !== "tmux") return c.json({ error: "Mac sessions run in tmux" }, 400);
+    const repoGiven = body.folder !== undefined || body.project !== undefined || body.repo !== undefined || body.cloneUrl !== undefined;
+    if ((body.localPath !== undefined) === repoGiven) return c.json({ error: "a Mac session takes exactly one source: localPath, or folder/project/repo" }, 400);
+    let source: MacOpenRequest["source"];
+    let key: { folder: string; project: string; repo: string };
+    if (body.localPath !== undefined) {
+      const p = body.localPath;
+      if (typeof p !== "string" || !isAbsolute(p) || posix.normalize(p) !== p || basename(p) === "") return c.json({ error: "localPath must be an absolute path to a folder on the Mac" }, 400);
+      // The folder name becomes the session id, which the Mac listener (and tmux) take only in this form.
+      if (!/^[A-Za-z0-9_-]+$/.test(basename(p))) return c.json({ error: `the folder name "${basename(p)}" cannot be part of a session id: letters, digits, _ and - only` }, 400);
+      source = { kind: "local", path: p };
+      key = { folder: "mac", project: "mac", repo: basename(p) };
+    } else {
+      const { folder, project, repo, cloneUrl } = body;
+      if (!folder || !project || !repo) return c.json({ error: "folder, project and repo are required" }, 400);
+      if (!validSeg(folder) || !validSeg(project) || !validSeg(repo)) return c.json({ error: "invalid folder/project/repo" }, 400);
+      if (cloneUrl !== undefined && (typeof cloneUrl !== "string" || !validCloneUrl(cloneUrl))) return c.json({ error: "invalid cloneUrl" }, 400);
+      // A repo already cloned on the VPS needs no URL from the client (preflight ruling 10): its origin is the URL.
+      let url: string | null;
+      try { url = cloneUrl ?? await vpsOriginUrl(d.root, folder, project, repo); }
+      catch (e) { return macFailure(c, e); }
+      if (!url) return c.json({ error: `no clone URL for ${project}/${repo}` }, 400);
+      // Containers can write the VPS clone's git config, and this URL becomes a `git clone` on the owner's Mac.
+      if (!validCloneUrl(url)) return c.json({ error: `the VPS clone of ${project}/${repo} has an origin that is not a clone URL (http(s)://, ssh:// or git@): ${url}` }, 400);
+      source = { kind: "devbox", folder, project, repo, cloneUrl: url };
+      key = { folder, project, repo };
+    }
+    if (body.agent !== undefined && body.agent !== "claude" && body.agent !== "codex") return c.json({ error: "Mac sessions run Claude or Codex" }, 400);
+    const agent = body.agent ?? resolveAgent(undefined, getRepoAgent(d.db, key.folder, key.project, key.repo));
+    if (agent !== "claude" && agent !== "codex") return c.json({ error: `Mac sessions run Claude or Codex, and ${key.project}/${key.repo} remembers ${agent}: pick one` }, 400);
+    if (prompt !== undefined && !/\s/.test(prompt)) return c.json({ error: "a terminal session's first prompt must be more than one word (the agent CLI would run a single word as its subcommand)" }, 400);
+    try {
+      const r = await d.mgr.openMac({ source, agent, ...(prompt !== undefined ? { prompt } : {}), ...(requestId !== undefined ? { requestId } : {}) });
+      d.inbox?.changedSafe(r.session.id);
+      return c.json(r, 201);
+    } catch (e) { return macFailure(c, e); }
+  };
   app.post("/api/sessions", async (c) => {
     noIdleTimeout(c);
-    const body = (await c.req.json().catch(() => null)) as { folder: string; project: string; repo?: string; cloneUrl?: string; solo?: boolean; agent?: string; fresh?: boolean; host?: string; sessionId?: string; runtime?: unknown; prompt?: unknown; effort?: unknown; requestId?: unknown } | null;
+    const body = (await c.req.json().catch(() => null)) as SessionsBody | null;
     if (!body) return c.json({ error: "invalid JSON body" }, 400);
     // The caller's id for this open, echoed in its /api/open-progress entries (the Mac sheet shows only its own).
     // `null` is absent, as for prompt.
@@ -1035,6 +1132,7 @@ export function createApp(d: ApiDeps): Hono {
       if (Buffer.byteLength(trimmed, "utf8") > MAX_FIRST_PROMPT_BYTES) return c.json({ error: `prompt is larger than ${MAX_FIRST_PROMPT_BYTES} bytes` }, 413);
       if (trimmed !== "") prompt = trimmed;
     }
+    if (body.host === "mac") return openOnMac(c, body, prompt, requestId);
     if (prompt !== undefined) {
       // An agent in a container must not open sessions with instructions of its own: only the owner's devices may.
       if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "a first prompt can only come from the dashboard or a trusted device, not from a container" }, 403);
@@ -1066,7 +1164,7 @@ export function createApp(d: ApiDeps): Hono {
     if (prompt !== undefined && body.runtime === "tmux" && prompt.startsWith("-") && body.folder && body.project && body.repo
       && resolveAgent(agent, getRepoAgent(d.db, body.folder, body.project, body.repo)) === "antigravity")
       return c.json({ error: "an Antigravity terminal session's first prompt cannot start with '-' (agy would read it as a flag)" }, 400);
-    if (body.host !== undefined && body.host !== "vps") return c.json({ error: "invalid host (vps)" }, 400);
+    if (body.host !== undefined && body.host !== "vps") return c.json({ error: "invalid host (vps|mac)" }, 400);
     if (body.runtime !== undefined && body.runtime !== "tmux" && body.runtime !== "chat") return c.json({ error: "invalid runtime (tmux|chat)" }, 400);
     const runtime = body.runtime as SessionRuntime | undefined;
     if (runtime === "chat") {
@@ -1133,6 +1231,27 @@ export function createApp(d: ApiDeps): Hono {
     }
   });
 
+  // The project folders on the Mac (the Mac new-session sheet) and a new local project there. The owner's devices only:
+  // the list shows the owner's disk and a create writes to it.
+  app.get("/api/mac/projects", async (c) => {
+    if (!macTrusted(c)) return c.json({ error: "Mac projects can only be listed from the dashboard or a trusted device" }, 403);
+    try {
+      const mac = macHostOf(d);
+      mac.requireOnline();
+      return c.json(await mac.projects());
+    } catch (e) { return macFailure(c, e); }
+  });
+  app.post("/api/mac/projects", async (c) => {
+    if (!macTrusted(c)) return c.json({ error: "Mac projects can only be created from the dashboard or a trusted device" }, 403);
+    const body = (await c.req.json().catch(() => null)) as { name?: unknown } | null;
+    if (typeof body?.name !== "string") return c.json({ error: "name must be a string" }, 400);
+    try {
+      const mac = macHostOf(d);
+      mac.requireOnline();
+      return c.json(await mac.createProject(body.name), 201);
+    } catch (e) { return macFailure(c, e); }
+  });
+
   /** Continues an ended session's work in a new session of the same repo and runtime (endedSessions.ts
    *  continuePlan), on the ended session's agent or the one the body names (`{ agent }`, shared/ended.ts
    *  ContinueRequest). The response says how: `resume` (the agent starts on the ended conversation) or `handoff` (the
@@ -1143,6 +1262,7 @@ export function createApp(d: ApiDeps): Hono {
     noIdleTimeout(c);
     const row = getEnded(d.db, c.req.param("id"));
     if (!row) return c.json({ error: "unknown ended session" }, 404);
+    const mac = macOnly(c, row, "Continuing"); if (mac) return mac;
     // The new session starts with instructions, so the same rule as a first prompt (POST /api/sessions).
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "an ended session can only be continued from the dashboard or a trusted device, not from a container" }, 403);
     // Clients from before `agent` send no body; anything else must be a JSON object, so a mangled request for another
@@ -1239,10 +1359,16 @@ export function createApp(d: ApiDeps): Hono {
   // End may wait tens of minutes for the offsite backup (storageGuard.ts). The client must not
   // hang: after endSyncWaitMs() it gets 202 and End finishes in the background — it keeps holding the "end"
   // lock (second click = "end already running"), the result arrives as a notification.
+  // `force` ends a Mac session whose worktree has uncommitted changes; without it they are a 409 "uncommitted" with
+  // the files, for the clients to ask about.
   app.post("/api/sessions/:id/end", async (c) => {
     const id = c.req.param("id");
-    const body = (await c.req.json().catch(() => ({}))) as { soloAction?: "keep" | "delete" };
-    const p = d.mgr.end(id, body.soloAction ?? "keep");
+    const body = (await c.req.json().catch(() => ({}))) as { soloAction?: "keep" | "delete"; force?: unknown };
+    if (body.force !== undefined && typeof body.force !== "boolean") return c.json({ error: "force must be a boolean" }, 400);
+    // A forced end deletes uncommitted work on the owner's Mac.
+    if (body.force === true && isMacSession(getSession(d.db, id)) && !macTrusted(c))
+      return c.json({ error: "a Mac session's forced end comes only from the dashboard or a trusted device, not from a container" }, 403);
+    const p = d.mgr.end(id, body.soloAction ?? "keep", { force: body.force ?? false });
     const first = await Promise.race([
       p.then(() => null, (e: unknown) => e as Error),
       Bun.sleep(endSyncWaitMs()).then(() => "pending" as const),
@@ -1252,6 +1378,10 @@ export function createApp(d: ApiDeps): Hono {
         (e: Error) => { console.error(`background end ${id} failed:`, e); d.notify("Ending session failed", `${id}: ${e.message}`); });
       return c.json({ pending: true }, 202);
     }
+    if (first instanceof ListenerError && first.status === 409 && first.code === "uncommitted" && first.files) {
+      return c.json({ error: `${id} has uncommitted changes`, code: "uncommitted", files: first.files, message: first.files.join("\n") }, 409);
+    }
+    if (first instanceof ListenerError || first instanceof MacOfflineError || first instanceof MacUnavailableError) return macFailure(c, first);
     if (first) return busy(c, first) ?? c.json({ error: first.message }, 404);
     return c.body(null, 204);
   });
@@ -1298,6 +1428,8 @@ export function createApp(d: ApiDeps): Hono {
     const body = (await c.req.json().catch(() => ({}))) as { critic?: boolean };
     const s = getSession(d.db, c.req.param("id"));
     if (!s) return c.json({ error: "unknown session" }, 404);
+    // Turning the critic off stays allowed: only the review that needs the container is refused.
+    const mac = body.critic ? macOnly(c, s, "Critic") : null; if (mac) return mac;
     setCritic(d.db, s.id, body.critic ? 1 : 0);
     logEvent(d.db, s.id, "critic_toggle", { critic: !!body.critic });
     return c.body(null, 204);
@@ -1305,9 +1437,10 @@ export function createApp(d: ApiDeps): Hono {
 
   // Changed-files card in the chat thread: the worktree's changes against the upstream / default branch.
   // Same guards for the listing and the per-file diff; `read` gets the worktree and the git dirs it must resolve to.
-  const sessionChanges = async <T,>(c: Context, read: (ws: string, expected: { gitDir: string; commonDir: string }, id: string) => Promise<T>) => {
+  const sessionChanges = async <T,>(c: Context, what: string, read: (ws: string, expected: { gitDir: string; commonDir: string }, id: string) => Promise<T>) => {
     const s = getSession(d.db, c.req.param("id") ?? "");
     if (!s) return c.json({ error: "unknown session", code: "unknown_session" } satisfies ChangesErrorBody, 404);
+    const mac = macOnly(c, s, what); if (mac) return mac;
     // safeGit would refuse anyway; this way the dashboard gets the same message as other routes.
     if (restricted(s.id)) return c.json({ error: SHARED_DENIED, code: "restricted" } satisfies ChangesErrorBody, 403);
     // The repo git must resolve to: the session's registration in the bare clone devd created
@@ -1319,11 +1452,11 @@ export function createApp(d: ApiDeps): Hono {
     try { return c.json(await read(ws, expected, s.id)); }
     catch (e) { if (e instanceof ChangesError) return c.json({ error: e.message, code: e.code } satisfies ChangesErrorBody, e.status); throw e; }
   };
-  app.get("/api/sessions/:id/changes", (c) => sessionChanges(c, (ws, expected) => collectChanges(ws, expected)));
+  app.get("/api/sessions/:id/changes", (c) => sessionChanges(c, "Changed files", (ws, expected) => collectChanges(ws, expected)));
   app.get("/api/sessions/:id/changes/diff", (c) => {
     const path = c.req.query("path");
     if (!path) return c.json({ error: "path required", code: "invalid_path" } satisfies ChangesErrorBody, 400);
-    return sessionChanges(c, (ws, expected) => collectFileDiff(ws, expected, path));
+    return sessionChanges(c, "Changed files", (ws, expected) => collectFileDiff(ws, expected, path));
   });
 
   // The composer's @ file picker: one listing per session and worktree serves the keystrokes of the next 10 s, so a
@@ -1334,7 +1467,7 @@ export function createApp(d: ApiDeps): Hono {
     const limit = rawLimit === undefined ? MAX_FILE_RESULTS : /^\d+$/.test(rawLimit) ? Number(rawLimit) : 0;
     if (limit < 1) return c.json({ error: "limit must be a positive integer", code: "invalid_limit" } satisfies ChangesErrorBody, 400);
     const q = c.req.query("q") ?? "";
-    return sessionChanges(c, async (ws, expected, id) => {
+    return sessionChanges(c, "File search", async (ws, expected, id) => {
       const key = `${id}\0${ws}`;
       const now = Date.now();
       for (const [k, v] of fileListings) if (now - v.at >= FILE_LISTING_TTL_MS) fileListings.delete(k);
@@ -1368,6 +1501,7 @@ export function createApp(d: ApiDeps): Hono {
     }
     const s = getSession(d.db, c.req.param("id"));
     if (!s) return c.json({ error: "unknown session" }, 404);
+    const mac = macOnly(c, s, "Sharing"); if (mac) return mac;
     if (s.status !== "running") return c.json({ error: "session is not running" }, 409);
     // Sharing restricts host git over the session's bare clone until a rebuild. For a session created
     // before DEVBOX-182 that is the repo's shared bare clone — it would block every new session of the repo.
@@ -1460,6 +1594,7 @@ export function createApp(d: ApiDeps): Hono {
     const name = c.req.param("name");
     if (!isValidTmuxName(name)) return c.json({ error: "invalid tmux session name" }, 400);
     const s = getSession(d.db, c.req.param("id"));
+    const mac = macOnly(c, s, "Extra tmux windows"); if (mac) return mac;
     if (!s || s.status !== "running") return c.json({ error: "unknown or not running session" }, 404);
     if (!d.tmuxExec) return c.json({ error: "tmux exec unavailable" }, 503);
     const body = (await c.req.json().catch(() => ({}))) as { name?: string };
@@ -1474,6 +1609,7 @@ export function createApp(d: ApiDeps): Hono {
     const name = c.req.param("name");
     if (!isValidTmuxName(name)) return c.json({ error: "invalid tmux session name" }, 400);
     const s = getSession(d.db, c.req.param("id"));
+    const mac = macOnly(c, s, "Extra tmux windows"); if (mac) return mac;
     if (!s || s.status !== "running") return c.json({ error: "unknown or not running session" }, 404);
     if (!d.tmuxExec) return c.json({ error: "tmux exec unavailable" }, 503);
     await d.tmuxExec(s.container, killSessionCmd(name));
@@ -1645,20 +1781,44 @@ export function createApp(d: ApiDeps): Hono {
   app.get("/api/sessions/:id/terminal", upgradeWebSocket((c) => {
     const id = c.req.param("id") ?? ""; // param typing does not propagate into the upgradeWebSocket callback
     const s = getSession(d.db, id);
+    // Read here, not in onOpen: after the upgrade getConnInfo no longer knows the address (undefined there).
+    const trusted = macTrusted(c);
     let bridge: Bridge | null = null;
     let counted = false;
     return {
       onOpen(_evt, ws) {
         const guard = terminalGuard(s);
         if (!guard.ok) { ws.close(guard.code, guard.reason); return; }
-        if (!d.spawnPty) { ws.close(1011, "terminal is not enabled"); return; }
+        const mac = isMacSession(s);
+        if (mac) {
+          if (!trusted) { ws.close(1008, "a Mac session's terminal opens only from the dashboard or a trusted device"); return; }
+          // A Mac session has one tmux window; the terminal needs only the Mac to be reachable, not the vault.
+          const tmux = c.req.query("tmux");
+          if (tmux !== undefined && tmux !== "main") { ws.close(1008, "Extra tmux windows is not available for Mac sessions"); return; }
+          if (!d.mac || !d.macPty) { ws.close(1011, "Mac sessions are not enabled"); return; }
+          try { d.mac.requireOnline(); } catch (e) { ws.close(1011, (e as Error).message); return; }
+        } else if (!d.spawnPty) { ws.close(1011, "terminal is not enabled"); return; }
         const n = terminalCounts.get(id) ?? 0;
         if (n >= MAX_TERMINALS_PER_SESSION) { ws.close(1013, "too many terminals"); return; }
         terminalCounts.set(id, n + 1); counted = true;
+        const sink = { send: (data: string) => ws.send(data), close: () => ws.close() };
+        if (mac) {
+          try {
+            bridge = createBridge({
+              db: d.db, sessionId: s!.id, container: "", target: "main", spawn: d.macPty!(s!.id), cols: 80, rows: 24, sink,
+              // Outside copy-mode the listener answers 500 tmux-failed ("not in a mode") — the common, harmless case.
+              exitCopyMode: async (name) => {
+                try { await d.listener.macCopyModeCancel(s!.id, name); }
+                catch (e) { console.warn(`Mac terminal ${s!.id}: copy-mode cancel of ${name} failed: ${(e as Error).message}`); }
+              },
+            });
+          } catch (e) { ws.close(1011, (e as Error).message); }
+          return;
+        }
         const target = terminalTarget(c.req.query("tmux"), isValidTmuxName);
         bridge = createBridge({
-          db: d.db, sessionId: s!.id, container: s!.container, target, spawn: d.spawnPty,
-          cols: 80, rows: 24, sink: { send: (data) => ws.send(data), close: () => ws.close() },
+          db: d.db, sessionId: s!.id, container: s!.container, target, spawn: d.spawnPty!,
+          cols: 80, rows: 24, sink,
           // The "↓" jump-to-bottom button: exits copy-mode of the grouped session (pty runs as the same user → same tmux socket).
           // `=` = exact name match, so a dead web-X-1 does not catch web-X-10 by prefix.
           exitCopyMode: async (name) => { await execInContainer(s!.container, ["tmux", "send-keys", "-t", `=${name}`, "-X", "cancel"]); },
@@ -1678,6 +1838,7 @@ export function createApp(d: ApiDeps): Hono {
     const denied = approvalGate(c); if (denied) return denied;
     const session = getSession(d.db, c.req.param("id"));
     if (!session) return c.json({ error: "unknown session" }, 404);
+    const mac = macOnly(c, session, "File inbox"); if (mac) return mac;
     if (session.status !== "running") return c.json({ error: "session is not running" }, 409);
     if (c.req.header("content-type") !== "application/octet-stream")
       return c.json({ error: "Content-Type must be application/octet-stream" }, 415);
@@ -1716,6 +1877,7 @@ export function createApp(d: ApiDeps): Hono {
     if (suffix === null || suffix.split("/").some((seg) => seg === ".." || seg === ".")) return c.json({ error: "invalid path" }, 400);
     const s = getSession(d.db, body.sessionId);
     if (!s) return c.json({ error: `unknown session ${body.sessionId}` }, 404);
+    const mac = macOnly(c, s, "Open in Finder"); if (mac) return mac;
     // The workspace of a shared/tainted session could have been written by the terminal guest — not to the mac with it.
     if (restricted(s.id)) return c.json({ error: SHARED_DENIED }, 403);
     const hostPath = sessionWorkdir(d.root, s) + suffix;
@@ -1734,6 +1896,7 @@ export function createApp(d: ApiDeps): Hono {
     if (typeof body?.sessionId !== "string" || typeof body?.containerPort !== "number") return c.json({ error: "sessionId and containerPort required" }, 400);
     const s = getSession(d.db, body.sessionId);
     if (!s) return c.json({ error: `unknown session ${body.sessionId}` }, 404);
+    const mac = macOnly(c, s, "Preview"); if (mac) return mac;
     const n = d.cfg.settings.portsPerSession;
     const containerPort = body.containerPort;
     if (!Number.isInteger(containerPort) || containerPort < CONTAINER_PORT_BASE || containerPort >= CONTAINER_PORT_BASE + n) {
@@ -1779,6 +1942,8 @@ export function createApp(d: ApiDeps): Hono {
     if (!body || typeof body.sessionId !== "string") {
       return c.json({ error: "sessionId and a valid event are required" }, 400);
     }
+    const refusal = macHookRefusal(d.db, getSession(d.db, body.sessionId), c.req.header(SESSION_SECRET_HEADER));
+    if (refusal) return c.json({ error: refusal }, 403);
     // session_start is not a notification event (AGENT_EVENTS) — it serves ONLY attribution
     // of grok usage: sid from hook stdin → devbox session, read by grokHarvester.
     if (body.event === "session_start") {
@@ -1863,7 +2028,8 @@ export function createApp(d: ApiDeps): Hono {
       }
     }
     d.agentEvents.handle(s, body.event as AgentEvent, hookMeta(body));
-    d.mirror?.poke(s.id);
+    // A Mac session has no container transcript to mirror.
+    if (!isMacSession(s)) d.mirror?.poke(s.id);
     d.liveActivities?.request();
     d.inbox?.changedSafe(s.id);
     return c.json({ ok: true });
@@ -2564,6 +2730,10 @@ export function createApp(d: ApiDeps): Hono {
     const kind = c.req.param("kind");
     if (kind !== "targets" && kind !== "image" && kind !== "text" && kind !== "file") return c.json({ error: "unknown kind" }, 400);
     const session = c.req.query("session") ?? "";
+    // The staged file lands in a container's workspace or /inbox mount; a Mac session has neither.
+    if (kind === "file" || c.req.query("target") === "shared") {
+      const mac = macOnly(c, getSession(d.db, session), "File inbox"); if (mac) return mac;
+    }
     // A locked vault is detected without calling the listener — it would have nothing to authenticate with anyway.
     if (d.vault?.isLocked()) return clipboardDown(c, kind, "vault");
 
@@ -2650,6 +2820,7 @@ export function createApp(d: ApiDeps): Hono {
     const id = c.req.param("id");
     const s = getSession(d.db, id);
     if (!s) return c.json({ error: "unknown session" }, 404);
+    const mac = macOnly(c, s, "Recreate"); if (mac) return mac;
     // `background`: answer at once and let the dashboard follow GET …/rebuild-progress — a rebuild waits for
     // the offsite backup (minutes) and the tunnel cuts a request off after ~100 s (HTTP 524).
     const body = (await c.req.json().catch(() => ({}))) as { background?: unknown };
@@ -2775,28 +2946,15 @@ export function createApp(d: ApiDeps): Hono {
     const project = sess?.project ?? null;
     const repo = sess?.repo ?? null;
 
-    const history = leaseHistory(d.db, client as LeaseClient, sessionId);
-    const decision = chooseAccount({
-      candidates: toCandidates(d.db),
-      current: currentAccount(history),
-      lastSwitchAt: lastSwitchAt(history),
-      now, force: c.req.query("force") === "1",
-      project, repo,
-      settings: acc.settings(),
-    });
-    if (decision.accountId === null) return c.json({ accountId: null, label: null, exhausted: true });
-
-    // CAUTION: this endpoint NEVER releases previous leases of the same session —
+    // CAUTION: leaseAccount NEVER releases previous leases of the same session —
     // DEVD_SESSION_ID is a container-level env, so main/main-2/main-3 share
     // one sessionId and EACH their own lease (see accountsApi.test.ts,
     // regression test below). Releasing the appropriate old lease on `dev switch`
     // is done by the dedicated `switchAccount` (accountSwitch.ts), and only AFTER a verified
     // panel restart — not here, not on every acquire.
-    insertLease(d.db, {
-      account_id: decision.accountId, client: client as LeaseClient,
-      session_id: sessionId, label, created_at: now, released_at: null,
-    });
-    return c.json({ accountId: decision.accountId, label: decision.label, exhausted: decision.exhausted });
+    return c.json(leaseAccount(d.db, acc.settings(), {
+      client: client as LeaseClient, sessionId, label, project, repo, force: c.req.query("force") === "1",
+    }, now));
   });
 
   // `dev switch`: restarts a running session onto another account. POST (not GET like the lease
@@ -2807,6 +2965,7 @@ export function createApp(d: ApiDeps): Hono {
   // delegates to ccUpkeep.ts.
   app.post("/api/sessions/:id/switch-account", async (c) => {
     noIdleTimeout(c);
+    const mac = macOnly(c, getSession(d.db, c.req.param("id")), "Account switching"); if (mac) return mac;
     const acc = needAccounts(); if (!acc) return c.json({ error: "account pool is not configured" }, 503);
     // Optional body `{ accountId }` = a manually picked target (F9); no body = automatic choice.
     const body = (await c.req.json().catch(() => null)) as { accountId?: unknown } | null;
@@ -2835,6 +2994,7 @@ export function createApp(d: ApiDeps): Hono {
   // `status` (not a triple of booleans) — two clients (CLI, dashboard) compose
   // sentences from it and would have to decode booleans back; `ok` remains as a shortcut.
   app.post("/api/sessions/:id/agent", async (c) => {
+    const mac = macOnly(c, getSession(d.db, c.req.param("id")), "Changing the agent"); if (mac) return mac;
     if (!d.switchAgent) return c.json({ error: "agent switching is not wired up" }, 503);
     const body = (await c.req.json().catch(() => null)) as { agent?: string } | null;
     if (!body || !isAgentName(body.agent))

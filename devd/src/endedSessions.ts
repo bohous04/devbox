@@ -29,6 +29,9 @@ export interface EndedRow {
   kept_worktree: string | null;
   /** Why no conversation was recorded (several in the session, none confirmed at the end); null otherwise. */
   thread_note: string | null;
+  host: "vps" | "mac";
+  /** A Mac session's repo folder on the Mac; null for VPS. */
+  local_path: string | null;
 }
 
 const clip = (t: string, max: number) => (t.length > max ? `${t.slice(0, max)}…` : t);
@@ -110,8 +113,9 @@ export function toEnded(r: EndedRow): EndedSession {
     id: r.id, sessionId: r.session_id, runtime: r.runtime, title: r.title, folder: r.folder, project: r.project, repo: r.repo,
     agent: r.agent, branch: r.branch, topic: r.topic, lastText: r.last_text, endedAt: r.ended_at, continueMode: continueMode(r),
     transcript: r.transcript, keptWorktree: r.kept_worktree,
-    keptWorktreeRemoved: r.kept_worktree === null ? false : !existsSync(r.kept_worktree),
-    threadNote: r.thread_note,
+    // A Mac row's worktree is on the Mac, which the VPS cannot look at.
+    keptWorktreeRemoved: r.kept_worktree === null || r.host === "mac" ? false : !existsSync(r.kept_worktree),
+    threadNote: r.thread_note, host: r.host, localPath: r.local_path,
   };
 }
 
@@ -153,11 +157,11 @@ export function recordEnded(db: Database, s: SessionRow, archiveDir: string | nu
     archive_dir: archiveDir ?? "", store_file: file ?? "", native_harness: native?.harness ?? null, native_thread: native?.nativeThreadId ?? null,
     native_account: native?.account ?? null, hidden_at: null,
     transcript: file === null ? "missing" : o.truncated ? "truncated" : "complete", kept_worktree: o.keptWorktree ?? null,
-    thread_note: o.threadNote ?? null,
+    thread_note: o.threadNote ?? null, host: s.host ?? "vps", local_path: s.local_path ?? null,
   };
-  db.query(`INSERT OR REPLACE INTO ended_sessions (id,session_id,folder,project,repo,agent,runtime,title,branch,topic,last_text,ended_at,archive_dir,store_file,native_harness,native_thread,native_account,hidden_at,transcript,kept_worktree,thread_note)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?)`).run(row.id, row.session_id, row.folder, row.project, row.repo, row.agent, row.runtime, row.title,
-    row.branch, row.topic, row.last_text, row.ended_at, row.archive_dir, row.store_file, row.native_harness, row.native_thread, row.native_account, row.transcript, row.kept_worktree, row.thread_note);
+  db.query(`INSERT OR REPLACE INTO ended_sessions (id,session_id,folder,project,repo,agent,runtime,title,branch,topic,last_text,ended_at,archive_dir,store_file,native_harness,native_thread,native_account,hidden_at,transcript,kept_worktree,thread_note,host,local_path)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)`).run(row.id, row.session_id, row.folder, row.project, row.repo, row.agent, row.runtime, row.title,
+    row.branch, row.topic, row.last_text, row.ended_at, row.archive_dir, row.store_file, row.native_harness, row.native_thread, row.native_account, row.transcript, row.kept_worktree, row.thread_note, row.host, row.local_path);
   return toEnded(row);
 }
 

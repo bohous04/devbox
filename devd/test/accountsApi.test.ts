@@ -1,3 +1,4 @@
+import { macListenerStub } from "./helpers/apiHarness";
 import { expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,7 +21,7 @@ function app(profileRun?: ProfileDeps["run"], poolOver: Partial<ReturnType<typeo
   const db = openDb(":memory:");
   const root = mkdtempSync(join(tmpdir(), "devd-acct-"));
   const mgr = new SessionManager({ db, cfg: DEFAULT_CONFIG, root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"] });
-  const listener = { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} };
+  const listener = { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} };
   const cloneQueue = new CloneQueue({ db, root, tree: async () => [] });
   const configRepo: ConfigRepo = { read: () => DEFAULT_CONFIG, write: async () => {} };
   const dashboardDir = mkdtempSync(join(tmpdir(), "devd-dash-"));
@@ -333,7 +334,7 @@ test("without a configured pool it returns 503, not a crash (older deployments)"
   const mgr = new SessionManager({ db, cfg: DEFAULT_CONFIG, root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"] });
   const noPool = createApp({
     mgr, db, cfg: DEFAULT_CONFIG, root, tree: async () => [],
-    listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} },
+    listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} },
     notify: () => {}, stats: () => ({}),
     cloneQueue: new CloneQueue({ db, root, tree: async () => [] }),
     configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },
@@ -366,7 +367,7 @@ test("GET /api/accounts: leaseMaxAgeMs is re-read on every request, not just onc
   let maxAgeMs = 4 * HOUR;   // the 90-minute lease is inside
   const a = createApp({
     mgr, db, cfg: DEFAULT_CONFIG, root, tree: async () => [],
-    listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} },
+    listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} },
     notify: () => {}, stats: () => ({}),
     cloneQueue: new CloneQueue({ db, root, tree: async () => [] }),
     configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },
@@ -406,7 +407,7 @@ test("GET /api/accounts/lease: decides by the FRESH thresholdPct from acc.settin
   const staleCfg = { ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, accountPool: { ...resolveAccountPool(DEFAULT_CONFIG.settings), thresholdPct: 95 } } };
   const a = createApp({
     mgr, db, cfg: staleCfg, root, tree: async () => [],
-    listener: { open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} },
+    listener: { ...macListenerStub, open: async () => {}, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} },
     notify: () => {}, stats: () => ({}),
     cloneQueue: new CloneQueue({ db, root, tree: async () => [] }),
     configRepo: { read: () => DEFAULT_CONFIG, write: async () => {} },

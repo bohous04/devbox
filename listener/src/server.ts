@@ -2,7 +2,12 @@ import { existsSync } from "node:fs";
 import type { DbRequestReq } from "./dbPrompt";
 import { mapPath, type Actions, type NotifySession } from "./actions";
 import type { ListenerConfig } from "./config";
+import { MacHostError, type Runner } from "./git";
+import type { ptyHandlers } from "./macPty";
+import type { MacSessionHost } from "./macSessions";
+import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
+import type { MacStartRequest } from "../../shared/macHost";
 
 // Allowed target for /open-url: only http(s) to a tailnet/private/loopback host
 // (the devbox tailscale IP is in CGNAT 100.64.0.0/10). Blocks file:, javascript:
@@ -30,19 +35,38 @@ export function allowedPreviewUrl(raw: string): string | null {
 // userInfo/session from devd: only safe segments are allowed (it goes into AppleScript
 // and the launch config yaml in actions).
 export function parseSession(v: unknown): NotifySession | undefined {
-  const s = v as { id?: unknown; project?: unknown; repo?: unknown; runtime?: unknown } | null;
+  const s = v as { id?: unknown; project?: unknown; repo?: unknown; runtime?: unknown; host?: unknown } | null;
   const ok = (x: unknown): x is string => typeof x === "string" && /^[A-Za-z0-9._-]+$/.test(x);
-  return s && ok(s.id) && ok(s.project) && ok(s.repo) ? { id: s.id, project: s.project, repo: s.repo, ...(s.runtime === "chat" || s.runtime === "tmux" ? { runtime: s.runtime } : {}) }
+  return s && ok(s.id) && ok(s.project) && ok(s.repo) ? { id: s.id, project: s.project, repo: s.repo, ...(s.runtime === "chat" || s.runtime === "tmux" ? { runtime: s.runtime } : {}),
+      ...(s.host === "mac" || s.host === "vps" ? { host: s.host } : {}) }
     : undefined;
 }
 
 // Bun.serve also passes the server object to the handler — the source address of the
 // request can be read from it (requestIP). The type is narrowed to the one thing we need from it, so it can
 // be faked in tests without a whole Bun server.
-export interface RequestSource { requestIP?(req: Request): { address: string } | null }
+export interface RequestSource { requestIP?(req: Request): { address: string } | null; timeout?(req: Request, seconds: number): void; upgrade?(req: Request, o: { data: unknown }): boolean }
 
-export function createListener(cfg: ListenerConfig, actions: Actions) {
+const SESSION_CHANGES = /^\/sessions\/([A-Za-z0-9_-]+)\/changes$/;
+const SESSION_PTY = /^\/sessions\/([A-Za-z0-9_-]+)\/pty$/;
+const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel)$/;
+
+export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers> }
+
+// Bun wants the fetch handler to return nothing once the socket is upgraded; callers see Response.
+const UPGRADED = undefined as unknown as Response;
+
+function macError(e: unknown): Response {
+  if (e instanceof MacHostError) {
+    return Response.json({ error: e.message, code: e.code, ...(e.files ? { files: e.files } : {}) }, { status: e.status });
+  }
+  throw e;
+}
+
+export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacOps) {
+  const notConfigured = () => Response.json({ error: "Mac sessions are not configured on this listener", code: "not-configured" }, { status: 503 });
   return {
+    websocket: mac?.pty?.websocket,
     async fetch(req: Request, server?: RequestSource): Promise<Response> {
       const url = new URL(req.url);
       if (req.method === "GET" && url.pathname === "/health") return Response.json({ ok: true });
@@ -79,11 +103,73 @@ export function createListener(cfg: ListenerConfig, actions: Actions) {
         }
         return new Response(null, { status: 404 });
       }
+      if (req.method === "GET" && (url.pathname === "/projects" || url.pathname === "/sessions" || url.pathname.startsWith("/sessions/"))) {
+        if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
+          return Response.json({ error: "unauthorized" }, { status: 401 });
+        }
+        if (url.pathname === "/projects") {
+          if (!mac) return notConfigured();
+          try { return Response.json(await listProjects(cfg.mac, mac.run)); } catch (e) { return macError(e); }
+        }
+        const pty = url.pathname.match(SESSION_PTY);
+        if (pty) {
+          if (!mac?.pty) return notConfigured();
+          if (!server?.upgrade) return Response.json({ error: "websocket upgrade is not available", code: "upgrade-failed" }, { status: 426 });
+          try { return (await mac.pty.upgrade(req, { upgrade: (r, o) => server.upgrade!(r, o) }, pty[1]!)) ?? UPGRADED; } catch (e) { return macError(e); }
+        }
+        if (!mac?.sessions) return notConfigured();
+        const changes = url.pathname.match(SESSION_CHANGES);
+        try {
+          if (changes) return Response.json({ files: await mac.sessions.changes(changes[1]!) });
+          if (url.pathname !== "/sessions") return new Response(null, { status: 404 });
+          return Response.json(await mac.sessions.list());
+        } catch (e) { return macError(e); }
+      }
       if (req.method !== "POST") return new Response(null, { status: 405 });
       if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
       const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+      if (url.pathname === "/projects" || url.pathname === "/projects/clone") {
+        if (!mac) return notConfigured();
+        try {
+          if (url.pathname === "/projects") {
+            if (typeof body?.name !== "string") throw new MacHostError(400, "bad-request", "missing name");
+            return Response.json(await createProject(cfg.mac, mac.run, body.name), { status: 201 });
+          }
+          if (typeof body?.repo !== "string" || typeof body.cloneUrl !== "string") {
+            throw new MacHostError(400, "bad-request", "missing repo or cloneUrl");
+          }
+          server?.timeout?.(req, 0); // a first clone can outlast Bun's idle timeout
+          return Response.json(await ensureClone(cfg.mac, mac.run, body.repo, body.cloneUrl));
+        } catch (e) { return macError(e); }
+      }
+      if (url.pathname === "/sessions") {
+        if (!mac?.sessions) return notConfigured();
+        try {
+          if (!body) throw new MacHostError(400, "bad-request", "missing start request");
+          server?.timeout?.(req, 0); // the fetch and worktree checkout can outlast Bun's idle timeout
+          // req.signal fires when devd stops waiting; the start then rolls back instead of leaving an agent nobody recorded.
+          return Response.json(await mac.sessions.start(body as unknown as MacStartRequest, req.signal), { status: 201 });
+        } catch (e) { return macError(e); }
+      }
+      const sessionAction = url.pathname.match(SESSION_ACTION);
+      if (sessionAction) {
+        if (!mac?.sessions) return notConfigured();
+        const [, id, action] = sessionAction as unknown as [string, string, "end" | "copy-mode-cancel"];
+        try {
+          if (action === "copy-mode-cancel") {
+            if (typeof body?.name !== "string") throw new MacHostError(400, "bad-request", "missing name");
+            await mac.sessions.copyModeCancel(id, body.name);
+            return new Response(null, { status: 204 });
+          }
+          for (const k of ["force", "keepWorktree"]) {
+            if (body?.[k] !== undefined && typeof body[k] !== "boolean") throw new MacHostError(400, "bad-request", `${k} must be a boolean`);
+          }
+          server?.timeout?.(req, 0); // removing a large worktree can outlast Bun's idle timeout
+          return Response.json(await mac.sessions.end(id, { force: body?.force === true, keepWorktree: body?.keepWorktree === true }));
+        } catch (e) { return macError(e); }
+      }
       if (url.pathname === "/open") {
         if (!body || typeof body.path !== "string") return Response.json({ error: "missing path" }, { status: 400 });
         const mapped = mapPath(cfg.mappings, body.path);
@@ -161,7 +247,7 @@ export function createListener(cfg: ListenerConfig, actions: Actions) {
       if (url.pathname === "/clicked") {
         try {
           const session = parseSession(body);
-          if (session?.runtime === "chat") {
+          if (session?.runtime === "chat" || session?.host === "mac") {
             actions.openThread(session.id);
           } else if (session) {
             if (!actions.focusWarp(session.repo)) actions.openWarpAttach(session.id);

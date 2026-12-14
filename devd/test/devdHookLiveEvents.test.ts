@@ -4,16 +4,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const EMITTER = join(import.meta.dir,"../../image/vendor/devd-hooks/devd-hook.sh");
-async function emit(event:string,input:object):Promise<Record<string,unknown> | null> {
+async function emitWith(env:Record<string,string>,event:string,input:object):Promise<{body:Record<string,unknown> | null;headers:string[]}> {
   const dir=mkdtempSync(join(tmpdir(),"devd-live-hook-"));
   try {
     const fake=join(dir,"curl");
-    writeFileSync(fake,'#!/bin/sh\nwhile [ "$#" -gt 0 ]; do\nif [ "$1" = "-d" ]; then shift; printf "%s" "$1" > "$CAPTURE"; fi\nshift\ndone\n');chmodSync(fake,0o755);
-    const proc=Bun.spawn(["bash",EMITTER,event],{env:{...process.env,PATH:`${dir}:${process.env.PATH}`,CAPTURE:join(dir,"body.json"),DEVD_SESSION_ID:"session",DEVD_URL:"http://unreachable.invalid"},stdin:"pipe",stdout:"pipe",stderr:"pipe"});
+    writeFileSync(fake,'#!/bin/sh\nwhile [ "$#" -gt 0 ]; do\nif [ "$1" = "-d" ]; then shift; printf "%s" "$1" > "$CAPTURE"; fi\nif [ "$1" = "-H" ]; then shift; printf "%s\\n" "$1" >> "$CAPTURE.headers"; fi\nshift\ndone\n');chmodSync(fake,0o755);
+    const proc=Bun.spawn(["bash",EMITTER,event],{env:{...process.env,PATH:`${dir}:${process.env.PATH}`,CAPTURE:join(dir,"body.json"),DEVD_SESSION_ID:"session",DEVD_URL:"http://unreachable.invalid",...env},stdin:"pipe",stdout:"pipe",stderr:"pipe"});
     proc.stdin.write(JSON.stringify(input));proc.stdin.end();expect(await proc.exited).toBe(0);
-    return existsSync(join(dir,"body.json")) ? JSON.parse(readFileSync(join(dir,"body.json"),"utf8")) : null;
+    const body=existsSync(join(dir,"body.json")) ? JSON.parse(readFileSync(join(dir,"body.json"),"utf8")) : null;
+    const headers=existsSync(join(dir,"body.json.headers")) ? readFileSync(join(dir,"body.json.headers"),"utf8").split("\n").filter(Boolean) : [];
+    return {body,headers};
   } finally {rmSync(dir,{recursive:true,force:true});}
 }
+const emit=async(event:string,input:object)=>(await emitWith({},event,input)).body;
+
+test("the emitter sends the session secret header only when DEVBOX_SESSION_SECRET is set", async () => {
+  for (const event of ["stop","tool_start"]) {
+    expect((await emitWith({DEVBOX_SESSION_SECRET:"abc"},event,{session_id:"main"})).headers).toContain("x-devbox-session-secret: abc");
+    expect((await emitWith({DEVBOX_SESSION_SECRET:""},event,{session_id:"main"})).headers.join(" ")).not.toContain("x-devbox-session-secret");
+  }
+  const vps=await emitWith({},"stop",{session_id:"main"});
+  expect(vps.headers).toEqual(["content-type: application/json"]);
+});
 
 test("Claude/Codex/Grok tool metadata reaches hub without tool input or response content", async()=> {
   for (const payload of [

@@ -14,7 +14,9 @@ import {
   setAutoEnd, savePendingFirstTurn, getPendingFirstTurn, prunePendingFirstTurns, type SessionRow,
   deleteAgentLiveState, getAgentLiveState, upsertAgentLiveState,
   chatSessionsWithoutBridgeSecret, getBridgeSecret, setBridgeSecret,
+  macPortBase, setMacLocalWorktree, setMacSessionSecret, getMacSessionSecret,
 } from "../src/db";
+import { allocatePortBase } from "../src/ports";
 
 const row = {
   id: "dev-shop-cms", folder: "acme", project: "shop", repo: "cms",
@@ -515,4 +517,62 @@ test("DEVBOX-54: bridge secrets live apart from the session row, go with the ses
   expect(chatSessionsWithoutBridgeSecret(db)).toEqual(["dev-harbor-bb"]);
   deleteSession(db, "dev-harbor-a");
   expect(getBridgeSecret(db, "dev-harbor-a")).toBeNull();
+});
+
+const VPS: SessionRow = { ...row, agent: "claude" };
+const MAC: SessionRow = {
+  id: "dev-mac-notes", folder: "mac", project: "mac", repo: "notes", container: "", port_base: 0, status: "running", solo: 0,
+  created_at: 0, last_active_at: 0, important: 0, agent: "claude", host: "mac", local_path: "/Users/o/My-Repositories/notes", branch: "session/notes-1",
+};
+
+test("a Mac row has host mac, an empty container and a negative unique port_base; VPS allocation is unaffected", () => {
+  const db = openDb(":memory:");
+  insertSession(db, VPS);
+  const p1 = macPortBase(db); insertSession(db, { ...MAC, port_base: p1 });
+  const p2 = macPortBase(db); insertSession(db, { ...MAC, id: "dev-mac-notes-2", port_base: p2 });
+  expect([p1, p2]).toEqual([-1, -2]);
+  expect(getSession(db, "dev-mac-notes")).toMatchObject({ host: "mac", container: "", local_path: "/Users/o/My-Repositories/notes", local_worktree: null });
+  expect(allocatePortBase(db, { portRangeStart: 40100, portsPerSession: 10 } as never)).toBe(40110);
+});
+
+test("macPortBase is -1 on an empty DB and with only VPS rows", () => {
+  const db = openDb(":memory:");
+  expect(macPortBase(db)).toBe(-1);
+  insertSession(db, VPS);
+  expect(macPortBase(db)).toBe(-1);
+});
+
+test("the Mac session secret is not on the sessions row and goes with deleteSession", () => {
+  const db = openDb(":memory:");
+  insertSession(db, { ...MAC, port_base: -1 });
+  setMacSessionSecret(db, MAC.id, "s3cret");
+  expect(JSON.stringify(getSession(db, MAC.id))).not.toContain("s3cret");
+  expect(getMacSessionSecret(db, MAC.id)).toBe("s3cret");
+  deleteSession(db, MAC.id);
+  expect(getMacSessionSecret(db, MAC.id)).toBeNull();
+});
+
+test("setMacLocalWorktree records the worktree path", () => {
+  const db = openDb(":memory:");
+  insertSession(db, { ...MAC, port_base: -1 });
+  setMacLocalWorktree(db, MAC.id, "/Users/o/My-Repositories/.devbox-worktrees/notes-1");
+  expect(getSession(db, MAC.id)!.local_worktree).toBe("/Users/o/My-Repositories/.devbox-worktrees/notes-1");
+});
+
+test("an existing DB gains local_path/local_worktree as NULL and VPS rows read host vps", () => {
+  const dir = mkdtempSync(join(tmpdir(), "db-mac-"));
+  try {
+    const file = join(dir, "old.db");
+    const old = new Database(file);
+    old.run(`CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, folder TEXT NOT NULL, project TEXT NOT NULL, repo TEXT NOT NULL,
+      container TEXT NOT NULL, port_base INTEGER NOT NULL UNIQUE, status TEXT NOT NULL,
+      solo INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL)`);
+    old.run(`INSERT INTO sessions (id,folder,project,repo,container,port_base,status,created_at,last_active_at)
+      VALUES ('dev-shop-cms','acme','shop','cms','dev-shop-cms',40100,'running',1,1)`);
+    old.close();
+    const db = openDb(file);
+    expect(getSession(db, "dev-shop-cms")).toMatchObject({ host: "vps", local_path: null, local_worktree: null });
+    db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

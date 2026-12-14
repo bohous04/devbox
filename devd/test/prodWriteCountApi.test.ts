@@ -1,3 +1,4 @@
+import { macListenerStub } from "./helpers/apiHarness";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +23,7 @@ function app(github?: ApiDeps["github"], gitea?: ApiDeps["gitea"], listenerOverr
   const root = mkdtempSync(join(tmpdir(), "devd-api-"));
   const mgr = new SessionManager({ db, cfg: DEFAULT_CONFIG, root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"] });
   const opened: string[] = [];
-  const listener = listenerOverride ?? { open: async (p: string) => { opened.push(p); }, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} };
+  const listener = listenerOverride ?? { ...macListenerStub, open: async (p: string) => { opened.push(p); }, notify: () => {}, clipboard: async () => ({ status: 204, contentType: null, body: new Uint8Array() }), openUrl: async () => {}, proxyBridge: async () => {}, dbRequest: async () => {}, sshApproval: async () => {} };
   const stats = () => ({ sessions: [], disk: { usedBytes: 0, totalBytes: 100 } });
   const cloneQueue = new CloneQueue({ db, root, tree: async () => [] });
   const configRepo: ConfigRepo = { read: () => DEFAULT_CONFIG, write: async () => {} };

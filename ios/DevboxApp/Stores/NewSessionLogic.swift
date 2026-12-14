@@ -77,6 +77,22 @@ enum NewSessionLogic {
             .sorted { $0.id < $1.id }
     }
 
+    /// Mirrors devd's openOnMac (and `MAC_AGENTS` in newSession.ts): the Mac runs these two agents only.
+    static let macAgents: [AgentName] = [.claude, .codex]
+
+    /// The agent a Mac start uses for `wanted`, and the line saying why it differs: never a silent substitution.
+    /// Mirrors `macAgentFor` in newSession.ts.
+    static func macAgentFor(_ wanted: AgentName) -> (agent: AgentName, notice: String?) {
+        if macAgents.contains(wanted) { return (wanted, nil) }
+        return (.claude, "\(AgentProfiles.profile(for: wanted).short) can't run on the Mac — picked \(AgentProfiles.profile(for: .claude).label).")
+    }
+
+    /// The Mac's project folders as rows, in the listener's order; a folder without an origin says so, since only a
+    /// devbox project can be pushed. Mirrors `macSourceChoices` in newSession.ts.
+    static func macChoices(_ list: MacProjectsList) -> [(value: String, title: String, detail: String)] {
+        list.projects.map { ($0.path, $0.name, "\($0.path) · \($0.origin ?? "no remote")") }
+    }
+
     enum AfterOpen: Equatable {
         /// A chat session: leave the sheet and open its thread.
         case openChat(String)

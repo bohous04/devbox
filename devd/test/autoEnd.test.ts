@@ -155,3 +155,33 @@ test("endSessionKeepingWork keeps a dirty or unknown worktree and deletes a clea
     expect(listEvents(d).some((e) => e.type === "auto_end_kept")).toBe(keep);
   }
 });
+
+// A Mac row's worktree lives on the Mac: its state comes from the listener (macChanges), never from git on the VPS.
+const MAC_ROW: SessionRow = {
+  id: "dev-mac-notes", folder: "mac", project: "mac", repo: "notes", container: "", port_base: -1, status: "running", solo: 0,
+  created_at: 0, last_active_at: 0, important: 0, agent: "claude", host: "mac", runtime: "tmux", local_path: "/Users/o/My-Repositories/notes",
+  branch: "session/notes-1", local_worktree: "/Users/o/My-Repositories/.devbox-worktrees/notes-1",
+};
+
+test("a settle end of a dirty Mac session keeps its worktree, as on the VPS", async () => {
+  const db = openDb(":memory:");
+  insertSession(db, MAC_ROW);
+  const calls: unknown[][] = [];
+  const spyEnd = async (...a: unknown[]) => { calls.push(a); };
+  await endSessionKeepingWork({ db, end: spyEnd, macChanges: async () => ["?? a.txt"] }, MAC_ROW, "settled-manual");
+  expect(calls[0]).toEqual([MAC_ROW.id, "keep", { keepWorktree: true }]);
+  expect(listEvents(db, { session: MAC_ROW.id, type: "auto_end_kept" })[0]!.data)
+    .toBe(JSON.stringify({ worktree: MAC_ROW.local_worktree, reason: "dirty", changes: 1, sample: ["?? a.txt"] }));
+});
+
+test("a settle end of a clean Mac session removes its worktree; an unreadable one keeps it", async () => {
+  const db = openDb(":memory:");
+  insertSession(db, MAC_ROW);
+  const calls: unknown[][] = [];
+  const spyEnd = async (...a: unknown[]) => { calls.push(a); };
+  await endSessionKeepingWork({ db, end: spyEnd, macChanges: async () => [] }, MAC_ROW, "settled-manual");
+  await endSessionKeepingWork({ db, end: spyEnd, macChanges: async () => null }, MAC_ROW, "settled-manual");
+  // The VPS status reader is never asked about a Mac row.
+  await endSessionKeepingWork({ db, end: spyEnd, macChanges: async () => [], changes: async () => { throw new Error("asked the VPS"); } }, MAC_ROW, "settled-manual");
+  expect(calls).toEqual([[MAC_ROW.id, "keep", { keepWorktree: false }], [MAC_ROW.id, "keep", { keepWorktree: true }], [MAC_ROW.id, "keep", { keepWorktree: false }]]);
+});
