@@ -461,7 +461,8 @@ test("a failed end brings the session back out of Settled with the error, logged
   t.timers.due();
   await settled();
   const item = t.inbox.item(getSession(t.db, TMUX.id)!);
-  expect(item.attention.section).not.toBe("settled");
+  // It pops up for the owner to end it again, not just back among the rest.
+  expect(item.attention).toMatchObject({ section: "needs_you", reason: "end-failed", since: t.now() });
   expect(item).toMatchObject({ endsAt: null, endError: "docker is stuck" });
   t.timers.due(); // the ending item went out a moment ago: this one is coalesced behind it
   expect(t.published.at(-1)).toMatchObject({ sessionId: TMUX.id, endError: "docker is stuck" });
@@ -469,6 +470,36 @@ test("a failed end brings the session back out of Settled with the error, logged
   // The next settle tries again and clears the error.
   t.inbox.settle(TMUX.id, "manual");
   expect(t.inbox.item(getSession(t.db, TMUX.id)!)).toMatchObject({ endError: null });
+});
+
+test("a failed end stays needs-you after it is seen, until a new run, a snooze or a new settle", async () => {
+  const t = setup({ endFails: "docker is stuck" });
+  t.inbox.settle(TMUX.id, "manual");
+  t.tick(SETTLE_END_GRACE_MS);
+  t.timers.due();
+  await settled();
+  t.tick(60_000);
+  t.inbox.seen(TMUX.id);
+  expect(t.inbox.item(getSession(t.db, TMUX.id)!).attention).toMatchObject({ section: "needs_you", reason: "end-failed" });
+  // Working in it again means keeping it: the error goes.
+  t.hub.handle(getSession(t.db, TMUX.id)!, "user_prompt_submit");
+  const item = t.inbox.item(getSession(t.db, TMUX.id)!);
+  expect(item.endError).toBeNull();
+  expect(item.attention.section).toBe("working");
+});
+
+test("a failed end goes with a snooze, and the snooze ending does not bring it back", async () => {
+  const t = setup({ endFails: "docker is stuck" });
+  t.inbox.settle(CHAT.id, "manual");
+  t.tick(SETTLE_END_GRACE_MS);
+  t.timers.due();
+  await settled();
+  expect(t.section(CHAT.id)).toBe("needs_you");
+  t.inbox.snooze(CHAT.id, t.now() + 60_000, "time");
+  expect(t.section(CHAT.id)).toBe("snoozed");
+  t.tick(60_001);
+  expect(t.inbox.item(getSession(t.db, CHAT.id)!)).toMatchObject({ endError: null });
+  expect(t.section(CHAT.id)).not.toBe("needs_you");
 });
 
 test("a settle pending over a devd restart ends when its time comes (armEnds)", async () => {

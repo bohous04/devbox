@@ -83,13 +83,14 @@ enum InboxView {
         case .queued: return "queued"
         case .prChecks: return "waiting for CI checks"
         case .ciFailed: return "CI failed"
+        case .endFailed: return "couldn't end the session — settle it again"
         case .unknown: return "" // a reason of a later devd: the row still shows its section
         }
     }
 
     /// Reasons shown in red (the dashboard's danger dot).
     static func isProblem(_ r: AttentionReason?) -> Bool {
-        [.failed, .rateLimited, .disconnected, .bridgeBehind, .ciFailed].contains(r)
+        [.failed, .rateLimited, .disconnected, .bridgeBehind, .ciFailed, .endFailed].contains(r)
     }
 
     static func ms(_ d: Date) -> Int { Int((d.timeIntervalSince1970 * 1000).rounded()) }
@@ -124,6 +125,7 @@ enum InboxView {
         case .disconnected?: return Mark(label: "Disconnected", tone: .danger)
         case .bridgeBehind?: return Mark(label: "Bridge behind", tone: .danger)
         case .ciFailed?: return Mark(label: "CI failed", tone: .danger)
+        case .endFailed?: return Mark(label: "Couldn't end", tone: .danger)
         case .completed?: return Mark(label: "Done", tone: .done)
         case .running?: return Mark(label: "Working", tone: .busy)
         case .background?: return Mark(label: "Background", tone: .busy)
