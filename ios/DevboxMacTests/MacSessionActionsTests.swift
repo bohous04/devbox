@@ -333,6 +333,16 @@ final class MacSessionActionsTests: XCTestCase {
         XCTAssertEqual(body(req)["name"] as? String, "billing fix")
     }
 
+    /// A double-click rename posts only a real change: the untouched title (even one that came from the repo or the
+    /// topic, so no nickname is pinned by Return) posts nothing, an emptied field clears the nickname, the rest is
+    /// trimmed.
+    func testInlineRenamePostsOnlyAChange() {
+        XCTAssertNil(MacInlineRename.name(edited: "shop #3", shown: "shop #3"))
+        XCTAssertNil(MacInlineRename.name(edited: "  shop #3 ", shown: "shop #3"))
+        XCTAssertEqual(MacInlineRename.name(edited: "   ", shown: "Billing fix"), "")
+        XCTAssertEqual(MacInlineRename.name(edited: " Billing v2 ", shown: "Billing fix"), "Billing v2")
+    }
+
     /// The account lists load on their own: the Anthropic pool failing leaves a Codex session's list usable, and the
     /// error is kept. The Codex list is the session's own.
     func testAccountListsLoadIndependently() async throws {
