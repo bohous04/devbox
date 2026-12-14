@@ -7,7 +7,7 @@ import { snapshotWarpConnectionPlan, snapshotWarpConnections, type SnapshotDeps 
 import { installWarpRecovery } from "../install-recovery";
 import { tmuxCommand } from "../src/attach";
 import type { SessionInfo } from "../src/api";
-import type { RecoveryOwnerDeps } from "../src/recoveryOwner";
+import { sshAttachTarget, type RecoveryOwnerDeps } from "../src/recoveryOwner";
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -184,4 +184,9 @@ test("installer preserves shell config, targets both CLI paths, and is idempoten
   expect(readlinkSync(join(home, ".bun", "bin", "dev"))).toBe(join(repo, "cli", "src", "main.ts"));
   expect(readlinkSync(join(home, ".local", "bin", "dev"))).toBe(join(repo, "cli", "src", "main.ts"));
   expect(installWarpRecovery(home, repo, process.execPath)).toEqual([]);
+});
+
+test("sshAttachTarget recognizes an attach into a session (Warp recovery)", () => {
+  expect(sshAttachTarget("ssh -t devbox docker exec -it dev-p-r bash -lc 'tmux attach -d -t =main'"))
+    .toEqual({ host: "devbox", container: "dev-p-r", tmuxSession: "main" });
 });

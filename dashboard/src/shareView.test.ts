@@ -75,7 +75,7 @@ test("clockLabel", () => {
 
 test("rebuildRunning: only the 409 that says a rebuild is already running", () => {
   expect(rebuildRunning({ status: 409, body: { error: "x", running: true } })).toBe(true);
-  expect(rebuildRunning({ status: 409, body: { error: "Recreate is not supported for InstaBox sessions" } })).toBe(false);
+  expect(rebuildRunning({ status: 409, body: { error: "x" } })).toBe(false);
   expect(rebuildRunning(new Error("x"))).toBe(false);
 });
 

@@ -128,7 +128,7 @@ const PORTS = (base: number) => Array.from({ length: 10 }, (_, i) => ({ host: ba
 /** Row shape of GET /api/sessions (CLI) — SessionRow + ports (+ tmux on ?tmux=1). */
 export function sessionInfo(s: DemoSession, withTmux: boolean) {
   const { claudeState, cpuPct: _c, memBytes: _m, dindMemBytes: _d, accountId: _a, tmux, cost: _co, tokens: _t, ...row } = s;
-  return { ...row, ports: PORTS(s.port_base), claudeState, ...(withTmux ? { tmux } : {}), dockerHost: null };
+  return { ...row, ports: PORTS(s.port_base), claudeState, ...(withTmux ? { tmux } : {}) };
 }
 
 /** Row shape of GET /api/stats/live (dashboard). */

@@ -129,10 +129,7 @@ struct SessionDetailView: View {
                             .disabled(appModel.client == nil)
                     }
 
-                    // Hidden for InstaBox — the server would reject `POST …/shares` on it with 409 (see
-                    // `ibxOnly` in devd/src/api.ts), same as `s.host !== "instabox"` on the web.
-                    // A missing `host` (older devd) behaves as "vps" — the action stays visible.
-                    if running, (session.host ?? .vps) != .instabox {
+                    if running {
                         actionButton("Share", systemImage: "square.and.arrow.up", variant: .outline) { showShareSheet = true }
                             .disabled(busy || appModel.client == nil)
                     }
@@ -718,10 +715,9 @@ enum ShareView {
         return sessions.filter { $0.tainted == true && !live.contains($0.id) }
     }
 
-    /// devd refuses to share an InstaBox session (`ibxOnly`) or one that is not running; a missing `host` (older
-    /// devd) counts as the VPS, as on the web.
+    /// devd refuses to share a session that is not running.
     static func canShare(_ session: SessionLive) -> Bool {
-        session.status == .running && (session.host ?? .vps) != .instabox
+        session.status == .running
     }
 
     /// Extending keeps the link; devd caps the new end at 24 h from now — 1:1 `EXTEND_PRESETS`.

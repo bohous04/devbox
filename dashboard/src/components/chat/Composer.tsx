@@ -36,7 +36,7 @@ export function Composer({ running, onSend, onStop, controls, notices, placehold
   /** The agent's slash commands: typing `/` at the start opens them. Absent: the agent runs none (Codex) or has not said
    *  which (an older bridge), and `/` opens nothing. */
   commands?: AgentCommand[];
-  /** The session repo's files for `@`; absent: `@` opens nothing (no repo to search, e.g. an InstaBox session). */
+  /** The session repo's files for `@`; absent: `@` opens nothing (no repo to search). */
   searchFiles?: (q: string) => Promise<SessionFiles>;
   /** Replaces the default placeholder (e.g. the new-session page's). */
   placeholder?: string;

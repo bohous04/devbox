@@ -127,7 +127,7 @@ actor DevdClient {
 
     /// `POST /api/sessions/:id/shares` — creates a short-lived link. The server returns the token in `url` ONLY
     /// in this response (it is not stored anywhere afterwards). Errors (400 bad `minutes`, 404 unknown session,
-    /// 409 not running/InstaBox/no DIND) carry `{error}` in the body — `perform` maps it into
+    /// 409 not running/no DIND) carry `{error}` in the body — `perform` maps it into
     /// `DevdHTTPError.serverMessage`, `errorText` shows it to the caller unchanged.
     func createShare(sessionId: String, minutes: Int) async throws -> TerminalShare {
         try await post("/api/sessions/\(sessionId)/shares", body: MinutesBody(minutes: minutes))

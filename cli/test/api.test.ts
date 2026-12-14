@@ -141,37 +141,19 @@ test("backup surfaces a build() failure as a 500 error message", async () => {
   }
 });
 
-// Review (fix 2): placement() is only a hint in openAndAttach ("VPS is busy, consider
-// --instabox") and the caller swallows it (.catch(() => null)) — but without a timeout a
-// hung/slow devd would leave `dev <repo>` stuck on the hint before the session even gets
-// opened. A server that never answers /api/placement simulates exactly this case;
-// placement() must give up after about 2 s, not hang forever.
-test("placement(): timeouts around 2s, so a hung devd never blocks the open flow on the hint", async () => {
-  const hangServer = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
-  const hangApi = new ApiClient(`http://127.0.0.1:${hangServer.port}`);
-  const start = Date.now();
-  try {
-    await expect(hangApi.placement()).rejects.toThrow();
-    expect(Date.now() - start).toBeLessThan(3000);
-  } finally {
-    hangServer.stop(true);
-  }
-});
-
 // The CLI never picks a runtime on its own: without a user request the request body carries no
 // `runtime` key, so devd's default applies (and a notice comes back when it had to deviate).
-test("ApiClient.open / openInstabox send no runtime key", async () => {
+test("ApiClient.open sends no runtime key", async () => {
   const bodies: Record<string, unknown>[] = [];
   const srv = Bun.serve({ port: 0, fetch: async (req) => {
     bodies.push(await req.json() as Record<string, unknown>);
-    return Response.json({ session: { id: "x" }, created: true, runtimeNotice: "n", jobId: "j", sessionId: "x" });
+    return Response.json({ session: { id: "x" }, created: true, runtimeNotice: "n" });
   } });
   try {
     const api = new ApiClient(`http://127.0.0.1:${srv.port}`);
     const r = await api.open({ folder: "acme", project: "shop", repo: "cms", cloneUrl: "u" });
     expect(r.runtimeNotice).toBe("n");
-    await api.openInstabox({ folder: "acme", project: "shop", repo: "cms", cloneUrl: "u" });
-    expect(bodies.length).toBe(2);
-    for (const b of bodies) expect("runtime" in b).toBe(false);
+    expect(bodies.length).toBe(1);
+    expect("runtime" in bodies[0]!).toBe(false);
   } finally { srv.stop(true); }
 });

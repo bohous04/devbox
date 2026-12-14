@@ -40,9 +40,9 @@ export function isDevCliCommand(command: string): boolean {
 }
 
 export function sshAttachTarget(command: string): { host: string; container: string; tmuxSession: string } | undefined {
-  const prefix = /^(?:\S*\/)?ssh\s+(.*?)\s+docker(?: -H ssh:\/\/[A-Za-z0-9_.-]+)? exec -it /.exec(command)?.[1];
+  const prefix = /^(?:\S*\/)?ssh\s+(.*?)\s+docker exec -it /.exec(command)?.[1];
   const host = prefix?.trim().split(/\s+/).at(-1);
-  const container = /(?:^|\s)docker(?: -H ssh:\/\/[A-Za-z0-9_.-]+)? exec -it ([A-Za-z0-9_][A-Za-z0-9._-]*) bash -lc /.exec(command)?.[1];
+  const container = /(?:^|\s)docker exec -it ([A-Za-z0-9_][A-Za-z0-9._-]*) bash -lc /.exec(command)?.[1];
   const tmuxSession = /(?:^|[;\s'"])tmux attach (?:-d )?-t =?([A-Za-z0-9_][A-Za-z0-9_-]*)['"]?\s*$/.exec(command)?.[1];
   return host && container && tmuxSession ? { host, container, tmuxSession } : undefined;
 }

@@ -67,7 +67,7 @@ export function mirrorFieldOff(info: MirrorInfo): string | undefined {
   return info.sendBlock?.message;
 }
 
-/** The Chat view of an agent the mirror cannot read yet (Codex, Grok, Antigravity) or of an InstaBox session. */
+/** The Chat view of an agent the mirror cannot read yet (Codex, Grok, Antigravity). */
 export function mirrorUnsupported(info: MirrorInfo): string | null {
   if (info.state !== "unsupported") return null;
   return info.sendBlock?.message ?? (info.agent ? `Chat view isn't supported for ${info.agent} yet.` : "Chat view isn't supported for this session yet.");

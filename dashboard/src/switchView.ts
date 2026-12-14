@@ -182,7 +182,7 @@ export function harnessOptions(t: ChatTarget): SwitchOption[] {
   return AGENT_IDS.map((id) => {
     const p = AGENT_PROFILES[id];
     // devd: 409 bridge-too-old, same text.
-    const disabled = chatRuntimeBlock(id, "vps") ?? (oldBridge && p.acp !== undefined ? `recreate the container to use ${p.label}` : null);
+    const disabled = chatRuntimeBlock(id) ?? (oldBridge && p.acp !== undefined ? `recreate the container to use ${p.label}` : null);
     return option(id, p.label, id === t.agent, { disabled });
   });
 }

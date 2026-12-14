@@ -10,7 +10,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import {
-  AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, defaultAgentFor, instaboxAgentBlock, repoChoices, runningInOtherRuntime,
+  AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, defaultAgentFor, repoChoices, runningInOtherRuntime,
   continueDetail, continueTakesPrompt, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, tmuxRuntimeBlock,
 } from "../newSession";
 import { getDefaultRuntime, validateConfig } from "../configEdit";
@@ -20,10 +20,9 @@ import { useStore } from "../store";
 import { Composer } from "../components/chat/Composer";
 import { AgentGlyph } from "../components/chat/Switchers";
 import { effortLabel, newSessionEffort, newSessionEffortBlock, newSessionEffortHint, type SwitchOption } from "../switchView";
-import { hostDisabledReason, jobErrorText, JOB_STEP_LABEL, type IbxStatusDto, type PlacementDto } from "../instaboxView";
 
 /** Route /new — start a session: pick the repo, type the first message in the chat composer, go. The interface
- *  (chat/terminal) and the host (VPS/InstaBox) sit under the box; every guard is the one in newSession.ts. */
+ *  (chat/terminal) sits under the box; every guard is the one in newSession.ts. */
 export function NewSession() {
   const { live, refresh } = useStore();
   const navigate = useNavigate();
@@ -32,26 +31,21 @@ export function NewSession() {
   const [project, setProject] = useState("");
   const [repo, setRepo] = useState("");
   const [agent, setAgent] = useState<AgentName>("claude");
-  const [host, setHost] = useState<"vps" | "instabox">("vps");
   // The runtime the user wants: null until they pick or the configured default arrives (start waits for it, so
   // nothing starts in a guessed runtime); `choice` below is what actually starts.
   const [runtime, setRuntime] = useState<SessionRuntime | null>(null);
-  const [ibxStatus, setIbxStatus] = useState<IbxStatusDto>({ enabled: false });
-  const [placement, setPlacement] = useState<PlacementDto | null>(null);
-  const [step, setStep] = useState<string | null>(null);
-  const [ibxFailed, setIbxFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   // The open "where does your message go" question, answered through its resolver.
   // It holds the session it names, so a store update while it is open cannot change where the answer goes.
   const [asking, setAsking] = useState<{ resolve: (w: Where) => void; session: SessionLive; detail: string } | null>(null);
   const [showAll, setShowAll] = useState(false);
-  // The composer's text: what may start with it is decided here (InstaBox and a running terminal take none).
+  // The composer's text: what may start with it is decided here (a running terminal takes none).
   const [draft, setDraft] = useState("");
   // The effort the first message is sent at (null = the agent's default); offered for Claude chat sessions only.
   const [effort, setEffort] = useState<string | null>(null);
-  // Flipped to false on unmount — polling the InstaBox job must not keep calling the API or touch the state of a
-  // disposed page after the user navigated away (see startInstabox below).
+  // Flipped to false on unmount — a start still in flight must not touch the state of a disposed page after the
+  // user navigated away.
   const aliveRef = useRef(true);
   useEffect(() => {
     aliveRef.current = true;
@@ -64,38 +58,24 @@ export function NewSession() {
     api.tree().then(setTree).catch((e) => setErr((e as Error).message));
   }, []);
 
-  // VPS capacity and load change between visits → read on every visit, with the default runtime.
-  // An InstaBox API outage must not break the page: status is then "not configured", host VPS.
+  // The default runtime is read on every visit.
   useEffect(() => {
     let alive = true;
-    void Promise.allSettled([api.instaboxStatus(), api.placement(), api.config()]).then(([st, pl, cfg]) => {
+    void api.config().then((cfg) => {
       if (!alive) return;
-      const status: IbxStatusDto = st.status === "fulfilled" ? st.value : { enabled: false };
-      const p = pl.status === "fulfilled" ? pl.value : null;
-      let def: SessionRuntime | null = null;
-      try {
-        if (cfg.status === "rejected") throw cfg.reason;
-        const loaded = getDefaultRuntime(validateConfig(cfg.value));
-        def = loaded;
-        setRuntime((picked) => runtimeAfterDefault(picked, loaded));
-      } catch (e) { setErr(`Could not read the default runtime: ${(e as Error).message}`); }
-      setIbxStatus(status);
-      setPlacement(p);
-      // Under a chat default the suggestion stays a hint: InstaBox is tmux-only, picking it would switch the runtime.
-      setHost(p?.suggest === "instabox" && def === "tmux" && hostDisabledReason(status, false, instaboxAgentBlock(agent)) === null ? "instabox" : "vps");
-    });
+      const loaded = getDefaultRuntime(validateConfig(cfg));
+      setRuntime((picked) => runtimeAfterDefault(picked, loaded));
+    }).catch((e) => { if (alive) setErr(`Could not read the default runtime: ${(e as Error).message}`); });
     return () => { alive = false; };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- once per visit, with the agent at that moment
+  }, []);
 
   const repos = tree && folder && project ? repoChoices(tree, folder, project) : [];
   const selected = repos.find((r) => r.value === repo);
   // Solo has no repo of its own (see SOLO) and the server does not accept `fresh` for it (openSolo),
   // so "Create another" makes sense only for a real repo.
-  const ibxDisabled = hostDisabledReason(ibxStatus, repo === SOLO, runtime === "chat" ? chatRuntimeBlock(agent, "instabox") : instaboxAgentBlock(agent));
-  const onIbx = host === "instabox" && !ibxDisabled;
-  const chatDisabled = repo === SOLO ? "Chat sessions need a repo (no claudeSolo)" : chatRuntimeBlock(agent, onIbx ? "instabox" : "vps");
+  const chatDisabled = repo === SOLO ? "Chat sessions need a repo (no claudeSolo)" : chatRuntimeBlock(agent);
   const tmuxDisabled = tmuxRuntimeBlock(agent);
-  // An agent/host the wanted runtime cannot run starts in the other one, said under the toggle, never silently.
+  // An agent the wanted runtime cannot run starts in the other one, said under the toggle, never silently.
   const choice = runtime === null ? null : runtimeChoice(runtime, chatDisabled, tmuxDisabled);
   // The repo's sessions of both runtimes. The page names its runtime, so devd attaches only to a session of that
   // runtime (`existing`); a running one of the other runtime is offered to open instead of a second container.
@@ -104,12 +84,6 @@ export function NewSession() {
   const runningOther = choice ? runningInOtherRuntime(repoSessions, choice.runtime) : [];
   // The ones that can be opened from here first, so the cap never hides them.
   const listed = [...runningOther, ...repoSessions.filter((s) => !runningOther.includes(s))];
-
-  // Switching to a proxy profile (or another reason for a block) clears an earlier InstaBox choice —
-  // otherwise the page would submit host:"instabox" with a blocked agent and hit a 400.
-  useEffect(() => {
-    if (host === "instabox" && ibxDisabled) setHost("vps");
-  }, [host, ibxDisabled]);
 
   function pickRepo(key: string) {
     if (key === "") { setFolder(""); setProject(""); setRepo(""); return; }
@@ -132,7 +106,7 @@ export function NewSession() {
   // caller: from the composer it shows under the box and the text stays (Composer keeps it on a failed send).
   async function startVps(fresh?: boolean, prompt = "", sessionId?: string) {
     if (!folder || !project || !repo || busy || !choice) return;
-    setErr(null); setIbxFailed(false); setBusy(true);
+    setErr(null); setBusy(true);
     try {
       const r = repo === SOLO
         ? await api.openSolo({ folder, project, agent })
@@ -144,29 +118,6 @@ export function NewSession() {
   // The buttons outside the composer show a failure on the page.
   const report = (p: Promise<void>) => { p.catch((e) => { if (aliveRef.current) setErr((e as Error).message); }); };
 
-  // InstaBox always creates a NEW session (R3) and runs as a job: the page stays and shows the step until the
-  // machine, clone and container are ready.
-  async function startInstabox() {
-    if (!folder || !project || !repo || busy) return;
-    if (!selected?.cloneUrl) { setErr("This repo has no clone URL."); return; }
-    setErr(null); setIbxFailed(false); setBusy(true); setStep("preflight");
-    try {
-      // The page names the runtime (InstaBox is tmux-only), so devd has no runtime to pick and sends no runtimeNotice.
-      const { jobId, sessionId } = await api.openInstabox({ folder, project, repo, cloneUrl: selected.cloneUrl, agent, runtime: "tmux" });
-      for (;;) {
-        if (!aliveRef.current) return;
-        const job = await api.instaboxJob(jobId);
-        if (!aliveRef.current) return;
-        setStep(job.step);
-        if (job.status === "error") throw new Error(jobErrorText(job.step, job.error));
-        if (job.status === "done") break;
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-      await opened(sessionId, "tmux", "Session is ready on InstaBox.");
-    } catch (e) { if (aliveRef.current) { setErr((e as Error).message); setIbxFailed(true); } }
-    finally { if (aliveRef.current) { setBusy(false); setStep(null); } }
-  }
-
   // A running session of the other runtime is already up: show it, no devd open.
   function openRunning(s: SessionLive) {
     void opened(s.id, s.runtime ?? "tmux", "Session is running.");
@@ -175,7 +126,6 @@ export function NewSession() {
   const prompt = draft.trim();
   // What the typed text cannot go with, said before the press (devd refuses the same with the same reasons).
   const textBlock = prompt === "" ? null
-    : onIbx ? "InstaBox starts without a message: clear it, or run on the VPS."
     : repo === SOLO ? "claudeSolo starts without a message: clear it, or pick a repo."
     : choice?.runtime === "tmux" && !/\s/.test(prompt) ? "A terminal session's message needs more than one word."
     : choice?.runtime === "tmux" && agent === "antigravity" && prompt.startsWith("-") ? "Antigravity's terminal message can't start with '-'."
@@ -184,32 +134,30 @@ export function NewSession() {
   // when there is one, as before. Typed text with such a session asks where it goes (askWhere): nothing is picked for
   // the user.
   // The session an empty box opens, named in the summary and sent by id: a running one first.
-  const reusable = onIbx ? null : existing.find((s) => s.status === "running") ?? existing[0] ?? null;
+  const reusable = existing.find((s) => s.status === "running") ?? existing[0] ?? null;
   // A new session with text is always asked for fresh: devd's join could otherwise hand it to a session this page does
   // not know about (another tab, a stale store). Continuing names the session by id, as an empty box does.
   const start = async (): Promise<void | false> => {
-    const plan = sendPlan(prompt, reusable, onIbx);
-    if (plan === "instabox") return startInstabox();
+    const plan = sendPlan(prompt, reusable);
     if (plan === "open") return startVps(false, "", reusable!.id);
     if (plan === "new") return prompt === "" ? startVps() : startVps(true, prompt);
     const target = reusable!, takesPrompt = continueTakes;
     // Continuing goes without the effort (devd sets it on a new session only), which the choice itself says.
-    const picked = await new Promise<Where>((resolve) => setAsking({ resolve, session: target, detail: continueDetail(target, takesPrompt, effort !== null) }));
+    const picked = await new Promise<Where>((resolve) => setAsking({ resolve, session: target, detail: continueDetail(takesPrompt, effort !== null) }));
     setAsking(null);
     if (picked === null) return false; // cancelled: the text stays in the box
     return picked === "continue" ? startVps(false, takesPrompt ? prompt : "", target.id) : startVps(true, prompt);
   };
   // A choice the page no longer offers (another agent or interface) goes back to Default, visibly: the chip loses it.
-  const effortChoices = onIbx || repo === SOLO ? null : newSessionEffort(agent, choice?.runtime ?? null, effort);
+  const effortChoices = repo === SOLO ? null : newSessionEffort(agent, choice?.runtime ?? null, effort);
   useEffect(() => { if (effortChoices === null && effort !== null) setEffort(null); }, [effortChoices, effort]);
   const effortBlock = newSessionEffortBlock(prompt, effort);
-  const effortHint = onIbx || repo === SOLO ? null : newSessionEffortHint(agent, choice?.runtime ?? null);
-  const startLabel = ibxFailed && onIbx ? "Try again" : onIbx ? "Start on InstaBox" : reusable && prompt === "" ? "Open existing" : "Start session";
+  const effortHint = repo === SOLO ? null : newSessionEffortHint(agent, choice?.runtime ?? null);
+  const startLabel = reusable && prompt === "" ? "Open existing" : "Start session";
   const canStart = !!repo && !busy && !!choice && textBlock === null && effortBlock === null;
   // Continuing takes the message only where devd can deliver it: a running terminal's agent has already started.
   const continueTakes = reusable !== null && !!choice && continueTakesPrompt(reusable, choice.runtime);
 
-  const where = onIbx ? "on InstaBox" : "on the VPS";
   const what = choice?.runtime === "chat" ? "chat" : "terminal";
   const opensExisting = reusable !== null && prompt === "";
   // A repo in the old layout (shared working directory) cannot give another session its own worktree or branch — only
@@ -219,10 +167,9 @@ export function NewSession() {
     : !choice ? "Pick an interface: the default runtime is not loaded."
     : opensExisting ? `Opens ${reusable.id} (${what}, ${reusable.status}).`
     : reusable && prompt !== "" && textBlock === null ? `Asks whether your message continues ${reusable.id} or starts a new session.`
-    : `Starts a new ${what} session ${where}${prompt !== "" && textBlock === null ? " with your message" : ""}${shares}.`;
-  // One line under the box: progress, then an error, then a warning, then what the send does.
-  const line = busy && step ? { text: `${JOB_STEP_LABEL[step] ?? step}…`, tone: "status" as const }
-    : err ? { text: err, tone: "error" as const }
+    : `Starts a new ${what} session on the VPS${prompt !== "" && textBlock === null ? " with your message" : ""}${shares}.`;
+  // One line under the box: an error, then a warning, then what the send does.
+  const line = err ? { text: err, tone: "error" as const }
     : textBlock ? { text: textBlock, tone: "warn" as const }
     : effortBlock ? { text: effortBlock, tone: "warn" as const }
     : repo && choice?.notice ? { text: choice.notice, tone: "warn" as const }
@@ -238,10 +185,9 @@ export function NewSession() {
       <Composer
         running={false} onStop={async () => {}} card
         placeholder={!repo ? "Pick a repo, then describe the task… (optional)"
-          : onIbx ? "InstaBox sessions start without a prompt"
           : repo === SOLO ? "claudeSolo starts without a prompt"
           : "Describe the task… (optional)"}
-        fieldOff={onIbx ? "InstaBox sessions start without a prompt" : repo === SOLO ? "claudeSolo starts without a prompt" : undefined}
+        fieldOff={repo === SOLO ? "claudeSolo starts without a prompt" : undefined}
         imagesOff="Images can be added once the session is open"
         start={{ label: startLabel, ready: canStart }}
         onDraft={setDraft}
@@ -249,10 +195,9 @@ export function NewSession() {
         controls={<>
           <OptionsMenu
             disabled={busy}
-            runtime={choice?.runtime ?? null} host={onIbx ? "instabox" : "vps"}
-            chatDisabled={chatDisabled} tmuxDisabled={tmuxDisabled} ibxDisabled={ibxDisabled}
-            busyVps={placement?.reason ?? null}
-            onRuntime={setRuntime} onHost={setHost}
+            runtime={choice?.runtime ?? null}
+            chatDisabled={chatDisabled} tmuxDisabled={tmuxDisabled}
+            onRuntime={setRuntime}
           />
           <AgentMenu agent={agent} disabled={!repo || busy} onPick={setAgent} effort={effort} effortChoices={effortChoices} onEffort={setEffort} />
         </>}
@@ -266,7 +211,6 @@ export function NewSession() {
             )}>{line.text}</p>
           )}
           {reusable && !busy && prompt === "" && <InlineAction onClick={() => report(startVps(true))}>Create another</InlineAction>}
-          {ibxFailed && !busy && <InlineAction onClick={() => { setHost("vps"); report(startVps()); }}>Open on VPS</InlineAction>}
           {/* Under the box, beside the line: inside the toolbar it squeezed the interface chip to its chevron. */}
           {effortHint && <p className="ml-auto text-xs text-muted-foreground">{effortHint}</p>}
         </div>
@@ -516,16 +460,14 @@ function InlineAction({ children, disabled = false, onClick }: { children: React
   );
 }
 
-/** Interface and host in one chip of the composer's toolbar ("Chat · VPS"); a blocked choice stays listed, disabled,
+/** The interface in one chip of the composer's toolbar ("Chat"); a blocked choice stays listed, disabled,
  *  with its reason, and each choice says what it means. */
-function OptionsMenu({ disabled, runtime, host, chatDisabled, tmuxDisabled, ibxDisabled, busyVps, onRuntime, onHost }: {
-  disabled: boolean; runtime: SessionRuntime | null; host: "vps" | "instabox";
-  chatDisabled: string | null; tmuxDisabled: string | null; ibxDisabled: string | null; busyVps: string | null;
-  onRuntime: (r: SessionRuntime) => void; onHost: (h: "vps" | "instabox") => void;
+function OptionsMenu({ disabled, runtime, chatDisabled, tmuxDisabled, onRuntime }: {
+  disabled: boolean; runtime: SessionRuntime | null;
+  chatDisabled: string | null; tmuxDisabled: string | null;
+  onRuntime: (r: SessionRuntime) => void;
 }) {
-  const runtimeLabel = runtime === null ? "…" : runtime === "chat" ? "Chat" : "Terminal";
-  const hostLabel = host === "instabox" ? "InstaBox" : "VPS";
-  const label = `${runtimeLabel} · ${hostLabel}`;
+  const label = runtime === null ? "…" : runtime === "chat" ? "Chat" : "Terminal";
   const item = (key: string, title: string, current: boolean, blocked: string | null, detail: string, pick: () => void) => (
     <DropdownMenuItem key={key} disabled={blocked !== null} onSelect={pick} className="items-start data-[disabled]:opacity-100 max-sm:min-h-11">
       <Check className={cn("mt-0.5", current ? "" : "invisible")} aria-hidden="true" />
@@ -551,12 +493,6 @@ function OptionsMenu({ disabled, runtime, host, chatDisabled, tmuxDisabled, ibxD
         <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">Interface</DropdownMenuLabel>
         {item("chat", "Chat", runtime === "chat", chatDisabled, "The agent runs behind a chat view; its terminal stays available as a tab.", () => onRuntime("chat"))}
         {item("tmux", "Terminal", runtime === "tmux", tmuxDisabled, "The agent runs in a tmux terminal.", () => onRuntime("tmux"))}
-        <DropdownMenuSeparator />
-        <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">Where it runs</DropdownMenuLabel>
-        {item("vps", "VPS", host === "vps", null, busyVps ? `Busy right now (${busyVps}).` : "The shared server, with review, prod-db, Finder and previews.", () => onHost("vps"))}
-        {item("instabox", "InstaBox", host === "instabox", ibxDisabled,
-          `${busyVps ? "Recommended while the VPS is busy. " : ""}A new session on its own machine with a fresh clone. No review, prod-db, Finder or previews; the agent's browser is visible under Desktop.`,
-          () => onHost("instabox"))}
       </DropdownMenuContent>
     </DropdownMenu>
   );

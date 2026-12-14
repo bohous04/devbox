@@ -116,22 +116,11 @@ export function sessionPickerOptions(sessions: TmuxSession[]): { value: string; 
 export function altCfg(cfg: CliConfig): CliConfig | undefined {
   return cfg.sshHost && cfg.sshHostAlt ? { ...cfg, sshHost: cfg.sshHostAlt } : undefined;
 }
-// container → ssh alias of the InstaBox machine (from /api/sessions `dockerHost`). Attach goes via
-// the VPS: `ssh vps docker -H ssh://ibx-… exec …` — devd on the VPS holds the host block, the mac does not
-// need to configure anything. Filled by ApiClient.sessions(); empty map = everything on the VPS.
-const dockerHosts = new Map<string, string>();
-export function rememberDockerHosts(sessions: { container: string; dockerHost?: string | null }[]): void {
-  for (const s of sessions) { if (s.dockerHost) dockerHosts.set(s.container, s.dockerHost); else dockerHosts.delete(s.container); }
-}
-export function dockerExecPrefix(container: string): string {
-  const h = dockerHosts.get(container);
-  return h ? `docker -H ssh://${h}` : "docker";
-}
 
 export function buildExecArgv(cfg: CliConfig, container: string, remoteCmd: string, interactive = true): string[] {
   if (cfg.sshHost) {
     const flags = interactive ? "-it " : "";
-    const docker = `${dockerExecPrefix(container)} exec ${flags}${container} bash -lc ${singleQuote(remoteCmd)}`;
+    const docker = `docker exec ${flags}${container} bash -lc ${singleQuote(remoteCmd)}`;
     // Keepalive: without it a dropped connection is noticed only at the TCP timeout (tens of seconds to minutes).
     // ServerAlive* 5×3 → dead connection within ~15 s; ConnectTimeout prevents hanging ~75 s on reconnect.
     const keepalive = ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10"];
@@ -139,7 +128,6 @@ export function buildExecArgv(cfg: CliConfig, container: string, remoteCmd: stri
       ? ["ssh", "-t", ...keepalive, cfg.sshHost, docker]
       : ["ssh", ...keepalive, cfg.sshHost, docker];
   }
-  if (dockerHosts.has(container)) throw new Error("InstaBox sessions need sshHost (attach goes through the VPS)");
   const base = interactive ? ["docker", "exec", "-it"] : ["docker", "exec"];
   return [...base, container, "bash", "-lc", remoteCmd];
 }
