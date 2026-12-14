@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { planFor, update, type CiState, type DeployState, type Deps, type Proc } from "./devbox-update";
+import { ciVerdict, planFor, update, type CiState, type DeployState, type Deps, type Proc } from "./devbox-update";
 
 const sh = (cmd: string[], cwd?: string): Proc => {
   const r = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" } });
@@ -189,4 +189,14 @@ test("infra changes are reported, not applied", async () => {
   expect((await update(t.d, cfg(f.server))).kind).toBe("deployed");
   expect(t.notes.some((n) => n.includes("infra changed (infra/setup.sh)"))).toBe(true);
   expect(t.calls).toEqual([]);
+});
+
+test("ciVerdict leaves Dependabot's update jobs out of the CI verdict", () => {
+  const ok = { name: "test", status: "completed", conclusion: "success" };
+  const dependabot = { name: "Dependabot", status: "completed", conclusion: "failure" };
+  expect(ciVerdict([ok, dependabot])).toBe("success");
+  expect(ciVerdict([ok, { ...dependabot, status: "in_progress", conclusion: null }])).toBe("success");
+  expect(ciVerdict([dependabot])).toBe("none");
+  expect(ciVerdict([ok, { name: "secrets", status: "completed", conclusion: "failure" }])).toBe("failure");
+  expect(ciVerdict([ok, { name: "privacy", status: "queued", conclusion: null }])).toBe("pending");
 });
