@@ -104,8 +104,42 @@ test("a worktree name another Mac row holds is bumped with the project", async (
     local_worktree: "/Users/o/My-Repositories/.devbox-worktrees/web-1" };
   insertSession(db, other);
   await mgr.openMac(req);
-  expect(ops.started[0]).toMatchObject({ id: "dev-lnrt-web", worktreeName: "web-lnrt-1" });
-  expect(getSession(db, "dev-lnrt-web")!.port_base).toBe(-2);
+  expect(ops.started[0]).toMatchObject({ id: "dev-lnrt-web", worktreeName: "web-lnrt-1", branch: "session/web-lnrt-1" });
+  expect(getSession(db, "dev-lnrt-web")).toMatchObject({ port_base: -2, branch: "session/web-lnrt-1" });
+});
+
+test("two projects over the same Mac folder, live together, get distinct worktrees and branches", async () => {
+  const { db, ops, mgr } = setup();
+  await mgr.openMac(req);
+  await mgr.openMac({ source: { kind: "local", path: "/Users/o/My-Repositories/web" }, agent: "claude" });
+  expect(ops.started.map((r) => [r.id, r.repoPath, r.worktreeName, r.branch])).toEqual([
+    ["dev-lnrt-web", "/Users/o/My-Repositories/web", "web-1", "session/web-1"],
+    ["dev-mac-web", "/Users/o/My-Repositories/web", "web-mac-1", "session/web-mac-1"],
+  ]);
+  expect(getSession(db, "dev-mac-web")!.branch).toBe("session/web-mac-1");
+});
+
+test("a worktree an ended Mac session of another project kept is taken; both names taken is a 409 refusal before any lease", async () => {
+  const { db, ops, mgr } = setup();
+  const kept = (id: string, sessionId: string, path: string) => db.query(`INSERT INTO ended_sessions
+    (id, session_id, folder, project, repo, agent, runtime, title, ended_at, archive_dir, store_file, host, kept_worktree)
+    VALUES (?, ?, 'mac', 'mac', 'web', 'claude', 'tmux', 't', 1, '/a', '/s', 'mac', ?)`).run(id, sessionId, path);
+  kept("e1", "dev-mac-web", "/Users/o/My-Repositories/.devbox-worktrees/web-1");
+  await mgr.openMac(req);
+  expect(ops.started[0]).toMatchObject({ id: "dev-lnrt-web", worktreeName: "web-lnrt-1", branch: "session/web-lnrt-1" });
+  kept("e2", "dev-mac-web-2", "/Users/o/My-Repositories/.devbox-worktrees/web-2");
+  kept("e3", "dev-other-web-2", "/Users/o/My-Repositories/.devbox-worktrees/web-lnrt-2");
+  await expect(mgr.openMac(req)).rejects.toThrow(expect.objectContaining({ status: 409, code: "worktree-taken",
+    message: "worktree name web-2 is taken (and so is web-lnrt-2)" }));
+  expect(ops.leased).toHaveLength(1);
+  expect(getSession(db, "dev-lnrt-web-2")).toBeNull();
+});
+
+test("openMac without a Mac host refuses as unavailable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "devd-mac-open-"));
+  tmpDirs.push(root);
+  const mgr = new SessionManager({ db: openDb(":memory:"), cfg: structuredClone(DEFAULT_CONFIG), root, image: "alpine:3", controlRoot: join(root, "ctl") });
+  await expect(mgr.openMac(req)).rejects.toThrow(new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL"));
 });
 
 test("an id whose ended Mac session kept its worktree is skipped (its worktree and branch are still on the Mac)", async () => {
@@ -149,6 +183,7 @@ test("a start whose outcome is unknown ends it on the Mac first, and keeps the r
   ops.endError = new Error("unreachable");
   const err = (await mgr.openMac(req).then(() => null, (e: unknown) => e)) as Error;
   expect(err.message).toBe("timed out; the Mac side could not be cleaned up (unreachable), so session dev-lnrt-web is kept — end it to clean up");
+  expect(err).toMatchObject({ status: 503, code: "mac-offline" });
   expect(getSession(db, "dev-lnrt-web")!.status).toBe("stopped");
   // Kept with its secret, so an end can still reach the Mac side; the lease goes now.
   expect(getMacSessionSecret(db, "dev-lnrt-web")).toMatch(/^[0-9a-f]{64}$/);

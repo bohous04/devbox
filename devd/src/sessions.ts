@@ -31,7 +31,7 @@ import { revokeSessionShares } from "./shares";
 import { randomBytes } from "node:crypto";
 import type { MacAgent, MacStartResult } from "../../shared/macHost";
 import { ListenerError } from "./listener";
-import type { MacOps } from "./macHost";
+import { MacUnavailableError, type MacOps } from "./macHost";
 
 export const DEFAULT_CONTROL_ROOT = "/var/lib/devd/sessions";
 export const DEFAULT_DEVD_URL = "http://host.docker.internal:4300";
@@ -405,23 +405,38 @@ export function sessionBranch(project: string, repo: string, id: string, isFirst
   return `session/${repo}-${suffix}`;
 }
 
-/** A Mac worktree is always a new branch, even for the repo's first session: the checkout the owner
- *  works in sits on the default branch and git refuses to check it out twice. `isFirst` is therefore
- *  forced to false; the bare id gets `-1`, which `nextSessionId` never hands out otherwise. */
-export function macSessionBranch(project: string, repo: string, id: string): string {
-  return sessionBranch(project, repo, id, false)!;
+/** A Mac worktree's branch is named after the worktree, so two projects over the same Mac folder (whose worktree
+ *  names macWorktreeName keeps apart) never get the same branch. It is always a new branch, even for the repo's first
+ *  session: the checkout the owner works in sits on the default branch and git refuses to check it out twice. */
+export function macSessionBranch(worktreeName: string): string {
+  return `session/${worktreeName}`;
 }
 
-/** `.devbox-worktrees/<name>`: `<repo>-<n>`, matching the branch suffix. When another Mac session
- *  (a different project over the same folder) already holds that name, the project is inserted:
- *  `<repo>-<project>-<n>`. Both taken = refused, never a silent third name. */
+/** Both names a Mac session could take are held on the Mac (POST /api/sessions answers 409). */
+export class MacNameTakenError extends Error {
+  readonly status = 409;
+  readonly code = "worktree-taken";
+  constructor(message: string) { super(message); this.name = "MacNameTakenError"; }
+}
+
+/** `.devbox-worktrees/<name>`: `<repo>-<n>`, `<n>` as in the VPS branch (the bare id gets `1`, which `nextSessionId`
+ *  never hands out otherwise). When another Mac session or a kept worktree (`taken`, any project) already holds that
+ *  name, the project is inserted: `<repo>-<project>-<n>`. Both taken = refused, never a silent third name. */
 export function macWorktreeName(project: string, repo: string, id: string, taken: ReadonlySet<string>): string {
-  const n = macSessionBranch(project, repo, id).slice(`session/${repo}-`.length);
+  const n = sessionBranch(project, repo, id, false)!.slice(`session/${repo}-`.length);
   const plain = `${repo}-${n}`;
   if (!taken.has(plain)) return plain;
   const withProject = `${repo}-${project}-${n}`;
   if (!taken.has(withProject)) return withProject;
-  throw new Error(`worktree name ${plain} is taken (and so is ${withProject})`);
+  throw new MacNameTakenError(`worktree name ${plain} is taken (and so is ${withProject})`);
+}
+
+/** A Mac start whose outcome is unknown (no answer) and whose cleanup end got no answer either: the row is kept,
+ *  stopped. The Mac is unreachable, so it answers like an offline Mac (503 mac-offline). */
+export class MacStartKeptError extends Error {
+  readonly status = 503;
+  readonly code = "mac-offline";
+  constructor(message: string) { super(message); this.name = "MacStartKeptError"; }
 }
 
 /** Branch the session worktree returns to. An existing session carries its branch in its row
@@ -1149,7 +1164,7 @@ export class SessionManager {
    *  onto the Mac, which blocks VPS opens of the same repo meanwhile. */
   async openMac(t: MacOpenRequest): Promise<{ session: SessionRow; pull: PullResult; created: true; phases?: OpenPhase[] }> {
     const mac = this.d.mac;
-    if (!mac) throw new Error("Mac sessions are not set up in this devd");
+    if (!mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
     mac.requireReady();
     const src = t.source;
     const key = src.kind === "devbox"
@@ -1186,9 +1201,14 @@ export class SessionManager {
       progress("clone");
       repoPath = (await mac.ensureRepo(repo, t.source.cloneUrl)).path;
     } else repoPath = t.source.path;
-    const branch = macSessionBranch(project, repo, id);
-    const taken = new Set(listSessions(this.d.db).filter((r) => isMacSession(r) && r.id !== id && r.local_worktree).map((r) => basename(r.local_worktree!)));
+    // All worktrees share one `.devbox-worktrees/` on the Mac: every other Mac row's, and those ended sessions kept.
+    const kept = this.d.db.query(`SELECT kept_worktree FROM ended_sessions WHERE host='mac' AND kept_worktree IS NOT NULL`).all() as { kept_worktree: string }[];
+    const taken = new Set([
+      ...listSessions(this.d.db).filter((r) => isMacSession(r) && r.id !== id && r.local_worktree).map((r) => basename(r.local_worktree!)),
+      ...kept.map((k) => basename(k.kept_worktree)),
+    ]);
     const worktreeName = macWorktreeName(project, repo, id, taken);
+    const branch = macSessionBranch(worktreeName);
     const account = mac.lease(t.agent, id, `${project}/${repo}`, project, repo);
     const secret = randomBytes(32).toString("hex");
     let req;
@@ -1214,7 +1234,7 @@ export class SessionManager {
     setMacLocalWorktree(this.d.db, id, started.worktree);
     logEvent(this.d.db, id, "open", { host: "mac", base: started.base, worktree: started.worktree });
     if (started.archivedBranch) logEvent(this.d.db, id, "branch-archived", { from: branch, to: started.archivedBranch });
-    return { session: getSession(this.d.db, id)!, pull: { status: "clean" } as PullResult, created: true };
+    return { session: getSession(this.d.db, id)!, pull: { status: "clean" }, created: true };
   }
 
   /** Undoes a Mac start that failed after the row was inserted; answers the error to throw. A refusal from the listener
@@ -1228,7 +1248,7 @@ export class SessionManager {
       updateSession(this.d.db, id, { status: "stopped" });
       releaseLeasesForSession(this.d.db, id, this.now());
       const why = (x: unknown) => (x instanceof Error ? x.message : String(x));
-      return new Error(`${why(cause)}; the Mac side could not be cleaned up (${why(e)}), so session ${id} is kept — end it to clean up`);
+      return new MacStartKeptError(`${why(cause)}; the Mac side could not be cleaned up (${why(e)}), so session ${id} is kept — end it to clean up`);
     }
     forget();
     return cause;

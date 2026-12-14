@@ -306,9 +306,10 @@ const macFailure = (c: Context, e: unknown) => {
     return c.json({ error: e.message, ...(e.code ? { code: e.code } : {}), ...(e.files ? { files: e.files } : {}) }, e.status as ContentfulStatusCode);
   }
   const b = busy(c, e); if (b) return b;
-  const status = (e as { status?: unknown } | null)?.status;
+  const { status, code } = (e ?? {}) as { status?: unknown; code?: unknown };
   const message = e instanceof Error ? e.message : String(e);
-  return c.json({ error: message }, typeof status === "number" ? status as ContentfulStatusCode : 500);
+  if (typeof status !== "number" || status < 400 || status > 599) return c.json({ error: message }, 500);
+  return c.json({ error: message, ...(typeof code === "string" ? { code } : {}) }, status as ContentfulStatusCode);
 };
 
 type SessionsBody = { folder?: string; project?: string; repo?: string; cloneUrl?: string; solo?: boolean; agent?: string; fresh?: boolean; host?: string; sessionId?: string; runtime?: unknown; prompt?: unknown; effort?: unknown; requestId?: unknown; localPath?: unknown };
@@ -1076,6 +1077,8 @@ export function createApp(d: ApiDeps): Hono {
     if (body.localPath !== undefined) {
       const p = body.localPath;
       if (typeof p !== "string" || !isAbsolute(p) || posix.normalize(p) !== p || basename(p) === "") return c.json({ error: "localPath must be an absolute path to a folder on the Mac" }, 400);
+      // The folder name becomes the session id, which the Mac listener (and tmux) take only in this form.
+      if (!/^[A-Za-z0-9_-]+$/.test(basename(p))) return c.json({ error: `the folder name "${basename(p)}" cannot be part of a session id: letters, digits, _ and - only` }, 400);
       source = { kind: "local", path: p };
       key = { folder: "mac", project: "mac", repo: basename(p) };
     } else {

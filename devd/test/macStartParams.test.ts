@@ -5,15 +5,16 @@ import { ACCOUNT_POOL_DEFAULTS } from "../src/config";
 import { insertAccount, leaseHistory, openDb, upsertAccountUsage } from "../src/db";
 import { macOtelResourceAttributes, macSessionBranch, macWorktreeName } from "../src/sessions";
 
-test("a Mac branch is never the default branch, even for the base id", () => {
-  expect(macSessionBranch("lnrt", "web", "dev-lnrt-web")).toBe("session/web-1");
-  expect(macSessionBranch("lnrt", "web", "dev-lnrt-web-3")).toBe("session/web-3");
+test("a Mac branch is named after its worktree, so it is never the default branch, even for the base id", () => {
+  expect(macSessionBranch(macWorktreeName("lnrt", "web", "dev-lnrt-web", new Set()))).toBe("session/web-1");
+  expect(macSessionBranch(macWorktreeName("lnrt", "web", "dev-lnrt-web-3", new Set()))).toBe("session/web-3");
+  expect(macSessionBranch(macWorktreeName("mac", "web", "dev-mac-web", new Set(["web-1"])))).toBe("session/web-mac-1");
 });
 
 test("worktree name is <repo>-<n>, bumped with the project when another Mac row holds it, refused when both are taken", () => {
   expect(macWorktreeName("lnrt", "web", "dev-lnrt-web-2", new Set())).toBe("web-2");
   expect(macWorktreeName("mac", "web", "dev-mac-web-2", new Set(["web-2"]))).toBe("web-mac-2");
-  expect(() => macWorktreeName("mac", "web", "dev-mac-web-2", new Set(["web-2", "web-mac-2"]))).toThrow("worktree name web-2 is taken");
+  expect(() => macWorktreeName("mac", "web", "dev-mac-web-2", new Set(["web-2", "web-mac-2"]))).toThrow(expect.objectContaining({ message: "worktree name web-2 is taken (and so is web-mac-2)", status: 409, code: "worktree-taken" }));
 });
 
 test("Mac OTEL attributes say devbox.host=mac and carry a comma-free account", () => {

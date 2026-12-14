@@ -17,7 +17,7 @@ afterEach(() => { while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: tru
 
 class FakeOps implements MacOps {
   started: MacStartRequest[] = []; ensured: [string, string][] = [];
-  notReady?: Error; startError?: unknown;
+  notReady?: Error; startError?: unknown; endError?: unknown; startGate?: Promise<void>;
   requireReady() { if (this.notReady) throw this.notReady; }
   requireOnline() {}
   async ensureRepo(repo: string, cloneUrl: string) { this.ensured.push([repo, cloneUrl]); return { path: `/Users/o/My-Repositories/${repo}`, cloned: true }; }
@@ -28,10 +28,11 @@ class FakeOps implements MacOps {
   }
   async start(req: MacStartRequest): Promise<MacStartResult> {
     this.started.push(req);
+    await this.startGate;
     if (this.startError) throw this.startError;
     return { worktree: `/Users/o/My-Repositories/.devbox-worktrees/${req.worktreeName}`, branch: req.branch, base: "origin/main", archivedBranch: null, tmux: req.id };
   }
-  async end(): Promise<MacEndResult> { return { keptWorktree: null }; }
+  async end(): Promise<MacEndResult> { if (this.endError) throw this.endError; return { keptWorktree: null }; }
   async changes() { return []; }
 }
 
@@ -77,6 +78,8 @@ test("POST /api/sessions host=mac validates agent, runtime, solo, sessionId, eff
   await refused({ localPath: "/Users/o/../etc", agent: "claude" }, "localPath must be an absolute path");
   await refused({ localPath: "/", agent: "claude" }, "localPath must be an absolute path");
   await refused({ localPath: 5, agent: "claude" }, "localPath must be an absolute path");
+  await refused({ localPath: "/Users/o/My-Repositories/my.app", agent: "claude" }, 'the folder name "my.app" cannot be part of a session id');
+  await refused({ localPath: "/Users/o/My-Repositories/my app", agent: "claude" }, 'the folder name "my app" cannot be part of a session id');
   await refused({ localPath: P, agent: "claude", solo: true }, "solo");
   await refused({ localPath: P, agent: "claude", sessionId: "dev-mac-notes" }, "sessionId");
   await refused({ localPath: P, agent: "claude", fresh: false }, "always a new session");
@@ -127,6 +130,40 @@ test("POST /api/sessions host=mac maps the listener's refusal, a missing pool ac
   const noCodex = await post({ host: "mac", localPath: P, agent: "codex" });
   expect(noCodex.status).toBe(409);
   expect(((await noCodex.json()) as { error: string }).error).toBe("No enabled Codex account is available in this session.");
+});
+
+test("a start that got no answer and whose cleanup got none either keeps the row stopped and answers 503 mac-offline", async () => {
+  const { ops, post, deps } = setup();
+  ops.startError = new MacOfflineError("The operation timed out.");
+  ops.endError = new MacOfflineError("fetch failed");
+  const r = await post({ host: "mac", localPath: P, agent: "claude" });
+  expect(r.status).toBe(503);
+  expect(await r.json()).toEqual({ code: "mac-offline",
+    error: "the Mac is offline: The operation timed out.; the Mac side could not be cleaned up (the Mac is offline: fetch failed), so session dev-mac-notes is kept — end it to clean up" });
+  expect(getSession(deps.db, "dev-mac-notes")!.status).toBe("stopped");
+});
+
+test("a second Mac open of the same repo while one runs is refused 409 as busy", async () => {
+  const { ops, post } = setup();
+  let release!: () => void;
+  ops.startGate = new Promise((r) => { release = r; });
+  const first = post({ host: "mac", localPath: P, agent: "claude" });
+  await Bun.sleep(0);
+  expect(ops.started).toHaveLength(1);
+  const second = await post({ host: "mac", localPath: P, agent: "claude" });
+  expect(second.status).toBe(409);
+  expect(await second.json()).toEqual({ error: "operation already running: open", inProgress: "open" });
+  release();
+  expect((await first).status).toBe(201);
+  expect(ops.started).toHaveLength(1);
+});
+
+test("an error status outside 400-599 is not passed through", async () => {
+  const { ops, post } = setup();
+  ops.lease = () => { throw Object.assign(new Error("odd"), { status: 200, code: "x" }); };
+  const r = await post({ host: "mac", localPath: P, agent: "claude" });
+  expect(r.status).toBe(500);
+  expect(await r.json()).toEqual({ error: "odd" });
 });
 
 test("a devbox source without cloneUrl takes the VPS clone's origin; without either it is refused", async () => {
