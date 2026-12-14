@@ -3,7 +3,8 @@ import { AGENT_IDS, AGENTS } from "../src/agents";
 import {
   getAgentLiveState, insertMetrics, insertSession, listNotifyLog, listWorkIntervals, openDb, updateSession, type SessionRow,
 } from "../src/db";
-import { AgentEventHub, blockedText, doneText, isLongRunningShell, sessionTitle, stuckText, type NotifyExtra } from "../src/agentEvents";
+import { SHELL_HOLD_MAX_MS } from "../../image/agent-bridge/src/longRunningShell";
+import { AgentEventHub, blockedText, doneText, sessionTitle, stuckText, type NotifyExtra } from "../src/agentEvents";
 
 function fixture(quietMs = 20_000, coalesceMs = 30_000, muted?: () => string | null) {
   const db = openDb(":memory:");
@@ -1072,27 +1073,6 @@ test("a block while muted does not start the coalescing window: the first block 
   expect(notified).toHaveLength(1);
 });
 
-// A background Bash shell wakes the agent when it exits (measured 2026-12-14: `sleep 90` in the background, Stop,
-// then a second Stop after the shell ended with only the server left). A shell that waits — a sleep before a retry,
-// a build, `gh run watch` — therefore holds "finished"; a server never exits, so it must not.
-test("isLongRunningShell: servers and watchers vs. commands that end", () => {
-  for (const c of [
-    "bun dev", "bun run dev", "npm run dev", "pnpm dev --port 3001", "yarn start", "npx vite", "next dev",
-    "python3 -m http.server 8765", "uvicorn app:app --reload", "tail -f /var/log/app.log", "docker compose up",
-    "cd web && npm run dev > /tmp/dev.log 2>&1", "tsc --watch", "kubectl port-forward svc/db 5432",
-    "pnpm --filter web dev", "npm --prefix web run dev:api", "yarn workspace web dev", "turbo dev", "make dev",
-    "deno task dev", "bun --hot src/index.ts", "npx serve dist", "ng serve", "wrangler dev", "tsc -p . -w",
-    "tail -n 100 -f app.log", "tail --follow app.log", "docker logs -f api", "journalctl -fu devd",
-    "gh pr checkout 5 && bun dev",
-  ]) expect([c, isLongRunningShell(c)]).toEqual([c, true]);
-  for (const c of [
-    "sleep 480 && asc builds list --app 123", "gh run watch 42 --exit-status", "gh pr checks 7 --watch",
-    "bun test", "npm run build", "docker compose up -d", "until curl -sf localhost:3000; do sleep 2; done",
-    "cargo build --release", "npm run preview-build", "timeout 300 tail -f app.log", "docker compose up --wait",
-    "kubectl rollout status deploy/api --watch",
-  ]) expect([c, isLongRunningShell(c)]).toEqual([c, false]);
-});
-
 const sleeper = { id: "b1", command: "sleep 480 && asc builds list" };
 
 test("a stop with a waiting background shell defers \"finished\" and says what it waits for", () => {
@@ -1136,7 +1116,7 @@ test("a shell holds at most 15 min from the stop that first saw it; then sweep f
   const { row, hub, notified, tick, now, db } = fixture();
   hub.handle(row, "user_prompt_submit", MAIN);
   hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
-  tick(15 * 60_000 - 1);
+  tick(SHELL_HOLD_MAX_MS - 1);
   hub.sweep();
   expect(notified).toHaveLength(0);
   tick(1);
@@ -1155,7 +1135,7 @@ test("a shell already past its 15 min (an unrecognised server) does not hold a l
   const server = { id: "s1", command: "./run-my-thing.sh" };
   hub.handle(row, "user_prompt_submit", MAIN);
   hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [server] });
-  tick(15 * 60_000);
+  tick(SHELL_HOLD_MAX_MS);
   hub.sweep();
   tick(20_000);
   hub.sweep();
@@ -1174,7 +1154,7 @@ test("the agent working again drops the hold: the deadline does not finish a tur
   hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
   tick(5 * 60_000);
   hub.handle(row, "tool_start", { ...MAIN, toolName: "Bash", toolCallId: "c1" });
-  tick(15 * 60_000);
+  tick(SHELL_HOLD_MAX_MS);
   hub.sweep();
   tick(20_000);
   hub.sweep();
@@ -1187,7 +1167,7 @@ test("a held shell with a running subagent: the deadline leaves the turn to the 
   hub.handle(row, "user_prompt_submit", MAIN);
   hub.handle(row, "subagent_start", MAIN);
   hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
-  tick(15 * 60_000);
+  tick(SHELL_HOLD_MAX_MS);
   hub.handle(row, "subagent_start", { agentSessionId: "child" }); // the subagent is alive: inflight not stale
   hub.sweep();
   tick(20_000);
@@ -1223,7 +1203,7 @@ test("a wait for the user during the hold is not overridden by the deadline", ()
   tick(60_000);
   hub.handle(row, "notification", { ...MAIN, notificationType: "agent_needs_input" });
   expect(notified).toHaveLength(1);
-  tick(15 * 60_000);
+  tick(SHELL_HOLD_MAX_MS);
   hub.sweep();
   tick(20_000);
   hub.sweep();
@@ -1237,7 +1217,7 @@ test("an interrupt during the hold drops it", () => {
   hub.handle(row, "stop", { ...MAIN, backgroundTasks: 0, backgroundShells: [sleeper] });
   hub.handle(row, "interrupted", MAIN);
   expect(hub.turnInProgress(row.id)).toBe(false);
-  tick(15 * 60_000);
+  tick(SHELL_HOLD_MAX_MS);
   hub.sweep();
   tick(20_000);
   hub.sweep();

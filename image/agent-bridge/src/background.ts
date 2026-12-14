@@ -1,5 +1,6 @@
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { BackgroundWork } from "./events.ts";
+import { isLongRunningShell, SHELL_HOLD_MAX_MS } from "./longRunningShell.ts";
 
 // Claude keeps one pending wakeup per session, so a new ScheduleWakeup replaces the previous one.
 export const WAKEUP_ID = "wakeup";
@@ -8,22 +9,28 @@ export const WAKEUP_ID = "wakeup";
 const TASK_KINDS: ReadonlySet<BackgroundWork["kind"]> = new Set(["subagent", "workflow", "monitor", "command"]);
 
 // Only the launching Monitor tool tells a Monitor's local_bash task from a background Bash command.
-// A shell command is not holding: the agent may never come back for it unless it declares a wait.
+// A background Bash command wakes the agent when it ends, so one that ends by itself (a sleep before a retry, a build)
+// holds for at most SHELL_HOLD_MAX_MS; a server (isLongRunningShell) or a command whose text is unknown does not.
 // Any other task type (remote agents, MCP tasks, types newer than this code) holds: the agent is
 // woken by its notification, so treating it as done would report "done" too early.
-function taskWork(id: string, taskType: string | undefined, description: string, byMonitor: boolean): BackgroundWork {
+function taskWork(id: string, taskType: string | undefined, description: string, byMonitor: boolean, command?: string, now?: number): BackgroundWork {
   if (taskType === "local_bash") {
-    return byMonitor
-      ? { id, kind: "monitor", label: description, holding: true }
-      : { id, kind: "command", label: description, holding: false };
+    if (byMonitor) return { id, kind: "monitor", label: description, holding: true };
+    if (command !== undefined && now !== undefined && !isLongRunningShell(command)) {
+      return { id, kind: "command", label: description, holding: true, until: now + SHELL_HOLD_MAX_MS };
+    }
+    return { id, kind: "command", label: description, holding: false };
   }
   if (taskType === "local_workflow") return { id, kind: "workflow", label: description, holding: true };
   return { id, kind: "subagent", label: description, holding: true };
 }
 
 export class BackgroundTracker {
+  constructor(private now: () => number = Date.now) {}
+
   private work = new Map<string, BackgroundWork>();
   private monitorCalls = new Set<string>();
+  private bashCalls = new Map<string, string>(); // tool_use id -> command of a Bash run in the background
   private wakeupCalls = new Map<string, string>(); // tool_use id -> reason
 
   apply(msg: SDKMessage): BackgroundWork[] | null {
@@ -32,6 +39,9 @@ export class BackgroundTracker {
         if (block.type !== "tool_use") continue;
         const input = (block.input ?? {}) as Record<string, unknown>;
         if (block.name === "Monitor") this.monitorCalls.add(block.id);
+        if (block.name === "Bash" && input.run_in_background === true && typeof input.command === "string") {
+          this.bashCalls.set(block.id, input.command);
+        }
         if (block.name === "ScheduleWakeup") {
           this.wakeupCalls.set(block.id, typeof input.reason === "string" && input.reason ? input.reason : "Scheduled wakeup");
         }
@@ -43,7 +53,9 @@ export class BackgroundTracker {
     if (msg.subtype === "task_started") {
       if (msg.ambient) return null;
       const byMonitor = msg.tool_use_id !== undefined && this.monitorCalls.has(msg.tool_use_id);
-      this.work.set(msg.task_id, taskWork(msg.task_id, msg.task_type, msg.description, byMonitor));
+      const command = msg.tool_use_id !== undefined ? this.bashCalls.get(msg.tool_use_id) : undefined;
+      if (msg.tool_use_id !== undefined) this.bashCalls.delete(msg.tool_use_id);
+      this.work.set(msg.task_id, taskWork(msg.task_id, msg.task_type, msg.description, byMonitor, command, this.now()));
       return this.list();
     }
     if (msg.subtype === "task_notification") {

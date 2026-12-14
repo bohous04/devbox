@@ -1,3 +1,4 @@
+import { isLongRunningShell, SHELL_HOLD_MAX_MS } from "../../image/agent-bridge/src/longRunningShell";
 import type { Database } from "bun:sqlite";
 import { specFor } from "./agents";
 import type { Activity } from "./sessionAttention";
@@ -92,32 +93,6 @@ export interface HookMeta {
 
 export interface BackgroundShell { id: string; command: string }
 
-// A background shell that never ends on its own: the agent is not coming back for it, so it must not hold
-// "finished". Not exhaustive on purpose — an unrecognised server holds at most SHELL_HOLD_MAX_MS, once.
-const SCRIPT_END = String.raw`(?::[\w-]+)?(?=$|[\s;&|>)])`;
-const LONG_RUNNING_SHELL = [
-  // `pnpm --filter web dev`, `npm --prefix web run dev:api`, `yarn workspace web start`, `turbo dev`, `make dev`
-  new RegExp(String.raw`\b(?:npm|pnpm|yarn|bun|turbo|make|deno\s+task)\b[^|;&]*?\s(?:run\s+)?(?:dev|start|serve|preview|watch)${SCRIPT_END}`),
-  /\b(?:vite|next|nuxt|astro|storybook|wrangler|hugo)\s*(?:$|dev\b|start\b|preview\b|serve\b|server\b|--)/,
-  /\b(?:ng|webpack(?:-cli)?|npx)\s+serve\b/, /\bhttp-server\b/, /\bhttp\.server\b/, /\bbun\b[^|;&]*\s--hot\b/,
-  /\b(?:uvicorn|gunicorn|hypercorn|nodemon|ngrok|cloudflared)\b/, /\bstreamlit\s+run\b/, /\bcargo\s+watch\b/,
-  /\bflask\s+run\b/, /\bmanage\.py\s+runserver\b/, /\brails\s+s(?:erver)?\b/, /\bphp\s+-S\b/,
-  // Following a file or logs: `tail -n 100 -f`, `tail --follow`, `docker logs -f`, `journalctl -fu x`
-  /\btail\b[^|;&]*\s(?:-[a-zA-Z]*[fF]\b|--follow\b)/, /\blogs\b[^|;&]*\s(?:-f|--follow)\b/, /\bjournalctl\b[^|;&]*\s-[a-zA-Z]*f/,
-  /\bdocker(?:-|\s+)compose\s+up\b(?![^|;&]*\s(?:-d|--detach|--wait|--abort-on-container-exit)\b)/,
-  /\bport-forward\b/,
-  /\btsc\b[^|;&]*\s-w\b/,
-  // `gh run watch` / `gh pr checks --watch` / `kubectl rollout status --watch` end when what they watch does.
-  /(?<!\bgh\s[^|;&]*|\brollout\s+status\b[^|;&]*)--watch\b/,
-];
-// `timeout 300 tail -f log` ends by itself.
-const BOUNDED = /^\s*timeout\s+\d/;
-
-export function isLongRunningShell(command: string): boolean {
-  if (BOUNDED.test(command)) return false;
-  return LONG_RUNNING_SHELL.some((r) => r.test(command));
-}
-
 // The detail in notify_log shows only the first 200 characters of the prompt, and only on the turn divider
 // user_prompt_submit — on other events the prompt is usually not even in meta (devd-hook.sh
 // sends it only there), but if it were, it does not belong in the log.
@@ -182,10 +157,6 @@ export const PR_HOLD_MAX_MS = 60 * 60_000;
 // The `inflight` counter without a single Subagent event for this long = a lost SubagentStop. Previously
 // such a turn silenced "finished" until the next prompt; now it is reset after 10 min.
 const INFLIGHT_STALE_MS = 10 * 60_000;
-// The longest one background shell holds "finished", counted from the stop that first saw it: a waiting command
-// usually ends and wakes the agent before (a longer CI watch still finishes early); a server the heuristic missed
-// delays one notification by this much, once. Below STUCK_MS, so the deadline never reads as "may be stuck".
-const SHELL_HOLD_MAX_MS = 15 * 60_000;
 const REASON_MAX = 140;
 const QUESTION_TOOLS = ["AskUserQuestion", "request_user_input", "request_user_input_async", "ask_user", "ask_user_question", "askUser"];
 // Running calls are kept only to distinguish "a concurrent call older than the question" —
