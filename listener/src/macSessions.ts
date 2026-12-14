@@ -221,8 +221,10 @@ export class MacSessionHost {
     });
   }
 
+  // git records the canonical path, so a worktree root reached through a symlink is resolved first.
   private async registered(repo: string, wt: string): Promise<boolean> {
-    return (await this.mustGit(repo, "worktree", "list", "--porcelain")).split("\n").includes(`worktree ${wt}`);
+    const canonical = existsSync(dirname(wt)) ? join(realpathSync(dirname(wt)), basename(wt)) : wt;
+    return (await this.mustGit(repo, "worktree", "list", "--porcelain")).split("\n").includes(`worktree ${canonical}`);
   }
 
   changes(id: string): Promise<string[] | null> {

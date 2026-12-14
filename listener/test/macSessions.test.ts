@@ -462,6 +462,19 @@ test("realRunner kills a command at its timeout and says so", async () => {
   expect(r.stderr).toContain("timed out after 0.1 s");
 });
 
+test("end clears the registration of a gone worktree also when the worktree root is reached through a symlink", async () => {
+  mkdirSync(wtRoot, { recursive: true });
+  const link = join(tmp, "wt-link");
+  symlinkSync(wtRoot, link);
+  cfg.worktreeRoot = link;
+  const h = makeHost();
+  await h.start(req());
+  rmSync(join(wtRoot, "web-2"), { recursive: true, force: true });
+  expect(git(repo, "worktree", "list", "--porcelain")).toContain(join(wtRoot, "web-2"));
+  expect(await h.end("dev-lnrt-web-2", { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+  expect(git(repo, "worktree", "list", "--porcelain")).not.toContain("web-2");
+});
+
 describe("end, changes, copyModeCancel", () => {
   const id = "dev-lnrt-web-2";
   let wt: string;

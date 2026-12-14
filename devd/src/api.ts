@@ -1781,6 +1781,8 @@ export function createApp(d: ApiDeps): Hono {
   app.get("/api/sessions/:id/terminal", upgradeWebSocket((c) => {
     const id = c.req.param("id") ?? ""; // param typing does not propagate into the upgradeWebSocket callback
     const s = getSession(d.db, id);
+    // Read here, not in onOpen: after the upgrade getConnInfo no longer knows the address (undefined there).
+    const trusted = macTrusted(c);
     let bridge: Bridge | null = null;
     let counted = false;
     return {
@@ -1789,7 +1791,7 @@ export function createApp(d: ApiDeps): Hono {
         if (!guard.ok) { ws.close(guard.code, guard.reason); return; }
         const mac = isMacSession(s);
         if (mac) {
-          if (!macTrusted(c)) { ws.close(1008, "a Mac session's terminal opens only from the dashboard or a trusted device"); return; }
+          if (!trusted) { ws.close(1008, "a Mac session's terminal opens only from the dashboard or a trusted device"); return; }
           // A Mac session has one tmux window; the terminal needs only the Mac to be reachable, not the vault.
           const tmux = c.req.query("tmux");
           if (tmux !== undefined && tmux !== "main") { ws.close(1008, "Extra tmux windows is not available for Mac sessions"); return; }

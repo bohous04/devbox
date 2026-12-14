@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
-import { websocket } from "hono/bun";
+import { getConnInfo, websocket } from "hono/bun";
 import { createApp } from "../src/api";
 import { insertSession, type SessionRow } from "../src/db";
 import { MacOfflineError } from "../src/macHost";
@@ -159,6 +159,27 @@ test("a VPS terminal from a container address still opens", async () => {
     await new Promise((r) => { ws.onopen = r; });
     await waitFor(() => calls.length === 1);
     expect(calls[0]![0]).toBe("dev-acme-web");
+    ws.close();
+  } finally { s.stop(); }
+});
+
+// The production remoteAddr (index.ts) is getConnInfo, which knows the address only while the upgrade request is
+// handled; in onOpen it is undefined. A constant stub would hide that.
+test("a Mac terminal from a trusted device opens when the address comes from the real getConnInfo", async () => {
+  got.length = 0;
+  const s = serve({
+    remoteAddr: (c) => { try { return getConnInfo(c).remote.address; } catch { return undefined; } },
+    mac: online, macPty: macPtyFor(open),
+  });
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${s.server.port}/api/sessions/dev-mac-notes/terminal`);
+    const out: string[] = [];
+    let closed: { code: number; reason: string } | null = null;
+    ws.onmessage = (e) => out.push(String(e.data));
+    ws.onclose = (e) => { closed = { code: e.code, reason: e.reason }; };
+    await waitFor(() => out.join("") === "hello from tmux" || closed !== null);
+    expect(closed).toBeNull();
+    expect(out.join("")).toBe("hello from tmux");
     ws.close();
   } finally { s.stop(); }
 });
