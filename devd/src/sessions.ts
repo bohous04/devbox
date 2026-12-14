@@ -15,7 +15,7 @@ import { insteadOfEnv } from "./gitProxy";
 import { dindCleanupPlan, dindEnsurePlan, dindName, dindNetwork, dindNetworkCreate, dindSubnetCandidates, dockerHostFor } from "./dind";
 import { BRIDGE_SECRET_ENV, newBridgeSecret } from "../../image/agent-bridge/src/binding";
 import type { DevConfig, Settings } from "./config";
-import { deleteGitStat, deleteSession, getRepoAgent, setBridgeSecret, getSession, insertSession, listSessions, logEvent, releaseLeasesForSession, setAutoEnd, setRepoAgent, setSessionAgent, setSessionBare, setSessionBranch, updateSession, type AgentName, type SessionRow, type SessionRuntime } from "./db";
+import { deleteGitStat, deleteSession, getRepoAgent, setBridgeSecret, getSession, insertSession, listSessions, logEvent, macPortBase, releaseLeasesForSession, setAutoEnd, setMacLocalWorktree, setMacSessionSecret, setRepoAgent, setSessionAgent, setSessionBare, setSessionBranch, updateSession, type AgentName, type SessionRow, type SessionRuntime } from "./db";
 import { deleteEndInFlight, putEndInFlight } from "./endsInFlight";
 import { containerEnv, containerMountDestinations, containerState, execInContainer, removeContainer, runContainer, startContainer, stopContainer, type RunOpts } from "./docker";
 import { inspectCanonicalWorkspace, removeStoppedWorkspaceContainer, type CanonicalWorkspaceContainer } from "./canonicalWorkspace";
@@ -28,6 +28,10 @@ import { prodKeyMounts, type Access, type Catalog } from "./prodDb";
 import { recoverManagedSession } from "./recovery";
 import { assertNotMac, isMacSession, vpsOnly } from "./macGate";
 import { revokeSessionShares } from "./shares";
+import { randomBytes } from "node:crypto";
+import type { MacAgent, MacStartResult } from "../../shared/macHost";
+import { ListenerError } from "./listener";
+import type { MacOps } from "./macHost";
 
 export const DEFAULT_CONTROL_ROOT = "/var/lib/devd/sessions";
 export const DEFAULT_DEVD_URL = "http://host.docker.internal:4300";
@@ -153,6 +157,15 @@ export interface SessionDeps {
   finalizeTail?: (s: SessionRow) => Promise<{ truncated: boolean; threadNote?: string } | null>;
   /** An ended session's transcript was kept (endedSessions.ts): the inbox lists it (SSE `inbox-ended`). */
   onEnded?: (e: EndedSession) => void;
+  /** Sessions run by the Mac listener (macHost.ts). Without it openMac refuses. */
+  mac?: MacOps;
+}
+
+/** A new session on the Mac: a devbox repo (cloned onto the Mac on first use) or a local-only project folder.
+ *  `cloneUrl` is resolved before the open (POST /api/sessions), never guessed here. */
+export interface MacOpenRequest {
+  source: { kind: "devbox"; folder: string; project: string; repo: string; cloneUrl: string } | { kind: "local"; path: string };
+  agent: MacAgent; prompt?: string; requestId?: string;
 }
 
 /** Chat sessions share Codex threads, history and sqlite across accounts through one volume; tmux sessions keep
@@ -1128,6 +1141,97 @@ export class SessionManager {
         this.openPhases.delete(openKey(t));
       }
     });
+  }
+
+  /** A new session on the Mac: always a new id, never joining an existing session. The Mac listener creates the
+   *  worktree and starts the agent in tmux; devd keeps a container-less row, the pool lease and the hooks' secret.
+   *  Everything it made is undone when the start fails (rollbackMac). The repo lock is held through a first clone
+   *  onto the Mac, which blocks VPS opens of the same repo meanwhile. */
+  async openMac(t: MacOpenRequest): Promise<{ session: SessionRow; pull: PullResult; created: true; phases?: OpenPhase[] }> {
+    const mac = this.d.mac;
+    if (!mac) throw new Error("Mac sessions are not set up in this devd");
+    mac.requireReady();
+    const src = t.source;
+    const key = src.kind === "devbox"
+      ? { folder: src.folder, project: src.project, repo: src.repo }
+      : { folder: "mac", project: "mac", repo: basename(src.path) };
+    return this.locked([openKey(key)], "open", async () => {
+      // An ended Mac session that kept its worktree still holds `.devbox-worktrees/<repo>-<n>` with its branch checked
+      // out on the Mac: handing its number out again would make every later start of that slot fail there.
+      const leftover = (id: string) => !!this.d.db.query(
+        `SELECT 1 FROM ended_sessions WHERE host='mac' AND session_id=? AND kept_worktree IS NOT NULL LIMIT 1`).get(id);
+      const id = nextSessionId(this.d.db, key.project, key.repo, leftover);
+      const phases = new OpenPhases(() => this.mono());
+      this.openPhases.set(openKey(key), phases);
+      const progress = (step: OpenProgress["step"]) => {
+        phases.enter(step);
+        this.openProgress.set(openKey(key), { step, ...(t.requestId ? { requestId: t.requestId } : {}), phases: phases.snapshot() });
+      };
+      try {
+        const r = await this.locked([id], "open", () => this.openMacUnlocked(mac, t, key, id, progress));
+        phases.finish();
+        return { ...r, phases: phases.snapshot() };
+      } finally {
+        this.openProgress.delete(openKey(key));
+        this.openPhases.delete(openKey(key));
+      }
+    });
+  }
+
+  private async openMacUnlocked(mac: MacOps, t: MacOpenRequest, key: { folder: string; project: string; repo: string }, id: string,
+    progress: (step: OpenProgress["step"]) => void): Promise<{ session: SessionRow; pull: PullResult; created: true }> {
+    const { folder, project, repo } = key;
+    let repoPath: string;
+    if (t.source.kind === "devbox") {
+      progress("clone");
+      repoPath = (await mac.ensureRepo(repo, t.source.cloneUrl)).path;
+    } else repoPath = t.source.path;
+    const branch = macSessionBranch(project, repo, id);
+    const taken = new Set(listSessions(this.d.db).filter((r) => isMacSession(r) && r.id !== id && r.local_worktree).map((r) => basename(r.local_worktree!)));
+    const worktreeName = macWorktreeName(project, repo, id, taken);
+    const account = mac.lease(t.agent, id, `${project}/${repo}`, project, repo);
+    const secret = randomBytes(32).toString("hex");
+    let req;
+    try {
+      req = mac.startRequest({ id, project, repo, repoPath, worktreeName, branch, agent: t.agent, accountId: account.accountId,
+        accountLabel: account.label, secret, ...(t.prompt !== undefined ? { prompt: t.prompt } : {}) });
+    } catch (e) {
+      releaseLeasesForSession(this.d.db, id, this.now());
+      throw e;
+    }
+    // One synchronous block: the row, its secret and the remembered agent appear together.
+    const now = this.now();
+    insertSession(this.d.db, {
+      id, folder, project, repo, container: "", port_base: macPortBase(this.d.db), status: "running", solo: 0,
+      created_at: now, last_active_at: now, important: 0, agent: t.agent, branch, host: "mac", runtime: "tmux", local_path: repoPath,
+    });
+    setMacSessionSecret(this.d.db, id, secret);
+    setRepoAgent(this.d.db, folder, project, repo, t.agent, now);
+    progress("worktree");
+    let started: MacStartResult;
+    try { started = await mac.start(req); }
+    catch (e) { throw await this.rollbackMac(mac, id, e); }
+    setMacLocalWorktree(this.d.db, id, started.worktree);
+    logEvent(this.d.db, id, "open", { host: "mac", base: started.base, worktree: started.worktree });
+    if (started.archivedBranch) logEvent(this.d.db, id, "branch-archived", { from: branch, to: started.archivedBranch });
+    return { session: getSession(this.d.db, id)!, pull: { status: "clean" } as PullResult, created: true };
+  }
+
+  /** Undoes a Mac start that failed after the row was inserted; answers the error to throw. A refusal from the listener
+   *  means it rolled back its own side. Anything else (no answer, a timeout) leaves the Mac side unknown, so it is
+   *  ended there first; when that fails too the row stays, stopped, so the owner can end it once the Mac is back. */
+  private async rollbackMac(mac: MacOps, id: string, cause: unknown): Promise<unknown> {
+    const forget = () => { releaseLeasesForSession(this.d.db, id, this.now()); deleteSession(this.d.db, id); };
+    if (cause instanceof ListenerError) { forget(); return cause; }
+    try { await mac.end(id, { force: true, keepWorktree: false }); }
+    catch (e) {
+      updateSession(this.d.db, id, { status: "stopped" });
+      releaseLeasesForSession(this.d.db, id, this.now());
+      const why = (x: unknown) => (x instanceof Error ? x.message : String(x));
+      return new Error(`${why(cause)}; the Mac side could not be cleaned up (${why(e)}), so session ${id} is kept — end it to clean up`);
+    }
+    forget();
+    return cause;
   }
 
   // A NEW session starts its dind sidecar right away, in parallel with the worktree checkout,

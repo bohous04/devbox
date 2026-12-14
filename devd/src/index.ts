@@ -30,7 +30,8 @@ import { executeWrite } from "./prodWrites";
 import { buildBackupTar, restoreBackup } from "./backup";
 import { CloneQueue } from "./clone";
 import { alertedSessions, alertNotifyExtra, pinAlerts, switchAlerts } from "./accountAlerts";
-import { accountsBySession } from "./accountLease";
+import { accountsBySession, leaseAccount } from "./accountLease";
+import { MacHost } from "./macHost";
 import { buildAccountViews } from "./accounts";
 import { switchAccount } from "./accountSwitch";
 import { ensureLiveAccountProfile } from "./liveAccountProfile";
@@ -593,7 +594,21 @@ const poolAccountIds = () => ({
   claude: listAccounts(db).map((a) => a.id),
   codex: listCodexAccounts(db).filter((a) => a.id !== "default" && a.status === "ready").map((a) => a.id),
 });
+// Sessions on the owner's Mac. Everything is read per call: the vault is unlocked, and the listener token arrives,
+// while devd runs. `codexAccounts` is created below; a Mac start never runs before startup finishes.
+const macHost = new MacHost({
+  db, listener,
+  devdUrl: process.env.DEVD_MAC_URL,
+  listenerConfigured: () => !!process.env.DEVD_LISTENER_URL && !!secrets.listenerToken,
+  vaultReady: () => !vault || !vault.isLocked(),
+  mcpServers: () => (secrets.mcpServers as Record<string, unknown>) ?? {},
+  claudeLease: (sessionId, label, project, repo) =>
+    leaseAccount(db, resolveAccountPool(freshCfg().settings), { client: "mac", sessionId, label, project, repo }, Date.now()),
+  codexSelect: () => codexAccounts.select(),
+  log: (sessionId, type, data) => logEvent(db, sessionId, type, data),
+});
 const mgr = new SessionManager({
+  mac: macHost,
   // Session time zone: DEVD_TZ, otherwise the host zone (not UTC — see sessions.ts).
   tz: env("DEVD_TZ", Intl.DateTimeFormat().resolvedOptions().timeZone),
   dind: dindEnabled,
@@ -1078,6 +1093,7 @@ const syncShareFirewallSoon = () => {
   if (shareFirewall) void shareFirewall.sync().catch((e) => console.error(`share firewall: ${(e as Error).message}`));
 };
 const apiDeps: ApiDeps = {
+  mac: macHost,
   gitProxy,
   dbTargets,
   dbProxyHost: dbProxyPort ? `${DB_PROXY_BIND}:${dbProxyPort}` : undefined,

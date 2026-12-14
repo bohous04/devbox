@@ -56,6 +56,7 @@ Template: [`infra/devd.env.example`](../infra/devd.env.example).
 | Variable | Default | Meaning |
 |---|---|---|
 | `DEVD_LISTENER_URL` | — | Mac listener, `http://<mac-tailnet-ip>:7777`; empty disables Mac notifications and `open` |
+| `DEVD_MAC_URL` | — | how agents in Mac sessions reach devd over the tailnet (hooks, OTEL), e.g. `http://<vps-tailnet-ip>:4300`; unset = Mac sessions off |
 | `DEVD_GH_CONFIG_DIR` | `/root/.config/gh` | gh config mounted read-only into sessions |
 | `DEVD_GITEA_TOKENS` | `/etc/devd/gitea-tokens.json` | Gitea tokens materialized for containers |
 | `DEVD_TOOLS_DIR` | `/opt/devbox-tools` | host directory mounted read-only into every session at `/opt/devbox-tools` (private MCP servers, helper scripts); only if it exists when devd starts |
