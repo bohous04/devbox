@@ -39,7 +39,7 @@ function macDefaults(home: string): MacConfig {
     gitBin: "/usr/bin/git",
     pythonBin: "/usr/bin/python3",
     claudeSettingsBase: join(home, ".claude", "settings.json"),
-    disabledPlugins: ["lnrt-mcp@lnrt-marketplace", "warp@claude-code-warp"],
+    disabledPlugins: ["warp@claude-code-warp"],
   };
 }
 
