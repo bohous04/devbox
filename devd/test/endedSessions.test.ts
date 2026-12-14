@@ -344,3 +344,10 @@ test("recordEnded keeps host and local path of a Mac session; a VPS one says vps
   const v = recordEnded(db, { ...S, runtime: "tmux" }, null, 1000, { id: "dev-acme-app-x" })!;
   expect(v).toMatchObject({ host: "vps", localPath: null });
 });
+
+test("a Mac session's kept worktree is on the Mac, so the VPS never reports it removed", () => {
+  const db = openDb(":memory:");
+  db.query(`INSERT INTO ended_sessions (id, session_id, folder, project, repo, agent, runtime, title, ended_at, archive_dir, store_file, host, kept_worktree)
+    VALUES ('e1', 'dev-mac-notes', 'mac', 'mac', 'notes', 'claude', 'tmux', 't', 1, '/a', '/s', 'mac', '/Users/o/My-Repositories/.devbox-worktrees/notes-mac-1')`).run();
+  expect(listEnded(db)[0]).toMatchObject({ keptWorktree: "/Users/o/My-Repositories/.devbox-worktrees/notes-mac-1", keptWorktreeRemoved: false });
+});

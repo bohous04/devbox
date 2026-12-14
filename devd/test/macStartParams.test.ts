@@ -6,15 +6,22 @@ import { insertAccount, leaseHistory, openDb, upsertAccountUsage } from "../src/
 import { macOtelResourceAttributes, macSessionBranch, macWorktreeName } from "../src/sessions";
 
 test("a Mac branch is named after its worktree, so it is never the default branch, even for the base id", () => {
-  expect(macSessionBranch(macWorktreeName("lnrt", "web", "dev-lnrt-web", new Set()))).toBe("session/web-1");
-  expect(macSessionBranch(macWorktreeName("lnrt", "web", "dev-lnrt-web-3", new Set()))).toBe("session/web-3");
-  expect(macSessionBranch(macWorktreeName("mac", "web", "dev-mac-web", new Set(["web-1"])))).toBe("session/web-mac-1");
+  expect(macSessionBranch(macWorktreeName("lnrt", "web", "dev-lnrt-web", new Set(), false))).toBe("session/web-1");
+  expect(macSessionBranch(macWorktreeName("lnrt", "web", "dev-lnrt-web-3", new Set(), false))).toBe("session/web-3");
+  expect(macSessionBranch(macWorktreeName("mac", "web", "dev-mac-web", new Set(), true))).toBe("session/web-mac-1");
 });
 
-test("worktree name is <repo>-<n>, bumped with the project when another Mac row holds it, refused when both are taken", () => {
-  expect(macWorktreeName("lnrt", "web", "dev-lnrt-web-2", new Set())).toBe("web-2");
-  expect(macWorktreeName("mac", "web", "dev-mac-web-2", new Set(["web-2"]))).toBe("web-mac-2");
-  expect(() => macWorktreeName("mac", "web", "dev-mac-web-2", new Set(["web-2", "web-mac-2"]))).toThrow(expect.objectContaining({ message: "worktree name web-2 is taken (and so is web-mac-2)", status: 409, code: "worktree-taken" }));
+test("a devbox source's worktree is <repo>-<n>, bumped with the project when another Mac row holds it, refused when both are taken", () => {
+  expect(macWorktreeName("lnrt", "web", "dev-lnrt-web-2", new Set(), false)).toBe("web-2");
+  expect(macWorktreeName("lnrt", "web", "dev-lnrt-web-2", new Set(["web-2"]), false)).toBe("web-lnrt-2");
+  expect(() => macWorktreeName("lnrt", "web", "dev-lnrt-web-2", new Set(["web-2", "web-lnrt-2"]), false)).toThrow(expect.objectContaining({ message: "worktree name web-2 is taken (and so is web-lnrt-2)", status: 409, code: "worktree-taken" }));
+});
+
+// A local folder numbers on its own (mac/mac/<repo>), so its plain <repo>-<n> would be a VPS session's branch on the same origin.
+test("a local source's worktree is always <repo>-mac-<n>, never the plain name, and refused when that is taken", () => {
+  expect(macWorktreeName("mac", "web", "dev-mac-web-2", new Set(), true)).toBe("web-mac-2");
+  expect(macWorktreeName("mac", "web", "dev-mac-web-2", new Set(["web-2"]), true)).toBe("web-mac-2");
+  expect(() => macWorktreeName("mac", "web", "dev-mac-web-2", new Set(["web-mac-2"]), true)).toThrow(expect.objectContaining({ message: "worktree name web-mac-2 is taken", status: 409, code: "worktree-taken" }));
 });
 
 test("Mac OTEL attributes say devbox.host=mac and carry a comma-free account", () => {

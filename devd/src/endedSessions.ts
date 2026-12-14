@@ -113,7 +113,8 @@ export function toEnded(r: EndedRow): EndedSession {
     id: r.id, sessionId: r.session_id, runtime: r.runtime, title: r.title, folder: r.folder, project: r.project, repo: r.repo,
     agent: r.agent, branch: r.branch, topic: r.topic, lastText: r.last_text, endedAt: r.ended_at, continueMode: continueMode(r),
     transcript: r.transcript, keptWorktree: r.kept_worktree,
-    keptWorktreeRemoved: r.kept_worktree === null ? false : !existsSync(r.kept_worktree),
+    // A Mac row's worktree is on the Mac, which the VPS cannot look at.
+    keptWorktreeRemoved: r.kept_worktree === null || r.host === "mac" ? false : !existsSync(r.kept_worktree),
     threadNote: r.thread_note, host: r.host, localPath: r.local_path,
   };
 }

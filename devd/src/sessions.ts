@@ -421,9 +421,16 @@ export class MacNameTakenError extends Error {
 
 /** `.devbox-worktrees/<name>`: `<repo>-<n>`, `<n>` as in the VPS branch (the bare id gets `1`, which `nextSessionId`
  *  never hands out otherwise). When another Mac session or a kept worktree (`taken`, any project) already holds that
- *  name, the project is inserted: `<repo>-<project>-<n>`. Both taken = refused, never a silent third name. */
-export function macWorktreeName(project: string, repo: string, id: string, taken: ReadonlySet<string>): string {
+ *  name, the project is inserted: `<repo>-<project>-<n>`. Both taken = refused, never a silent third name.
+ *  A `local` source (project `mac`) always takes `<repo>-mac-<n>`: its numbering is its own, so the plain name would
+ *  be the branch of a VPS session of the same origin. */
+export function macWorktreeName(project: string, repo: string, id: string, taken: ReadonlySet<string>, local: boolean): string {
   const n = sessionBranch(project, repo, id, false)!.slice(`session/${repo}-`.length);
+  if (local) {
+    const name = `${repo}-mac-${n}`;
+    if (taken.has(name)) throw new MacNameTakenError(`worktree name ${name} is taken`);
+    return name;
+  }
   const plain = `${repo}-${n}`;
   if (!taken.has(plain)) return plain;
   const withProject = `${repo}-${project}-${n}`;
@@ -1207,7 +1214,7 @@ export class SessionManager {
       ...listSessions(this.d.db).filter((r) => isMacSession(r) && r.id !== id && r.local_worktree).map((r) => basename(r.local_worktree!)),
       ...kept.map((k) => basename(k.kept_worktree)),
     ]);
-    const worktreeName = macWorktreeName(project, repo, id, taken);
+    const worktreeName = macWorktreeName(project, repo, id, taken, t.source.kind === "local");
     const branch = macSessionBranch(worktreeName);
     const account = mac.lease(t.agent, id, `${project}/${repo}`, project, repo);
     const secret = randomBytes(32).toString("hex");

@@ -1095,6 +1095,8 @@ export function createApp(d: ApiDeps): Hono {
       try { url = cloneUrl ?? await vpsOriginUrl(d.root, folder, project, repo); }
       catch (e) { return macFailure(c, e); }
       if (!url) return c.json({ error: `no clone URL for ${project}/${repo}` }, 400);
+      // Containers can write the VPS clone's git config, and this URL becomes a `git clone` on the owner's Mac.
+      if (!validCloneUrl(url)) return c.json({ error: `the VPS clone of ${project}/${repo} has an origin that is not a clone URL (http(s)://, ssh:// or git@): ${url}` }, 400);
       source = { kind: "devbox", folder, project, repo, cloneUrl: url };
       key = { folder, project, repo };
     }

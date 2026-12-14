@@ -192,6 +192,18 @@ test("a devbox source without cloneUrl takes the VPS clone's origin; without eit
   expect(ops.ensured).toHaveLength(2);
 });
 
+test("a VPS clone's origin that is no clone URL (a container can write that config) is refused before the Mac clones it", async () => {
+  const { ops, post, deps } = setup();
+  const bare = join(deps.root, "lnrt", "web.git");
+  mkdirSync(bare, { recursive: true });
+  expect((await sh(bare, "git", "init", "-q", "--bare", bare)).code).toBe(0);
+  expect((await sh(bare, "git", "-C", bare, "config", "remote.origin.url", "ext::sh -c touch% /tmp/pwned")).code).toBe(0);
+  const r = await post({ host: "mac", folder: "lnrt", project: "lnrt", repo: "web", agent: "claude" });
+  expect(r.status).toBe(400);
+  expect(await r.json()).toEqual({ error: "the VPS clone of lnrt/web has an origin that is not a clone URL (http(s)://, ssh:// or git@): ext::sh -c touch% /tmp/pwned" });
+  expect(ops.ensured).toEqual([]);
+});
+
 test("a VPS POST /api/sessions is unchanged (host omitted or vps)", async () => {
   const { mgr, post } = setup();
   const opened: unknown[] = [], macOpened: unknown[] = [];

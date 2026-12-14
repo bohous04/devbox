@@ -95,7 +95,7 @@ test("a local project gets folder/project mac and its folder name as repo, and i
   expect(getSession(db, "dev-mac-male-ja")).toMatchObject({ folder: "mac", project: "mac", repo: "male-ja", local_path: "/Users/o/My-Repositories/male-ja", agent: "codex" });
   expect(ops.ensured).toEqual([]);
   expect(ops.leased).toEqual([["codex", "dev-mac-male-ja", "mac/male-ja", "mac", "male-ja"]]);
-  expect(ops.started[0]).toMatchObject({ repoPath: "/Users/o/My-Repositories/male-ja", worktreeName: "male-ja-1", prompt: "fix the build" });
+  expect(ops.started[0]).toMatchObject({ repoPath: "/Users/o/My-Repositories/male-ja", worktreeName: "male-ja-mac-1", branch: "session/male-ja-mac-1", prompt: "fix the build" });
 });
 
 test("a worktree name another Mac row holds is bumped with the project", async () => {
