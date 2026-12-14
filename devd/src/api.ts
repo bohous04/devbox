@@ -65,6 +65,7 @@ import { createScopeGrant, keyCovered, listScopeGrants, liveScopeGrant, revokeSc
 import { dbEntry, roUrl, entitledDbs, type Catalog, type Access, type DbEntry, type ServerRef } from "./prodDb";
 import { createProposal, listProposals, getProposal, setStatus, type WriteStatus, type WriteScope } from "./prodWrites";
 import type { ListenerClient } from "./listener";
+import { MacSessionError, macRefusal, vpsOnly } from "./macGate";
 import { agentContextTokens, ExternalStartError, FirstPromptRefused, MAX_FIRST_PROMPT_BYTES, resolveAgent, RestartError, SessionBusyError, sessionGit, storedRuntime, type SessionManager } from "./sessions";
 import { localEnvProfiles } from "./localEnv";
 import { parseOtlpMetrics, pointsToRows } from "./metrics";
@@ -283,7 +284,14 @@ const validCloneUrl = (s: string) => /^(https?:\/\/|ssh:\/\/|git@)/.test(s);
 // The dashboard and `dev` show the message via their usual error path (ApiError /
 // `err.error`), just like today's "switch for this session is already running".
 const busy = (c: { json: (b: unknown, s: 409) => Response }, e: unknown) =>
-  e instanceof SessionBusyError ? c.json({ error: `operation already running: ${e.op}`, inProgress: e.op }, 409) : null;
+  e instanceof SessionBusyError ? c.json({ error: `operation already running: ${e.op}`, inProgress: e.op }, 409)
+  : e instanceof MacSessionError ? c.json({ error: e.message, code: e.code }, 409) : null;
+
+// A container-only route on a Mac row (no container) answers 409 mac-session; null = the row may pass.
+const macOnly = (c: { json: (b: unknown, s: 409) => Response }, s: Parameters<typeof macRefusal>[0], what: string) => {
+  const r = macRefusal(s, what);
+  return r ? c.json({ error: r, code: "mac-session" }, 409) : null;
+};
 
 // Long routes (backup, restore, open with clone, manual upkeep) can take minutes.
 // Bun closes an idle connection after `idleTimeout` (max 255 s), so for them the
@@ -974,13 +982,14 @@ export function createApp(d: ApiDeps): Hono {
       tainted: taints.has(s.id) && isTainted(d.db, s.id, identity.containerIdFor(s.id)),
       // A live share link — its notifications are off meanwhile (notify.ts mutedReason).
       shared: shared.has(s.id),
-      ports: Array.from({ length: n }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
+      // A Mac row has no container and no port block (port_base -1).
+      ports: s.host === "mac" ? [] : Array.from({ length: n }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
       // Live agent state from metrics — so the manager CLI does not show an autonomously working
       // session (long subagent, no prompt) as "active X min ago". See stats.ts.
       claudeState: classifyClaudeState(lastMetricTs(d.db, s.id), s.last_active_at, now),
     }));
     if (c.req.query("tmux") !== "1" || !d.tmuxProbe) return c.json(rows);
-    const byContainer = await d.tmuxProbe(rows.filter((s) => s.status === "running").map((s) => s.container));
+    const byContainer = await d.tmuxProbe(vpsOnly(rows).filter((s) => s.status === "running").map((s) => s.container));
     return c.json(rows.map((s) => ({ ...s, tmux: byContainer[s.container] ?? [] })));
   });
 
@@ -1143,6 +1152,7 @@ export function createApp(d: ApiDeps): Hono {
     noIdleTimeout(c);
     const row = getEnded(d.db, c.req.param("id"));
     if (!row) return c.json({ error: "unknown ended session" }, 404);
+    const mac = macOnly(c, row, "Continuing"); if (mac) return mac;
     // The new session starts with instructions, so the same rule as a first prompt (POST /api/sessions).
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "an ended session can only be continued from the dashboard or a trusted device, not from a container" }, 403);
     // Clients from before `agent` send no body; anything else must be a JSON object, so a mangled request for another
@@ -1298,6 +1308,8 @@ export function createApp(d: ApiDeps): Hono {
     const body = (await c.req.json().catch(() => ({}))) as { critic?: boolean };
     const s = getSession(d.db, c.req.param("id"));
     if (!s) return c.json({ error: "unknown session" }, 404);
+    // Turning the critic off stays allowed: only the review that needs the container is refused.
+    const mac = body.critic ? macOnly(c, s, "Critic") : null; if (mac) return mac;
     setCritic(d.db, s.id, body.critic ? 1 : 0);
     logEvent(d.db, s.id, "critic_toggle", { critic: !!body.critic });
     return c.body(null, 204);
@@ -1305,9 +1317,10 @@ export function createApp(d: ApiDeps): Hono {
 
   // Changed-files card in the chat thread: the worktree's changes against the upstream / default branch.
   // Same guards for the listing and the per-file diff; `read` gets the worktree and the git dirs it must resolve to.
-  const sessionChanges = async <T,>(c: Context, read: (ws: string, expected: { gitDir: string; commonDir: string }, id: string) => Promise<T>) => {
+  const sessionChanges = async <T,>(c: Context, what: string, read: (ws: string, expected: { gitDir: string; commonDir: string }, id: string) => Promise<T>) => {
     const s = getSession(d.db, c.req.param("id") ?? "");
     if (!s) return c.json({ error: "unknown session", code: "unknown_session" } satisfies ChangesErrorBody, 404);
+    const mac = macOnly(c, s, what); if (mac) return mac;
     // safeGit would refuse anyway; this way the dashboard gets the same message as other routes.
     if (restricted(s.id)) return c.json({ error: SHARED_DENIED, code: "restricted" } satisfies ChangesErrorBody, 403);
     // The repo git must resolve to: the session's registration in the bare clone devd created
@@ -1319,11 +1332,11 @@ export function createApp(d: ApiDeps): Hono {
     try { return c.json(await read(ws, expected, s.id)); }
     catch (e) { if (e instanceof ChangesError) return c.json({ error: e.message, code: e.code } satisfies ChangesErrorBody, e.status); throw e; }
   };
-  app.get("/api/sessions/:id/changes", (c) => sessionChanges(c, (ws, expected) => collectChanges(ws, expected)));
+  app.get("/api/sessions/:id/changes", (c) => sessionChanges(c, "Changed files", (ws, expected) => collectChanges(ws, expected)));
   app.get("/api/sessions/:id/changes/diff", (c) => {
     const path = c.req.query("path");
     if (!path) return c.json({ error: "path required", code: "invalid_path" } satisfies ChangesErrorBody, 400);
-    return sessionChanges(c, (ws, expected) => collectFileDiff(ws, expected, path));
+    return sessionChanges(c, "Changed files", (ws, expected) => collectFileDiff(ws, expected, path));
   });
 
   // The composer's @ file picker: one listing per session and worktree serves the keystrokes of the next 10 s, so a
@@ -1334,7 +1347,7 @@ export function createApp(d: ApiDeps): Hono {
     const limit = rawLimit === undefined ? MAX_FILE_RESULTS : /^\d+$/.test(rawLimit) ? Number(rawLimit) : 0;
     if (limit < 1) return c.json({ error: "limit must be a positive integer", code: "invalid_limit" } satisfies ChangesErrorBody, 400);
     const q = c.req.query("q") ?? "";
-    return sessionChanges(c, async (ws, expected, id) => {
+    return sessionChanges(c, "File search", async (ws, expected, id) => {
       const key = `${id}\0${ws}`;
       const now = Date.now();
       for (const [k, v] of fileListings) if (now - v.at >= FILE_LISTING_TTL_MS) fileListings.delete(k);
@@ -1368,6 +1381,7 @@ export function createApp(d: ApiDeps): Hono {
     }
     const s = getSession(d.db, c.req.param("id"));
     if (!s) return c.json({ error: "unknown session" }, 404);
+    const mac = macOnly(c, s, "Sharing"); if (mac) return mac;
     if (s.status !== "running") return c.json({ error: "session is not running" }, 409);
     // Sharing restricts host git over the session's bare clone until a rebuild. For a session created
     // before DEVBOX-182 that is the repo's shared bare clone — it would block every new session of the repo.
@@ -1460,6 +1474,7 @@ export function createApp(d: ApiDeps): Hono {
     const name = c.req.param("name");
     if (!isValidTmuxName(name)) return c.json({ error: "invalid tmux session name" }, 400);
     const s = getSession(d.db, c.req.param("id"));
+    const mac = macOnly(c, s, "Extra tmux windows"); if (mac) return mac;
     if (!s || s.status !== "running") return c.json({ error: "unknown or not running session" }, 404);
     if (!d.tmuxExec) return c.json({ error: "tmux exec unavailable" }, 503);
     const body = (await c.req.json().catch(() => ({}))) as { name?: string };
@@ -1474,6 +1489,7 @@ export function createApp(d: ApiDeps): Hono {
     const name = c.req.param("name");
     if (!isValidTmuxName(name)) return c.json({ error: "invalid tmux session name" }, 400);
     const s = getSession(d.db, c.req.param("id"));
+    const mac = macOnly(c, s, "Extra tmux windows"); if (mac) return mac;
     if (!s || s.status !== "running") return c.json({ error: "unknown or not running session" }, 404);
     if (!d.tmuxExec) return c.json({ error: "tmux exec unavailable" }, 503);
     await d.tmuxExec(s.container, killSessionCmd(name));
@@ -1678,6 +1694,7 @@ export function createApp(d: ApiDeps): Hono {
     const denied = approvalGate(c); if (denied) return denied;
     const session = getSession(d.db, c.req.param("id"));
     if (!session) return c.json({ error: "unknown session" }, 404);
+    const mac = macOnly(c, session, "File inbox"); if (mac) return mac;
     if (session.status !== "running") return c.json({ error: "session is not running" }, 409);
     if (c.req.header("content-type") !== "application/octet-stream")
       return c.json({ error: "Content-Type must be application/octet-stream" }, 415);
@@ -1716,6 +1733,7 @@ export function createApp(d: ApiDeps): Hono {
     if (suffix === null || suffix.split("/").some((seg) => seg === ".." || seg === ".")) return c.json({ error: "invalid path" }, 400);
     const s = getSession(d.db, body.sessionId);
     if (!s) return c.json({ error: `unknown session ${body.sessionId}` }, 404);
+    const mac = macOnly(c, s, "Open in Finder"); if (mac) return mac;
     // The workspace of a shared/tainted session could have been written by the terminal guest — not to the mac with it.
     if (restricted(s.id)) return c.json({ error: SHARED_DENIED }, 403);
     const hostPath = sessionWorkdir(d.root, s) + suffix;
@@ -1734,6 +1752,7 @@ export function createApp(d: ApiDeps): Hono {
     if (typeof body?.sessionId !== "string" || typeof body?.containerPort !== "number") return c.json({ error: "sessionId and containerPort required" }, 400);
     const s = getSession(d.db, body.sessionId);
     if (!s) return c.json({ error: `unknown session ${body.sessionId}` }, 404);
+    const mac = macOnly(c, s, "Preview"); if (mac) return mac;
     const n = d.cfg.settings.portsPerSession;
     const containerPort = body.containerPort;
     if (!Number.isInteger(containerPort) || containerPort < CONTAINER_PORT_BASE || containerPort >= CONTAINER_PORT_BASE + n) {
@@ -2564,6 +2583,10 @@ export function createApp(d: ApiDeps): Hono {
     const kind = c.req.param("kind");
     if (kind !== "targets" && kind !== "image" && kind !== "text" && kind !== "file") return c.json({ error: "unknown kind" }, 400);
     const session = c.req.query("session") ?? "";
+    // The staged file lands in a container's workspace or /inbox mount; a Mac session has neither.
+    if (kind === "file" || c.req.query("target") === "shared") {
+      const mac = macOnly(c, getSession(d.db, session), "File inbox"); if (mac) return mac;
+    }
     // A locked vault is detected without calling the listener — it would have nothing to authenticate with anyway.
     if (d.vault?.isLocked()) return clipboardDown(c, kind, "vault");
 
@@ -2650,6 +2673,7 @@ export function createApp(d: ApiDeps): Hono {
     const id = c.req.param("id");
     const s = getSession(d.db, id);
     if (!s) return c.json({ error: "unknown session" }, 404);
+    const mac = macOnly(c, s, "Recreate"); if (mac) return mac;
     // `background`: answer at once and let the dashboard follow GET …/rebuild-progress — a rebuild waits for
     // the offsite backup (minutes) and the tunnel cuts a request off after ~100 s (HTTP 524).
     const body = (await c.req.json().catch(() => ({}))) as { background?: unknown };
@@ -2807,6 +2831,7 @@ export function createApp(d: ApiDeps): Hono {
   // delegates to ccUpkeep.ts.
   app.post("/api/sessions/:id/switch-account", async (c) => {
     noIdleTimeout(c);
+    const mac = macOnly(c, getSession(d.db, c.req.param("id")), "Account switching"); if (mac) return mac;
     const acc = needAccounts(); if (!acc) return c.json({ error: "account pool is not configured" }, 503);
     // Optional body `{ accountId }` = a manually picked target (F9); no body = automatic choice.
     const body = (await c.req.json().catch(() => null)) as { accountId?: unknown } | null;
@@ -2835,6 +2860,7 @@ export function createApp(d: ApiDeps): Hono {
   // `status` (not a triple of booleans) — two clients (CLI, dashboard) compose
   // sentences from it and would have to decode booleans back; `ok` remains as a shortcut.
   app.post("/api/sessions/:id/agent", async (c) => {
+    const mac = macOnly(c, getSession(d.db, c.req.param("id")), "Changing the agent"); if (mac) return mac;
     if (!d.switchAgent) return c.json({ error: "agent switching is not wired up" }, 503);
     const body = (await c.req.json().catch(() => null)) as { agent?: string } | null;
     if (!body || !isAgentName(body.agent))

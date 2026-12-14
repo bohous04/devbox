@@ -2,6 +2,7 @@ import type { Context, Hono } from "hono";
 import type { MirrorResponse } from "../../shared/mirror";
 import type { LoggedEvent } from "../../shared/thread";
 import { SSE_PING_MS, sseFrame } from "./threadApi";
+import { macRefusal } from "./macGate";
 import type { ThreadStore } from "./threadStore";
 import { MirrorSendRefused, type TranscriptMirror } from "./transcriptMirror";
 
@@ -22,7 +23,10 @@ function nonNegInt(raw: string): number | null {
 export function registerMirrorRoutes(app: Hono, mirror: TranscriptMirror): void {
   const session = (c: Context, id: string): Response | null => {
     const r = mirror.session(id);
-    if (!("error" in r)) return null;
+    if (!("error" in r)) {
+      const refusal = macRefusal(r.s, "Chat view");
+      return refusal ? c.json({ error: refusal, code: "mac-session" }, 409) : null;
+    }
     return c.json({ error: r.error }, r.error === "unknown-session" ? 404 : 409);
   };
 

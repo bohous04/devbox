@@ -1,4 +1,5 @@
 import type { SessionRow } from "./db";
+import { vpsOnly } from "./macGate";
 import { storedRuntime } from "./sessions";
 
 // Auto-"continue" after API 429: when a cc session dies on "API Error: Request rejected
@@ -21,7 +22,7 @@ export const CONTINUE_DELAY_MS = 5 * 60_000;
 /** Containers the sweep scans: running tmux sessions. A chat session's agent is headless and its panes are the
  *  user's shells: "continue⏎" typed there would be a command. */
 export function retryContainers(sessions: SessionRow[]): string[] {
-  return sessions.filter((s) => s.status === "running" && storedRuntime(s) === "tmux").map((s) => s.container);
+  return vpsOnly(sessions).filter((s) => s.status === "running" && storedRuntime(s) === "tmux").map((s) => s.container);
 }
 
 const API_ERROR_RE = /API Error.*\(429\)/;

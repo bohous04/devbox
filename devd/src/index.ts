@@ -98,6 +98,7 @@ import { selfUpdateStatus, startSelfUpdate, type SelfUpdateDeps } from "./selfUp
 import { buildUnpushedReport, type DiscoveredRepo, unpushedOps } from "./unpushed";
 import { ApiErrorRetry, retryContainers, sweep429 } from "./apiErrorRetry";
 import { defaultProbe, sweepIdleSessions } from "./watchdog";
+import { isMacSession, vpsOnly } from "./macGate";
 import { getConnInfo, websocket } from "hono/bun";
 import { createShareApp, createShareFetch, shareHostFromEnv, startShareServer, tcpListening } from "./shareListener";
 import { createPreview, DEFAULT_PREVIEW_DOMAIN } from "./sharePreview";
@@ -662,7 +663,7 @@ const tree = () => treeCache.get();
 // background: the API serves the last report at once (the first scan after a restart answers
 // "scanning"), so a slow repo never holds a request.
 // Own bare clones of live sessions (DEVBOX-182): their branches are there, not in the repo's bare clone, until the end.
-const sessionRepos = (): DiscoveredRepo[] => listSessions(db).flatMap((s) =>
+const sessionRepos = (): DiscoveredRepo[] => vpsOnly(listSessions(db)).flatMap((s) =>
   s.bare && existsSync(s.bare) ? [{ folder: s.folder, project: s.project, repo: s.repo, path: s.bare, bare: true }] : []);
 const unpushedCache = backgroundSnapshot(() => buildUnpushedReport(root, { giteaHosts: getGiteaInstances().map((i) => i.url), sessionRepos: sessionRepos() }), 60_000);
 // Push / Create PR from the page: git auth for Gitea same as for clone (credentialsForUrl),
@@ -717,11 +718,12 @@ function liveStats() {
   if (taints.size) void containerIdentity.refreshIfStale().catch(() => {});
   const shared = restrictedView.active();
   const sessions = listSessions(db).map((s) => {
-    const ws = sessionWorkdir(root, s);
-    const dstat = dockerStatsCache.find((x) => x.container === s.container);
+    const mac = isMacSession(s);
+    const ws = mac ? s.local_worktree ?? "" : sessionWorkdir(root, s);
+    const dstat = mac ? undefined : dockerStatsCache.find((x) => x.container === s.container);
     return {
       ...s,
-      ports: Array.from({ length: cfg.settings.portsPerSession }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
+      ports: mac ? [] : Array.from({ length: cfg.settings.portsPerSession }, (_, i) => ({ host: s.port_base + i, container: 3000 + i })),
       claudeState: classifyClaudeState(lastMetricTs(db, s.id), s.last_active_at, now),
       cpuPct: dstat?.cpuPct ?? 0, memBytes: dstat?.memBytes ?? 0, workspace: ws,
       accountId: leaseBySession.get(s.id) ?? null,
@@ -1040,7 +1042,7 @@ const sessionGitRoots = (s: SessionRow): string[] => {
 };
 const restrictedGitRoots = (): string[] => [...restrictedView.current()].flatMap((id) => {
   const s = getSession(db, id);
-  return !s ? [] : sessionGitRoots(s);
+  return !s || isMacSession(s) ? [] : sessionGitRoots(s);
 });
 setUntrustedGitRoots(restrictedGitRoots);
 // Every agent-writable repo (workspaces, bare clones, session worktrees) lives under `root`:
@@ -1274,7 +1276,7 @@ shareListenerUp = shareServer !== null;
 // A session whose end a restart cut short is not brought back: its end is finished below (resumeEnds, armEnds).
 const ending = endingIds(db);
 const startupRecovery = startRecovery({
-  ids: listSessions(db).filter(s => s.status === "running" && !ending.has(s.id)).map(s => s.id),
+  ids: vpsOnly(listSessions(db)).filter(s => s.status === "running" && !ending.has(s.id)).map(s => s.id),
   recover: async id => {
     await mgr.recoverAfterRestart(id);
     inbox.changedSafe(id);
@@ -1488,7 +1490,7 @@ startUsagePoll("Codex usage", () => harvestCodexAccounts(usagePollerDeps()), 60_
 setInterval(guardedTick("stats collect", async () => {
   // Repos one after another, not Promise.all, so the machine load stays as it is today.
   const untrustedGit = new Set(restrictedGitRoots());
-  for (const s of listSessions(db)) {
+  for (const s of vpsOnly(listSessions(db))) {
     // Shared/tainted session (and a sibling sharing its bare clone): no host git
     // over its repo (rereview N3) — safeGit would reject it anyway; this way, additionally,
     // zeros are not written over the last known stats.

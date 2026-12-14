@@ -4,11 +4,13 @@
 // the total matches the machine's used RAM.
 
 import { dindName } from "./dind";
+import type { SessionHost } from "./db";
+import { isMacSession } from "./macGate";
 import type { DockerStat } from "./stats";
 
 export interface ResourceSession {
   id: string; container: string; project: string; repo: string;
-  status: "running" | "stopped"; name?: string | null;
+  status: "running" | "stopped"; name?: string | null; host?: SessionHost;
 }
 
 export interface ResourceRow {
@@ -37,7 +39,8 @@ export function resourceBreakdown(
   const claimed = new Set<string>();
   const rows: ResourceRow[] = [];
   for (const s of sessions) {
-    if (s.status !== "running") continue;
+    // A Mac row has no container to attribute memory to.
+    if (s.status !== "running" || isMacSession(s)) continue;
     const main = byName.get(s.container);
     const dind = byName.get(dindName(s.container));
     claimed.add(s.container); claimed.add(dindName(s.container));
