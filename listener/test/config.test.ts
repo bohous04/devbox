@@ -55,3 +55,17 @@ test("a mac block in the file overrides single fields only", () => {
   expect(c.mac.projectRoots).toEqual(["/x"]);
   expect(c.mac.tmuxSocket).toBe("devbox");
 });
+
+test("an invalid mac block fails closed", () => {
+  const load = (mac: unknown) => {
+    const p = join(dir(), "config.json");
+    writeFileSync(p, JSON.stringify({ token: "t", mac }));
+    return () => loadListenerConfig({}, p, "/Users/o");
+  };
+  expect(load({ projectRoots: [] })).toThrow(ListenerConfigError);
+  expect(load({ projectRoots: ["rel/path"] })).toThrow(ListenerConfigError);
+  expect(load({ worktreeRoot: null })).toThrow(ListenerConfigError);
+  expect(load({ gitBin: "git" })).toThrow(ListenerConfigError);
+  expect(load({ disabledPlugins: "x" })).toThrow(ListenerConfigError);
+  expect(load({ tmuxSocket: "" })).toThrow(ListenerConfigError);
+});

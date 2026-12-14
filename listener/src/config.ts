@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 export interface Mapping { from: string; to: string }
 export interface MacConfig {
@@ -43,6 +43,21 @@ function macDefaults(home: string): MacConfig {
   };
 }
 
+const PATH_FIELDS = ["worktreeRoot", "sessionsDir", "claudePoolDir", "codexPoolDir", "tmuxBin", "claudeBin", "codexBin", "gitBin", "pythonBin", "claudeSettingsBase"] as const;
+
+function validateMac(m: MacConfig): MacConfig {
+  const bad = (what: string) => new ListenerConfigError(`Invalid mac config: ${what}`);
+  const isAbs = (v: unknown) => typeof v === "string" && isAbsolute(v);
+  if (!Array.isArray(m.projectRoots) || m.projectRoots.length === 0 || !m.projectRoots.every(isAbs)) {
+    throw bad("projectRoots must be a non-empty array of absolute paths");
+  }
+  for (const f of PATH_FIELDS) if (!isAbs(m[f])) throw bad(`${f} must be an absolute path`);
+  if (typeof m.tmuxSocket !== "string" || !m.tmuxSocket) throw bad("tmuxSocket must be a non-empty string");
+  if (!Array.isArray(m.disabledPlugins) || !m.disabledPlugins.every((x) => typeof x === "string")) throw bad("disabledPlugins must be an array of strings");
+  if (m.sessionPath !== undefined && typeof m.sessionPath !== "string") throw bad("sessionPath must be a string");
+  return m;
+}
+
 export function loadListenerConfig(
   env: Record<string, string | undefined> = process.env,
   filePath: string = DEFAULT_PATH,
@@ -65,6 +80,6 @@ export function loadListenerConfig(
     port,
     mappings: Array.isArray(file.mappings) ? file.mappings : DEFAULT_MAPPINGS,
     dashboardUrl: env.DEVBOX_DASHBOARD_URL || file.dashboardUrl || undefined,
-    mac: { ...macDefaults(home), ...file.mac },
+    mac: validateMac({ ...macDefaults(home), ...file.mac }),
   };
 }

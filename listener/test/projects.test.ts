@@ -8,7 +8,7 @@ import { createProject, ensureClone, listProjects, sameRemote } from "../src/pro
 
 let tmp: string, root: string, realRoot: string, outside: string, cfg: ReturnType<typeof loadListenerConfig>;
 const saved: Record<string, string | undefined> = {};
-const ENV = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "HOME"];
+const ENV = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "HOME", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"];
 
 beforeEach(() => {
   tmp = realpathSync(mkdtempSync(join(tmpdir(), "mac-proj-")));
@@ -81,6 +81,7 @@ test("createProject refuses an existing folder (409 exists) and an unsafe name (
 test("createProject refuses without a git identity instead of inventing one, and leaves no folder", async () => {
   process.env.GIT_CONFIG_GLOBAL = "/dev/null";
   process.env.HOME = tmp;
+  for (const k of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) delete process.env[k];
   const err = await createProject(cfg.mac, realRunner, "noid").catch((e) => e);
   expect(err).toBeInstanceOf(MacHostError);
   expect(err).toMatchObject({ status: 409, code: "git-identity" });
@@ -124,4 +125,38 @@ test("sameRemote treats ssh and https forms of one repo as equal", () => {
   expect(sameRemote("ssh://git@GitHub.com/o/web.git/", "https://github.com/o/web")).toBe(true);
   expect(sameRemote("https://github.com/o/web.git", "https://github.com/o/web2.git")).toBe(false);
   expect(sameRemote("https://github.com/o/web.git", "https://gitlab.com/o/web.git")).toBe(false);
+});
+
+test("ensureClone refuses an existing target that is a symlink out, a linked worktree or a plain folder inside a repo", async () => {
+  const url = "https://github.com/o/web.git";
+  gitInit(join(outside, "web")); git(join(outside, "web"), "remote", "add", "origin", url);
+  symlinkSync(join(outside, "web"), join(root, "web"));
+  await expect(ensureClone(cfg.mac, realRunner, "web", url)).rejects.toMatchObject({ status: 409, code: "outside-root" });
+
+  gitInit(join(root, "main")); git(join(root, "main"), "remote", "add", "origin", url); git(join(root, "main"), "commit", "-q", "--allow-empty", "-m", "i");
+  git(join(root, "main"), "worktree", "add", "-q", join(root, "wt"), "-b", "side");
+  await expect(ensureClone(cfg.mac, realRunner, "wt", url)).rejects.toMatchObject({ status: 409, code: "not-a-repo" });
+
+  mkdirSync(join(root, "main", "inner"));
+  cfg.mac.projectRoots = [join(root, "main")];
+  await expect(ensureClone(cfg.mac, realRunner, "inner", url)).rejects.toMatchObject({ status: 409, code: "not-a-repo" });
+});
+
+test("ensureClone refuses a concurrent clone of the same path from a different url", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow: Runner = async (cmd, o) => (cmd.includes("clone") ? (await gate, { code: 128, stdout: "", stderr: "x" }) : realRunner(cmd, o));
+  const first = ensureClone(cfg.mac, slow, "web", "https://github.com/o/web.git").catch((e) => e);
+  await Bun.sleep(10);
+  await expect(ensureClone(cfg.mac, slow, "web", "https://github.com/o/other.git")).rejects.toMatchObject({ code: "clone-in-progress" });
+  release();
+  expect(await first).toMatchObject({ code: "clone-failed" });
+});
+
+test("fs errors surface as MacHostError fs-failed", async () => {
+  cfg.mac.projectRoots = [realRoot];
+  Bun.spawnSync(["chmod", "500", realRoot]);
+  try {
+    if (process.getuid?.() !== 0) await expect(createProject(cfg.mac, realRunner, "x")).rejects.toMatchObject({ status: 500, code: "fs-failed" });
+  } finally { Bun.spawnSync(["chmod", "700", realRoot]); }
 });

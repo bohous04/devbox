@@ -91,7 +91,7 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
         }
         return new Response(null, { status: 404 });
       }
-      if (req.method === "GET" && (url.pathname === "/projects" || url.pathname.startsWith("/sessions"))) {
+      if (req.method === "GET" && (url.pathname === "/projects" || url.pathname === "/sessions" || url.pathname.startsWith("/sessions/"))) {
         if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
           return Response.json({ error: "unauthorized" }, { status: 401 });
         }

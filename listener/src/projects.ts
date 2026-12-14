@@ -32,7 +32,18 @@ async function repoKind(cfg: MacConfig, run: Runner, dir: string): Promise<"repo
   } catch { return "none"; }
 }
 
-export async function listProjects(cfg: MacConfig, run: Runner): Promise<MacProjectsList> {
+// Callers get MacListenerError JSON for every failure, including raw fs errors.
+async function guarded<T>(fn: () => Promise<T>): Promise<T> {
+  try { return await fn(); }
+  catch (e) {
+    if (e instanceof MacHostError) throw e;
+    throw new MacHostError(500, "fs-failed", (e as Error).message);
+  }
+}
+
+export const listProjects = (cfg: MacConfig, run: Runner): Promise<MacProjectsList> => guarded(() => doListProjects(cfg, run));
+
+async function doListProjects(cfg: MacConfig, run: Runner): Promise<MacProjectsList> {
   const projects: MacProject[] = [];
   const skipped: MacProjectsList["skipped"] = [];
   const roots: string[] = [];
@@ -68,7 +79,9 @@ function checkName(name: string): void {
   if (!isSafeName(name)) throw new MacHostError(400, "bad-request", `"${name}" is not a safe project name (letters, digits, . _ -, no leading dot)`);
 }
 
-export async function createProject(cfg: MacConfig, run: Runner, name: string): Promise<MacProject> {
+export const createProject = (cfg: MacConfig, run: Runner, name: string): Promise<MacProject> => guarded(() => doCreateProject(cfg, run, name));
+
+async function doCreateProject(cfg: MacConfig, run: Runner, name: string): Promise<MacProject> {
   checkName(name);
   const root = realRoot(cfg.projectRoots[0]!);
   const path = join(root, name);
@@ -79,7 +92,7 @@ export async function createProject(cfg: MacConfig, run: Runner, name: string): 
     const init = await run(git(cfg, "init", "-q"), { cwd: path });
     if (init.code !== 0) throw new MacHostError(500, "git-failed", `git init failed: ${init.stderr.trim()}`);
     // useConfigOnly: never let git guess an identity from the hostname.
-    const commit = await run(git(cfg, "-c", "user.useConfigOnly=true", "commit", "-q", "--allow-empty", "-m", "Initial commit"), { cwd: path });
+    const commit = await run(git(cfg, "-c", "user.useConfigOnly=true", "commit", "-q", "--allow-empty", "-m", "Initial commit"), { cwd: path, env: { LC_ALL: "C" } }); // C locale: the identity match below reads English stderr
     if (commit.code !== 0) {
       if (/tell me who you are|auto-detect|Author identity unknown/i.test(commit.stderr)) {
         throw new MacHostError(409, "git-identity", "git has no identity on the Mac: set user.name and user.email (git config --global)");
@@ -110,23 +123,34 @@ export function sameRemote(a: string, b: string): boolean {
   return remoteKey(a) === remoteKey(b);
 }
 
-const cloning = new Map<string, Promise<{ path: string; cloned: boolean }>>();
+const cloning = new Map<string, { url: string; done: Promise<{ path: string; cloned: boolean }> }>();
 
 export async function ensureClone(cfg: MacConfig, run: Runner, repo: string, cloneUrl: string): Promise<{ path: string; cloned: boolean }> {
   checkName(repo);
-  const path = join(realRoot(cfg.projectRoots[0]!), repo);
+  const root = realRoot(cfg.projectRoots[0]!);
+  const path = join(root, repo);
   const running = cloning.get(path);
-  if (running) return running;
-  const p = doEnsureClone(cfg, run, path, cloneUrl).finally(() => cloning.delete(path));
-  cloning.set(path, p);
-  return p;
+  if (running) {
+    if (running.url !== cloneUrl) throw new MacHostError(409, "clone-in-progress", `${path} is being cloned from ${running.url}`);
+    return running.done;
+  }
+  const done = guarded(() => doEnsureClone(cfg, run, root, path, cloneUrl)).finally(() => cloning.delete(path));
+  cloning.set(path, { url: cloneUrl, done });
+  return done;
 }
 
-async function doEnsureClone(cfg: MacConfig, run: Runner, path: string, cloneUrl: string) {
+async function doEnsureClone(cfg: MacConfig, run: Runner, root: string, path: string, cloneUrl: string) {
   let exists = true;
   try { lstatSync(path); } catch { exists = false; }
   if (exists) {
-    const origin = await originOf(cfg, run, path);
+    // Same rules as the listing: git walks up, so a plain folder inside another repo would otherwise match.
+    const real = realpathSync(path);
+    if (!real.startsWith(root + sep)) throw new MacHostError(409, "outside-root", `${path} is a symlink to outside the project root`);
+    const kind = await repoKind(cfg, run, real);
+    if (kind !== "repo") {
+      throw new MacHostError(409, "not-a-repo", `${path} exists but is ${kind === "worktree" ? "a linked worktree" : "not the root of a git repo"}`);
+    }
+    const origin = await originOf(cfg, run, real);
     if (origin === null || !sameRemote(origin, cloneUrl)) {
       throw new MacHostError(409, "origin-mismatch", `${path} exists but its origin is ${origin ?? "missing"}, not ${cloneUrl}`);
     }
@@ -135,7 +159,7 @@ async function doEnsureClone(cfg: MacConfig, run: Runner, path: string, cloneUrl
   // The owner's own git credentials do the clone; a prompt would hang the request, so refuse instead.
   const r = await run(git(cfg, "clone", "--", cloneUrl, path), { env: { GIT_TERMINAL_PROMPT: "0" } });
   if (r.code !== 0) {
-    rmSync(path, { recursive: true, force: true });
+    rmSync(path, { recursive: true, force: true }); // safe: the folder did not exist before this clone
     throw new MacHostError(502, "clone-failed", `git clone ${cloneUrl} failed: ${r.stderr.trim()}`);
   }
   return { path, cloned: true };
