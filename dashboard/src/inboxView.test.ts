@@ -279,3 +279,11 @@ test("secondLine: an ask says what it asks; any other row where it runs (the pro
   const working = { ...item("w", { section: "working", reason: "running", since: 1 }), lastText: "Updating tokens" };
   expect(secondLine(working)).toBe("r · Updating tokens");
 });
+
+test("metaTail tags Mac sessions and says when the Mac is offline", () => {
+  const base = item("dev-mac-notes", { section: "idle", reason: null, since: 1 }, "tmux");
+  expect(metaTail({ ...base, host: "mac" }, false)).toEqual(["Mac", "tmux"]);
+  expect(metaTail({ ...base, host: "mac", hostOffline: true }, false)).toEqual(["Mac offline", "tmux"]);
+  expect(metaTail({ ...base, host: "vps" }, false)).toEqual(["tmux"]);
+  expect(metaTail(base, false)).toEqual(["tmux"]);
+});

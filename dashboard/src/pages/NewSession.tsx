@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, FolderGit2, Search } from "lucide-react";
+import { Check, ChevronDown, FolderGit2, Laptop, Plus, Search } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
-import { api, type AgentName, type SessionLive, type SessionRuntime, type TreeProject } from "../api";
+import { api, ApiError, type AgentName, type SessionLive, type SessionRuntime, type TreeProject } from "../api";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -12,7 +12,10 @@ import { cn } from "@/lib/utils";
 import {
   AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, defaultAgentFor, repoChoices, runningInOtherRuntime,
   continueDetail, continueTakesPrompt, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, tmuxRuntimeBlock,
+  MAC_AGENTS, macAgentBlock, macSourceChoices, macStartBody, type MacSource, type Where as Host,
 } from "../newSession";
+import type { MacProjectsList } from "../../../shared/macHost";
+import { Input } from "@/components/ui/input";
 import { getDefaultRuntime, validateConfig } from "../configEdit";
 import { highlight, openIndex, pickKey, repoSearch, searchTerms } from "../repoSearch";
 import { openedNotice } from "../sessionsView";
@@ -44,6 +47,11 @@ export function NewSession() {
   const [draft, setDraft] = useState("");
   // The effort the first message is sent at (null = the agent's default); offered for Claude chat sessions only.
   const [effort, setEffort] = useState<string | null>(null);
+  // Where the session runs. On the Mac the source is either a folder already there (macPath) or a devbox project
+  // (folder/project/repo above); picking one clears the other.
+  const [host, setHost] = useState<Host>("vps");
+  const [macPath, setMacPath] = useState<string | null>(null);
+  const isMac = host === "mac";
   // Flipped to false on unmount — a start still in flight must not touch the state of a disposed page after the
   // user navigated away.
   const aliveRef = useRef(true);
@@ -73,13 +81,13 @@ export function NewSession() {
   const selected = repos.find((r) => r.value === repo);
   // Solo has no repo of its own (see SOLO) and the server does not accept `fresh` for it (openSolo),
   // so "Create another" makes sense only for a real repo.
-  const chatDisabled = repo === SOLO ? "Chat sessions need a repo (no claudeSolo)" : chatRuntimeBlock(agent);
+  const chatDisabled = isMac ? "Mac sessions run in tmux" : repo === SOLO ? "Chat sessions need a repo (no claudeSolo)" : chatRuntimeBlock(agent);
   const tmuxDisabled = tmuxRuntimeBlock(agent);
   // An agent the wanted runtime cannot run starts in the other one, said under the toggle, never silently.
-  const choice = runtime === null ? null : runtimeChoice(runtime, chatDisabled, tmuxDisabled);
+  const choice = isMac ? { runtime: "tmux" as const, notice: null } : runtime === null ? null : runtimeChoice(runtime, chatDisabled, tmuxDisabled);
   // The repo's sessions of both runtimes. The page names its runtime, so devd attaches only to a session of that
   // runtime (`existing`); a running one of the other runtime is offered to open instead of a second container.
-  const repoSessions = repo && repo !== SOLO ? sessionsFor(live?.sessions ?? [], project, repo) : [];
+  const repoSessions = !isMac && repo && repo !== SOLO ? sessionsFor(live?.sessions ?? [], project, repo) : [];
   const existing = choice ? repoSessions.filter((s) => (s.runtime ?? "tmux") === choice.runtime) : [];
   const runningOther = choice ? runningInOtherRuntime(repoSessions, choice.runtime) : [];
   // The ones that can be opened from here first, so the cap never hides them.
@@ -88,8 +96,19 @@ export function NewSession() {
   function pickRepo(key: string) {
     if (key === "") { setFolder(""); setProject(""); setRepo(""); return; }
     const [f, p, r] = JSON.parse(key) as [string, string, string];
-    setFolder(f); setProject(p); setRepo(r);
-    setAgent(defaultAgentFor(tree ?? [], f, p, r));
+    setFolder(f); setProject(p); setRepo(r); setMacPath(null);
+    const remembered = defaultAgentFor(tree ?? [], f, p, r);
+    setAgent(isMac && macAgentBlock(remembered) !== null ? "claude" : remembered);
+  }
+
+  function pickMacPath(path: string) {
+    setMacPath(path); setFolder(""); setProject(""); setRepo("");
+    if (macAgentBlock(agent) !== null) setAgent("claude");
+  }
+
+  function pickHost(next: Host) {
+    setHost(next); setErr(null);
+    if (next === "mac" && macAgentBlock(agent) !== null) setAgent("claude");
   }
 
   // Every session opens on its own page, a terminal session on Chat (SessionPage). Its tab is remembered by its row in
@@ -115,6 +134,18 @@ export function NewSession() {
       await opened(r.session.id, choice.runtime, openedNotice(r.pull, choice.runtime));
     } finally { if (aliveRef.current) setBusy(false); }
   }
+  // A Mac start is always a new tmux session (devd refuses the rest), so it skips the repo's-sessions questions.
+  async function startMac(prompt: string) {
+    const src: MacSource | null = macPath !== null ? { kind: "local", path: macPath }
+      : repo && repo !== SOLO ? { kind: "devbox", folder, project, repo, cloneUrl: selected?.cloneUrl } : null;
+    if (!src || busy) return;
+    setErr(null); setBusy(true);
+    try {
+      const r = await api.openMacSession(macStartBody(src, agent, prompt));
+      if (!aliveRef.current) return;
+      await opened(r.session.id, "tmux", openedNotice(r.pull, "tmux"));
+    } finally { if (aliveRef.current) setBusy(false); }
+  }
   // The buttons outside the composer show a failure on the page.
   const report = (p: Promise<void>) => { p.catch((e) => { if (aliveRef.current) setErr((e as Error).message); }); };
 
@@ -126,6 +157,7 @@ export function NewSession() {
   const prompt = draft.trim();
   // What the typed text cannot go with, said before the press (devd refuses the same with the same reasons).
   const textBlock = prompt === "" ? null
+    : isMac && !/\s/.test(prompt) ? "A terminal session's message needs more than one word."
     : repo === SOLO ? "claudeSolo starts without a message: clear it, or pick a repo."
     : choice?.runtime === "tmux" && !/\s/.test(prompt) ? "A terminal session's message needs more than one word."
     : choice?.runtime === "tmux" && agent === "antigravity" && prompt.startsWith("-") ? "Antigravity's terminal message can't start with '-'."
@@ -138,6 +170,7 @@ export function NewSession() {
   // A new session with text is always asked for fresh: devd's join could otherwise hand it to a session this page does
   // not know about (another tab, a stale store). Continuing names the session by id, as an empty box does.
   const start = async (): Promise<void | false> => {
+    if (isMac) return startMac(prompt);
     const plan = sendPlan(prompt, reusable);
     if (plan === "open") return startVps(false, "", reusable!.id);
     if (plan === "new") return prompt === "" ? startVps() : startVps(true, prompt);
@@ -149,12 +182,14 @@ export function NewSession() {
     return picked === "continue" ? startVps(false, takesPrompt ? prompt : "", target.id) : startVps(true, prompt);
   };
   // A choice the page no longer offers (another agent or interface) goes back to Default, visibly: the chip loses it.
-  const effortChoices = repo === SOLO ? null : newSessionEffort(agent, choice?.runtime ?? null, effort);
+  const effortChoices = repo === SOLO || isMac ? null : newSessionEffort(agent, choice?.runtime ?? null, effort);
   useEffect(() => { if (effortChoices === null && effort !== null) setEffort(null); }, [effortChoices, effort]);
   const effortBlock = newSessionEffortBlock(prompt, effort);
-  const effortHint = repo === SOLO ? null : newSessionEffortHint(agent, choice?.runtime ?? null);
+  const effortHint = repo === SOLO || isMac ? null : newSessionEffortHint(agent, choice?.runtime ?? null);
   const startLabel = reusable && prompt === "" ? "Open existing" : "Start session";
-  const canStart = !!repo && !busy && !!choice && textBlock === null && effortBlock === null;
+  const macSourceReady = macPath !== null || (!!repo && repo !== SOLO);
+  const macBlock = !isMac ? null : repo === SOLO ? "claudeSolo does not run on the Mac: pick a project." : macAgentBlock(agent);
+  const canStart = (isMac ? macSourceReady && macBlock === null : !!repo) && !busy && !!choice && textBlock === null && effortBlock === null;
   // Continuing takes the message only where devd can deliver it: a running terminal's agent has already started.
   const continueTakes = reusable !== null && !!choice && continueTakesPrompt(reusable, choice.runtime);
 
@@ -163,13 +198,16 @@ export function NewSession() {
   // A repo in the old layout (shared working directory) cannot give another session its own worktree or branch — only
   // its own container. Two agents on one git index must be announced up front, not discovered from the behavior.
   const shares = reusable && !opensExisting && selected?.cloned && !selected.bare ? ", sharing this repo's files and branch" : "";
-  const summary = !repo ? null
+  const summary = isMac
+    ? (macSourceReady ? `Starts a new terminal session on your Mac${prompt !== "" && textBlock === null ? " with your message" : ""}.` : null)
+    : !repo ? null
     : !choice ? "Pick an interface: the default runtime is not loaded."
     : opensExisting ? `Opens ${reusable.id} (${what}, ${reusable.status}).`
     : reusable && prompt !== "" && textBlock === null ? `Asks whether your message continues ${reusable.id} or starts a new session.`
     : `Starts a new ${what} session on the VPS${prompt !== "" && textBlock === null ? " with your message" : ""}${shares}.`;
   // One line under the box: an error, then a warning, then what the send does.
   const line = err ? { text: err, tone: "error" as const }
+    : macBlock ? { text: macBlock, tone: "warn" as const }
     : textBlock ? { text: textBlock, tone: "warn" as const }
     : effortBlock ? { text: effortBlock, tone: "warn" as const }
     : repo && choice?.notice ? { text: choice.notice, tone: "warn" as const }
@@ -180,11 +218,14 @@ export function NewSession() {
     <div className="mx-auto flex w-full max-w-[42rem] flex-col gap-4 pt-2 sm:pt-[12vh]">
       <h1 className="text-2xl font-semibold tracking-tight sm:text-center">What should we work on?</h1>
 
-      <RepoPicker tree={tree} value={repo ? pickKey(folder, project, repo) : ""} disabled={busy} onPick={pickRepo} />
+      <div className="flex flex-wrap items-center gap-2">
+        {isMac && <MacLocalPicker value={macPath} disabled={busy} onPick={pickMacPath} />}
+        <RepoPicker tree={tree} value={repo ? pickKey(folder, project, repo) : ""} disabled={busy} onPick={pickRepo} />
+      </div>
 
       <Composer
         running={false} onStop={async () => {}} card
-        placeholder={!repo ? "Pick a repo, then describe the task… (optional)"
+        placeholder={!repo && !(isMac && macPath !== null) ? "Pick a repo, then describe the task… (optional)"
           : repo === SOLO ? "claudeSolo starts without a prompt"
           : "Describe the task… (optional)"}
         fieldOff={repo === SOLO ? "claudeSolo starts without a prompt" : undefined}
@@ -193,13 +234,14 @@ export function NewSession() {
         onDraft={setDraft}
         onSend={start}
         controls={<>
+          <HostMenu host={host} disabled={busy} onPick={pickHost} />
           <OptionsMenu
-            disabled={busy}
+            disabled={busy || isMac}
             runtime={choice?.runtime ?? null}
             chatDisabled={chatDisabled} tmuxDisabled={tmuxDisabled}
             onRuntime={setRuntime}
           />
-          <AgentMenu agent={agent} disabled={!repo || busy} onPick={setAgent} effort={effort} effortChoices={effortChoices} onEffort={setEffort} />
+          <AgentMenu agent={agent} disabled={(isMac ? !macSourceReady : !repo) || busy} onPick={setAgent} agents={isMac ? MAC_AGENTS : AGENT_IDS} effort={effort} effortChoices={effortChoices} onEffort={setEffort} />
         </>}
       />
 
@@ -399,8 +441,8 @@ function RepoPicker({ tree, value, disabled, onPick }: { tree: TreeProject[] | n
 /** The agent, as the composer's chip (the same place the chat page has its agent/model chip), with the effort the first
  *  message is sent at when one is offered: "Claude · High", its levels in the menu's Effort section. One chip, so the
  *  toolbar keeps room on a phone. */
-function AgentMenu({ agent, disabled, onPick, effort, effortChoices, onEffort }: {
-  agent: AgentName; disabled: boolean; onPick: (a: AgentName) => void;
+function AgentMenu({ agent, disabled, onPick, agents, effort, effortChoices, onEffort }: {
+  agent: AgentName; disabled: boolean; onPick: (a: AgentName) => void; agents: AgentName[];
   effort: string | null; effortChoices: SwitchOption[] | null; onEffort: (e: string | null) => void;
 }) {
   const profile = AGENT_PROFILES[agent];
@@ -424,7 +466,7 @@ function AgentMenu({ agent, disabled, onPick, effort, effortChoices, onEffort }:
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" side="bottom" sideOffset={8} collisionPadding={16} className="w-[calc(100vw-2rem)] bg-popover sm:w-72">
         <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">Agent</DropdownMenuLabel>
-        {AGENT_IDS.map((id) => (
+        {agents.map((id) => (
           <DropdownMenuItem key={id} onSelect={() => onPick(id)} className="max-sm:min-h-11">
             <Check className={id === agent ? "" : "invisible"} aria-hidden="true" />
             <AgentGlyph agent={id} />
@@ -495,5 +537,132 @@ function OptionsMenu({ disabled, runtime, chatDisabled, tmuxDisabled, onRuntime 
         {item("tmux", "Terminal", runtime === "tmux", tmuxDisabled, "The agent runs in a tmux terminal.", () => onRuntime("tmux"))}
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+}
+
+/** Where the session runs: a VPS container, or a tmux session on the owner's Mac. */
+function HostMenu({ host, disabled, onPick }: { host: Host; disabled: boolean; onPick: (h: Host) => void }) {
+  const label = host === "mac" ? "Mac" : "VPS";
+  const item = (value: Host, title: string, detail: string) => (
+    <DropdownMenuItem key={value} onSelect={() => onPick(value)} className="items-start max-sm:min-h-11">
+      <Check className={cn("mt-0.5", host === value ? "" : "invisible")} aria-hidden="true" />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span>{title}</span>
+        <span className="text-xs text-muted-foreground">{detail}</span>
+      </span>
+    </DropdownMenuItem>
+  );
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild disabled={disabled}>
+        <Button
+          type="button" variant="ghost" size="sm" aria-label={`Where: ${label}`} title={`Where: ${label}`}
+          className="h-8 min-w-0 shrink gap-1 rounded-full px-2.5 font-medium text-foreground/80 hover:bg-accent hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground"
+        >
+          <span className="truncate">{label}</span>
+          <ChevronDown aria-hidden="true" className="size-3.5 opacity-50" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" side="bottom" sideOffset={8} collisionPadding={16} className="w-[calc(100vw-2rem)] bg-popover sm:w-80">
+        <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">Where</DropdownMenuLabel>
+        {item("vps", "VPS", "The agent runs in a container on the server.")}
+        {item("mac", "Mac", "A terminal session on your Mac, with Claude or Codex.")}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** The Mac's own folders: "New local project…" and the list of git folders already on the Mac (read from the Mac
+ *  when the list opens, so a listener error is shown here with its text). The devbox projects are the repo picker. */
+function MacLocalPicker({ value, disabled, onPick }: { value: string | null; disabled: boolean; onPick: (path: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState<MacProjectsList | null>(null);
+  const [listErr, setListErr] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    setList(null); setListErr(null);
+    api.macProjects().then((l) => { if (alive) setList(l); }).catch((e) => { if (alive) setListErr((e as Error).message); });
+    return () => { alive = false; };
+  }, [open]);
+  const choices = list ? macSourceChoices(list) : [];
+  const name = value ? value.slice(value.lastIndexOf("/") + 1) : null;
+  return (
+    <>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild disabled={disabled}>
+          <button
+            type="button" aria-label={name ? `On this Mac: ${name}` : "Choose a folder on this Mac"}
+            className={cn(
+              "flex h-11 min-w-0 max-w-full items-center gap-2 rounded-full border bg-background px-3.5 text-sm transition-colors motion-reduce:transition-none dark:bg-card",
+              "hover:bg-accent focus-visible:border-ring focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-60 data-[state=open]:bg-accent",
+              !name && "border-dashed",
+            )}
+          >
+            <Laptop className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <span className="min-w-0 truncate">{name ? <span className="font-medium">{name}</span> : <span className="text-muted-foreground">On this Mac</span>}</span>
+            <ChevronDown className="size-3.5 shrink-0 opacity-50" aria-hidden="true" />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent align="start" sideOffset={6} collisionPadding={16} className="z-50 w-[min(32rem,calc(100vw-2rem))] overflow-hidden rounded-xl bg-popover p-1 shadow-lg">
+          <button
+            type="button" onClick={() => { setOpen(false); setCreating(true); }}
+            className="flex min-h-9 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent max-sm:min-h-11"
+          ><Plus className="size-4 shrink-0" aria-hidden="true" />New local project…</button>
+          <p className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground">On this Mac</p>
+          <div role="listbox" aria-label="Folders on this Mac" className="max-h-[min(20rem,50dvh)] overflow-y-auto">
+            {listErr && <p role="alert" className="px-2 py-2 text-sm text-destructive">{listErr}</p>}
+            {!listErr && !list && <p className="px-2 py-2 text-sm text-muted-foreground">Reading the Mac…</p>}
+            {list && choices.length === 0 && <p className="px-2 py-2 text-sm text-muted-foreground">No git folders in {list.roots.join(", ")}.</p>}
+            {choices.map((c) => (
+              <div
+                key={c.key} role="option" aria-selected={c.key === value}
+                onClick={() => { onPick(c.key); setOpen(false); }}
+                className="flex min-h-9 cursor-pointer items-center gap-2 rounded-md px-2 text-sm hover:bg-accent max-sm:min-h-11"
+              >
+                <span className="min-w-0 flex-1"><span className="block truncate">{c.label}</span><span className="block truncate text-xs text-muted-foreground">{c.detail}</span></span>
+                {c.key === value && <Check className="size-4 shrink-0" aria-hidden="true" />}
+              </div>
+            ))}
+          </div>
+        </PopoverContent>
+      </Popover>
+      {creating && <NewLocalProject onCancel={() => setCreating(false)} onCreated={(path) => { setCreating(false); onPick(path); }} />}
+    </>
+  );
+}
+
+/** The name of a new project folder on the Mac. devd (and the listener) validate it; their refusal is shown as it is. */
+function NewLocalProject({ onCancel, onCreated }: { onCancel: () => void; onCreated: (path: string) => void }) {
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  async function create() {
+    if (busy || name.trim() === "") return;
+    setBusy(true); setErr(null);
+    try { onCreated((await api.macCreateProject(name.trim())).path); }
+    catch (e) { setErr(e instanceof ApiError || e instanceof Error ? e.message : String(e)); setBusy(false); }
+  }
+  return (
+    <Dialog.Root open onOpenChange={(next) => { if (!next && !busy) onCancel(); }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/45" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-background p-5 shadow-xl outline-none sm:p-6">
+          <Dialog.Title className="text-lg font-semibold tracking-tight">New local project</Dialog.Title>
+          <Dialog.Description className="mt-1 text-sm text-muted-foreground">
+            Creates a git folder on your Mac with one empty commit and no remote. Letters, digits, _ and - only.
+          </Dialog.Description>
+          <form className="mt-4 flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void create(); }}>
+            <Input autoFocus aria-label="Project name" placeholder="my-project" value={name} onChange={(e) => setName(e.target.value)} className="h-11 text-base sm:text-sm" />
+            {err && <p role="alert" className="text-sm text-destructive">{err}</p>}
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button>
+              <Button type="submit" disabled={busy || name.trim() === ""}>{busy ? "Creating…" : "Create"}</Button>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

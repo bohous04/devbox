@@ -16,7 +16,8 @@ import { cn } from "@/lib/utils";
 import { agoLabel, bytes, compactNumber, czCurrency, durationLabel, stateLabel } from "../format";
 import { AGENT_IDS, AGENT_PROFILES, agentNameFor, profileFor, tmuxRuntimeBlock } from "../newSession";
 import { CC_EVENT_TYPES, fleetBadge, historyLine, rowState, type HistoryTone } from "../ccUpkeepView";
-import { agentSwitchError } from "../sessionsView";
+import { agentSwitchError, endFailure } from "../sessionsView";
+import { hostTag } from "../inboxView";
 import { settleAsking } from "../inboxSettle";
 import { terminalTabUrl } from "../terminalRoute";
 import { useNow, useStore } from "../store";
@@ -124,6 +125,8 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
 }) {
   const now = useNow(1000);
   const [err, setErr] = useState<string | null>(null);
+  // The files devd refused to end a Mac session over (409 "uncommitted"); ending anyway is the owner's call.
+  const [dirty, setDirty] = useState<string[] | null>(null);
   const [reviews, setReviews] = useState<CriticReview[] | null>(null);
   const [showFindings, setShowFindings] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -163,7 +166,7 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
           <StatusDot kind={running ? s.claudeState : "stopped"} />
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-2"><span className="truncate text-sm font-semibold">{nick ?? s.repo}</span>{important && <Star className="size-3.5 shrink-0 text-muted-foreground" aria-label="Important" />}{critic && <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" aria-label="Critic enabled" />}{notifyOff && <BellOff className="size-3.5 shrink-0 text-muted-foreground" aria-label={notifyOff === "shared" ? NOTIFY_SHARED_NOTE : "Notifications off"} />}</span>
-            <span className="mt-1 block truncate text-xs text-muted-foreground">{s.project} · {profileFor(s.agent).short}{s.accountId ? ` · ${s.accountId}` : ""}</span>
+            <span className="mt-1 block truncate text-xs text-muted-foreground">{s.project} · {[...hostTag(s), profileFor(s.agent).short].join(" · ")}{s.accountId ? ` · ${s.accountId}` : ""}</span>
           </span>
           <span className="hidden shrink-0 text-xs text-muted-foreground sm:block">{running ? stateLabel(s.claudeState) : "Stopped"}</span>
           {ccState === "outdated" && <Badge variant="outline" className="hidden text-[10px] sm:inline-flex">CC update</Badge>}
@@ -337,11 +340,23 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
                   // No undo notice on this page, so it confirms first; devd's own question (uncommitted changes, a working
                   // agent) follows when it has one.
                   <ConfirmButton variant="outline" size="sm" confirmLabel="Yes, settle and end it" onError={setErr}
-                    onConfirm={async () => { await settleAsking(api.settle, s.id, async (q) => window.confirm(q)); await onChanged(); }}><Check className="size-4" />Settle</ConfirmButton>
+                    onConfirm={async () => {
+                      try { await settleAsking(api.settle, s.id, async (q) => window.confirm(q)); }
+                      catch (e) { const f = endFailure(e); if (!f) throw e; setDirty(f.uncommitted); return; }
+                      await onChanged();
+                    }}><Check className="size-4" />Settle</ConfirmButton>
                 )}
 
                 </div>
               </div>
+              {dirty && (
+                <div role="alert" className="space-y-2 rounded-md border border-destructive/40 p-3 text-sm">
+                  <p className="font-medium text-destructive">The worktree on the Mac has uncommitted changes, so the session was not ended.</p>
+                  <ul className="max-h-40 overflow-y-auto font-mono text-xs">{dirty.map((f) => <li key={f} className="break-all">{f}</li>)}</ul>
+                  <ConfirmButton variant="outline" size="sm" confirmLabel="Yes, end it anyway" onError={setErr}
+                    onConfirm={async () => { await api.end(s.id, undefined, true); setDirty(null); await onChanged(); }}>End anyway</ConfirmButton>
+                </div>
+              )}
               {err && <div role="alert" className="text-sm text-destructive">{err}</div>}
             </CardContent>
           </div>

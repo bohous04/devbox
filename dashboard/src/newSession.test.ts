@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, continueTakesPrompt, defaultAgentFor, folderChoices, profileFor, projectChoices, repoChoices, runningInOtherRuntime, continueDetail, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, soleProject, tmuxRuntimeBlock,
+  AGENT_IDS, AGENT_PROFILES, SOLO, chatRuntimeBlock, continueTakesPrompt, defaultAgentFor, folderChoices, profileFor, projectChoices, repoChoices, runningInOtherRuntime, continueDetail, MAC_AGENTS, macAgentBlock, macSourceChoices, macStartBody, runtimeAfterDefault, runtimeChoice, sendPlan, sessionsFor, soleProject, tmuxRuntimeBlock,
 } from "./newSession";
 import type { TreeProject } from "./api";
 // Only this test may import devd — it ensures the manual mirror in newSession.ts
@@ -179,4 +179,24 @@ test("continuing an existing session says what happens to the message, and to an
   expect(continueDetail(false, false)).toBe("Opens it without your message: its agent is already running, so the message would not reach it.");
   expect(continueDetail(true, true)).toBe("Your message goes to that session. Effort applies to a new session only — set it in the thread.");
   expect(continueDetail(false, true)).toBe("Opens it without your message: its agent is already running, so the message would not reach it. Effort applies to a new session only — set it in the thread.");
+});
+
+test("macStartBody: local and devbox sources, tmux and fresh forced", () => {
+  expect(macStartBody({ kind: "local", path: "/Users/o/My-Repositories/notes" }, "codex", "")).toEqual({ host: "mac", localPath: "/Users/o/My-Repositories/notes", agent: "codex", runtime: "tmux", fresh: true });
+  expect(macStartBody({ kind: "devbox", folder: "lnrt", project: "lnrt", repo: "web", cloneUrl: "https://g/web.git" }, "claude", "fix the build"))
+    .toEqual({ host: "mac", folder: "lnrt", project: "lnrt", repo: "web", cloneUrl: "https://g/web.git", agent: "claude", runtime: "tmux", fresh: true, prompt: "fix the build" });
+  expect(macStartBody({ kind: "devbox", folder: "f", project: "p", repo: "r" }, "claude", "")).not.toHaveProperty("cloneUrl");
+  expect(macStartBody({ kind: "local", path: "/r/a" }, "claude", "", "req-1")).toMatchObject({ requestId: "req-1" });
+});
+
+test("only Claude and Codex run on the Mac", () => {
+  expect(macAgentBlock("grok")).toBe("Mac sessions run Claude or Codex");
+  expect(macAgentBlock("codex")).toBeNull();
+  expect(MAC_AGENTS).toEqual(["claude", "codex"]);
+});
+
+test("local project rows say when there is no remote", () => {
+  expect(macSourceChoices({ roots: ["/r"], projects: [{ name: "male-ja", path: "/r/male-ja", origin: null }], skipped: [] }))
+    .toEqual([{ key: "/r/male-ja", label: "male-ja", detail: "/r/male-ja · no remote" }]);
+  expect(macSourceChoices({ roots: ["/r"], projects: [{ name: "web", path: "/r/web", origin: "git@g:o/web.git" }], skipped: [] })[0].detail).toBe("/r/web · git@g:o/web.git");
 });

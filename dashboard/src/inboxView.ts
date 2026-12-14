@@ -203,7 +203,11 @@ export const mixedAgents = (items: InboxItem[]): boolean => new Set(items.map((i
 /** The second line's trailing parts (the Apple apps' InboxView.metaTail): the agent's name while the inbox mixes
  *  agents, and "tmux" for a terminal session. */
 export const metaTail = (i: InboxItem, showAgent: boolean): string[] =>
-  [...(showAgent ? [profileFor(i.agent).short] : []), ...(i.runtime === "tmux" ? ["tmux"] : [])];
+  [...hostTag(i), ...(showAgent ? [profileFor(i.agent).short] : []), ...(i.runtime === "tmux" ? ["tmux"] : [])];
+
+/** The tag of a session on the owner's Mac ("Mac offline" while the listener is unreachable); a VPS session has none. */
+export const hostTag = (i: Pick<InboxItem, "host" | "hostOffline">): string[] =>
+  i.host === "mac" ? [i.hostOffline ? "Mac offline" : "Mac"] : [];
 
 /** A row that asks something of the owner (a request or a failure): pinned on top, and its second line says what. */
 export const asks = (i: InboxItem): boolean => i.attention.section === "needs_you" && i.attention.reason !== "completed";
