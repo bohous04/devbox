@@ -1,7 +1,10 @@
 import { existsSync } from "fs";
 import { join } from "path";
 import { run as runProc, timeoutFor } from "./proc";
+import { frame } from "../../shared/ptyFrame";
 import type { PtyLike, SpawnPty } from "./terminal";
+
+export { frame };
 
 // Auto-heal for old containers: a container built from an image BEFORE
 // `image/devbox-pty` was added lacks the binary, so `docker exec … devbox-pty …` fails with
@@ -28,17 +31,6 @@ export async function ensureDevboxPty(container: string, src = DEVBOX_PTY_SRC, r
   if (!r.exists(src)) return; // no source → let exec fail as before (no regression)
   await r.run(["docker", "cp", src, `${container}:${IN_CONTAINER_PTY}`]);
   await r.run(["docker", "exec", "-u", "0", container, "chmod", "755", IN_CONTAINER_PTY]);
-}
-
-// Protocol frame for the in-container bridge `devbox-pty` (image/devbox-pty):
-// [type:1B]['len:4B big-endian][payload]. 'i' = keystrokes into the PTY, 'r' = "cols,rows".
-export function frame(type: "i" | "r", payload: string): Uint8Array {
-  const body = new TextEncoder().encode(payload);
-  const out = new Uint8Array(5 + body.length);
-  out[0] = type.charCodeAt(0);
-  new DataView(out.buffer).setUint32(1, body.length, false); // big-endian
-  out.set(body, 5);
-  return out;
 }
 
 // Grouped tmux session: `new-session -t <target> -s <name>` shares windows/panes with the target

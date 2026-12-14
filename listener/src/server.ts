@@ -3,6 +3,7 @@ import type { DbRequestReq } from "./dbPrompt";
 import { mapPath, type Actions, type NotifySession } from "./actions";
 import type { ListenerConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
+import type { ptyHandlers } from "./macPty";
 import type { MacSessionHost } from "./macSessions";
 import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
@@ -44,12 +45,16 @@ export function parseSession(v: unknown): NotifySession | undefined {
 // Bun.serve also passes the server object to the handler — the source address of the
 // request can be read from it (requestIP). The type is narrowed to the one thing we need from it, so it can
 // be faked in tests without a whole Bun server.
-export interface RequestSource { requestIP?(req: Request): { address: string } | null; timeout?(req: Request, seconds: number): void }
+export interface RequestSource { requestIP?(req: Request): { address: string } | null; timeout?(req: Request, seconds: number): void; upgrade?(req: Request, o: { data: unknown }): boolean }
 
 const SESSION_CHANGES = /^\/sessions\/([A-Za-z0-9_-]+)\/changes$/;
+const SESSION_PTY = /^\/sessions\/([A-Za-z0-9_-]+)\/pty$/;
 const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel)$/;
 
-export interface MacOps { run: Runner; sessions?: MacSessionHost }
+export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers> }
+
+// Bun wants the fetch handler to return nothing once the socket is upgraded; callers see Response.
+const UPGRADED = undefined as unknown as Response;
 
 function macError(e: unknown): Response {
   if (e instanceof MacHostError) {
@@ -61,6 +66,7 @@ function macError(e: unknown): Response {
 export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacOps) {
   const notConfigured = () => Response.json({ error: "Mac sessions are not configured on this listener", code: "not-configured" }, { status: 503 });
   return {
+    websocket: mac?.pty?.websocket,
     async fetch(req: Request, server?: RequestSource): Promise<Response> {
       const url = new URL(req.url);
       if (req.method === "GET" && url.pathname === "/health") return Response.json({ ok: true });
@@ -104,6 +110,12 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
         if (url.pathname === "/projects") {
           if (!mac) return notConfigured();
           try { return Response.json(await listProjects(cfg.mac, mac.run)); } catch (e) { return macError(e); }
+        }
+        const pty = url.pathname.match(SESSION_PTY);
+        if (pty) {
+          if (!mac?.pty) return notConfigured();
+          if (!server?.upgrade) return Response.json({ error: "websocket upgrade is not available", code: "upgrade-failed" }, { status: 426 });
+          try { return (await mac.pty.upgrade(req, { upgrade: (r, o) => server.upgrade!(r, o) }, pty[1]!)) ?? UPGRADED; } catch (e) { return macError(e); }
         }
         if (!mac?.sessions) return notConfigured();
         const changes = url.pathname.match(SESSION_CHANGES);
