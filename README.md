@@ -65,8 +65,8 @@ terminal session; see [Runtimes](#runtimes)). Close the lid; it keeps going.
 - **Mac integration.** `open` and `preview` inside a container open files and dev servers
   on your Mac; clipboard images paste into the agent; the workspace is mounted in Finder
   over SMB.
-- **Sharing and overflow.** Share a live terminal and its dev-server previews with a guest for
-  a limited time; spill sessions over to rented InstaBox VMs when the VPS is full.
+- **Sharing.** Share a live terminal and its dev-server previews with a guest for a limited
+  time.
 - **Upkeep.** Nightly agent updates with safe pane restarts that resume the same
   conversation, auto-deploys of `main` after CI, memory limits per session, offsite-verified
   storage cleanup, borg backups and an external watchdog.
@@ -95,9 +95,8 @@ is created afterwards:
   default of that moment and keeps it when the default changes.
 - When the default cannot run the requested agent (a tmux-only or chat-only agent), the
   session starts in the other runtime and the response carries a `runtimeNotice` that the
-  dashboard, iOS app and CLI show. InstaBox sessions are always tmux; under a chat default an
-  InstaBox request that names no runtime carries a `runtimeNotice` saying so. Solo sessions are
-  always tmux, without a notice (chat was never offered for them).
+  dashboard, iOS app and CLI show. Solo sessions are always tmux, without a notice (chat was
+  never offered for them).
 - An explicit runtime in the request always wins.
 
 **Agents in chat.** Claude, Codex, Mistral Vibe and Grok. The proxy profiles

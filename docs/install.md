@@ -110,7 +110,6 @@ locked:
 |---|---|
 | `/etc/devd/borg-passphrase` | the nightly backup runs unattended |
 | `/etc/devd/watch.env` | the watchdog reports that devd is down, so its credentials cannot live in the vault devd holds |
-| `/etc/devd/instabox/*` | InstaBox VMs are paused and resumed even while the vault is locked |
 | `/etc/devd/gitea-tokens.json` | read by containers (0644, mounted read-only) |
 | `/etc/devd/cliproxy/api-key` | proxy profiles must survive a restart |
 
@@ -297,12 +296,6 @@ previews of its dev servers. It needs a Cloudflare tunnel **without** Access poi
   (`DEVD_PREVIEW_DOMAIN=<domain>`)
 
 Shared sessions are network-restricted with iptables (turn off with `DEVD_SHARE_FIREWALL=0`).
-
-## InstaBox overflow (optional)
-
-devd can start sessions on rented InstaBox VMs when the VPS is full. Setup (API key, Tailscale
-auth key, `settings.instabox`, base image) is described in
-[`infra/instabox/README.md`](../infra/instabox/README.md).
 
 ## Upgrades and deploys
 

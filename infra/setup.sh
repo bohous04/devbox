@@ -95,7 +95,7 @@ configure_ufw() {
   PUBLIC_IFACE="$public_ifaces"  # reuse the same validated selection for the Docker service
   # Preserve operator rules. Public denies must precede even existing allow rules.
   for iface in $public_ifaces; do
-    for port in 4300 4301 15432 15433; do
+    for port in 4300 15432 15433; do
       ufw insert 1 deny in on "$iface" to any port "$port" proto tcp comment 'devbox: never from internet'
     done
   done
@@ -124,9 +124,6 @@ configure_ufw() {
   ufw allow from 172.16.0.0/12 to any port 15433 proto tcp comment 'containers -> devd MariaDB proxy'
   ufw allow from 192.168.0.0/16 to any port 15433 proto tcp comment 'containers second pool -> devd MariaDB proxy'
   ufw allow from 10.213.0.0/16 to any port 15433 proto tcp comment 'containers (dind networks 10.213/16) -> devd MariaDB proxy'
-  # devd VM listener for InstaBox machines (DEVD_VM_PORT, default 4301): only hooks, OTel, git
-  # proxy, health and lease (devd/src/vmListener.ts). Only from the tailnet; not from containers on the VPS.
-  ufw allow in on tailscale0 to any port 4301 proto tcp comment 'devd VM listener (InstaBox, tailnet)'
   if has_feature samba; then
     ufw allow in on tailscale0 to any port 445 proto tcp comment 'samba (tailnet)'
     ufw allow in on tailscale0 to any port 139 proto tcp comment 'samba (tailnet)'
@@ -203,15 +200,6 @@ install_devd_service() {
   if [ "$ip" = "127.0.0.1" ]; then
     log "⚠️ No Tailscale IP yet — DEVD_BIND_IP uses 127.0.0.1 for published session ports; the API listens on 0.0.0.0 behind ufw. After 'tailscale up --ssh' run again: sudo REPO_DIR=$REPO_DIR bash $REPO_DIR/infra/setup.sh"
   fi
-}
-
-prepare_instabox_dirs() {
-  # InstaBox overflow (infra/instabox/README.md): machine key + certificates, API/Tailscale key
-  # files (outside the vault — pause/resume must work even with a locked vault) and an include
-  # for ssh, so `docker -H ssh://ibx-…` works even from `ssh vps` (CLI attach from the mac).
-  install -d -m 0700 /var/lib/devd/instabox /var/lib/devd/instabox/hosts /etc/devd/instabox
-  install -d -m 0755 /etc/ssh/ssh_config.d
-  grep -q '^Include /etc/ssh/ssh_config.d/\*.conf' /etc/ssh/ssh_config || sed -i '1i Include /etc/ssh/ssh_config.d/*.conf' /etc/ssh/ssh_config
 }
 
 install_cliproxy() {
@@ -387,7 +375,7 @@ provision_claude() {
 main() {
   install_packages; install_gh; install_docker; install_cloudflared; install_op; install_bun; install_tailscale
   configure_ufw; configure_docker_firewall; configure_samba; make_structure; fetch_config
-  build_image; install_cc; build_dashboard; install_devd_service; prepare_instabox_dirs; install_cliproxy; install_devd_watch; install_oom_guard; disable_codex_remote; install_codex_yolo_defaults; install_storage_guard; install_auto_update; provision_claude
+  build_image; install_cc; build_dashboard; install_devd_service; install_cliproxy; install_devd_watch; install_oom_guard; disable_codex_remote; install_codex_yolo_defaults; install_storage_guard; install_auto_update; provision_claude
   log "Done (features: ${DEVBOX_FEATURES:-core only}). Remaining: tailscale up --ssh · gh auth login · claude login (in the first session)"
   has_feature samba && log "Samba: smbpasswd -a root"
   log "Security: once tailscale ssh works, consider closing public SSH: ufw delete allow <ssh-port>/tcp"

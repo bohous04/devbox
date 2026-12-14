@@ -64,16 +64,13 @@ Template: [`infra/devd.env.example`](../infra/devd.env.example).
 | `DEVD_OPENROUTER_KEY_FILE` | `/etc/devd/openrouter/api-key` | OpenRouter key for proxy profiles |
 | `DEVBOX_MCP_ONLY_PLUGINS` | — | (Mac, `tools/generate-claude-setup.ts`) comma-separated plugins that provide MCP servers on the Mac but must not be installed in containers |
 
-### Terminal sharing and InstaBox
+### Terminal sharing
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DEVD_SHARE_PORT` | `4302` | loopback port of the sharing listener (cloudflared points here) |
 | `DEVD_SHARE_STATIC_DIR` | `dashboard/dist/share` | built guest page (`vite build --mode share`) |
 | `DEVD_SHARE_FIREWALL` | on | `0` disables the network restriction of shared sessions (Linux iptables) |
-| `DEVD_VM_PORT` | from `settings.instabox` (4301) | devd listener for InstaBox VMs (tailnet only) |
-| `DEVD_INSTABOX_KEY_FILE` | `/etc/devd/instabox/api-key` | InstaBox API key (outside the vault on purpose) |
-| `DEVD_INSTABOX_TS_KEY_FILE` | `/etc/devd/instabox/tailscale-auth-key` | Tailscale auth key for InstaBox VMs |
 
 ### Security
 
