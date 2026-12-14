@@ -36,6 +36,10 @@ export interface EndedSession {
   /** Why the ended tmux Claude session has no conversation to resume: it held several and the one it ended on could
    *  not be confirmed, so none was picked (devd does not guess). null otherwise. Optional: older devd does not send it. */
   threadNote?: string | null;
+  /** Where the session ran. Optional: older devd does not send it. */
+  host?: "vps" | "mac";
+  /** A Mac session's repo folder on the Mac; null for VPS. Optional: older devd does not send it. */
+  localPath?: string | null;
 }
 
 /** SSE `inbox-ended` when a transcript was hidden or purged. */

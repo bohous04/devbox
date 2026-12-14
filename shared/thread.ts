@@ -136,6 +136,10 @@ export interface InboxItem {
   /** Why an automatic settle left this quiet session alive ("Uncommitted changes", "Worktree state unknown"): an end
    *  would delete work nobody committed. null when nothing holds it. Optional: older devd does not send it. */
   autoEndHold?: string | null;
+  /** Where the session runs. Optional: older devd does not send it. */
+  host?: "vps" | "mac";
+  /** Only for a Mac session: the Mac listener is not reachable, so its state is not live. Optional like `host`. */
+  hostOffline?: boolean;
 }
 
 /** Bridge housekeeping that once went into threads as notices: a restart (resumed, nothing to act on) and devd's

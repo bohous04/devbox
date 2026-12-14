@@ -87,6 +87,8 @@ export class Inbox {
     /** The session worktree's uncommitted and untracked changes (git status), [] for none or no worktree of its own,
      *  null when they could not be read. An automatic settle ends only a session with none: an end deletes them. */
     worktreeChanges: (s: SessionRow) => Promise<string[] | null>;
+    /** Whether a Mac session's listener is unreachable; only asked for Mac rows. */
+    hostOffline?: (s: SessionRow) => boolean;
   }) {
     this.coalesceMs = d.coalesceMs ?? INBOX_COALESCE_MS;
     this.timers = d.timers ?? { set: (fn, ms) => setTimeout(fn, ms), clear: (h) => clearTimeout(h as ReturnType<typeof setTimeout>) };
@@ -318,7 +320,8 @@ export class Inbox {
   private base(s: SessionRow): { item: InboxItem; recheckAt: number | null } {
     const runtime = storedRuntime(s);
     // `agent` is optional in SessionRow only for insert literals; the column is NOT NULL.
-    const base = { sessionId: s.id, runtime, title: s.name || `${s.project}/${s.repo}`, project: s.project, repo: s.repo, agent: s.agent!, branch: s.branch ?? null };
+    const base = { sessionId: s.id, runtime, title: s.name || `${s.project}/${s.repo}`, project: s.project, repo: s.repo, agent: s.agent!, branch: s.branch ?? null,
+      host: s.host ?? "vps", ...(s.host === "mac" ? { hostOffline: this.d.hostOffline?.(s) ?? false } : {}) };
     // Read outside the store's try: a failing DB read is not an unreadable thread store.
     const pr = this.d.prHold?.(s.id) ?? null;
     if (runtime === "tmux") {

@@ -9,7 +9,8 @@ import { migrateLiveActivities } from "./liveActivitiesDb";
 import { AGENTS, isAgentName, type AgentName } from "./agents";
 export { AGENTS, isAgentName, type AgentName };
 
-export type SessionHost = "vps";
+// "mac": a session run by the Mac listener: no container, a negative unique port_base (macPortBase).
+export type SessionHost = "vps" | "mac";
 
 export function migrateDiskStats(db: Database): void {
   const cols = db.query("PRAGMA table_info(disk_stats)").all() as { name: string }[];
@@ -72,6 +73,10 @@ export interface SessionRow {
   auto_end?: 0 | 1;
   // Where the session runs. Optional only because of insert literals; DB has a NOT NULL default 'vps'.
   host?: SessionHost;
+  // Mac sessions: the absolute repo folder on the Mac; NULL for VPS. Optional only because of insert literals.
+  local_path?: string | null;
+  // Mac sessions: the absolute worktree path, set once the listener created it.
+  local_worktree?: string | null;
   // Optional only because of insert literals; DB has a NOT NULL default 'tmux'.
   runtime?: SessionRuntime;
 }
@@ -199,6 +204,8 @@ export function openDb(path: string): Database {
   if (!sessionCols().includes("notify_muted")) {
     db.run(`ALTER TABLE sessions ADD COLUMN notify_muted INTEGER NOT NULL DEFAULT 0`); // 1 = the owner muted its notifications
   }
+  if (!sessionCols().includes("local_path")) db.run(`ALTER TABLE sessions ADD COLUMN local_path TEXT`);
+  if (!sessionCols().includes("local_worktree")) db.run(`ALTER TABLE sessions ADD COLUMN local_worktree TEXT`);
   // Unused since InstaBox was removed (see the instabox_* columns above).
   db.run(`CREATE TABLE IF NOT EXISTS instabox_base (
     id INTEGER PRIMARY KEY CHECK(id=1), snapshot_id TEXT NOT NULL, image_digest TEXT NOT NULL, built_at INTEGER NOT NULL)`);
@@ -236,6 +243,10 @@ export function openDb(path: string): Database {
   // (bridgeLink.ts). A table of its own, never a sessions column: session rows are read with SELECT * and go out
   // in API payloads. A new container gets a new secret (runOpts), stored once it runs (SessionManager.runContainer).
   db.run(`CREATE TABLE IF NOT EXISTS bridge_secrets (
+    session_id TEXT PRIMARY KEY, secret TEXT NOT NULL, issued_at INTEGER NOT NULL)`);
+  // The per-session secret of a Mac session's hooks (header x-devbox-session-secret). A table of its own for the same
+  // reason as bridge_secrets: session rows are read with SELECT * and go out in API payloads.
+  db.run(`CREATE TABLE IF NOT EXISTS mac_session_secrets (
     session_id TEXT PRIMARY KEY, secret TEXT NOT NULL, issued_at INTEGER NOT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS pending_first_turns (
     session_id TEXT PRIMARY KEY, text TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -281,6 +292,13 @@ export function openDb(path: string): Database {
     agent TEXT NOT NULL, runtime TEXT NOT NULL, title TEXT NOT NULL, branch TEXT, topic TEXT, last_text TEXT,
     ended_at INTEGER NOT NULL, archive_dir TEXT NOT NULL, store_file TEXT NOT NULL,
     native_harness TEXT, native_thread TEXT, hidden_at INTEGER, transcript TEXT NOT NULL DEFAULT 'complete')`);
+  // Where the session ran, and for a Mac session the repo folder on the Mac (the ended row outlives the sessions row).
+  if (!(db.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "host")) {
+    db.run(`ALTER TABLE ended_sessions ADD COLUMN host TEXT NOT NULL DEFAULT 'vps'`);
+  }
+  if (!(db.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "local_path")) {
+    db.run(`ALTER TABLE ended_sessions ADD COLUMN local_path TEXT`);
+  }
   // Where an end left the worktree because it held uncommitted work (endSessionKeepingWork); NULL when it went.
   if (!(db.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "kept_worktree")) {
     db.run(`ALTER TABLE ended_sessions ADD COLUMN kept_worktree TEXT`);
@@ -700,9 +718,19 @@ export function metricHourlyCells(db: Database, names: string[], from: number, t
 }
 
 export function insertSession(db: Database, r: SessionRow): void {
-  db.query(`INSERT INTO sessions (id,folder,project,repo,container,port_base,status,solo,created_at,last_active_at,important,agent,worktree,branch,bare,host,runtime)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(r.id, r.folder, r.project, r.repo, r.container, r.port_base, r.status, r.solo, r.created_at, r.last_active_at, r.important, r.agent ?? "claude", r.worktree ?? null, r.branch ?? null, r.bare ?? null, r.host ?? "vps", r.runtime ?? "tmux");
+  db.query(`INSERT INTO sessions (id,folder,project,repo,container,port_base,status,solo,created_at,last_active_at,important,agent,worktree,branch,bare,host,runtime,local_path,local_worktree)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(r.id, r.folder, r.project, r.repo, r.container, r.port_base, r.status, r.solo, r.created_at, r.last_active_at, r.important, r.agent ?? "claude", r.worktree ?? null, r.branch ?? null, r.bare ?? null, r.host ?? "vps", r.runtime ?? "tmux", r.local_path ?? null, r.local_worktree ?? null);
+}
+
+/** The port_base of the next Mac row: below every taken one and never positive, so it cannot meet a VPS block. */
+export function macPortBase(db: Database): number {
+  const min = (db.query(`SELECT MIN(port_base) AS m FROM sessions`).get() as { m: number | null }).m;
+  return Math.min(0, min ?? 0) - 1;
+}
+
+export function setMacLocalWorktree(db: Database, id: string, path: string): void {
+  db.query(`UPDATE sessions SET local_worktree=? WHERE id=?`).run(path, id);
 }
 
 export function setSessionBranch(db: Database, id: string, branch: string): void {
@@ -807,6 +835,15 @@ export function deleteSession(db: Database, id: string): void {
   // An undelivered first message must not reach a later session that reuses the id.
   db.query(`DELETE FROM pending_first_turns WHERE session_id=?`).run(id);
   db.query(`DELETE FROM bridge_secrets WHERE session_id=?`).run(id);
+  db.query(`DELETE FROM mac_session_secrets WHERE session_id=?`).run(id);
+}
+
+export function setMacSessionSecret(db: Database, id: string, secret: string): void {
+  db.query(`INSERT OR REPLACE INTO mac_session_secrets (session_id,secret,issued_at) VALUES (?,?,?)`).run(id, secret, Date.now());
+}
+
+export function getMacSessionSecret(db: Database, id: string): string | null {
+  return (db.query(`SELECT secret FROM mac_session_secrets WHERE session_id=?`).get(id) as { secret: string } | null)?.secret ?? null;
 }
 
 /** The secret of the container just created for `id`, replacing the previous container's. */

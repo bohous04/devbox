@@ -55,7 +55,7 @@ test("recordEnded keeps a chat session's archived thread as an ended transcript"
     id: "dev-acme-app-20261120-101500", sessionId: "dev-acme-app", runtime: "chat", title: "Login fix",
     folder: "acme", project: "acme", repo: "app", agent: "claude", branch: "feat/x",
     topic: "Fix the login form validation", lastText: "Fixed it; the email check now trims spaces.", endedAt: 5_000, continueMode: "handoff",
-    transcript: "complete", keptWorktree: null, keptWorktreeRemoved: false, threadNote: null,
+    transcript: "complete", keptWorktree: null, keptWorktreeRemoved: false, threadNote: null, host: "vps", localPath: null,
   });
   expect(listEnded(db)).toEqual([e]);
   expect(getEnded(db, e.id)?.native_thread).toBe("0b1c2d3e-0000-4000-8000-000000000001");
@@ -329,4 +329,18 @@ test("a handoff to another agent says whose the transcript's assistant messages 
   expect(other).toContain(HANDOFF_TRANSCRIPT);
   // An agent devd no longer knows is named as stored.
   expect(handoffPrompt({ ...row, agent: "gone-agent" }, null, "codex")).toContain("It ran on gone-agent, not on you");
+});
+
+test("recordEnded keeps host and local path of a Mac session; a VPS one says vps", () => {
+  const db = openDb(":memory:");
+  const MAC: SessionRow = {
+    id: "dev-mac-notes", folder: "mac", project: "mac", repo: "notes", container: "", port_base: -1, status: "running", solo: 0,
+    created_at: 0, last_active_at: 0, important: 0, agent: "claude", runtime: "tmux", host: "mac",
+    local_path: "/Users/o/My-Repositories/notes", branch: "session/notes-1",
+  };
+  const e = recordEnded(db, MAC, null, 1000, { id: "dev-mac-notes-20261214-120000" })!;
+  expect(e).toMatchObject({ host: "mac", localPath: "/Users/o/My-Repositories/notes", transcript: "missing" });
+  expect(getEnded(db, "dev-mac-notes-20261214-120000")).toMatchObject({ host: "mac", local_path: "/Users/o/My-Repositories/notes" });
+  const v = recordEnded(db, { ...S, runtime: "tmux" }, null, 1000, { id: "dev-acme-app-x" })!;
+  expect(v).toMatchObject({ host: "vps", localPath: null });
 });
