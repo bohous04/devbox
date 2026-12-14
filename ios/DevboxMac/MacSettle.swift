@@ -60,7 +60,8 @@ struct MacSettleNotice: View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(InboxTone.doneIcon)
                 .accessibilityHidden(true)
-            Text("Settled · ending").foregroundStyle(Theme.C.foreground)
+            // In a narrow sidebar the title truncates, never the label (it wrapped to two lines).
+            Text("Settled · ending").foregroundStyle(Theme.C.foreground).fixedSize()
             Text(notice.title).foregroundStyle(Theme.C.mutedForeground).lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 6)
             Button(action: undo) {
