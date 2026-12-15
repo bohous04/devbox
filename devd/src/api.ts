@@ -1925,7 +1925,7 @@ export function createApp(d: ApiDeps): Hono {
         // Hono's send discards Bun's result, which is how a dropped message shows; the raw socket returns it.
         const raw = ws.raw as ServerWebSocket;
         try {
-          relay = relayAgent(id, d.sshAgents.sockPathFor(id), { send: (b) => raw.send(b), close: (code, reason) => ws.close(code, reason) });
+          relay = relayAgent(id, d.sshAgents.sockPathFor(id), { send: (b) => raw.send(b), bufferedAmount: () => raw.getBufferedAmount(), close: (code, reason) => ws.close(code, reason) });
         } catch (e) {
           // Undo the count here: onClose still runs, but a dead relay must not hold a slot until then.
           relayCounts.set(id, n); if (n === 0) relayCounts.delete(id); counted = false;

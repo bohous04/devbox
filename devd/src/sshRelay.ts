@@ -30,8 +30,9 @@ export function bearerMatches(header: string | undefined, token: string | undefi
   return got.length === want.length && timingSafeEqual(got, want);
 }
 
-/** The relay's WebSocket. `send` returns Bun's ServerWebSocket result: 0 means the message was dropped. */
-export interface RelaySocket { send(data: Uint8Array): number; close(code: number, reason: string): void }
+/** The relay's WebSocket. `send` returns Bun's ServerWebSocket result: 0 means the message was dropped.
+ *  `bufferedAmount`: the bytes it holds unsent (ServerWebSocket.getBufferedAmount). */
+export interface RelaySocket { send(data: Uint8Array): number; bufferedAmount(): number; close(code: number, reason: string): void }
 
 /** Connects `ws` to the session's ssh-agent at `path` and returns what the WebSocket's binary frames and its close
  *  call. Any byte that cannot be delivered closes both sides with the reason: a lost byte breaks the agent protocol. */
@@ -50,8 +51,10 @@ export function relayAgent(id: string, path: string, ws: RelaySocket): { message
   connectAgent(path, {
     data(d) {
       if (done) return;
-      if (ws.send(d) === 0) {
-        console.warn(`ssh-agent relay ${id}: the listener dropped ${d.length} agent bytes; closing the relay`);
+      // MAX_PENDING, as for every other direction of the relay (and the listener's): Bun's own limit for the WebSocket
+      // is the server's backpressureLimit (16 MB by default), far more than a few agent messages ever need.
+      if (ws.bufferedAmount() + d.length > MAX_PENDING || ws.send(d) === 0) {
+        console.warn(`ssh-agent relay ${id}: the listener is not reading, ${d.length} agent bytes cannot be sent; closing the relay`);
         end(1011, "the listener is not reading");
       }
     },
