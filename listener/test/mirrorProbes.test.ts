@@ -1,0 +1,148 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MAC_MIRROR_LOCATE, MAC_MIRROR_SEND, MAC_PROBE_ENV, MIRROR_LOCATE, MIRROR_SEND, type MacProbeConfig } from "../../shared/mirrorProbes";
+
+const SID = "5f0c2a8e-1b7d-4c3e-9a01-2b3c4d5e6f70";
+const TID = "01aaaaaa-0000-7000-8000-000000000001";
+const START = "Mon Dec 14 22:08:57 2026";
+const RULE = "─".repeat(40);
+const READY = `⏺ done\n${RULE}\n\x1b[39m❯ \x1b[2mTry "create a util"\x1b[0m\n${RULE}\n  Opus [high]\n`;
+
+const dirs: string[] = [];
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+/** Rollout files lsof reports as open by the agent process, written with the given first line. */
+interface OpenFile { path: string; meta: unknown }
+
+// The Mac probes run against sh stubs for tmux, ps and lsof, named in the probe config the way the listener passes
+// it. `psPad`: pad ucomm to 16 columns as macOS ps does. `noSession`: display-message fails (no such tmux session).
+function fakeMac(opts: { status: string; agent?: string; procStart?: string; noSession?: boolean; claudeConfig?: boolean; codexHome?: string; open?: OpenFile[]; psPad?: boolean }) {
+  const dir = mkdtempSync(join(tmpdir(), "mac-probe-"));
+  dirs.push(dir);
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const claudeConfig = join(dir, "claude-config");
+  mkdirSync(join(claudeConfig, "sessions"), { recursive: true });
+  writeFileSync(join(claudeConfig, "sessions", "20.json"),
+    JSON.stringify({ pid: 20, procStart: opts.procStart ?? "Mon Dec  4 09:00:00 2026", sessionId: SID, status: opts.status }));
+  const pad = (c: string) => (opts.psPad ? c.padEnd(16) : c);
+  writeFileSync(join(dir, "ps-table"), `10 1 ${START} ${pad("sh")}\n20 10 Mon Dec  4 09:00:00 2026 ${pad(opts.agent ?? "claude")}\n30 20 ${START} ${pad("node")}\n`);
+  writeFileSync(join(bin, "ps"), `#!/bin/sh\nprintf '%s\\n' "$TZ" "$LC_ALL" > '${join(dir, "ps-env")}'\necho "$@" > '${join(dir, "ps-args")}'\ncat '${join(dir, "ps-table")}'\n`, { mode: 0o755 });
+  for (const f of opts.open ?? []) {
+    mkdirSync(join(f.path, ".."), { recursive: true });
+    writeFileSync(f.path, `${JSON.stringify(f.meta)}\n{"type":"event_msg"}\n`);
+  }
+  // As `lsof -Fn` prints: a p line, then an f and an n line per file (and the paths resolved, /private/var on macOS).
+  writeFileSync(join(dir, "lsof-out"), `p20\nfcwd\nn${dir}\n` + (opts.open ?? []).map((f, i) => `f${i + 5}\nn${realpathSync(f.path)}\n`).join(""));
+  writeFileSync(join(bin, "lsof"), `#!/bin/sh\necho "$@" >> '${join(dir, "lsof.log")}'\ncat '${join(dir, "lsof-out")}'\n`, { mode: 0o755 });
+  const log = join(dir, "tmux.log");
+  writeFileSync(join(dir, "screen"), READY);
+  writeFileSync(join(dir, "screen-after"), `${RULE}\n❯ pasted\n${RULE}\n`);
+  writeFileSync(join(dir, "screen-enter"), READY);
+  // Same cases as the container's fake tmux, after the socket arguments the listener puts first.
+  writeFileSync(join(bin, "tmux"), `#!/bin/sh\necho "$@" >> '${log}'\nshift 3\ncase "$1" in\n`
+    + `  display-message) ${opts.noSession ? "exit 1" : "printf '10\\t0\\tdev\\n'"} ;;\n`
+    + `  load-buffer) cat > '${join(dir, "pasted")}' ;;\n`
+    + `  paste-buffer) cp '${join(dir, "screen-after")}' '${join(dir, "screen")}' ;;\n`
+    + `  send-keys) cp '${join(dir, "screen-enter")}' '${join(dir, "screen")}' ;;\n`
+    + `  capture-pane) cat '${join(dir, "screen")}' ;;\nesac\n`, { mode: 0o755 });
+  const cfg: MacProbeConfig = {
+    tmux: [join(bin, "tmux"), "-u", "-L", "devbox"], ps: join(bin, "ps"), lsof: join(bin, "lsof"),
+    claudeConfig: opts.claudeConfig === false ? null : claudeConfig, codexHome: opts.codexHome ?? null, account: "acc1",
+  };
+  const run = (script: string, args: string[], stdin = "") => {
+    // A zone and locale other than the probe's own, so the test shows ps gets UTC and C regardless.
+    const r = Bun.spawnSync(["python3", "-I", "-c", script, ...args], {
+      stdin: Buffer.from(stdin), env: { [MAC_PROBE_ENV]: JSON.stringify(cfg), PATH: "/usr/bin:/bin", TZ: "Asia/Tokyo", LC_ALL: "en_US.UTF-8" },
+    });
+    return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+  };
+  const read = (name: string) => readFileSync(join(dir, name), "utf8");
+  return {
+    dir, run, tmuxLog: () => read("tmux.log"), pasted: () => read("pasted"), psArgs: () => read("ps-args").trim(), lsofLog: () => read("lsof.log"),
+    psEnv: () => { const [TZ, LC_ALL] = read("ps-env").split("\n"); return { TZ, LC_ALL }; },
+  };
+}
+
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_LOCATE reports the pane, the ps table and the claude session whose procStart matches", () => {
+  const m = fakeMac({ status: "busy" });
+  expect(JSON.parse(m.run(MAC_MIRROR_LOCATE, ["dev-mac-notes"]).out)).toEqual({
+    pane: { pid: 10, inMode: false, title: "dev" },
+    procs: [[10, 1, "sh", START], [20, 10, "claude", "Mon Dec 4 09:00:00 2026"], [30, 20, "node", START]],
+    claude: { "20": { sid: SID, status: "busy" } }, codex: {},
+  });
+  expect(m.tmuxLog()).toContain("-u -L devbox display-message -p -t =dev-mac-notes:");
+  expect(m.psArgs()).toBe("-axo pid=,ppid=,lstart=,ucomm=");
+  expect(m.psEnv()).toEqual({ TZ: "UTC", LC_ALL: "C" });
+});
+
+test.skipIf(!Bun.which("python3"))("a session file of another process with the same pid is not trusted", () => {
+  expect(JSON.parse(fakeMac({ status: "busy", procStart: "Mon Dec  4 09:00:01 2026" }).run(MAC_MIRROR_LOCATE, ["dev-mac-notes"]).out).claude).toEqual({});
+});
+
+test.skipIf(!Bun.which("python3"))("no tmux session is pane null; no claudeConfig reports no claude session", () => {
+  const m = fakeMac({ status: "busy", noSession: true, claudeConfig: false });
+  const r = m.run(MAC_MIRROR_LOCATE, ["dev-mac-notes"]);
+  expect(r.code).toBe(0);
+  const out = JSON.parse(r.out);
+  expect(out.pane).toBeNull();
+  // The process table is still reported; only the claude process's session goes unverified.
+  expect(out.procs).toContainEqual([20, 10, "claude", "Mon Dec 4 09:00:00 2026"]);
+  expect(out.claude).toEqual({});
+});
+
+test.skipIf(!Bun.which("python3"))("ucomm's column padding is not part of the command name", () => {
+  const out = JSON.parse(fakeMac({ status: "idle", psPad: true }).run(MAC_MIRROR_LOCATE, ["dev-mac-notes"]).out);
+  expect(out.procs.map((p: unknown[]) => p[2])).toEqual(["sh", "claude", "node"]);
+  expect(out.claude).toEqual({ "20": { sid: SID, status: "idle" } });
+});
+
+test.skipIf(!Bun.which("python3"))("a ps that fails fails the probe instead of reporting an empty process table", () => {
+  const m = fakeMac({ status: "idle" });
+  writeFileSync(join(m.dir, "bin", "ps"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const r = m.run(MAC_MIRROR_LOCATE, ["dev-mac-notes"]);
+  expect(r.code).not.toBe(0);
+  expect(r.out).toBe("");
+});
+
+test.skipIf(!Bun.which("python3"))("a codex process reports its account and the main rollouts lsof shows under its home", () => {
+  const base = mkdtempSync(join(tmpdir(), "mac-codex-"));
+  dirs.push(base);
+  const home = join(base, "codex-home");
+  const day = join(home, "sessions", "2026", "12", "14");
+  const meta = (source: unknown) => ({ type: "session_meta", payload: { id: TID, source } });
+  const m = fakeMac({
+    status: "idle", agent: "codex", codexHome: home, open: [
+      { path: join(day, `rollout-x-${TID}.jsonl`), meta: meta("cli") },
+      { path: join(day, "rollout-x-01aaaaaa-0000-7000-8000-000000000002.jsonl"), meta: meta({ subagent: { thread_spawn: {} } }) },
+      { path: join(base, "elsewhere", "sessions", "2026", "12", "14", "rollout-x-01aaaaaa-0000-7000-8000-000000000003.jsonl"), meta: meta("cli") },
+    ],
+  });
+  const out = JSON.parse(m.run(MAC_MIRROR_LOCATE, ["dev-mac-notes"]).out);
+  expect(out.codex).toEqual({ "20": { home: "acc1", open: [TID] } });
+  expect(out.claude).toEqual({});
+  expect(m.lsofLog().trim()).toBe("-a -p 20 -Fn");
+  // Without a codex home nothing is walked.
+  const none = fakeMac({ status: "idle", agent: "codex" });
+  expect(JSON.parse(none.run(MAC_MIRROR_LOCATE, ["dev-mac-notes"]).out).codex).toEqual({});
+});
+
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_SEND pastes into the devbox socket's pane and presses Enter, or refuses after re-checking", () => {
+  const m = fakeMac({ status: "idle" });
+  const r = m.run(MAC_MIRROR_SEND, ["dev-mac-notes", "20", "claude,codex", "Mon Dec 4 09:00:00 2026", "claude", ""], "two\nlines");
+  expect([r.code, r.out.trim()]).toEqual([0, '{"ok": true}']);
+  expect(m.pasted()).toBe("two\nlines");
+  expect(m.tmuxLog()).toMatch(/-u -L devbox paste-buffer -p -d -b devd-mirror-[0-9a-f]+ -t =dev-mac-notes:/);
+  expect(m.tmuxLog().trim().split("\n").filter((l) => !l.includes("capture-pane")).at(-1)).toBe("-u -L devbox send-keys -t =dev-mac-notes: Enter");
+  expect(m.run(MAC_MIRROR_SEND, ["dev-mac-notes", "20", "claude", START, "claude", ""], "x").out.trim()).toBe('{"error": "pane-changed"}');
+  expect(fakeMac({ status: "waiting" }).run(MAC_MIRROR_SEND, ["dev-mac-notes", "20", "claude", "Mon Dec 4 09:00:00 2026", "claude", ""], "x").out.trim()).toBe('{"error": "agent-waiting-in-terminal"}');
+}, 10_000);
+
+test("the VPS scripts still call plain tmux and keep their first lines", () => {
+  expect(MIRROR_LOCATE.startsWith("# MIRROR_LOCATE")).toBe(true);
+  expect(MIRROR_SEND.startsWith("# MIRROR_SEND")).toBe(true);
+  expect(MIRROR_LOCATE).toContain('TMUX = ["tmux"]');
+  expect(MIRROR_SEND).not.toContain("DEVBOX_MIRROR");
+});
