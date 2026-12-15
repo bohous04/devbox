@@ -138,6 +138,8 @@ test("switch exits Claude, relaunches it on the target profile with --resume of 
   expect(statSync(join(sessionsDir, ID, "settings.json")).mode & 0o777).toBe(0o600);
   expect(statSync(join(sessionsDir, ID, "session.json")).mode & 0o777).toBe(0o600);
   expect(host.switching(ID)).toBe(false);
+  // The relaunch on a profile that never opened this repo does not stop at Claude's trust question.
+  expect(JSON.parse(readFileSync(join(claudePool, "acc2", ".claude.json"), "utf8"))).toEqual({ projects: { [before.repoPath]: { hasTrustDialogAccepted: true } } });
 });
 
 test("recordAccount rewrites only accountId: every other key of session.json stays, an unknown one too", () => {
@@ -175,6 +177,11 @@ test("a missing or unlinked target profile, a Codex session, an unknown session 
 
   mkdirSync(join(claudePool, "acc4", "projects"), { recursive: true });
   await refused(ID, reqFor("acc4"), 409, "profile-projects");
+
+  writeFileSync(join(claudePool, "acc2", ".claude.json"), "{not json");
+  await refused(ID, REQ_ACC2, 500, "profile-unreadable");
+  expect(readFileSync(join(claudePool, "acc2", ".claude.json"), "utf8")).toBe("{not json");
+  rmSync(join(claudePool, "acc2", ".claude.json"));
 
   const codexDir = join(sessionsDir, "dev-mac-codex");
   mkdirSync(codexDir, { mode: 0o700 });

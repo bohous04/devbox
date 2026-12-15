@@ -7,7 +7,7 @@ import {
 import { buildClaudeSettings } from "./claudeSettings";
 import type { MacConfig } from "./config";
 import { branchHead, MacHostError, mustGit, registered, type Runner } from "./git";
-import { resolveContinue } from "./macContinue";
+import { lstatOrNull, resolveContinue } from "./macContinue";
 import { UUID } from "./macMirror";
 import { guarded, isSafeName, repoKind } from "./projects";
 import type { SshRelay } from "./sshRelay";
@@ -429,6 +429,39 @@ export class MacSessionHost {
     return this.checkProfile("claude", accountId);
   }
 
+  /** Marks `repoPath` trusted in the Claude profile, so Claude does not stop at "do you trust this folder?" in the
+   *  Terminal tab: it asks once per profile and repo, keyed by the repo's main worktree (a linked worktree too), and
+   *  the owner picked the repo. Claude saves this file under its own lock and re-reads it first, so a running Claude
+   *  keeps the mark; only a save of its that lands between this read and rename is lost. An unreadable file, or a link
+   *  that does not resolve, is never replaced. */
+  trustClaudeRepo(profile: string, repoPath: string): void {
+    this.fsSync(() => {
+      const link = join(profile, ".claude.json");
+      // Claude reads a legacy .config.json instead when there is one: a mark here would not reach it.
+      if (existsSync(join(profile, ".config.json"))) {
+        throw new MacHostError(500, "profile-unreadable", `${profile} has a legacy .config.json, which Claude reads instead of .claude.json; move it aside, then retry`);
+      }
+      const st = lstatOrNull(link);
+      let file = link;
+      const unreadable = (why: string) => new MacHostError(500, "profile-unreadable", `${file} is unreadable: ${why}; fix or remove it, then retry`);
+      if (st?.isSymbolicLink()) {
+        try { file = realpathSync(link); } catch (e) { throw unreadable(`it is a link that does not resolve (${(e as Error).message})`); }
+      }
+      let v: unknown = {};
+      if (st !== null) {
+        try { v = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw unreadable((e as Error).message); }
+        if (!isObject(v)) throw unreadable("not an object");
+      }
+      const config = v as Record<string, unknown>;
+      const projects = Object.hasOwn(config, "projects") ? config.projects : {};
+      if (!isObject(projects)) throw unreadable("its projects is not an object");
+      const entry = Object.hasOwn(projects, repoPath) ? projects[repoPath] : {};
+      if (!isObject(entry)) throw unreadable(`its entry for ${repoPath} is not an object`);
+      if (entry.hasTrustDialogAccepted === true) return;
+      writeFileAtomic(file, JSON.stringify({ ...config, projects: { ...projects, [repoPath]: { ...entry, hasTrustDialogAccepted: true } } }, null, 2) + "\n");
+    });
+  }
+
   // Sync like `session`, so fs errors are mapped here (what `guarded` does for the async methods).
   private fsSync<T>(fn: () => T): T {
     try { return fn(); }
@@ -608,6 +641,7 @@ export class MacSessionHost {
     const req = validate(raw);
     const repo = await this.checkRepo(req.repoPath);
     const profile = this.checkProfile(req.agent, req.accountId);
+    if (req.agent === "claude") this.trustClaudeRepo(profile, repo);
     const tmuxName = macTmuxName(req.id);
     if (await this.has(req.id)) throw new MacHostError(409, "tmux-exists", `a tmux session ${tmuxName} already runs on the Mac`);
     // A continue runs where the ended session's work is now: its kept worktree, its branch in a worktree of its old name,
