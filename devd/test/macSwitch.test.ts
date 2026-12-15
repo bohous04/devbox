@@ -116,14 +116,20 @@ test("an account the pool does not know is logged and leaves the lease; the list
   expect(leases(db)).toEqual([["acc1", null]]);
 });
 
-test("a listener error that names no account is logged with its code and leaves the lease; the error still reaches the caller", async () => {
+test("a listener error that names no account is logged with its code, unless the listener leaves it out on purpose", async () => {
   const { db, mac, deps } = setup();
   const logged = spyOn(console, "error").mockImplementation(() => {});
   try {
-    mac.error = new ListenerError(404, "no session", "no-session");
+    // Another start, end or switch owns the session's record, or the Mac has no session: no account by design.
+    for (const code of ["start-in-progress", "end-in-progress", "switch-in-progress", "no-session"]) {
+      mac.error = new ListenerError(409, "refused", code);
+      await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
+    }
+    expect(logged.mock.calls).toEqual([]);
+    mac.error = new ListenerError(500, "the session's recorded account could not be read", "tmux-failed");
     await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
     expect(logged.mock.calls.map((c) => String(c[0]))).toEqual([
-      `mac switch of ${MAC.id}: the listener's no-session names no account the session runs on; the lease stays on acc1`]);
+      `mac switch of ${MAC.id}: the listener's tmux-failed names no account the session runs on; the lease stays on acc1`]);
   } finally { logged.mockRestore(); }
   expect(leases(db)).toEqual([["acc1", null]]);
 });

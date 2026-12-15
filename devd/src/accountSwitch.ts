@@ -97,6 +97,9 @@ function moveLease(db: Database, s: SessionRow, accountId: string, now: number):
 // leaves the session on the new account. The lease follows that record; recording it must not hide the listener's error.
 function recordFailedSwitch(db: Database, s: SessionRow, e: ListenerError, current: string | null, now: number): void {
   if (e.accountId === undefined) {
+    // The listener leaves the account out on purpose while another start, end or switch owns the session's record, and
+    // when it has no session: only another error without one is unexpected.
+    if (/^(?:(?:start|end|switch)-in-progress|no-session)$/.test(e.code ?? "")) return;
     console.error(`mac switch of ${s.id}: the listener's ${e.code ?? e.status} names no account the session runs on; the lease stays on ${current ?? "none"}`);
     return;
   }
