@@ -145,14 +145,26 @@ test("a dirty worktree refuses a non-forced end with its files before any transc
   expect(reads).toEqual([]);
   expect(ops.ended).toEqual([]);
   expect(getSession(db, MAC_ROW.id)!.status).toBe("running");
-  ops.changed = null;
-  await expect(mgr.end(MAC_ROW.id)).rejects.toMatchObject({ status: 409, code: "status-unknown" });
-  expect(reads).toEqual([]);
   ops.changed = ["?? a.txt"];
   await mgr.end(MAC_ROW.id, "keep", { force: true, keepWorktree: false });
-  expect(ops.changesAsked).toBe(2);
+  expect(ops.changesAsked).toBe(1);
   expect(reads).toEqual([MAC_ROW.id]);
   expect(ops.ended).toHaveLength(1);
+});
+
+test("a plain end goes on to the listener when the status is unknown (worktree folder gone) or the session has no record", async () => {
+  for (const answer of [null, new ListenerError(404, "no session dev-mac-notes on the Mac", "no-session")]) {
+    fakeDocker();
+    const ops = new FakeOps();
+    ops.changed = answer instanceof Error ? null : answer;
+    if (answer instanceof Error) ops.changes = async () => { throw answer; };
+    const reads: string[] = [];
+    const { db, mgr } = setup(ops, { finalizeTranscript: async (s) => { reads.push(s.id); return { truncated: false }; } });
+    await mgr.end(MAC_ROW.id);
+    expect(reads).toEqual([MAC_ROW.id]);
+    expect(ops.ended).toEqual([[MAC_ROW.id, { force: false, keepWorktree: false }]]);
+    expect(getSession(db, MAC_ROW.id)).toBeNull();
+  }
 });
 
 test("ending while the Mac is offline is refused with the reason and the row stays", async () => {
