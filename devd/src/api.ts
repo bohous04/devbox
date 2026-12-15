@@ -97,10 +97,10 @@ import { isRangeKey } from "./beszel";
 import type { Hardware } from "./hardware";
 import type { SshAgents } from "./sshAgent";
 import {
-  activateApproval, parseGrantDuration, createApproval, decideApproval, getApproval,
+  activateApproval, parseGrantDuration, createApproval, decideApproval, getApproval, grantsSince,
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
-import { isApprovalAllowed } from "./network";
+import { isApprovalAllowed, isMacAddress, macAddresses, type MacAddresses } from "./network";
 import { createShare, extendShare, isShared, lastShareId, listActiveShares, listShareHistory, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
@@ -268,6 +268,9 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
    *  extra CIDRs/addresses added to the default loopback+tailnet list. Optional,
    *  empty array = no extension. */
   sshApprovalAllowExtra?: readonly string[];
+  /** The Mac's own addresses (network.ts `macAddresses`), from which a Mac session's requests are never
+   *  approvable (`macSelfApproval` below). Absent = refused as when DEVD_LISTENER_URL is not set. */
+  macAddresses?: MacAddresses;
   /** Scan of unpushed commits across the whole workspace (unpushed.ts), built in the background
    *  (`backgroundSnapshot` in index.ts) — a scan can take minutes and the API must never wait for
    *  one. `?fresh=1` starts a rescan (Rescan button). Optional: route tests
@@ -297,6 +300,8 @@ const macOnly = (c: { json: (b: unknown, s: 409) => Response }, s: Parameters<ty
   const r = macRefusal(s, what);
   return r ? c.json({ error: r, code: "mac-session" }, 409) : null;
 };
+
+const MAC_SELF_APPROVAL = "a Mac session's request cannot be approved from the Mac itself: answer the Mac dialog, or approve on the iPhone or in the dashboard";
 
 // A Mac start or project call that failed, answered with the status that says why: the Mac did not answer or Mac sessions
 // cannot run here (503), the listener's own refusal (its status, code and files), a busy id, then any error carrying
@@ -591,6 +596,9 @@ export function createApp(d: ApiDeps): Hono {
       catch { return { candidates: [], blocks: [{ code: "discovery_unavailable", category: "connection" as const, message: "Coolify discovery is unavailable.", action: "Unlock the vault and check the Coolify connection." }] }; }
     },
   });
+  // Mac sessions get srv but no production database: no DB proxy reaches the Mac, and no request,
+  // URL or SQL proposal may be recorded for one.
+  const macProdDb = (c: Context) => macOnly(c, getSession(d.db, c.req.header("x-devbox-session")?.trim() ?? ""), "Production database access");
   // Existing agent identity and human approval boundaries are reused throughout.
   const requestGate = (c: Context, id: number) => {
     const denied = sessionGate(c); if (denied) return denied;
@@ -620,6 +628,7 @@ export function createApp(d: ApiDeps): Hono {
     requestAccess(c.req.header("x-devbox-session")?.trim() || null, name, why, scope);
   app.post("/api/prod-db/requests", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
+    const mac = macProdDb(c); if (mac) return mac;
     const b = await c.req.json().catch(() => ({}));
     if (typeof b.wanted !== "string" || !/^[a-z_][a-z0-9_]{0,62}$/.test(b.wanted.trim())) return c.json({ error: "wanted must be a database identifier" }, 400);
     if (typeof b.why !== "string" || !b.why.trim()) return c.json({ error: "why is required" }, 400);
@@ -720,6 +729,7 @@ export function createApp(d: ApiDeps): Hono {
     const locked = vaultGate(c); if (locked) return locked;
     const id = Number(c.req.param("id"));
     const row = getOperation(d.db, id);
+    const self = macSelfApproval(c, row?.session_id); if (self) return self;
     if (!row) return c.json({ error: "unknown proposal" }, 404);
     if (row.op === "db-onboard") {
       try { return c.json(onboarding.approve(id), 202); }
@@ -787,6 +797,21 @@ export function createApp(d: ApiDeps): Hono {
     if (isApprovalAllowed(addr, d.sshApprovalAllowExtra ?? [])) return null;
     console.warn(`SSH approval: denied (${c.req.method} ${c.req.path}) — address ${addr ?? "unknown"} is not in the allowlist`);
     return c.json({ error: "this network address has no access to SSH approvals" }, 403);
+  };
+
+  const macAddrs = d.macAddresses ?? macAddresses(undefined, undefined);
+  /** An agent in a Mac session runs on the Mac, whose tailnet address passes `approvalGate`: without this
+   *  it could approve its own srv request, operation or production SQL. A human answers it in the Mac
+   *  dialog (the listener's callback, not an approve route), on the iPhone or in the dashboard. Called
+   *  after `approvalGate`/`vaultGate`, with the session of a row found by a pure lookup: a refused call must
+   *  change nothing. Not knowing the Mac's address refuses every address (fail closed). */
+  const macSelfApproval = (c: Context, sessionId: string | null | undefined): Response | null => {
+    if (!sessionId || !isMacSession(getSession(d.db, sessionId))) return null;
+    if (!macAddrs.ok) return c.json({ error: macAddrs.reason, code: "mac-address-unknown" }, 403);
+    const addr = d.remoteAddr?.(c);
+    if (!isMacAddress(addr, macAddrs.addrs)) return null;
+    console.warn(`Mac session approval: denied (${c.req.method} ${c.req.path}) — address ${addr} is the Mac's own`);
+    return c.json({ error: MAC_SELF_APPROVAL, code: "mac-self-approval" }, 403);
   };
 
   // --- Limits and caller identity for the SSH gate ---------------------------------
@@ -894,6 +919,7 @@ export function createApp(d: ApiDeps): Hono {
   });
   app.get("/api/prod-db/:name/url", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
+    const mac = macProdDb(c); if (mac) return mac;
     const session = c.req.header("x-devbox-session")?.trim() ?? "", project = prodDbKey(session), name = c.req.param("name").trim();
     if (!/^[a-z_][a-z0-9_]{0,62}$/.test(name)) return c.json({ error: "invalid database identifier" }, 400);
     if (!d.prodCatalog) return c.json({ error: "host database catalog is not configured", code: "catalog_unconfigured" }, 503);
@@ -917,6 +943,7 @@ export function createApp(d: ApiDeps): Hono {
   });
   app.post("/api/prod-db/:name/write", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
+    const mac = macProdDb(c); if (mac) return mac;
     const session = c.req.header("x-devbox-session")?.trim() || null, name = c.req.param("name").trim();
     const body = await c.req.json().catch(() => ({}));
     if (!/^[a-z_][a-z0-9_]{0,62}$/.test(name)) return c.json({ error: "invalid database identifier" }, 400);
@@ -974,6 +1001,8 @@ export function createApp(d: ApiDeps): Hono {
   app.post("/api/prod-db/writes/:id/approve", async (c) => {
     const denied = approvalGate(c); if (denied) return denied;
     const locked = vaultGate(c); if (locked) return locked;
+    // getProposal, not writeView: writeView can flip blocked/pending and notify, and a refused call must change nothing.
+    const self = macSelfApproval(c, getProposal(d.db, Number(c.req.param("id")))?.session_id); if (self) return self;
     const id = Number(c.req.param("id")), w = writeView(id);
     if (!w || w.status !== "pending") return c.json({ error: "write is not ready for approval", write: w }, 409);
     const reason = blockedWrite(w); if (reason) return c.json({ error: reason, write: w }, 409);
@@ -2231,6 +2260,7 @@ export function createApp(d: ApiDeps): Hono {
     const session = c.req.header("x-devbox-session") || body.session || "";
     if (!session) return c.json({ error: "session required" }, 400);
     const row = getSession(d.db, session);
+    const since = grantsSince(row);
     // `target`/`server` are optional, but when present they must be strings —
     // otherwise typeof below would silently drop them and the request would pass as "no target".
     if (body.target !== undefined && typeof body.target !== "string") return c.json({ error: "target must be a string" }, 400);
@@ -2249,7 +2279,7 @@ export function createApp(d: ApiDeps): Hono {
       // Recheck the grant for THIS target (or the scope grant); the kill, though, is key-level:
       // the agent holds the key for every target, so it stays while the session is still
       // covered by another grant of the same key (keyCovered, see sshScopeGrants.ts).
-      const grant = why === "grant" ? liveGrant(d.db, session, body.title!, target, Date.now(), fromShared(session))
+      const grant = why === "grant" ? liveGrant(d.db, session, body.title!, target, Date.now(), fromShared(session), since)
         : why === "scope" && row ? liveScopeGrant(d.db, row, body.title!) : undefined;
       if (why !== "bypass" && !grant) {
         if (!keyCovered(d.db, session, body.title!)) await d.sshAgents!.kill(session, body.title!);
@@ -2274,7 +2304,7 @@ export function createApp(d: ApiDeps): Hono {
     // A shared/tainted session must not silently use a grant the owner approved earlier
     // for their agent — it asks the owner again, with a label (final review I4). A grant the owner
     // gave to such a labelled request lasts its chosen duration, but only while that share lives.
-    if (liveGrant(d.db, session, body.title, resolved.target, Date.now(), fromShared(session))) return await issue("grant", resolved.target);
+    if (liveGrant(d.db, session, body.title, resolved.target, Date.now(), fromShared(session), since)) return await issue("grant", resolved.target);
     // A key granted from the dashboard to many sessions (all, a folder, a project, a repo) —
     // same exception for shared sessions as above.
     if (!fromShared(session) && row && liveScopeGrant(d.db, row, body.title)) return await issue("scope");
@@ -2340,6 +2370,7 @@ export function createApp(d: ApiDeps): Hono {
   app.post("/api/ssh-approvals/:id/approve", async (c) => {
     const blocked = approvalGate(c); if (blocked) return blocked;
     const locked = vaultGate(c); if (locked) return locked;
+    const self = macSelfApproval(c, getApproval(d.db, c.req.param("id"))?.session_id); if (self) return self;
     const b: unknown = await c.req.json().catch(() => null);
     const now = Date.now();
     const duration = parseGrantDuration(b, now);
@@ -2378,7 +2409,7 @@ export function createApp(d: ApiDeps): Hono {
     const session = c.req.header("x-devbox-session") || "";
     const row = getApproval(d.db, id);
     if (!row) return c.json({ error: "unknown request" }, 404);
-    if (!activateApproval(d.db, id, session)) return c.json({ error: "cannot activate" }, 403);
+    if (!activateApproval(d.db, id, session, Date.now(), grantsSince(getSession(d.db, session)))) return c.json({ error: "cannot activate" }, 403);
     try {
       const { agentSock } = await d.sshAgents.activate(session, row.title);
       const current = getApproval(d.db, id);

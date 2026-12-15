@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { isAddressInCidr, isApprovalAllowed, isWideCidr, parseCidr } from "../src/network";
+import { isAddressInCidr, isApprovalAllowed, isMacAddress, isWideCidr, macAddresses, parseCidr } from "../src/network";
 
 /* ==================== parseCidr ==================== */
 
@@ -122,4 +122,41 @@ test("isWideCidr: IPv6 wider than /32 is 'wide', /32 and narrower is not", () =>
 test("isWideCidr: invalid input is false, not a throw", () => {
   expect(isWideCidr("not-a-cidr")).toBe(false);
   expect(isWideCidr("")).toBe(false);
+});
+
+/* ==================== macAddresses / isMacAddress ==================== */
+
+test("macAddresses takes the listener URL's IP and the extra list, and refuses what it cannot use", () => {
+  expect(macAddresses("http://100.64.0.10:7777", undefined)).toEqual({ ok: true, addrs: ["100.64.0.10"] });
+  expect(macAddresses("http://100.64.0.10:7777", " fd7a:115c:a1e0::10 ,100.64.0.11")).toEqual({ ok: true, addrs: ["100.64.0.10", "fd7a:115c:a1e0::10", "100.64.0.11"] });
+  expect(macAddresses("http://mac.example.ts.net:7777", undefined)).toEqual({ ok: false,
+    reason: "the Mac's own address is unknown: DEVD_LISTENER_URL names a host, not an IP; list the Mac's tailnet addresses in DEVD_MAC_ADDRS" });
+  expect(macAddresses("http://mac.example.ts.net:7777", "100.64.0.10")).toEqual({ ok: true, addrs: ["100.64.0.10"] });
+  expect(macAddresses("http://100.64.0.10:7777", "100.64.0.0/10")).toEqual({ ok: false, reason: "DEVD_MAC_ADDRS has an entry that is not an IP address: 100.64.0.0/10" });
+  expect(macAddresses(undefined, "100.64.0.10")).toEqual({ ok: false, reason: "Mac sessions are not configured: DEVD_LISTENER_URL is not set" });
+});
+
+test("macAddresses drops exact duplicates, refuses a host name in DEVD_MAC_ADDRS and an unparsable listener URL", () => {
+  expect(macAddresses("http://100.64.0.10:7777", "100.64.0.10,100.64.0.11,100.64.0.11")).toEqual({ ok: true, addrs: ["100.64.0.10", "100.64.0.11"] });
+  expect(macAddresses("http://100.64.0.10:7777", "mac.example.ts.net")).toEqual({ ok: false, reason: "DEVD_MAC_ADDRS has an entry that is not an IP address: mac.example.ts.net" });
+  expect(macAddresses("100.64.0.10:7777:x", undefined)).toEqual({ ok: false, reason: "DEVD_LISTENER_URL is not a URL: 100.64.0.10:7777:x" });
+  expect(macAddresses("", undefined)).toEqual({ ok: false, reason: "Mac sessions are not configured: DEVD_LISTENER_URL is not set" });
+});
+
+test("macAddresses unwraps a bracketed IPv6 listener host, and isMacAddress matches it", () => {
+  const r = macAddresses("http://[fd7a:115c:a1e0::10]:7777", undefined);
+  expect(r).toEqual({ ok: true, addrs: ["fd7a:115c:a1e0::10"] });
+  const addrs = r.ok ? r.addrs : [];
+  expect(isMacAddress("fd7a:115c:a1e0::10", addrs)).toBe(true);
+  expect(isMacAddress("fd7a:115c:a1e0:0:0:0:0:10", addrs)).toBe(true);
+  expect(isMacAddress("fd7a:115c:a1e0::20", addrs)).toBe(false);
+});
+
+test("isMacAddress matches the mapped IPv4 form and nothing else", () => {
+  expect(isMacAddress("::ffff:100.64.0.10", ["100.64.0.10"])).toBe(true);
+  expect(isMacAddress("100.64.0.10", ["100.64.0.10"])).toBe(true);
+  expect(isMacAddress("100.64.0.20", ["100.64.0.10"])).toBe(false);
+  expect(isMacAddress(undefined, ["100.64.0.10"])).toBe(false);
+  expect(isMacAddress(null, ["100.64.0.10"])).toBe(false);
+  expect(isMacAddress("100.64.0.10", [])).toBe(false);
 });

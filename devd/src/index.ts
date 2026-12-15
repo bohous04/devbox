@@ -48,7 +48,7 @@ import {
 import { createSshAgents } from "./sshAgent";
 import { pendingSshLabel, reapExpiredGrants } from "./sshApprovals";
 import { reapExpiredScopeGrants } from "./sshScopeGrants";
-import { isWideCidr } from "./network";
+import { isWideCidr, macAddresses } from "./network";
 import { createCriticGate } from "./criticGate";
 import type { CodexAuthDeps } from "./agentAuth";
 import { accountMountList, type ProfileDeps } from "./accountProfiles";
@@ -372,6 +372,12 @@ for (const entry of approvalAllowExtra) {
   if (isWideCidr(entry)) {
     console.warn(`⚠ DEVD_APPROVAL_ALLOW: "${entry}" is a suspiciously wide range — the SSH approval gate will be reachable from far more addresses than a single tunnel/network. Check whether that is intended.`);
   }
+}
+// A Mac session's requests are never approvable from the Mac's own addresses (macSelfApproval in api.ts).
+// Unknown addresses refuse them from every address (fail closed), so say why at startup.
+const macAddrs = macAddresses(process.env.DEVD_LISTENER_URL, process.env.DEVD_MAC_ADDRS);
+if (process.env.DEVD_MAC_URL && !macAddrs.ok) {
+  console.warn(`⚠ Mac sessions: ${macAddrs.reason} — their SSH requests can only be approved in the Mac dialog, their operations not at all`);
 }
 const prodKeyDir = mkdtempSync(join(tmpdir(), "prod-keys-"));
 // createProdKeyPath (prodKeys.ts) caches the in-flight promise, not the finished path —
@@ -1234,6 +1240,7 @@ const apiDeps: ApiDeps = {
     catch { return undefined; }
   },
   sshApprovalAllowExtra: approvalAllowExtra,
+  macAddresses: macAddrs,
 };
 if (dbTargets && readProdSecret && prodCatalog && mysqlProxyPort) {
   startMysqlProxy({ port: mysqlProxyPort, hostname: DB_PROXY_BIND, targets: dbTargets,

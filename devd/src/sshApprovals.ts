@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import type { SessionRow } from "./db";
+import { isMacSession } from "./macGate";
 import { keyCovered } from "./sshScopeGrants";
 import type { SshAgents } from "./sshAgent";
 
@@ -113,13 +115,23 @@ export function decideApproval(db: Database, id: string, d: Decision, now = Date
   return result.changes > 0;
 }
 
+/** The earliest `created_at` of an approval that may count for this session (`since` of liveGrant,
+ *  liveKeyGrant and activateApproval). Approvals are keyed by the session id and outlive the session,
+ *  and ids are reused (nextSessionId hands out the lowest free number, to VPS and Mac sessions of a
+ *  repo alike). A grant given to an earlier session with the id, possibly from the Mac's own address,
+ *  must not serve a Mac session, whose requests are never approvable from there (macSelfApproval in
+ *  api.ts). VPS rows keep counting every approval of their id: 0. */
+export function grantsSince(s: Pick<SessionRow, "host" | "created_at"> | null): number {
+  return s && isMacSession(s) ? s.created_at : 0;
+}
+
 /** One-shot activation keeps its original deadline. Permanent grants bypass
  *  only the time limit, never session ownership or the terminal revoked state. */
-export function activateApproval(db: Database, id: string, session: string | null, now = Date.now()): boolean {
+export function activateApproval(db: Database, id: string, session: string | null, now = Date.now(), since = 0): boolean {
   const result = db.query(`UPDATE ssh_approvals SET status='activated'
-    WHERE id=? AND status='approved' AND session_id IS ?
+    WHERE id=? AND status='approved' AND session_id IS ? AND created_at >= ?
       AND (grant_permanent = 1 OR COALESCE(grant_until, expires_at) > ?)`)
-    .run(id, session, now);
+    .run(id, session, since, now);
   return result.changes > 0;
 }
 
@@ -134,7 +146,7 @@ export function activateApproval(db: Database, id: string, session: string | nul
  *  never one approved earlier for the owner's own agent, and never one given to the guest of an
  *  earlier share. Otherwise only grants asked outside any share count. */
 export function liveGrant(
-  db: Database, session: string | null, title: string, target: string | null, now = Date.now(), restricted = false,
+  db: Database, session: string | null, title: string, target: string | null, now = Date.now(), restricted = false, since = 0,
 ): SshApprovalRow | undefined {
   // Asked while the container stayed tainted by an ended share: it counts until a newer share starts.
   // The live-share check does not trust created_at order alone — a clock step back could make a new
@@ -146,9 +158,9 @@ export function liveGrant(
   const scope = restricted ? `((share_id IS NOT NULL AND ${SHARE_LIVE}) OR ${askedTainted})` : `share_id IS NULL`;
   return (db.query(`SELECT * FROM ssh_approvals
     WHERE session_id IS $session AND title = $title AND target IS $target AND (grant_permanent = 1 OR grant_until > $now)
-      AND status IN ('approved','activated') AND ${scope}
+      AND status IN ('approved','activated') AND ${scope} AND created_at >= $since
     ORDER BY grant_permanent DESC, grant_until DESC LIMIT 1`)
-    .get({ $session: session, $title: title, $target: target, $now: now }) as SshApprovalRow | null) ?? undefined;
+    .get({ $session: session, $title: title, $target: target, $now: now, $since: since }) as SshApprovalRow | null) ?? undefined;
 }
 
 /** A grant asked under a share counts only while that share is live (final review I4); `$now` must be bound. */
@@ -159,12 +171,12 @@ const SHARE_LIVE = `(share_id IS NULL OR share_id IN (SELECT id FROM terminal_sh
  *  that KILLS the per-session ssh-agent must use this, not liveGrant: the agent
  *  holds the key, not a target, so killing it while another target's grant for the
  *  same key is still live would break that live grant. */
-export function liveKeyGrant(db: Database, session: string | null, title: string, now = Date.now()): SshApprovalRow | undefined {
+export function liveKeyGrant(db: Database, session: string | null, title: string, now = Date.now(), since = 0): SshApprovalRow | undefined {
   return (db.query(`SELECT * FROM ssh_approvals
     WHERE session_id IS $session AND title = $title AND (grant_permanent = 1 OR grant_until > $now)
-      AND status IN ('approved','activated') AND ${SHARE_LIVE}
+      AND status IN ('approved','activated') AND ${SHARE_LIVE} AND created_at >= $since
     ORDER BY grant_permanent DESC, grant_until DESC LIMIT 1`)
-    .get({ $session: session, $title: title, $now: now }) as SshApprovalRow | null) ?? undefined;
+    .get({ $session: session, $title: title, $now: now, $since: since }) as SshApprovalRow | null) ?? undefined;
 }
 
 export function listGrants(db: Database, now = Date.now()): SshApprovalRow[] {
