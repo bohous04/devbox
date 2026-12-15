@@ -2,8 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { MacStartRequest } from "../../shared/macHost";
-import { realRunner, type Runner } from "../src/git";
-import { MacHostError } from "../src/git";
+import { MacHostError, realRunner, type Runner } from "../src/git";
 import { CODEX_TITLE, loginShellPath } from "../src/macSessions";
 import {
   callOpts, calls, cfg, claudeBin, claudePool, codexBin, codexPool, commandOf, envOf, fake, git, gitBin, host, launcher, makeHost, newSession, origin,
