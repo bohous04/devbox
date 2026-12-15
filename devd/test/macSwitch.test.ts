@@ -116,6 +116,18 @@ test("an account the pool does not know is logged and leaves the lease; the list
   expect(leases(db)).toEqual([["acc1", null]]);
 });
 
+test("a listener error that names no account is logged with its code and leaves the lease; the error still reaches the caller", async () => {
+  const { db, mac, deps } = setup();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    mac.error = new ListenerError(404, "no session", "no-session");
+    await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
+    expect(logged.mock.calls.map((c) => String(c[0]))).toEqual([
+      `mac switch of ${MAC.id}: the listener's no-session names no account the session runs on; the lease stays on acc1`]);
+  } finally { logged.mockRestore(); }
+  expect(leases(db)).toEqual([["acc1", null]]);
+});
+
 test("a lease write that fails while a failed switch is recorded is logged and never hides the listener's error", async () => {
   const { db, mac, deps } = setup();
   mac.error = new ListenerError(500, "after the relaunch", "did-not-return", undefined, "acc2");

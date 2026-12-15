@@ -96,7 +96,11 @@ function moveLease(db: Database, s: SessionRow, accountId: string, now: number):
 // A failed switch names the account the listener's session record holds when it answered: a failure after the relaunch
 // leaves the session on the new account. The lease follows that record; recording it must not hide the listener's error.
 function recordFailedSwitch(db: Database, s: SessionRow, e: ListenerError, current: string | null, now: number): void {
-  if (e.accountId === undefined || e.accountId === current) return;
+  if (e.accountId === undefined) {
+    console.error(`mac switch of ${s.id}: the listener's ${e.code ?? e.status} names no account the session runs on; the lease stays on ${current ?? "none"}`);
+    return;
+  }
+  if (e.accountId === current) return;
   if (!getAccount(db, e.accountId)) {
     console.error(`mac switch of ${s.id}: the listener says the session runs on account "${e.accountId}", which is no pool account; the lease stays on ${current ?? "none"}`);
     return;
