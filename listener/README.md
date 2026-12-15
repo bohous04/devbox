@@ -28,12 +28,14 @@ A failed start undoes every step. `GET /sessions` lists the running `dev-*` tmux
 the token. Setup (config keys, one login per pool account): [docs/mac.md](../docs/mac.md#8-mac-sessions).
 
 A start with `continue: {branch, head, adoptWorktree, resume | handoff}` continues an ended session on its branch,
-at the commit it ended on (`head`), with no fetch; `base` in the answer is that commit and `continued` says where it
-runs (the first that applies):
+at the commit it ended on (`head`, 40- or 64-hex), with no fetch; `base` in the answer is the commit it continues on
+and `continued` says where it runs (the first that applies):
 
 - `kept-worktree` (`adoptWorktree`): the ended session's kept worktree `<worktreeRoot>/<name>` (`name` is the branch
-  without `session/`), taken over in place with its uncommitted files. One that is gone, no longer a worktree of the
-  repo, or on another branch is refused 409 `kept-worktree-changed`.
+  without `session/`), taken over in place with its uncommitted files. Its HEAD is `head`, or a later commit on top
+  of it (the owner committed there by hand; `base` is then that commit). One that is gone, no longer a worktree of
+  the repo, on another branch, or at a commit that does not follow `head` (both named) is refused 409
+  `kept-worktree-changed`.
 - `branch`: the branch is still at `head`, checked out nowhere, and `<worktreeRoot>/<name>` is free: a new worktree of
   that name on it.
 - `set-aside-copy`: a later session of the same number took the branch name and set the ended branch aside as

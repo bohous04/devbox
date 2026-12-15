@@ -332,15 +332,30 @@ A Mac Codex session has no account switch.
 this Mac:
 
 - on the session's own branch when it is still at the commit the session ended on; when a later
-  session has taken the branch name, on a new `session/<repo>-<n>` branch cut from the set-aside
-  copy at that commit;
-- in the session's kept worktree when there is one, so its uncommitted files are there;
+  session has taken the branch name, on the new session's own branch, `session/<worktree name>`
+  (`<repo>-<n>`, `<repo>-<project>-<n>` when that name is taken, `<repo>-mac-<n>` for
+  a local folder), cut from the set-aside copy at that commit;
+- in the session's kept worktree when there is one, so its uncommitted files are there; commits
+  made there by hand since the end are kept;
 - with `--resume` when the conversation is still on this Mac, otherwise as a handoff whose
   first message names the transcript file.
 
-Continuing in the other agent (Claude to Codex or back) is always a handoff. Mac sessions ended
-before this release recorded no commit and cannot be continued on their branch: Continue is
-still shown for them and refuses with the reason.
+Continuing in the other agent (Claude to Codex or back) is always a handoff. So is a Codex
+conversation that ran in another account than the one the new session gets: the handoff names
+both accounts. Mac sessions ended before this release recorded no commit and cannot be continued
+on their branch: Continue is still shown for them and refuses with the reason.
+
+Continue is refused, with nothing started, when:
+
+- the session's branch is not a session branch (`session/...`);
+- the branch has moved since the end or is gone, and no set-aside copy is at the commit the
+  session ended on (`branch-gone`);
+- the branch is at that commit but is checked out in another worktree (`branch-in-use`), or a
+  folder of the worktree's name is already there (`worktree-exists`);
+- the kept worktree is gone, no longer a worktree of the repo, on another branch, or at a commit
+  that does not follow the one the session ended on (`kept-worktree-changed`, naming both
+  commits);
+- a running session already took the kept worktree over (end that session first).
 
 ## Where things live on the Mac
 
