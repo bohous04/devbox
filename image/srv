@@ -10,15 +10,18 @@
 set -euo pipefail
 
 DEVD="${DEVD_URL:-http://host.docker.internal:4300}"
-# Override only for tests (fake unix socket) — the production default does not change.
+# A container uses the default; tests point it at a fake socket; a Mac session sets it to its relay socket.
 SOCK="${SRV_AGENT_SOCK:-/run/devd/ssh-agent.sock}"
 SESSION="${DEVD_SESSION_ID:-}"
+# A Mac session proves itself with its secret; a container sends none. Never empty (bash 3.2 + set -u).
+session_hdr=(-H "x-devbox-session: $SESSION")
+[ -z "${DEVBOX_SESSION_SECRET:-}" ] || session_hdr+=(-H "x-devbox-session-secret: $DEVBOX_SESSION_SECRET")
 
 if [ "$#" -eq 0 ]; then
   echo "SSH keys available from 1Password (via devd):"
   # The header is required here too, not just for POST: listing key names is allowed only for a running
   # devbox session, not any container on the host (devd `sessionGate`).
-  keys="$(curl -fsS -m 15 -H "x-devbox-session: $SESSION" "$DEVD/api/op/ssh-keys" 2>/dev/null || true)"
+  keys="$(curl -fsS -m 15 "${session_hdr[@]}" "$DEVD/api/op/ssh-keys" 2>/dev/null || true)"
   if ! printf '%s' "$keys" | jq -e '.keys' >/dev/null 2>&1; then
     echo "  ⚠ devd/1Password unavailable (or not configured)." >&2; exit 1
   fi
@@ -84,7 +87,8 @@ fi
 # replaced with "-p <port> <user>@<host>" from the config. An unknown word without "@" is
 # sent as a raw $target unchanged (devd normalizes it itself).
 server=""; target_body=""
-exec_args=("${args[@]}")
+# An empty array is "unbound" under set -u in bash 3.2.
+exec_args=(${args[@]+"${args[@]}"})
 if [ -n "$target" ]; then
   case "$target" in
     *@*)
@@ -92,7 +96,7 @@ if [ -n "$target" ]; then
       [ -n "$port_opt" ] && target_body="$target_body:$port_opt"
       ;;
     *)
-      keys="$(curl -fsS -m 15 -H "x-devbox-session: $SESSION" "$DEVD/api/op/ssh-keys" 2>/dev/null || true)"
+      keys="$(curl -fsS -m 15 "${session_hdr[@]}" "$DEVD/api/op/ssh-keys" 2>/dev/null || true)"
       match="$(printf '%s' "$keys" | jq -c --arg t "$title" --arg n "$target" \
         '[.keys[]? | select(.title==$t) | .servers[]? | select(.name==$n)][0] // empty' 2>/dev/null || true)"
       if [ -n "$match" ]; then
@@ -126,7 +130,7 @@ tmpfile="$(mktemp)"
 trap 'rm -f "$tmpfile"' EXIT
 
 resp="$(curl -sS -m 20 -o "$tmpfile" -w '%{http_code}' -X POST "$DEVD/api/ssh-approvals" \
-  -H 'content-type: application/json' -H "x-devbox-session: $SESSION" -d "$req" || echo 000)"
+  -H 'content-type: application/json' "${session_hdr[@]}" -d "$req" || echo 000)"
 body="$(cat "$tmpfile" 2>/dev/null || true)"; rm -f "$tmpfile"
 
 case "$resp" in
@@ -149,7 +153,7 @@ case "$resp" in
     esac
     # without -f: on an error status (403/502/…) we want the body with .error, not empty output
     act="$(curl -sS -m 20 -X POST "$DEVD/api/ssh-approvals/$id/activate" \
-      -H 'content-type: application/json' -H "x-devbox-session: $SESSION" || true)"
+      -H 'content-type: application/json' "${session_hdr[@]}" || true)"
     if [ -z "$(printf '%s' "$act" | jq -r '.agentSock // empty')" ]; then
       echo "✗ failed to activate the key: $(printf '%s' "$act" | jq -r '.error // "unknown error"')" >&2
       exit 1

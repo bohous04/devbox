@@ -1,0 +1,3 @@
+#!/bin/sh
+# A Mac session's srv is the container's: one CLI and one approval flow. /bin/bash pins the shell, image/srv is 3.2-safe.
+exec /bin/bash "$(dirname "$0")/../../image/srv" "$@"

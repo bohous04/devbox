@@ -63,7 +63,7 @@ function fakeDevd(keys: KeyFixture[]) {
 }
 
 async function runSrv(args: string[], env: Record<string, string>) {
-  const p = Bun.spawn(["bash", SRV, ...args], {
+  const p = Bun.spawn([process.env.SRV_TEST_BASH ?? "bash", SRV, ...args], {
     env: { ...process.env, ...env },
     stdout: "pipe",
     stderr: "pipe",
@@ -196,4 +196,101 @@ test("-l user and glued -luser with a host without '@' → target user@host[:por
 
 test("explicit user@host wins over -l", async () => {
   expect((await postedTarget(["-l", "deploy", "root@1.2.3.4"])).body.target).toBe("root@1.2.3.4");
+});
+
+const ID = "ap-1";
+
+// Fake devd with the 202 flow (create → poll → activate) that records every request's headers.
+// fakeDevd above stays as it is: its 200 answer is what the older tests rely on.
+function fakeDevdFlow() {
+  const headers: { path: string; "x-devbox-session": string | null; "x-devbox-session-secret": string | null }[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      const url = new URL(req.url);
+      headers.push({
+        path: url.pathname,
+        "x-devbox-session": req.headers.get("x-devbox-session"),
+        "x-devbox-session-secret": req.headers.get("x-devbox-session-secret"),
+      });
+      if (req.method === "POST" && url.pathname === "/api/ssh-approvals") return Response.json({ id: ID }, { status: 202 });
+      if (req.method === "GET" && url.pathname === `/api/ssh-approvals/${ID}`) return Response.json({ status: "approved" });
+      if (req.method === "POST" && url.pathname === `/api/ssh-approvals/${ID}/activate`) return Response.json({ agentSock: "/fake/agent.sock" });
+      return new Response("not found", { status: 404 });
+    },
+  });
+  cleanups.push(() => server.stop(true));
+  return { url: `http://127.0.0.1:${server.port}`, headers };
+}
+
+test("with DEVBOX_SESSION_SECRET every session call carries it next to the session id", async () => {
+  const d = fakeDevdFlow();
+  const sock = fakeAgentSocket();
+  const r = await runSrv(["shop", "--why", "deploy", "root@host.test"], {
+    DEVD_URL: d.url, DEVD_SESSION_ID: "dev-mac-notes", DEVBOX_SESSION_SECRET: "s3", SRV_AGENT_SOCK: sock,
+    PATH: `${fakeSshBinDir()}:${process.env.PATH}`,
+  });
+  expect(r.code).toBe(0);
+  const session = d.headers.filter((x) => x.path !== `/api/ssh-approvals/${ID}`);
+  expect(session.map((x) => x.path)).toEqual(["/api/ssh-approvals", `/api/ssh-approvals/${ID}/activate`]);
+  for (const h of session) {
+    expect([h["x-devbox-session"], h["x-devbox-session-secret"]]).toEqual(["dev-mac-notes", "s3"]);
+  }
+});
+
+test("the key listing and the alias lookup carry the secret too", async () => {
+  const { url, posted } = fakeDevd(SERVERS);
+  const headers: (string | null)[] = [];
+  const spy = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      if (new URL(req.url).pathname === "/api/op/ssh-keys") headers.push(req.headers.get("x-devbox-session-secret"));
+      return fetch(url + new URL(req.url).pathname, { method: req.method, body: req.method === "POST" ? req.body : undefined });
+    },
+  });
+  cleanups.push(() => spy.stop(true));
+  const env = { DEVD_URL: `http://127.0.0.1:${spy.port}`, DEVD_SESSION_ID: "dev-mac-notes", DEVBOX_SESSION_SECRET: "s3" };
+  expect((await runSrv([], env)).code).toBe(0);
+  const r = await runSrv(["shop", "--why", "x", "shop-root"], { ...env, SRV_AGENT_SOCK: fakeAgentSocket(), PATH: `${fakeSshBinDir()}:${process.env.PATH}` });
+  expect(r.code).toBe(0);
+  expect(posted).toHaveLength(1);
+  expect(headers).toEqual(["s3", "s3"]);
+});
+
+test("without it (a container) no secret header is sent", async () => {
+  const d = fakeDevdFlow();
+  const r = await runSrv(["shop", "--why", "deploy", "root@host.test"], {
+    DEVD_URL: d.url, DEVD_SESSION_ID: "dev-acme-web", DEVBOX_SESSION_SECRET: "", SRV_AGENT_SOCK: fakeAgentSocket(),
+    PATH: `${fakeSshBinDir()}:${process.env.PATH}`,
+  });
+  expect(r.code).toBe(0);
+  expect(d.headers.length).toBe(3);
+  for (const h of d.headers) expect(h["x-devbox-session-secret"]).toBeNull();
+  expect(d.headers[0]!["x-devbox-session"]).toBe("dev-acme-web");
+});
+
+test("a request with no target and no ssh arguments ends with the connect hint", async () => {
+  const { url } = fakeDevd(SERVERS);
+  const sock = fakeAgentSocket();
+  const r = await runSrv(["shop", "--why", "x"], { DEVD_URL: url, DEVD_SESSION_ID: "dev-mac-notes", SRV_AGENT_SOCK: sock });
+  expect(r.stderr).toBe("");
+  expect(r.code).toBe(0);
+  expect(r.stdout.trimEnd().split("\n").pop()).toBe(`Now connect: SSH_AUTH_SOCK=${sock} ssh user@host`);
+});
+
+test("the Mac wrapper runs the same script", async () => {
+  const wrapper = join(import.meta.dir, "..", "..", "listener", "session-bin", "srv");
+  const { url } = fakeDevd(SERVERS);
+  const env = { ...process.env, DEVD_URL: url, DEVD_SESSION_ID: "dev-mac-notes", SRV_AGENT_SOCK: fakeAgentSocket() };
+  const run = async (cmd: string[]) => {
+    const p = Bun.spawn(cmd, { env, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    return { stdout, stderr, code };
+  };
+  const direct = await run(["/bin/bash", SRV]);
+  const viaWrapper = await run([wrapper]);
+  expect(viaWrapper.code).toBe(0);
+  expect(viaWrapper.stdout).toContain("shop-root  root@192.0.2.11:22");
+  expect(viaWrapper).toEqual(direct);
+  expect((await run([wrapper, "shop"])).code).toBe(2);
 });
