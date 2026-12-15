@@ -454,8 +454,9 @@ export class MacSessionHost {
   }
 
   /** Replaces the pane's process with Claude on `profile`, resuming conversation `resume`, then makes the session's own
-   *  environment match, so a later pane of the session starts on the same account. */
-  relaunchClaude(id: string, x: { profile: string; env: Record<string, string>; mcpConfig: string; resume: string }): Promise<void> {
+   *  environment match, so a later pane of the session starts on the same account. `timeoutMs`: per tmux call, so a
+   *  hung tmux cannot hold the session's switch (and its busy entry) open. */
+  relaunchClaude(id: string, x: { profile: string; env: Record<string, string>; mcpConfig: string; resume: string; timeoutMs: number }): Promise<void> {
     return guarded(async () => {
       this.checkId(id);
       const session = this.readSession(id);
@@ -467,11 +468,11 @@ export class MacSessionHost {
       // everything else (the session id, its secret, PATH) the new process takes from the session's environment.
       const r = await this.d.run(this.tmux("respawn-pane", "-k", "-t", `=${macTmuxName(id)}:`, "-c", session.worktree,
         ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
-        "/bin/sh", this.launcher, ...this.claudeArgv(settings, x.mcpConfig), "--resume", x.resume));
+        "/bin/sh", this.launcher, ...this.claudeArgv(settings, x.mcpConfig), "--resume", x.resume), { timeoutMs: x.timeoutMs });
       if (r.code !== 0) throw new MacHostError(500, "tmux-failed", `tmux respawn-pane failed: ${r.stderr.trim()}`);
       // Only after the respawn: a failed one leaves the session's environment as it was.
       for (const [k, v] of Object.entries(env)) {
-        const e = await this.d.run(this.tmux("set-environment", "-t", `=${macTmuxName(id)}`, k, v));
+        const e = await this.d.run(this.tmux("set-environment", "-t", `=${macTmuxName(id)}`, k, v), { timeoutMs: x.timeoutMs });
         if (e.code !== 0) throw new SessionEnvError(`tmux set-environment ${k} failed: ${e.stderr.trim()}`);
       }
     });

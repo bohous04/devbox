@@ -43,13 +43,14 @@ The Chat view of a Mac session (devd's tmux mirror), all with the token:
   account in its own pane. It types `/exit` only into an idle Claude with an empty prompt, reads the conversation id
   from Claude's exit banner, relaunches the pane on the account's profile with `--resume` of that id (answering the
   resume dialog with the full session) and answers `{outcome: "restarted" | "already-on-account", conversationId}`
-  once the new Claude reports the conversation. Errors: 409 `agent-busy` / `pane-busy` / `terminal-has-draft` /
-  `agent-waiting-in-terminal` / `no-agent` / `conversation-unknown` / `nothing-to-resume` / `profile-missing` /
-  `profile-projects` / `wrong-agent` (Codex) / `did-not-exit` / `unknown-session` / `switch-in-progress` /
-  `start-in-progress` / `end-in-progress`, 500
-  `did-not-return` / `stuck-on-dialog` / `tmux-failed`. Everything before `/exit` refuses with nothing typed; the
-  whole switch stays within 120 s. While it runs, a typed message or an end of the session is refused
-  (`switch-in-progress`).
+  once the new Claude is back idle on the conversation with no dialog open. Errors: 409 `agent-busy` / `pane-busy` /
+  `terminal-has-draft` / `agent-waiting-in-terminal` / `terminal-not-ready` / `terminal-scrolled` / `pane-changed` /
+  `no-agent` / `conversation-unknown` / `nothing-to-resume` / `profile-missing` / `profile-projects` / `wrong-agent`
+  (Codex) / `did-not-exit` / `unknown-session` / `switch-in-progress` / `start-in-progress` / `end-in-progress`, 500
+  `did-not-return` / `stuck-on-dialog` / `tmux-failed` / `ps-failed` / `fs-failed`, 502 `probe-failed`. Everything
+  before `/exit` refuses with nothing typed. No wait starts after 120 s and every call is cut to the time left (at
+  least 1 s), so the switch ends a few seconds after 120 s at most, inside devd's 150 s timeout. While it runs, a typed
+  message or an end of the session is refused (`switch-in-progress`).
 
 For `srv`, the listener dials devd's `/api/sessions/<id>/ssh-agent` for each Mac session's socket
 (`~/.devbox/sessions/<id>/ssh-agent.sock`) and relays ssh-agent bytes; no key reaches the Mac.

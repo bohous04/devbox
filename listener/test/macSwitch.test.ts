@@ -2,8 +2,8 @@ import { beforeEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { MacSwitchRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
-import { MacAccountSwitch, SWITCH_WAIT } from "../src/macSwitch";
-import { cfg, claudeBin, claudePool, fake, host, launcher, req, run, sessionsDir, tmuxBin, tmuxCalls, useMacHostFixture, wtRoot } from "./helpers/macHostFixture";
+import { MacAccountSwitch, MIN_CALL_MS, SWITCH_WAIT } from "../src/macSwitch";
+import { callOpts, calls, cfg, claudeBin, claudePool, fake, host, launcher, req, run, sessionsDir, tmuxBin, tmuxCalls, useMacHostFixture, wtRoot } from "./helpers/macHostFixture";
 
 useMacHostFixture();
 
@@ -29,7 +29,9 @@ const EXIT_DIALOG = "Background tasks are still running.\n❯ 1. Exit and stop t
 
 let clock: number, sleeps: number;
 let mirror: { answers: unknown[]; paneMs: number; gate: Promise<void> | null; ready: MacTypeResult; readyCalls: [string, Omit<MacTypeRequest, "text">][];
-  pane(id: string): Promise<unknown>; paneReady(id: string, x: Omit<MacTypeRequest, "text">): Promise<MacTypeResult> };
+  paneTimeouts: number[]; pane(id: string, timeoutMs: number): Promise<unknown>; paneReady(id: string, x: Omit<MacTypeRequest, "text">): Promise<MacTypeResult> };
+// How long each tmux or ps call takes on the fake clock (cut to the call's timeout, as the runner kills it then).
+let callCost: number;
 // The pane: the history (-S) capture shows `before` until Claude exited and `after` once it did; a viewport capture takes
 // the next of `viewport` (the last one stays). `exits`: whether /exit + Enter ends Claude.
 let screens: { before: string; after: string; viewport: string[] };
@@ -59,12 +61,13 @@ function answerTmux(cmd: string[]) {
 }
 
 beforeEach(async () => {
-  clock = 1_000_000; sleeps = 0;
+  clock = 1_000_000; sleeps = 0; callCost = 0;
   mirror = {
-    answers: [PANE(20), PANE(30)], paneMs: 0, gate: null, ready: { ok: true }, readyCalls: [],
-    async pane() {
+    answers: [PANE(20), PANE(30)], paneMs: 0, gate: null, ready: { ok: true }, readyCalls: [], paneTimeouts: [],
+    async pane(_id, timeoutMs) {
       if (this.gate) await this.gate;
-      clock += this.paneMs;
+      this.paneTimeouts.push(timeoutMs);
+      clock += Math.min(this.paneMs, timeoutMs);
       return this.answers.length > 1 ? this.answers.shift() : this.answers[0];
     },
     async paneReady(id, x) { this.readyCalls.push([id, x]); return this.ready; },
@@ -77,7 +80,9 @@ beforeEach(async () => {
   mkdirSync(join(cfg.claudeProjectsDir, "-wt"), { recursive: true });
   writeFileSync(join(cfg.claudeProjectsDir, "-wt", `${SID}.jsonl`), '{"type":"user"}\n');
   tmuxCalls.length = 0;
-  fake.intercept = (cmd) => {
+  fake.intercept = (cmd, o) => {
+    // Only the switch times its calls; the host's own (an end's kill-session) take no time here.
+    if (o?.timeoutMs !== undefined) clock += Math.min(callCost, o.timeoutMs);
     if (cmd[0] === tmuxBin) return answerTmux(cmd);
     if (cmd[0] === cfg.psBin) return tmux.exited ? { code: 1, stdout: "", stderr: "" } : { code: 0, stdout: "   20\n", stderr: "" };
     return undefined;
@@ -141,8 +146,8 @@ test("a busy or waiting agent refuses the switch before anything is typed", asyn
 });
 
 test("a missing or unlinked target profile, a Codex session, an unknown session or a pane in copy mode refuses before anything is typed", async () => {
-  const refused = async (id: string, r: MacSwitchRequest, status: number, code: string) => {
-    await expect(sw.switchAccount(id, r)).rejects.toMatchObject({ status, code });
+  const refused = async (id: string, r: MacSwitchRequest, status: number, code: string, message?: string) => {
+    await expect(sw.switchAccount(id, r)).rejects.toMatchObject({ status, code, ...(message ? { message } : {}) });
     expect(tmux.sent).toEqual([]);
     expect(respawned()).toBe(false);
     expect(sessionJson().accountId).toBe("acc1");
@@ -156,8 +161,7 @@ test("a missing or unlinked target profile, a Codex session, an unknown session 
   mkdirSync(codexDir, { mode: 0o700 });
   writeFileSync(join(codexDir, "session.json"), JSON.stringify({ id: "dev-mac-codex", repoPath: "/r", worktree: join(wtRoot, "codex-1"),
     branch: "session/codex-1", tmux: "dev-mac-codex", agent: "codex", accountId: "acc1" }));
-  await expect(sw.switchAccount("dev-mac-codex", REQ_ACC2)).rejects.toMatchObject({ status: 409, code: "wrong-agent",
-    message: "Codex account switching is not available for Mac sessions" });
+  await refused("dev-mac-codex", REQ_ACC2, 409, "wrong-agent", "Codex account switching is not available for Mac sessions");
 
   await refused("dev-none", REQ_ACC2, 404, "no-session");
 
@@ -309,6 +313,41 @@ test("every wait is measured by the clock: a slow pane probe ends in did-not-ret
   expect(clock - t0).toBeLessThanOrEqual(SWITCH_WAIT.totalMs);
   // Counted in steps, 60 waits of 11 s each would have run for 11 minutes.
   expect(sleeps).toBeLessThan(SWITCH_WAIT.returnMs / SWITCH_WAIT.stepMs);
+});
+
+test("a resume dialog that shows up after the new Claude named the conversation is answered before restarted", async () => {
+  screens.viewport = ["", DIALOG(false), DIALOG(true), ""];
+  expect(await sw.switchAccount(ID, REQ_ACC2)).toEqual({ outcome: "restarted", conversationId: SID });
+  expect(tmux.sent).toEqual([["-l", "/exit"], ["Enter"], ["Down"], ["Enter"]]);
+});
+
+test("a resume dialog that shows up after the conversation was named and never clears is stuck-on-dialog, never restarted", async () => {
+  screens.viewport = ["", DIALOG(false), DIALOG(true)];
+  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 500, code: "stuck-on-dialog" });
+  expect(tmux.sent).toEqual([["-l", "/exit"], ["Enter"], ["Down"], ["Enter"]]);
+});
+
+test("restarted needs the conversation seen first, then an idle Claude and no dialog in a later viewport", async () => {
+  mirror.answers = [PANE(20), PANE(30, "busy"), PANE(30, "busy"), PANE(30)];
+  expect(await sw.switchAccount(ID, REQ_ACC2)).toEqual({ outcome: "restarted", conversationId: SID });
+  // Pre-check, then busy, busy, idle: restarted only on the fourth probe.
+  expect(mirror.paneTimeouts.length).toBe(4);
+  expect(tmux.sent).toEqual([["-l", "/exit"], ["Enter"]]);
+});
+
+test("a switch whose calls are slow stops at its budget: every call and sleep is cut to the time left", async () => {
+  callCost = 9_000; mirror.paneMs = 10_000; mirror.answers = [PANE(20), NO_CLAUDE];
+  const t0 = clock, from = calls.length;
+  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 500, code: "did-not-return" });
+  // At most two calls (a capture and a probe) can start in the last moment, each cut to MIN_CALL_MS.
+  expect(clock - t0).toBeLessThanOrEqual(SWITCH_WAIT.totalMs + 2 * MIN_CALL_MS);
+  const own = calls.map((c, i) => [c, callOpts[i]] as const).slice(from).filter(([c]) => c[0] === tmuxBin || c[0] === cfg.psBin);
+  // Every tmux and ps call of the switch, the respawn and set-environment included, has a timeout.
+  expect(own.every(([, o]) => typeof o?.timeoutMs === "number")).toBe(true);
+  expect(own.some(([c]) => c.includes("respawn-pane"))).toBe(true);
+  const timeouts = [...own.map(([, o]) => o!.timeoutMs!), ...mirror.paneTimeouts];
+  expect(Math.max(...timeouts)).toBeLessThanOrEqual(10_000);
+  expect(Math.min(...timeouts)).toBeLessThan(10_000);
 });
 
 test("a second switch of the same session is refused while one runs; an end and a start are refused too, and the session reads as switching", async () => {

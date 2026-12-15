@@ -25,7 +25,7 @@ export let calls: string[][], callOpts: (Parameters<Runner>[1])[], tmuxCalls: st
  *  passes it on); every command is recorded either way. */
 export const fake: {
   tmuxFails: boolean; tmuxList: string | null; afterRun: ((cmd: string[]) => void) | null;
-  intercept: ((cmd: string[]) => RunResult | undefined) | null;
+  intercept: ((cmd: string[], o: Parameters<Runner>[1]) => RunResult | undefined) | null;
   relayOpenError: MacHostError | null; relayAtClose: (() => void) | null;
 } = { tmuxFails: false, tmuxList: "", afterRun: null, intercept: null, relayOpenError: null, relayAtClose: null };
 
@@ -55,7 +55,7 @@ function fakeTmux(cmd: string[]): RunResult {
 export const run: Runner = async (cmd, o) => {
   calls.push(cmd); callOpts.push(o);
   if (cmd[0] === tmuxBin) tmuxCalls.push(cmd);
-  const answer = fake.intercept?.(cmd);
+  const answer = fake.intercept?.(cmd, o);
   if (answer) return answer;
   if (cmd[0] === tmuxBin) return fakeTmux(cmd);
   if (cmd[0] === codexBin || cmd[0] === claudeBin || cmd[0] === "/bin/zsh") throw new Error(`must not run in tests: ${cmd.join(" ")}`);

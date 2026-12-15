@@ -544,6 +544,27 @@ describe("end, changes, copyModeCancel", () => {
     expect(existsSync(join(sessionsDir, id))).toBe(false);
   });
 
+  test("a start of an id whose end is running is refused (end-in-progress)", async () => {
+    const end = host.end(id, { force: true, keepWorktree: false });
+    await expect(host.start(req())).rejects.toMatchObject({ status: 409, code: "end-in-progress" });
+    expect(await end).toEqual({ keptWorktree: null, head: tip() });
+    expect(tmuxCalls.some((c) => c[4] === "new-session")).toBe(false);
+  });
+
+  test("two ends of the same id run one after the other: the second finds the session already ended", async () => {
+    const from = calls.length;
+    const [first, second] = await Promise.all([host.end(id, { force: true, keepWorktree: false }), host.end(id, { force: true, keepWorktree: false })]);
+    expect(first).toEqual({ keptWorktree: null, head: tip() });
+    expect(second).toEqual({ keptWorktree: null, head: null });
+    expect(killed()).toHaveLength(1);
+    // The second asked tmux only after the first had removed the worktree.
+    const ended = calls.slice(from);
+    const removed = ended.findIndex((c) => c.includes("worktree") && c.includes("remove"));
+    const asked = ended.findIndex((c) => c[0] === tmuxBin && c[4] === "has-session");
+    expect(removed).toBeGreaterThan(-1);
+    expect(asked).toBeGreaterThan(removed);
+  });
+
   test("end after an in-flight start that failed still ends cleanly", async () => {
     await host.end(id, { force: true, keepWorktree: false });
     fake.tmuxFails = true;

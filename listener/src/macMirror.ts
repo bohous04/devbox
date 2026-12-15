@@ -104,10 +104,10 @@ export function findClaudeTranscript(projectsDir: string, id: string): string | 
 export class MacMirror {
   constructor(private readonly d: { cfg: MacConfig; run: Runner; session: (id: string) => MacSessionInfo | null; switching: (id: string) => boolean }) {}
 
-  /** MAC_MIRROR_LOCATE's output for the session's pane. */
-  pane(id: string): Promise<unknown> {
+  /** MAC_MIRROR_LOCATE's output for the session's pane. `timeoutMs`: a caller with less time left cuts the probe short. */
+  pane(id: string, timeoutMs = LOCATE_MS): Promise<unknown> {
     return guarded(async () => {
-      const r = await this.d.run([this.d.cfg.pythonBin, "-I", "-c", MAC_MIRROR_LOCATE, macTmuxName(id)], { env: this.probeEnv(id), timeoutMs: LOCATE_MS });
+      const r = await this.d.run([this.d.cfg.pythonBin, "-I", "-c", MAC_MIRROR_LOCATE, macTmuxName(id)], { env: this.probeEnv(id), timeoutMs: Math.min(timeoutMs, LOCATE_MS) });
       if (r.code !== 0) throw probeFailed("pane probe", r);
       return parsed("pane probe", r.stdout);
     });
@@ -134,10 +134,10 @@ export class MacMirror {
 
   /** The send's checks without the send (MAC_MIRROR_READY): whether the pane still runs that process, shows its empty
    *  prompt and waits for nobody; `{error}` names why not. */
-  paneReady(id: string, x: Omit<MacTypeRequest, "text">): Promise<MacTypeResult> {
+  paneReady(id: string, x: Omit<MacTypeRequest, "text">, timeoutMs = LOCATE_MS): Promise<MacTypeResult> {
     return guarded(async () => {
       const r = await this.d.run([this.d.cfg.pythonBin, "-I", "-c", MAC_MIRROR_READY, macTmuxName(id), String(x.pid), x.agents.join(","), x.start, x.kind, x.thread],
-        { env: this.probeEnv(id), timeoutMs: LOCATE_MS });
+        { env: this.probeEnv(id), timeoutMs: Math.min(timeoutMs, LOCATE_MS) });
       if (r.code !== 0) throw probeFailed("ready probe", r);
       const out = parsed("ready probe", r.stdout);
       if (isObject(out) && out.ok === true) return { ok: true };
