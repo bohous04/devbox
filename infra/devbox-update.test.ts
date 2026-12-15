@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ciVerdict, planFor, update, type CiState, type DeployState, type Deps, type Proc } from "./devbox-update";
@@ -16,10 +17,15 @@ function fixture() {
   sh(["git", "init", "-q", "--bare", "-b", "main", origin]);
   sh(["git", "clone", "-q", origin, work]);
   writeFileSync(join(work, "README.md"), "v1\n");
+  writeFileSync(join(work, ".bun-version"), "1.4.2\n");
   sh(["git", "add", "-A"], work); sh(["git", "commit", "-q", "-m", "v1"], work); sh(["git", "push", "-q", "origin", "HEAD:main"], work);
   sh(["git", "clone", "-q", "-b", "main", origin, server]);
-  const push = (files: Record<string, string>) => {
-    for (const [f, c] of Object.entries(files)) { mkdirSync(join(work, f, ".."), { recursive: true }); writeFileSync(join(work, f), c); }
+  /** null deletes the file. */
+  const push = (files: Record<string, string | null>) => {
+    for (const [f, c] of Object.entries(files)) {
+      if (c === null) { rmSync(join(work, f)); continue; }
+      mkdirSync(join(work, f, ".."), { recursive: true }); writeFileSync(join(work, f), c);
+    }
     sh(["git", "add", "-A"], work); sh(["git", "commit", "-q", "-m", "change"], work); sh(["git", "push", "-q", "origin", "HEAD:main"], work);
     return sh(["git", "rev-parse", "HEAD"], work).stdout.trim();
   };
@@ -27,12 +33,25 @@ function fixture() {
   return { server, push, head };
 }
 
-/** Real git; bun/docker/systemctl/timedatectl are recorded and succeed unless told otherwise. */
-function deps(over: Partial<Deps> & { ci?: CiState; healthyCommit?: () => string | null; fail?: RegExp; backups?: string[]; onBackupLook?: () => void } = {}) {
-  const calls: string[] = [], notes: string[] = [], states: DeployState[] = [];
+const BUN = "/test/bin/bun";
+const RELEASE = "https://github.com/oven-sh/bun/releases/download/bun-v1.4.2";
+const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+/** The two release files the updater downloads; `hash` is what SHASUMS256.txt claims for the zip. */
+function release(zip = new TextEncoder().encode("bun 1.4.2 zip"), hash = sha256(zip)): Record<string, Uint8Array> {
+  const sums = `${"0".repeat(64)}  bun-linux-x64-baseline.zip\n${hash}  bun-linux-x64.zip\n`;
+  return { [`${RELEASE}/bun-linux-x64.zip`]: zip, [`${RELEASE}/SHASUMS256.txt`]: new TextEncoder().encode(sums) };
+}
+
+/** Real git; bun/docker/systemctl/timedatectl are recorded and succeed unless told otherwise. The installed Bun
+ *  (BUN) reports `bunVersion` (default: the pinned 1.4.2) and a downloaded one reports 1.4.2; `--version` calls
+ *  are not recorded. Downloads come only from `release`. */
+function deps(over: Partial<Deps> & { ci?: CiState; healthyCommit?: () => string | null; fail?: RegExp; backups?: string[]; onBackupLook?: () => void;
+  bunVersion?: string; release?: Record<string, Uint8Array> } = {}) {
+  const calls: string[] = [], notes: string[] = [], states: DeployState[] = [], downloads: string[] = [];
   const d: Deps = {
     run: async (cmd, opts) => {
       if (cmd[0] === "git") return sh(cmd, opts?.cwd);
+      if (cmd[0].endsWith("/bun") && cmd[1] === "--version") return { code: 0, stdout: `${cmd[0] === BUN ? over.bunVersion ?? "1.4.2" : "1.4.2"}\n`, stderr: "" };
       const line = cmd.join(" ");
       calls.push(line);
       if (over.fail?.test(line)) return { code: 1, stdout: "", stderr: "boom" };
@@ -48,11 +67,17 @@ function deps(over: Partial<Deps> & { ci?: CiState; healthyCommit?: () => string
     log: () => {},
     sleep: async () => {},
     writeState: (s) => { states.push(s); },
+    download: async (url) => {
+      downloads.push(url);
+      const body = over.release?.[url];
+      if (!body) throw new Error(`unexpected download ${url}`);
+      return body;
+    },
     ...over,
   };
-  return { d, calls, notes, states };
+  return { d, calls, notes, states, downloads };
 }
-const cfg = (repoDir: string) => ({ repoDir, branch: "main", image: "devbox:latest", healthTimeoutMs: 50, endsWaitMs: 50 });
+const cfg = (repoDir: string) => ({ repoDir, branch: "main", image: "devbox:latest", healthTimeoutMs: 50, endsWaitMs: 50, bunPath: BUN, hostArch: "linux-x64" });
 
 test("planFor rebuilds only what changed", () => {
   expect(planFor(["dashboard/src/App.tsx"])).toMatchObject({ dashboard: true, image: false, restart: false, install: false });
@@ -60,6 +85,7 @@ test("planFor rebuilds only what changed", () => {
   expect(planFor(["shared/usage.ts"])).toMatchObject({ restart: true, dashboard: true });
   expect(planFor(["image/Dockerfile"])).toMatchObject({ image: true, restart: false });
   expect(planFor(["bun.lock"])).toMatchObject({ install: true, restart: true });
+  expect(planFor([".bun-version"])).toMatchObject({ restart: true, install: false, dashboard: false, image: false });
   expect(planFor(["infra/setup.sh", "infra/devd-watch.test.ts", "infra/README.md"]).infra).toEqual(["infra/setup.sh"]);
 });
 
@@ -86,6 +112,8 @@ test("a dashboard-only change rebuilds the dashboard and does not restart devd",
   expect(f.head()).toBe(target);
   expect(t.calls).toEqual(["bun run build:dashboard"]);
   expect(t.states.at(-1)).toMatchObject({ commit: target, restarted: false });
+  // The installed Bun already is the pinned one: nothing is downloaded.
+  expect(t.downloads).toEqual([]);
 });
 
 test("a devd change restarts devd and requires the new commit in /api/health", async () => {
@@ -199,4 +227,87 @@ test("ciVerdict leaves Dependabot's update jobs out of the CI verdict", () => {
   expect(ciVerdict([dependabot])).toBe("none");
   expect(ciVerdict([ok, { name: "secrets", status: "completed", conclusion: "failure" }])).toBe("failure");
   expect(ciVerdict([ok, { name: "privacy", status: "queued", conclusion: null }])).toBe("pending");
+});
+
+// DEVBOX-357: production ran a hand-installed Bun 1.3.14 for months while CI tested 1.4.2, and a 1.3.14 SQLite bug
+// broke ending Mac sessions in production only. The deploy now keeps the Bun that runs devd at .bun-version.
+const installSteps = (calls: string[]) => calls.filter((c) => /^(unzip|cp|install|mv) /.test(c));
+
+test("a Bun that differs from .bun-version is replaced by the pinned release and devd restarts, even with no devd change", async () => {
+  const f = fixture(); const target = f.push({ "dashboard/src/x.ts": "x" });
+  const t = deps({ bunVersion: "1.3.14", release: release(), healthyCommit: () => f.head() });
+  const r = await update(t.d, cfg(f.server));
+  expect(r).toMatchObject({ kind: "deployed", plan: { restart: true, bun: { from: "1.3.14", to: "1.4.2" } } });
+  expect(t.downloads.sort()).toEqual([`${RELEASE}/SHASUMS256.txt`, `${RELEASE}/bun-linux-x64.zip`]);
+  const steps = installSteps(t.calls);
+  expect(steps[0]).toMatch(/^unzip -q \S+\/bun-linux-x64\.zip -d \S+$/);
+  expect(steps.slice(1)).toEqual([
+    `cp -p ${BUN} ${BUN}-1.3.14.bak`,
+    expect.stringMatching(new RegExp(`^install -m 0755 \\S+/bun-linux-x64/bun ${BUN}\\.new$`)),
+    `mv -f ${BUN}.new ${BUN}`,
+  ]);
+  // The new Bun is in place before anything is built with it, and devd restarts onto it.
+  expect(t.calls.indexOf(`mv -f ${BUN}.new ${BUN}`)).toBeLessThan(t.calls.indexOf("bun run build:dashboard"));
+  expect(t.calls.at(-1)).toBe("systemctl restart devd");
+  expect(t.states.at(-1)).toMatchObject({ commit: target, restarted: true });
+});
+
+test("a Bun release whose zip does not match SHASUMS256.txt is refused: old Bun and old commit stay, nothing restarts", async () => {
+  const f = fixture(); const before = f.head(); f.push({ "dashboard/src/x.ts": "x" });
+  const t = deps({ bunVersion: "1.3.14", release: release(undefined, "f".repeat(64)) });
+  const r = await update(t.d, cfg(f.server));
+  expect(r).toMatchObject({ kind: "rolled-back" });
+  expect((r as { reason: string }).reason).toContain("sha256");
+  expect(f.head()).toBe(before);
+  expect(installSteps(t.calls)).toEqual([]);
+  expect(t.calls).not.toContain("systemctl restart devd");
+  expect(t.notes.some((n) => n.includes("failed and was reverted") && n.includes("sha256"))).toBe(true);
+});
+
+test("a downloaded Bun that does not report the pinned version is not installed", async () => {
+  const f = fixture(); const before = f.head(); f.push({ ".bun-version": "1.4.3\n" });
+  // The release URL is 1.4.3's; the fake binary in it reports 1.4.2.
+  const r143 = Object.fromEntries(Object.entries(release()).map(([u, b]) => [u.replace("bun-v1.4.2", "bun-v1.4.3"), b]));
+  const t = deps({ release: r143 });
+  const r = await update(t.d, cfg(f.server));
+  expect(r).toMatchObject({ kind: "rolled-back" });
+  expect((r as { reason: string }).reason).toContain('reports "1.4.2", not 1.4.3');
+  expect(f.head()).toBe(before);
+  expect(installSteps(t.calls).filter((c) => !c.startsWith("unzip"))).toEqual([]);
+});
+
+test("Bun is only installed on linux-x64: another host fails the deploy before downloading anything", async () => {
+  const f = fixture(); const before = f.head(); f.push({ "dashboard/src/x.ts": "x" });
+  const t = deps({ bunVersion: "1.3.14", release: release() });
+  const r = await update(t.d, { ...cfg(f.server), hostArch: "linux-arm64" });
+  expect(r).toMatchObject({ kind: "rolled-back" });
+  expect((r as { reason: string }).reason).toContain("only linux-x64 is supported, this host is linux-arm64");
+  expect(f.head()).toBe(before);
+  expect(t.downloads).toEqual([]);
+});
+
+test("rolling back after an unhealthy restart also puts the previous Bun back before devd restarts again", async () => {
+  const f = fixture(); const before = f.head(); f.push({ "devd/src/api.ts": "x" });
+  const t = deps({ bunVersion: "1.3.14", release: release(), healthyCommit: () => (f.head() === before ? before : null) });
+  expect((await update(t.d, cfg(f.server))).kind).toBe("rolled-back");
+  expect(f.head()).toBe(before);
+  const restarts = t.calls.flatMap((c, i) => (c === "systemctl restart devd" ? [i] : []));
+  expect(restarts).toHaveLength(2);
+  const back = t.calls.indexOf(`install -m 0755 ${BUN}-1.3.14.bak ${BUN}.new`);
+  expect(back).toBeGreaterThan(restarts[0]);
+  expect(t.calls[back + 1]).toBe(`mv -f ${BUN}.new ${BUN}`);
+  expect(back).toBeLessThan(restarts[1]);
+});
+
+test("a target commit without a valid .bun-version is not deployed", async () => {
+  for (const content of [null, "latest\n"]) {
+    const f = fixture(); const before = f.head(); f.push({ ".bun-version": content, "devd/src/a.ts": "x" });
+    const t = deps();
+    const r = await update(t.d, cfg(f.server));
+    expect(r).toMatchObject({ kind: "failed" });
+    expect((r as { reason: string }).reason).toContain(".bun-version");
+    expect(f.head()).toBe(before);
+    expect(t.calls).toEqual([]);
+    expect(t.notes.some((n) => n.includes(".bun-version"))).toBe(true);
+  }
 });

@@ -307,6 +307,13 @@ local time), and `devbox-update` runs the same thing on demand. It:
   (it notifies instead), so the server never runs something that is not on main;
 - rebuilds only what changed (dependencies, dashboard, session image — the previous image is
   kept as `devbox:previous`) and restarts devd only when devd itself changed;
+- keeps the Bun that runs devd (`/usr/local/bin/bun`) at the version in `.bun-version`, the
+  same file CI installs Bun from: on a mismatch it downloads `bun-linux-x64.zip` of that
+  release, refuses it unless its sha256 matches the release's `SHASUMS256.txt`, keeps the old
+  binary as `/usr/local/bin/bun-<old version>.bak`, installs the new one and restarts devd. A
+  failed Bun install reverts the deploy like a failed build (the old Bun stays in place), and
+  a rollback puts the previous Bun back too. Only linux-x64 hosts are supported. To upgrade
+  Bun, change `.bun-version` and merge; there is no other place to change;
 - after a restart requires `/api/health` to report the new commit, otherwise rolls back to
   the previous commit and restarts again;
 - reports changes under `infra/` (units, setup.sh) instead of applying them, and records the

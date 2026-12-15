@@ -9,15 +9,23 @@
 //   1. fetch origin/main; nothing new → done
 //   2. refuse a dirty tree, another branch or diverged history (notify)
 //   3. wait until every CI check on the new commit succeeded
-//   4. fast-forward, then rebuild only what changed: dependencies, dashboard, session image
-//   5. restart devd only if devd/ or shared/ changed, then require /api/health to report
-//      the new commit; otherwise roll back to the previous commit and restart again
+//   4. fast-forward; when the Bun that runs devd is not the one in .bun-version, install the
+//      pinned release (checksum-verified); then rebuild only what changed: dependencies,
+//      dashboard, session image
+//   5. restart devd only if devd/ or shared/ changed or Bun was replaced, then require
+//      /api/health to report the new commit; otherwise roll back to the previous commit (and
+//      Bun) and restart again
 //
 // Changes under infra/ (systemd units, setup.sh, storage guard) are not applied
 // automatically: the run notifies that they need a review and `setup.sh`.
 //
 // Notifications go through devd /api/notify before a restart and through Pushover
 // (/etc/devd/watch.env, like devd-watch) after it, because a restart locks the vault.
+
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 export interface Proc { code: number; stdout: string; stderr: string }
 export type Run = (cmd: string[], opts?: { cwd?: string; timeoutMs?: number }) => Promise<Proc>;
@@ -31,6 +39,7 @@ export interface Deps {
   log: (line: string) => void;
   sleep: (ms: number) => Promise<void>;
   writeState: (state: DeployState) => void;
+  download: (url: string) => Promise<Uint8Array>;
 }
 
 export interface Config {
@@ -39,11 +48,17 @@ export interface Config {
   image: string;           // devbox:latest
   healthTimeoutMs: number;
   endsWaitMs: number;      // how long a deploy that restarts devd waits for running end backups
+  bunPath: string;         // the Bun binary devd.service runs
+  hostArch: string;        // `${process.platform}-${process.arch}`; Bun is only installed on linux-x64
 }
 
 export interface DeployState { commit: string; previous: string | null; at: string; restarted: boolean; rolledBack?: boolean }
 
-export interface Plan { install: boolean; dashboard: boolean; image: boolean; restart: boolean; infra: string[] }
+export interface Plan {
+  install: boolean; dashboard: boolean; image: boolean; restart: boolean; infra: string[];
+  /** Set by update() when the installed Bun is not the one .bun-version pins. */
+  bun?: { from: string; to: string };
+}
 
 /** What a set of changed paths requires. Pure, so it is easy to test. */
 export function planFor(changed: string[]): Plan {
@@ -52,7 +67,8 @@ export function planFor(changed: string[]): Plan {
     install: any(/(^|\/)(package\.json|bun\.lock)$/),
     dashboard: any(/^(dashboard|shared)\//),
     image: any(/^image\//),
-    restart: any(/^(devd|shared)\//) || any(/(^|\/)(package\.json|bun\.lock)$/),
+    // .bun-version: a devd started before Bun was replaced by hand still runs the old one.
+    restart: any(/^(devd|shared)\//) || any(/(^|\/)(package\.json|bun\.lock)$/) || changed.includes(".bun-version"),
     infra: changed.filter((f) => f.startsWith("infra/") && !/(\.test\.ts|\.md)$/.test(f) && !/(^|\/)test[-_]/.test(f)),
   };
 }
@@ -96,20 +112,39 @@ export async function update(d: Deps, cfg: Config): Promise<Outcome> {
 
   const changed = (await out("diff", "--name-only", `${head}..${target}`)).split("\n").filter(Boolean);
   const plan = planFor(changed);
+  // The pin of the commit being deployed, read before the merge so a Bun change can make the deploy wait for end
+  // backups like any other restart.
+  const pinned = await git("show", `${target}:.bun-version`);
+  const to = pinned.stdout.trim();
+  if (pinned.code !== 0 || !/^\d+\.\d+\.\d+$/.test(to)) {
+    const reason = `${short(target)} has no valid .bun-version (${pinned.code !== 0 ? pinned.stderr.trim() : JSON.stringify(to)}); not deploying`;
+    await d.notify(`devbox update failed: ${reason}`);
+    return { kind: "failed", reason };
+  }
+  const installed = await d.run([cfg.bunPath, "--version"]);
+  if (installed.code !== 0) {
+    const reason = `could not read the installed Bun version (${cfg.bunPath} --version: ${installed.stderr.trim() || `exit ${installed.code}`}); not deploying`;
+    await d.notify(`devbox update failed: ${reason}`);
+    return { kind: "failed", reason };
+  }
+  const from = installed.stdout.trim();
+  if (from !== to) Object.assign(plan, { bun: { from, to }, restart: true });
   d.log(`deploying ${short(head)} → ${short(target)} (${changed.length} files): ${JSON.stringify(plan)}`);
   // Before the merge: a run killed while it waits has changed nothing, and no new dashboard meets the old devd.
   if (plan.restart) await waitForEndBackups(d, cfg);
   await out("merge", "--ff-only", "--quiet", target);
 
-  const run = { previousTagged: false };
+  const run: RunState = { previousTagged: false, bunBackup: null };
   try {
+    if (plan.bun) await installBun(d, cfg, plan.bun, run);
     await rebuild(d, cfg, plan, run);
   } catch (e) {
-    // Nothing restarted yet: go back to the code the running devd was started from.
+    // Nothing restarted yet: go back to the code (and Bun) the running devd was started from.
     await out("reset", "--hard", "--quiet", head);
+    const bunBack = await restoreBun(d, cfg, run);
     await rebuild(d, cfg, { ...plan, image: false }, run).catch(() => {});
     await restoreImage(d, cfg, run);
-    const reason = `build failed: ${(e as Error).message}`;
+    const reason = `build failed: ${(e as Error).message}${bunBack ? "" : `; the previous Bun could not be put back from ${run.bunBackup}`}`;
     await d.notify(`devbox update to ${short(target)} failed and was reverted. ${reason}`);
     return { kind: "rolled-back", commit: target, previous: head, reason };
   }
@@ -132,11 +167,12 @@ export async function update(d: Deps, cfg: Config): Promise<Outcome> {
 
   // New devd did not come up healthy on the new commit: put the previous one back.
   await out("reset", "--hard", "--quiet", head);
+  const bunBack = await restoreBun(d, cfg, run);
   await rebuild(d, cfg, { ...plan, image: false }, run).catch(() => {});
   await restoreImage(d, cfg, run);
   const back = await restartAndCheck(d, cfg, head);
   d.writeState({ commit: head, previous: target, at: new Date().toISOString(), restarted: true, rolledBack: true });
-  const reason = `devd did not report healthy on ${short(target)}${back ? "" : "; the rollback did not come up healthy either"}`;
+  const reason = `devd did not report healthy on ${short(target)}${bunBack ? "" : `; the previous Bun could not be put back from ${run.bunBackup}`}${back ? "" : "; the rollback did not come up healthy either"}`;
   await d.notify(`devbox update rolled back to ${short(head)}: ${reason}.`, { afterRestart: true });
   return { kind: "rolled-back", commit: target, previous: head, reason };
 }
@@ -146,12 +182,15 @@ async function blocked(d: Deps, reason: string): Promise<Outcome> {
   return { kind: "blocked", reason };
 }
 
+/** What this run changed outside the checkout, so a rollback undoes exactly that. */
+interface RunState { previousTagged: boolean; bunBackup: string | null }
+
 /** Put back the image this run moved aside — never an older :previous from another run. */
-async function restoreImage(d: Deps, cfg: Config, run: { previousTagged: boolean }) {
+async function restoreImage(d: Deps, cfg: Config, run: RunState) {
   if (run.previousTagged) await d.run(["docker", "tag", `${cfg.image.split(":")[0]}:previous`, cfg.image]);
 }
 
-async function rebuild(d: Deps, cfg: Config, plan: Plan, run: { previousTagged: boolean }) {
+async function rebuild(d: Deps, cfg: Config, plan: Plan, run: RunState) {
   const step = async (label: string, cmd: string[], timeoutMs: number) => {
     d.log(label);
     const r = await d.run(cmd, { cwd: cfg.repoDir, timeoutMs });
@@ -170,6 +209,55 @@ async function rebuild(d: Deps, cfg: Config, plan: Plan, run: { previousTagged: 
     await step("image build", ["docker", "build", "--build-arg", `CC_VERSION=${ccVersion}`, "--build-arg", `TZ=${tz}`,
       "-t", cfg.image, `${cfg.repoDir}/image`], 90 * 60_000);
   }
+}
+
+// The running devd and this updater execute the installed file, so it is never written in place (ETXTBSY, and a
+// crash mid-copy would leave no Bun): the new file is written next to it and renamed over it, which is atomic and
+// leaves running processes on the old inode.
+const placeBinary = (cfg: Config, src: string) => [
+  ["install", "-m", "0755", src, `${cfg.bunPath}.new`],
+  ["mv", "-f", `${cfg.bunPath}.new`, cfg.bunPath],
+];
+
+/** Installs the pinned Bun release over cfg.bunPath, keeping the old binary as <bunPath>-<old>.bak. Throws (and leaves
+ *  the old binary in place) on any download, checksum, unpack or version problem. */
+async function installBun(d: Deps, cfg: Config, bun: { from: string; to: string }, run: RunState) {
+  const must = async (cmd: string[]) => {
+    const r = await d.run(cmd);
+    if (r.code !== 0) throw new Error(`Bun ${bun.to}: ${cmd.join(" ")}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
+  };
+  // Only the build devd runs on in production; anything else would need another asset name.
+  if (cfg.hostArch !== "linux-x64") throw new Error(`Bun ${bun.to}: only linux-x64 is supported, this host is ${cfg.hostArch}`);
+  d.log(`installing Bun ${bun.to} over ${bun.from} at ${cfg.bunPath}`);
+  const release = `https://github.com/oven-sh/bun/releases/download/bun-v${bun.to}`;
+  const [zip, sums] = await Promise.all([d.download(`${release}/bun-linux-x64.zip`), d.download(`${release}/SHASUMS256.txt`)]);
+  const expected = new TextDecoder().decode(sums).match(/^([0-9a-f]{64}) [ *]bun-linux-x64\.zip$/m)?.[1];
+  if (!expected) throw new Error(`Bun ${bun.to}: SHASUMS256.txt has no entry for bun-linux-x64.zip`);
+  const actual = createHash("sha256").update(zip).digest("hex");
+  if (actual !== expected) throw new Error(`Bun ${bun.to}: bun-linux-x64.zip has sha256 ${actual}, SHASUMS256.txt says ${expected}; refusing to install it`);
+
+  const dir = mkdtempSync(join(tmpdir(), "devbox-bun-"));
+  try {
+    writeFileSync(join(dir, "bun-linux-x64.zip"), zip);
+    await must(["unzip", "-q", join(dir, "bun-linux-x64.zip"), "-d", dir]);
+    const fresh = join(dir, "bun-linux-x64", "bun");
+    const version = await d.run([fresh, "--version"]);
+    if (version.code !== 0 || version.stdout.trim() !== bun.to)
+      throw new Error(`Bun ${bun.to}: the downloaded binary reports "${version.stdout.trim() || version.stderr.trim()}", not ${bun.to}`);
+    const backup = `${cfg.bunPath}-${bun.from}.bak`;
+    await must(["cp", "-p", cfg.bunPath, backup]);
+    for (const cmd of placeBinary(cfg, fresh)) await must(cmd);
+    run.bunBackup = backup;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Put back the Bun this run replaced. false only when that failed. */
+async function restoreBun(d: Deps, cfg: Config, run: RunState): Promise<boolean> {
+  if (!run.bunBackup) return true;
+  for (const cmd of placeBinary(cfg, run.bunBackup)) if ((await d.run(cmd)).code !== 0) return false;
+  return true;
 }
 
 // An end's offsite backup (devbox-storage prepare-end) takes minutes to tens of minutes. It runs in its own unit
@@ -283,7 +371,14 @@ if (import.meta.main) {
     log: (line) => console.log(line),
     sleep: (ms) => Bun.sleep(ms),
     writeState: (state) => require("node:fs").writeFileSync("/var/lib/devd/deployed.json", JSON.stringify(state, null, 2) + "\n"),
-  }, { repoDir, branch: "main", image: process.env.DEVD_IMAGE ?? "devbox:latest", healthTimeoutMs: 120_000, endsWaitMs: 15 * 60_000 });
+    download: async (url) => {
+      const r = await fetch(url, { signal: AbortSignal.timeout(5 * 60_000) });
+      if (!r.ok) throw new Error(`GET ${url}: HTTP ${r.status}`);
+      return new Uint8Array(await r.arrayBuffer());
+    },
+  }, { repoDir, branch: "main", image: process.env.DEVD_IMAGE ?? "devbox:latest", healthTimeoutMs: 120_000, endsWaitMs: 15 * 60_000,
+    // Fixed: devd.service and this unit's ExecStart name the same path.
+    bunPath: "/usr/local/bin/bun", hostArch: `${process.platform}-${process.arch}` });
   console.log(JSON.stringify(outcome));
   process.exit(outcome.kind === "failed" ? 1 : 0);
 }
