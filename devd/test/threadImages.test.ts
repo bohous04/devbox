@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { archiveThreadImages, imageSize, MAX_THREAD_IMAGE_BYTES, removeThreadImages, sniffImage, stageThreadImage, ThreadImageError, threadImageFile } from "../src/threadImages";
+import { archiveThreadImages, imageSize, MAX_THREAD_IMAGE_BYTES, removeThreadImages, sniffImage, stageThreadImage, ThreadImageError, threadImageFile, unstageThreadImage } from "../src/threadImages";
 import { gif, jpeg, png, webp } from "./helpers/images";
 
 const dirs: string[] = [];
@@ -142,4 +142,14 @@ test("archiveThreadImages leaves a shared file or a symlink named like the sessi
   expect(archiveThreadImages(root, "dev-link", dest)).toBe(false);
   expect(lstatSync(join(root, "_inbox", "dev-link")).isSymbolicLink()).toBe(true);
   expect(() => archiveThreadImages(root, "..", dest)).toThrow("not a session id");
+});
+
+test("unstageThreadImage removes only a name stageThreadImage gave", () => {
+  const root = tmp();
+  const name = stageThreadImage(root, "dev-a", png(1, 1)).split("/").pop()!;
+  const file = join(root, "_inbox", "dev-a", name);
+  expect(existsSync(file)).toBe(true);
+  unstageThreadImage(root, "dev-a", name);
+  expect(existsSync(file)).toBe(false);
+  expect(() => unstageThreadImage(root, "dev-a", "../x.png")).toThrow();
 });

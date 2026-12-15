@@ -59,7 +59,7 @@ import { registerThreadRoutes, type ThreadApiDeps } from "./threadApi";
 import { registerEndedRoutes } from "./endedApi";
 import { continueMode, continuePlan, getEnded, handoffPrompt, handoffTranscript, TranscriptGone } from "./endedSessions";
 import type { ContinueResult } from "../../shared/ended";
-import { stageThreadImage, ThreadImageError } from "./threadImages";
+import { stageThreadImage, ThreadImageError, unstageThreadImage } from "./threadImages";
 import type { SshKeyRef } from "./op";
 import { resolveSshTarget, type SshServer } from "./sshServers";
 import { createScopeGrant, keyCovered, listScopeGrants, liveScopeGrant, revokeScopeGrant, scopeIssue, scopeLabel } from "./sshScopeGrants";
@@ -1833,18 +1833,45 @@ export function createApp(d: ApiDeps): Hono {
   }));
 
   // Browser uploads bypass the optional desktop listener. Only operator networks may
-  // write the shared inbox; guest terminals and containers cannot upload via this API.
+  // write the shared inbox (approvalGate is also the trusted-device gate of a Mac session's image); guest terminals and containers cannot upload via this API.
   app.post("/api/sessions/:id/inbox", async (c) => {
     const denied = approvalGate(c); if (denied) return denied;
     const session = getSession(d.db, c.req.param("id"));
     if (!session) return c.json({ error: "unknown session" }, 404);
-    const mac = macOnly(c, session, "File inbox"); if (mac) return mac;
+    const forThread = c.req.query("for") === "thread";
+    const onMac = isMacSession(session);
+    if (!forThread) { const mac = macOnly(c, session, "File inbox"); if (mac) return mac; }
     if (session.status !== "running") return c.json({ error: "session is not running" }, 409);
     if (c.req.header("content-type") !== "application/octet-stream")
       return c.json({ error: "Content-Type must be application/octet-stream" }, 415);
     // A chat image (`?for=thread`): stored in the session's own dir under a uuid name, so a message can only carry
-    // images uploaded for its session (threadApi checks it).
-    if (c.req.query("for") === "thread") {
+    // images uploaded for its session (threadApi checks it). A Mac session's image is also pushed to the Mac, and
+    // the answer is the path there; devd's copy stays for the archived transcript.
+    if (forThread && onMac) {
+      let staged: string | null = null;
+      try {
+        const mac = macHostOf(d);
+        mac.requireOnline();
+        const bytes = await readUpload(c.req.raw);
+        staged = stageThreadImage(d.root, session.id, bytes).split("/").pop()!;
+        const { path } = await mac.inboxImage(session.id, staged, bytes);
+        if (!path.startsWith("/") || !path.endsWith(`/inbox/${staged}`)) {
+          unstageThreadImage(d.root, session.id, staged); staged = null;
+          return c.json({ error: `the Mac answered an unexpected path: ${path}`, code: "bad-mac-path" }, 502);
+        }
+        logEvent(d.db, session.id, "file_inbox", { name: staged, size: bytes.length, source: "browser", thread: true, host: "mac" });
+        return c.json({ path, size: bytes.length }, 201);
+      } catch (e) {
+        if (staged !== null) unstageThreadImage(d.root, session.id, staged);
+        if (e instanceof UploadError || e instanceof ThreadImageError) return c.json({ error: e.message }, e.status);
+        if (e instanceof ListenerError) {
+          return c.json({ error: e.message, ...(e.code ? { code: e.code } : {}) }, (e.status < 500 ? e.status : 502) as ContentfulStatusCode);
+        }
+        if (e instanceof MacOfflineError || e instanceof MacUnavailableError) return macFailure(c, e);
+        return c.json({ error: "Could not save the image" }, 400);
+      }
+    }
+    if (forThread) {
       try {
         const bytes = await readUpload(c.req.raw);
         const path = stageThreadImage(d.root, session.id, bytes);

@@ -20,7 +20,7 @@ enum MirrorView {
     static let noLongerTmux = "This is no longer a terminal session; reopen it."
     static let sendUnconfirmed = "The message may have reached the terminal — check it before sending again."
 
-    /// The text typed into the pane: the images, uploaded as a chat's are (`/inbox/<id>/…`, mounted in the container),
+    /// The text typed into the pane: the images, uploaded as a chat's are (a container path `/inbox/<id>/…` on the VPS, a path on the Mac for a Mac session),
     /// follow as their paths, one per line, for the agent to read. A line may not start with `/`: devd refuses commands.
     static func messageText(_ text: String, imagePaths: [String]) -> String {
         imagePaths.isEmpty ? text : text + "\n\n" + imagePaths.map { "Attached image: \($0)" }.joined(separator: "\n")

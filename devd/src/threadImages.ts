@@ -88,6 +88,12 @@ export function stageThreadImage(root: string, sessionId: string, bytes: Uint8Ar
   return `/inbox/${sessionId}/${name}`;
 }
 
+/** Removes one image stageThreadImage stored for this session; a name it did not give throws. */
+export function unstageThreadImage(root: string, sessionId: string, name: string): void {
+  if (!THREAD_IMAGE_NAME.test(name)) throw new Error(`not a staged image name: ${name}`);
+  rmSync(join(sessionDir(root, sessionId), name), { force: true });
+}
+
 /** The host file behind `name` when it is an image `stageThreadImage` stored for this session; null otherwise. */
 export function threadImageByName(root: string, sessionId: string, name: string): { file: string; type: string } | null {
   return imageInDir(sessionDir(root, sessionId), name);

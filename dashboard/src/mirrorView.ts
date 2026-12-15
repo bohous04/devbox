@@ -29,7 +29,7 @@ export function mirrorComposerProps(info: MirrorInfo) {
   return { commands: undefined, searchFiles: undefined, fieldOff, placeholder: fieldOff ?? "Message the agent in the terminal" } as const;
 }
 
-/** The text typed into the pane: the images, uploaded as a chat's are (`/inbox/<id>/…`, mounted in the container),
+/** The text typed into the pane: the images, uploaded as a chat's are (a container path `/inbox/<id>/…` on the VPS, a path on the Mac for a Mac session),
  *  follow as their paths, one per line, for the agent to read. A line may not start with `/`: devd refuses commands. */
 export function mirrorMessageText(text: string, imagePaths: string[]): string {
   return imagePaths.length === 0 ? text : `${text}\n\n${imagePaths.map((p) => `Attached image: ${p}`).join("\n")}`;
