@@ -206,6 +206,22 @@ another address and gets 403, add that address to `DEVD_APPROVAL_ALLOW` (see
 [configuration.md](configuration.md)). `DEVD_SSH_APPROVAL=off` disables the gate as a
 break-glass. The dashboard then shows a red banner.
 
+**Mac sessions.** A request from a Mac session is approved in the Mac dialog, on the iPhone or in
+the dashboard. The Mac app's Approve button, and any approve call from the Mac's own addresses
+(the IP in `DEVD_LISTENER_URL` plus `DEVD_MAC_ADDRS`), get 403 `mac-self-approval`. A dashboard
+opened on the Mac over the tailnet counts as the Mac; over the Cloudflare tunnel it does not.
+Scope grants do not cover Mac sessions: every Mac `srv` without its own live grant asks.
+
+Deploy requirement: `DEVD_LISTENER_URL` must carry an IP, or `DEVD_MAC_ADDRS` (comma-separated
+addresses of the Mac) must be set. When devd cannot tell the Mac's address (a hostname URL without
+`DEVD_MAC_ADDRS`), it fails closed: a Mac session's requests are refused from every address, the
+iPhone and the dashboard included, and can only be approved in the Mac dialog. devd logs a warning
+at startup in that case.
+
+The guard stops accidental self-approval, not a determined agent: the Mac is trusted and treated
+as single-owner. For example, `srv` passes the session secret to curl as a header on its command
+line, which other local users of the Mac can see in `ps` while curl runs.
+
 ## 8. Mac sessions
 
 devd can run a Claude Code or Codex session in tmux on this Mac instead of in a container on
@@ -281,6 +297,18 @@ the pane stays open as a login shell.
   agent reads that Mac's pasteboard; text still pastes as usual, and VPS sessions are unchanged.
 - Codex: not verified that Codex attaches an image on Ctrl+V; check it before relying on it.
 - The dashboard terminal's file upload stays unavailable for Mac sessions.
+
+### srv and SSH approvals
+
+`srv` works in Mac sessions. The key stays on the VPS; only ssh-agent protocol bytes cross the
+tailnet, relayed by the listener. The session's socket is `$SRV_AGENT_SOCK`
+(`~/.devbox/sessions/<id>/ssh-agent.sock`). `SSH_AUTH_SOCK` stays yours, so git over SSH is
+unchanged. For plain `ssh` after a grant: `SSH_AUTH_SOCK=$SRV_AGENT_SOCK ssh ...`.
+
+The session's `srv` comes from the listener's `session-bin` on the session's PATH. A `srv` alias
+or function in your shell config would shadow it; check with `type srv`. Sessions started before
+this release have no `srv` (and no socket): start a new one. Production DB access is not
+available for Mac sessions (409 `mac-session`). Approvals: see [section 7](#7-ssh-approvals).
 
 ## Where things live on the Mac
 

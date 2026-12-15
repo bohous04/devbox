@@ -180,7 +180,8 @@ follow from that as for any session.
    (`~/.claude-pool/accounts/<id>` / `~/.codex-pool/accounts/<id>`; missing → error naming the account
    to log in), starts `tmux new-session -d -s dev-<id>` in the worktree with env
    (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, `DEVD_SESSION_ID`, `DEVD_URL`, `DEVBOX_SESSION_SECRET`,
-   `SSH_AUTH_SOCK` = the relay socket) and launches the agent with the devbox flags ("as on the
+   `SRV_AGENT_SOCK` = the relay socket; `SSH_AUTH_SOCK` stays the owner's so git over SSH keeps
+   working) and launches the agent with the devbox flags ("as on the
    devbox": skip permissions / yolo) and the MCP config.
 5. Any failure rolls back (worktree, tmux, row, lease) and returns the reason; no fallback.
 
