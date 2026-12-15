@@ -198,6 +198,33 @@ test("a continue that adopted the kept worktree and got no answer ends on the Ma
   expect(plain.ops.ended).toEqual([["dev-mac-notes", { force: true, keepWorktree: false }]]);
 });
 
+test("an adopting continue whose answer and cleanup are both lost leaves a row that still guards the kept worktree", async () => {
+  const { db, ops, mgr, row } = setup({ keptWorktree: KEPT });
+  ops.startError = new TypeError("fetch failed");
+  ops.endError = new TypeError("fetch failed");
+  await expect(mgr.openMac({ source: { kind: "ended", row }, agent: "claude" })).rejects.toThrow(/session dev-mac-notes-2 is kept/);
+  expect(getSession(db, "dev-mac-notes-2")).toMatchObject({ status: "stopped", local_worktree: KEPT, branch: ENDED.branch });
+  // A second continue of the same ended session does not take the worktree over again.
+  ops.startError = undefined; ops.endError = undefined;
+  await expect(mgr.openMac({ source: { kind: "ended", row: getEnded(db, row.id)! }, agent: "claude" })).rejects.toThrow(new ContinueRefused(
+    `the kept worktree ${KEPT} is already taken over by session dev-mac-notes-2`));
+  expect(ops.started).toHaveLength(1);
+  // Ending that row, even forced, keeps the worktree: the ended session still lists it as its work.
+  ops.ended = [];
+  await mgr.end("dev-mac-notes-2", "keep", { force: true });
+  expect(ops.ended).toEqual([["dev-mac-notes-2", { force: true, keepWorktree: true }]]);
+  expect(getEnded(db, row.id)!.kept_worktree).toBe(KEPT);
+});
+
+test("an end of a Mac session whose worktree no ended session lists as kept removes it as asked", async () => {
+  const { db, ops, mgr, row } = setup({ keptWorktree: KEPT });
+  const r = await mgr.openMac({ source: { kind: "ended", row }, agent: "claude" });
+  // The adoption is confirmed: the ended row lists no worktree, so the adopted session ends like any other.
+  expect(getEnded(db, row.id)!.kept_worktree).toBeNull();
+  await mgr.end(r.session.id, "keep", { force: true });
+  expect(ops.ended).toEqual([[r.session.id, { force: true, keepWorktree: false }]]);
+});
+
 test("a listener that predates continue started a fresh session: it is ended there and the continue refused", async () => {
   const { db, ops, mgr, row } = setup();
   ops.startAnswer = (req) => ({ worktree: `${FAKE_WORKTREE_ROOT}/${req.worktreeName}`, branch: req.branch, base: "origin/main", archivedBranch: null, tmux: req.id });

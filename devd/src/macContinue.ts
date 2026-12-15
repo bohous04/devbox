@@ -28,7 +28,6 @@ export async function macContinuePlan(mac: Pick<MacOps, "conversation">, row: En
     throw new ContinueRefused(`this session's branch ${row.branch ?? "(none)"} is not a session branch (session/...), so it is not continued on; start a new session instead`);
   }
   if (row.branch_head === null) throw new ContinueRefused(NO_HEAD);
-  if (row.local_path === null) throw new ContinueRefused("this session's folder on the Mac was not recorded, so there is no repo to continue it in; start a new session instead");
   // The listener keeps a worktree at <worktreeRoot>/<branch without session/>; one of another name is not this branch's.
   const adoptWorktree = row.kept_worktree !== null && basename(row.kept_worktree) === row.branch.slice("session/".length);
   const on = { branch: row.branch, head: row.branch_head, adoptWorktree };

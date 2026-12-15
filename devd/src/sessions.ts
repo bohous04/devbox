@@ -1211,12 +1211,14 @@ export class SessionManager {
     progress: (step: OpenProgress["step"]) => void): Promise<{ session: SessionRow; pull: PullResult; created: true; continued?: MacContinued }> {
     const { folder, project, repo } = key;
     const ended = t.source.kind === "ended" ? t.source.row : null;
-    // An ended session's repo is on the Mac already: the plan refuses a row that did not record it.
-    let repoPath: string | null;
+    let repoPath: string;
     if (t.source.kind === "devbox") {
       progress("clone");
       repoPath = (await mac.ensureRepo(repo, t.source.cloneUrl)).path;
-    } else repoPath = t.source.kind === "local" ? t.source.path : t.source.row.local_path;
+    } else if (t.source.kind === "local") repoPath = t.source.path;
+    // An ended session's repo is on the Mac already, where it recorded it.
+    else if (t.source.row.local_path !== null) repoPath = t.source.row.local_path;
+    else throw new ContinueRefused("this session's folder on the Mac was not recorded, so there is no repo to continue it in; start a new session instead");
     // The listener does not know which live session a worktree belongs to: two continues would both take it over.
     if (ended?.kept_worktree) {
       const holder = listSessions(this.d.db).find((r) => isMacSession(r) && r.local_worktree === ended.kept_worktree);
@@ -1242,19 +1244,24 @@ export class SessionManager {
       // error: the listener was never asked to start anything, and the Mac is not blamed.
       chmodSync(this.ensureControlDir(id), 0o777);
       const prompt = plan ? plan.prompt : t.prompt;
-      req = mac.startRequest({ id, project, repo, repoPath: repoPath!, worktreeName, branch, agent: t.agent, accountId: account.accountId,
+      req = mac.startRequest({ id, project, repo, repoPath, worktreeName, branch, agent: t.agent, accountId: account.accountId,
         accountLabel: account.label, secret, ...(prompt !== undefined ? { prompt } : {}), ...(plan ? { continue: plan.start } : {}) });
     } catch (e) {
       releaseLeasesForSession(this.d.db, id, this.now());
       rmSync(this.controlDir(id), { recursive: true, force: true });
       throw e;
     }
+    // A row that adopts a kept worktree names it from the start: if the start's answer is lost (the Mac drops, devd
+    // restarts), the row that stays behind still holds that worktree, so no second continue takes it over and no end
+    // removes it (endMacLocked).
+    const adopting = plan !== null && plan.start.adoptWorktree && ended?.kept_worktree ? { worktree: ended.kept_worktree, branch: plan.start.branch } : null;
     // One synchronous block: the row, its secret and the remembered agent appear together.
     const now = this.now();
     try {
       insertSession(this.d.db, {
         id, folder, project, repo, container: "", port_base: macPortBase(this.d.db), status: "running", solo: 0,
-        created_at: now, last_active_at: now, important: 0, agent: t.agent, branch, host: "mac", runtime: "tmux", local_path: repoPath,
+        created_at: now, last_active_at: now, important: 0, agent: t.agent, branch: adopting ? adopting.branch : branch, host: "mac", runtime: "tmux",
+        local_path: repoPath, ...(adopting ? { local_worktree: adopting.worktree } : {}),
       });
       setMacSessionSecret(this.d.db, id, secret);
       setRepoAgent(this.d.db, folder, project, repo, t.agent, now);
@@ -1269,12 +1276,14 @@ export class SessionManager {
     let started: MacStartResult;
     // An adopted worktree holds the ended session's uncommitted files: a forced end after no answer must keep it.
     try { started = await mac.start(req); }
-    catch (e) { throw await this.rollbackMac(mac, id, e, plan !== null && plan.start.adoptWorktree); }
+    catch (e) { throw await this.rollbackMac(mac, id, e, adopting !== null); }
     // A listener without continue ignores it and starts afresh on a new branch: that session is not the continue asked
     // for. Its worktree is the fresh one it made, never the kept one.
     if (plan && started.continued === undefined) {
       throw await this.rollbackMac(mac, id, new MacUnavailableError("the Mac listener predates continuing a session; update it"), false);
     }
+    // From here the session runs on the Mac: a failure in this bookkeeping leaves it running there and answers the client
+    // an error. setMacLocalWorktree comes first, so an adopted worktree stays guarded either way.
     setMacLocalWorktree(this.d.db, id, started.worktree);
     logEvent(this.d.db, id, "open", { host: "mac", base: started.base, worktree: started.worktree });
     if (started.archivedBranch) logEvent(this.d.db, id, "branch-archived", { from: branch, to: started.archivedBranch });
@@ -1294,7 +1303,9 @@ export class SessionManager {
   /** Undoes a Mac start that failed after the row was inserted; answers the error to throw. A refusal from the listener
    *  means it rolled back its own side. Anything else (no answer, a timeout) leaves the Mac side unknown, so it is
    *  ended there first (`keepWorktree`: a continue's adopted worktree, which that end must not remove); when that fails
-   *  too the row stays, stopped, so the owner can end it once the Mac is back. */
+   *  too the row stays, stopped, so the owner can end it once the Mac is back. A continue on the ended branch or on a
+   *  set-aside copy loses nothing that way: the end removes only the new worktree, and the ended branch and any
+   *  `ended/…` copy stay. */
   private async rollbackMac(mac: MacOps, id: string, cause: unknown, keepWorktree: boolean): Promise<unknown> {
     const forget = () => {
       releaseLeasesForSession(this.d.db, id, this.now());
@@ -1986,12 +1997,16 @@ export class SessionManager {
     if (!mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
     mac.requireOnline();
     const force = opts.force ?? false;
+    // A continue that adopted an ended session's kept worktree and never heard back left this row on it: until the
+    // adoption is confirmed (clearEndedKeptWorktree) it is the ended session's work, which no end may remove.
+    const keepWorktree = (opts.keepWorktree ?? false) || (!!s.local_worktree
+      && this.d.db.query(`SELECT 1 FROM ended_sessions WHERE host='mac' AND kept_worktree=? LIMIT 1`).get(s.local_worktree) !== null);
     // Asked before the final transcript read, which can take a minute on a long session: the end route answers 202
     // after 20 s, and the files list of this refusal must reach the client while it still waits. Only a files list
     // refuses here. An unknown status (null: the worktree folder is gone, or git failed) and a session the listener has
     // no record of (404 no-session) go on: the listener's own end decides, cleaning up what is gone and refusing
     // status-unknown itself when the folder exists and git fails.
-    if (!force && !(opts.keepWorktree ?? false)) {
+    if (!force && !keepWorktree) {
       let files: string[] | null;
       try { files = await mac.changes(id); }
       catch (e) { if (e instanceof ListenerError && e.status === 404 && e.code === "no-session") files = null; else throw e; }
@@ -2000,7 +2015,7 @@ export class SessionManager {
     // As on the VPS: a live read while the pane is there pins the conversation the agent is on; the read after the
     // Mac stopped the session takes it to its end. A refused end archives nothing: the mirror keeps its store.
     const live = await this.d.finalizeTranscript?.(s);
-    const r = await mac.end(id, { force, keepWorktree: opts.keepWorktree ?? false });
+    const r = await mac.end(id, { force, keepWorktree });
     const final: { truncated: boolean; threadNote?: string } | undefined = (await this.d.finalizeTail?.(s)) ?? live;
     this.revokeShares(id);
     await this.killSshAgent(id);
