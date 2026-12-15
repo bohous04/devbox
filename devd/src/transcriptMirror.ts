@@ -681,7 +681,8 @@ export class TranscriptMirror {
         if (conv) {
           await this.readRemote(id, conv.sid, conv.idle, current).catch((e) => {
             if (current()) {
-              this.setInfo(id, { ...info, state: "unresolved", conversationId: null, activity: null, terminalPrompt: null,
+              // The pane's activity and a prompt waiting in it are still known; only the conversation is not.
+              this.setInfo(id, { ...info, state: "unresolved", conversationId: null,
                 sendBlock: { code: "conversation-unknown", message: `devd could not read the conversation from the Mac: ${(e as Error).message}. Use the terminal.` } });
             }
             throw e;

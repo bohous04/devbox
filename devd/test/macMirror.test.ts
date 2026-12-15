@@ -238,7 +238,7 @@ test("a transcript the Mac keeps failing to give is no live chat: the composer i
   t.mac.transcriptAnswer = () => ({ id: SID, lines: "not a list" });
   await t.mirror.refresh(MAC.id);
   await t.mirror.refresh(MAC.id);
-  const failed: MirrorInfo = { state: "unresolved", agent: "Claude Code", conversationId: null, activity: null, terminalPrompt: null,
+  const failed: MirrorInfo = { state: "unresolved", agent: "Claude Code", conversationId: null, activity: "idle", terminalPrompt: null,
     sendBlock: { code: "conversation-unknown", message: "devd could not read the conversation from the Mac: the listener's answer is not a transcript chunk. Use the terminal." } };
   expect(t.mirror.info(MAC.id)).toEqual(failed);
   // Each failed refresh says it once, never live in between.
@@ -246,6 +246,14 @@ test("a transcript the Mac keeps failing to give is no live chat: the composer i
   t.mac.transcriptAnswer = null;
   await t.mirror.refresh(MAC.id);
   expect(t.mirror.info(MAC.id)).toMatchObject({ state: "live", conversationId: SID, sendBlock: null });
+});
+
+test("a prompt waiting in the terminal stays shown while the Mac fails to give the transcript", async () => {
+  const t = setupMac({ sid: SID, status: "waiting" });
+  t.mac.transcriptAnswer = () => ({ id: SID, lines: "not a list" });
+  await t.mirror.refresh(MAC.id);
+  expect(t.mirror.info(MAC.id)).toMatchObject({ state: "unresolved", conversationId: null, activity: "waiting",
+    terminalPrompt: { text: "The agent is waiting for an answer in the terminal." }, sendBlock: { code: "conversation-unknown" } });
 });
 
 test("a long backlog is read a few chunks per refresh; the last read before an end reads it all, within its time", async () => {
