@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ServerWebSocket } from "bun";
+import { MAX_PENDING } from "../../shared/socketWriter";
 import { RELAY_SOCK, SshRelay, relayUrl } from "../src/sshRelay";
 
 const ID = "dev-mac-notes";
@@ -9,10 +11,12 @@ const ID = "dev-mac-notes";
 let root: string;
 let relay: SshRelay;
 let logs: string[];
+let infos: string[];
 let devd: ReturnType<typeof fakeDevd>;
 
-function fakeDevd(o: { upgradeDelayMs?: number; closeWith?: [number, string] } = {}) {
-  const seen = { path: "", auth: "" as string | null };
+// `onOpen`: runs with the socket once it is open.
+function fakeDevd(o: { upgradeDelayMs?: number; closeWith?: [number, string]; onOpen?: (ws: ServerWebSocket<unknown>) => void } = {}) {
+  const seen = { path: "", auth: "" as string | null, closes: [] as number[] };
   const server = Bun.serve({
     port: 0,
     async fetch(req, srv) {
@@ -22,11 +26,15 @@ function fakeDevd(o: { upgradeDelayMs?: number; closeWith?: [number, string] } =
       return srv.upgrade(req) ? undefined : new Response("no", { status: 400 });
     },
     websocket: {
-      open(ws) { if (o.closeWith) ws.close(...o.closeWith); },
+      open(ws) { o.onOpen?.(ws); if (o.closeWith) ws.close(...o.closeWith); },
       message(ws, m) { ws.send(m); },
+      close(_ws, code) { seen.closes.push(code); },
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true), get path() { return seen.path; }, get auth() { return seen.auth; } };
+  return {
+    url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true), closes: seen.closes,
+    get path() { return seen.path; }, get auth() { return seen.auth; },
+  };
 }
 
 async function client(path: string) {
@@ -39,7 +47,7 @@ async function client(path: string) {
       close() { state.closed = true; },
     },
   });
-  return { write: (b: Uint8Array) => sock.write(b), got: () => got, state };
+  return { write: (b: Uint8Array) => sock.write(b), got: () => got, state, end: () => sock.end(), pause: () => sock.pause() };
 }
 
 async function waitFor(cond: () => boolean) {
@@ -51,8 +59,9 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "relay-"));
   mkdirSync(join(root, ID), { mode: 0o700 });
   logs = [];
+  infos = [];
   devd = fakeDevd();
-  relay = new SshRelay({ sessionsDir: root, token: "t", log: (m) => logs.push(m) });
+  relay = new SshRelay({ sessionsDir: root, token: "t", log: (m) => logs.push(m), info: (m) => infos.push(m) });
 });
 afterEach(() => {
   for (const id of relay.ids()) relay.close(id);
@@ -94,12 +103,16 @@ test("devd closing the WebSocket ends the client connection and logs the reason"
 
 test("a refused upgrade is logged and ends the client connection, without a retry", async () => {
   devd.stop();
-  const refuser = Bun.serve({ port: 0, fetch: () => new Response("no", { status: 401 }) });
+  let requests = 0;
+  const refuser = Bun.serve({ port: 0, fetch: () => { requests++; return new Response("no", { status: 401 }); } });
   try {
     relay.open(ID, `http://127.0.0.1:${refuser.port}`);
     const c = await client(relay.sockPath(ID));
     await waitFor(() => c.state.closed);
     expect(logs.some((l) => l.startsWith(`ssh relay of ${ID} closed by devd: 1002`) || l.startsWith(`ssh relay of ${ID} closed by devd: 1006`))).toBe(true);
+    // The ssh client sees its connection end and may connect again; the relay itself never redials.
+    await Bun.sleep(200);
+    expect(requests).toBe(1);
   } finally { refuser.stop(true); }
 });
 
@@ -192,4 +205,81 @@ test("a text frame from devd is logged with the session id before the connection
     await waitFor(() => c.state.closed);
     expect(logs.some((l) => l.startsWith(`ssh relay of ${ID}: devd sent a text frame`))).toBe(true);
   } finally { textServer.stop(true); }
+});
+
+test("devd's normal close (1000) is logged as info, not as a warning", async () => {
+  devd.stop();
+  devd = fakeDevd({ closeWith: [1000, "the ssh-agent closed the connection"] });
+  relay.open(ID, devd.url);
+  const c = await client(relay.sockPath(ID));
+  await waitFor(() => c.state.closed);
+  expect(infos).toEqual([`ssh relay of ${ID} closed by devd: 1000 the ssh-agent closed the connection`]);
+  expect(logs).toEqual([]);
+});
+
+test("the ssh client closing its socket closes the WebSocket to devd", async () => {
+  relay.open(ID, devd.url);
+  const c = await client(relay.sockPath(ID));
+  c.write(new Uint8Array([1]));
+  await waitFor(() => c.got().length === 1);
+  c.end();
+  await waitFor(() => devd.closes.length === 1);
+  expect(logs).toEqual([]);
+});
+
+test("an ssh client that stops reading ends the relay once more than the pending cap waits for it", async () => {
+  devd.stop();
+  // 3 MiB: more than any socket buffer plus the 1 MiB cap.
+  devd = fakeDevd({ onOpen: (ws) => { for (let i = 0; i < 48; i++) ws.send(new Uint8Array(64 * 1024)); } });
+  relay.open(ID, devd.url);
+  const c = await client(relay.sockPath(ID));
+  c.pause();
+  await waitFor(() => devd.closes.length === 1);
+  expect(logs).toContain(`ssh relay of ${ID}: the ssh client is not reading; closing the connection`);
+});
+
+/** A WebSocket that never connects anywhere: the test opens it and sets how much it holds unsent. */
+class HeldWS extends EventTarget {
+  static last: HeldWS | null = null;
+  readyState = 0;
+  bufferedAmount = 0;
+  binaryType = "";
+  closed = false;
+  constructor(_url: string, _init: unknown) { super(); HeldWS.last = this; }
+  send(d: Uint8Array) { this.bufferedAmount += d.length; }
+  close() { this.closed = true; }
+  open() { this.readyState = 1; this.dispatchEvent(new Event("open")); }
+}
+
+/** Writes 64 KiB chunks until more than `total` bytes went into the socket or it closed; the socket may take a chunk in part. */
+async function writeOver(c: Awaited<ReturnType<typeof client>>, total: number) {
+  let sent = 0;
+  while (sent <= total && !c.state.closed) { sent += Math.max(c.write(new Uint8Array(64 * 1024)), 0); await Bun.sleep(1); }
+}
+
+test("devd that stops reading ends the relay once more than the pending cap waits for it", async () => {
+  const held = new SshRelay({ sessionsDir: root, token: "t", WS: HeldWS as unknown as typeof WebSocket, log: (m) => logs.push(m) });
+  held.open(ID, devd.url);
+  try {
+    const c = await client(held.sockPath(ID));
+    await waitFor(() => HeldWS.last !== null);
+    HeldWS.last!.open();
+    await writeOver(c, MAX_PENDING);
+    await waitFor(() => c.state.closed);
+    expect(HeldWS.last!.closed).toBe(true);
+    expect(HeldWS.last!.bufferedAmount).toBeLessThanOrEqual(MAX_PENDING);
+    expect(logs).toEqual([`ssh relay of ${ID}: devd is not reading; closing the connection`]);
+  } finally { held.close(ID); HeldWS.last = null; }
+});
+
+test("bytes waiting for the WebSocket to open are capped too", async () => {
+  const held = new SshRelay({ sessionsDir: root, token: "t", WS: HeldWS as unknown as typeof WebSocket, log: (m) => logs.push(m) });
+  held.open(ID, devd.url);
+  try {
+    const c = await client(held.sockPath(ID));
+    await writeOver(c, MAX_PENDING);
+    await waitFor(() => c.state.closed);
+    expect(HeldWS.last!.closed).toBe(true);
+    expect(logs).toEqual([`ssh relay of ${ID}: devd is not reading; closing the connection`]);
+  } finally { held.close(ID); HeldWS.last = null; }
 });

@@ -1,6 +1,6 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { socketWriter } from "../../shared/socketWriter";
+import { MAX_PENDING, socketWriter } from "../../shared/socketWriter";
 import { MacHostError } from "./git";
 
 export const RELAY_SOCK = "ssh-agent.sock";
@@ -22,6 +22,7 @@ interface Conn {
   writer: ReturnType<typeof socketWriter>;
   // Bytes the client sends before the WebSocket is open, in order; copies, since Bun reuses its read buffer.
   early: Uint8Array[];
+  earlyBytes: number;
   done: boolean;
   conns: Set<Conn>;
 }
@@ -30,7 +31,8 @@ interface Open { server: { stop(close?: boolean): void }; conns: Set<Conn>; path
 
 export class SshRelay {
   private open_ = new Map<string, Open>();
-  constructor(private d: { sessionsDir: string; token: string; WS?: typeof WebSocket; log?: (m: string) => void }) {}
+  // `log` warns; `info` reports what is normal.
+  constructor(private d: { sessionsDir: string; token: string; WS?: typeof WebSocket; log?: (m: string) => void; info?: (m: string) => void }) {}
 
   sockPath(id: string): string { return join(this.d.sessionsDir, id, RELAY_SOCK); }
   ids(): string[] { return [...this.open_.keys()]; }
@@ -68,7 +70,7 @@ export class SshRelay {
         unix: path,
         socket: {
           open: (s) => { s.data = this.connect(id, url, s, conns); },
-          data: (s, d) => this.fromClient(s.data, d),
+          data: (s, d) => this.fromClient(id, s.data, d),
           drain: (s) => s.data.writer.drain(),
           close: (s) => this.finish(s.data),
           error: (s, e) => { this.log(`ssh relay of ${id}: the local socket failed: ${e.message}`); this.finish(s.data); },
@@ -93,9 +95,10 @@ export class SshRelay {
   }
 
   private log(m: string): void { (this.d.log ?? ((x) => console.warn(x)))(m); }
+  private info(m: string): void { (this.d.info ?? ((x) => console.log(x)))(m); }
 
   private connect(id: string, url: string, s: { write(d: Uint8Array): number; end(): void }, conns: Set<Conn>): Conn {
-    const conn: Conn = { sock: s, ws: null, writer: socketWriter(s), early: [], done: false, conns };
+    const conn: Conn = { sock: s, ws: null, writer: socketWriter(s), early: [], earlyBytes: 0, done: false, conns };
     conns.add(conn);
     const WS = this.d.WS ?? WebSocket;
     // Bun's WebSocket takes request headers as a second-argument option.
@@ -105,6 +108,7 @@ export class SshRelay {
     ws.addEventListener("open", () => {
       for (const b of conn.early) ws.send(b);
       conn.early = [];
+      conn.earlyBytes = 0;
     });
     ws.addEventListener("message", (ev) => {
       if (conn.done) return;
@@ -117,16 +121,26 @@ export class SshRelay {
     ws.addEventListener("error", () => { this.log(`ssh relay of ${id}: the connection to devd failed`); });
     ws.addEventListener("close", (ev) => {
       if (conn.done) return;
-      this.log(`ssh relay of ${id} closed by devd: ${ev.code} ${ev.reason}`);
+      // 1000: devd's side ended normally (the agent closed the connection), as every ssh run ends.
+      const m = `ssh relay of ${id} closed by devd: ${ev.code} ${ev.reason}`;
+      if (ev.code === 1000) this.info(m); else this.log(m);
       this.finish(conn);
     });
     return conn;
   }
 
-  private fromClient(c: Conn, d: Uint8Array): void {
+  // MAX_PENDING, the cap of the relay's socket writes here and in devd: the WebSocket buffers without a limit of its
+  // own, and dropping bytes would break the agent protocol, so this much waiting for devd ends the connection instead.
+  private fromClient(id: string, c: Conn, d: Uint8Array): void {
     if (c.done) return;
-    if (c.ws && c.ws.readyState === 1) c.ws.send(d);
-    else c.early.push(d.slice());
+    const open = c.ws !== null && c.ws.readyState === 1;
+    if ((open ? c.ws!.bufferedAmount : c.earlyBytes) + d.length > MAX_PENDING) {
+      this.log(`ssh relay of ${id}: devd is not reading; closing the connection`);
+      this.finish(c);
+      return;
+    }
+    if (open) c.ws!.send(d);
+    else { c.early.push(d.slice()); c.earlyBytes += d.length; }
   }
 
   private finish(c: Conn): void {
