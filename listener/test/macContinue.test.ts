@@ -318,7 +318,7 @@ describe("checkConversation", () => {
     expect(checkConversation(cfg, { agent: "claude", conversationId: SID2 })).toEqual({ found: false, reason: `the Claude conversation ${SID2} is not on the Mac` });
     writeFileSync(join(claudeFolder("-tmp-web-3"), `${SID}.jsonl`), "{}\n");
     expect(checkConversation(cfg, { agent: "claude", conversationId: SID })).toEqual({ found: false,
-      reason: `the Claude conversation ${SID} is in two project folders on the Mac` });
+      reason: `the Claude conversation ${SID} has its transcript file in more than one Claude projects folder on the Mac, so it is not resumed` });
   });
 
   test("a Codex rollout is found only in the named account's home; a symlinked rollout is not", () => {

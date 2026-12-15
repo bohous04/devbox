@@ -122,7 +122,7 @@ export function checkConversation(cfg: MacConfig, req: MacConversationCheck): Ma
         if (findClaudeTranscript(cfg.claudeProjectsDir, r.conversationId) !== null) return { found: true };
       } catch (e) {
         // The mirror refuses a conversation in two folders, so a resume would run on one nobody can read.
-        if (ambiguous(e)) return { found: false, reason: `the Claude conversation ${r.conversationId} is in two project folders on the Mac` };
+        if (ambiguous(e)) return { found: false, reason: `the Claude conversation ${r.conversationId} has its transcript file in more than one Claude projects folder on the Mac, so it is not resumed` };
         throw e;
       }
       return { found: false, reason: `the Claude conversation ${r.conversationId} is not on the Mac` };
