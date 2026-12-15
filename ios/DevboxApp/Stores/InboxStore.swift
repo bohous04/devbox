@@ -281,8 +281,9 @@ enum InboxView {
     /// Where the ended session's uncommitted work stayed (endedView.ts keptWorktreeNote); nil when the worktree went.
     static func keptWorktreeNote(_ e: EndedSession) -> String? {
         e.keptWorktree.map {
-            e.keptWorktreeRemoved ? "Uncommitted work from this session was kept at \($0), since removed."
-                : "Uncommitted work from this session was kept on disk at \($0). Continuing starts a new worktree without it."
+            if e.keptWorktreeRemoved { return "Uncommitted work from this session was kept at \($0), since removed." }
+            if e.host == .mac { return "Uncommitted work from this session was kept on the Mac at \($0). Continuing picks it up there." }
+            return "Uncommitted work from this session was kept on disk at \($0). Continuing starts a new worktree without it."
         }
     }
 
@@ -304,8 +305,17 @@ enum InboxView {
         guard e.transcript != .missing else { return [] }
         return ChatSwitch.agentIds.filter { $0 != e.agent }.map { id in
             ChatSwitch.Option(value: id, label: ChatSwitch.profile(id).label, current: false,
-                              disabled: e.runtime == .chat ? ChatSwitch.chatRuntimeBlock(id) : ChatSwitch.tmuxRuntimeBlock(id))
+                              disabled: disabledReason(e, id))
         }
+    }
+
+    /// Mirrors endedView.ts: a Mac transcript continues on the Mac, which runs Claude or Codex only.
+    private static func disabledReason(_ e: EndedSession, _ id: String) -> String? {
+        if e.host == .mac {
+            let onMac = NewSessionLogic.macAgents.contains { $0.rawValue == id }
+            return onMac ? ChatSwitch.tmuxRuntimeBlock(id) : "Mac sessions run Claude or Codex"
+        }
+        return e.runtime == .chat ? ChatSwitch.chatRuntimeBlock(id) : ChatSwitch.tmuxRuntimeBlock(id)
     }
 
     /// A request the conversation still had open: in an ended session's transcript it will never be answered.

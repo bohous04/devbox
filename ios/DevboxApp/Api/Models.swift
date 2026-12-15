@@ -1526,6 +1526,8 @@ struct EndedSession: Decodable, Equatable, Identifiable {
     var keptWorktree: String? = nil
     /// The kept worktree is no longer on disk (removed since): the transcript says it was kept, not where it is.
     var keptWorktreeRemoved: Bool = false
+    /// Where the session ran; nil from a devd that predates Mac sessions. A Mac transcript continues on the Mac.
+    var host: SessionHost? = nil
 
     enum TranscriptState: String, Decodable {
         case complete, truncated, missing
@@ -1533,7 +1535,7 @@ struct EndedSession: Decodable, Equatable, Identifiable {
         init(from decoder: Decoder) throws { self = try tolerant(decoder, unknown: .unknown) }
     }
 
-    private enum K: String, CodingKey { case id, sessionId, runtime, title, project, repo, agent, branch, topic, lastText, endedAt, continueMode, transcript, keptWorktree, keptWorktreeRemoved }
+    private enum K: String, CodingKey { case id, sessionId, runtime, title, project, repo, agent, branch, topic, lastText, endedAt, continueMode, transcript, keptWorktree, keptWorktreeRemoved, host }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: K.self)
@@ -1552,6 +1554,7 @@ struct EndedSession: Decodable, Equatable, Identifiable {
         transcript = try c.decodeIfPresent(TranscriptState.self, forKey: .transcript) ?? .complete
         keptWorktree = try c.decodeIfPresent(String.self, forKey: .keptWorktree)
         keptWorktreeRemoved = try c.decodeIfPresent(Bool.self, forKey: .keptWorktreeRemoved) ?? false
+        host = try c.decodeIfPresent(SessionHost.self, forKey: .host)
     }
 }
 

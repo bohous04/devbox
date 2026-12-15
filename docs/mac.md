@@ -315,6 +315,33 @@ or function in your shell config would shadow it; check with `type srv`. Session
 this release have no `srv` (and no socket): start a new one. Production DB access is not
 available for Mac sessions (409 `mac-session`). Approvals: see [section 7](#7-ssh-approvals).
 
+**Switching accounts.** "Switch account" on a Mac Claude session restarts Claude in the same
+pane on the other account's profile and resumes the same conversation; the Chat tab keeps its
+history. It is refused:
+
+- while Claude is working or waiting on a question (switch once it is idle);
+- when the target account has no profile on this Mac (see the pool setup above);
+- when the session has not had a turn yet, since there is no conversation to resume (a switch
+  to the account the session is already on says so first);
+- when the vault is locked, because the relaunched agent takes its MCP servers from it. After
+  a devd restart, unlock first.
+
+A Mac Codex session has no account switch.
+
+**Continuing an ended session.** "Continue" on a Settled Mac session starts a new session on
+this Mac:
+
+- on the session's own branch when it is still at the commit the session ended on; when a later
+  session has taken the branch name, on a new `session/<repo>-<n>` branch cut from the set-aside
+  copy at that commit;
+- in the session's kept worktree when there is one, so its uncommitted files are there;
+- with `--resume` when the conversation is still on this Mac, otherwise as a handoff whose
+  first message names the transcript file.
+
+Continuing in the other agent (Claude to Codex or back) is always a handoff. Mac sessions ended
+before this release recorded no commit and cannot be continued on their branch: Continue is
+still shown for them and refuses with the reason.
+
 ## Where things live on the Mac
 
 | Thing | In the repo | On the Mac |

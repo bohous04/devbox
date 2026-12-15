@@ -19,7 +19,7 @@ final class MacSessionActionsTests: XCTestCase {
     /// `known`: the live list has the session.
     private func menu(_ runtime: InboxItem.Runtime, _ agent: String, known: Bool = true, accountId: String? = nil,
                       claude: M.Accounts? = nil) -> M.Menu {
-        M.menu(sessionId: "dev-shop-cms", runtime: runtime, agent: agent,
+        M.menu(sessionId: "dev-shop-cms", runtime: runtime, agent: agent, host: nil,
                facts: known ? M.Facts(accountId: accountId) : nil, claude: claude ?? accounts, codex: codexAccounts)
     }
 
@@ -97,7 +97,7 @@ final class MacSessionActionsTests: XCTestCase {
             return XCTFail("two unfinished targets offer nothing")
         }
         XCTAssertTrue(two.contains("unfinished switches"))
-        XCTAssertEqual(M.menu(sessionId: "s", runtime: .tmux, agent: "codex", facts: nil, claude: accounts,
+        XCTAssertEqual(M.menu(sessionId: "s", runtime: .tmux, agent: "codex", host: nil, facts: nil, claude: accounts,
                               codex: .unavailable("No running Codex pane found — start Codex in Terminal first.")).account?.note,
                        "No running Codex pane found — start Codex in Terminal first.")
     }
@@ -135,7 +135,7 @@ final class MacSessionActionsTests: XCTestCase {
         XCTAssertFalse(plain.canShare, "Facts default to not shareable")
         XCTAssertNil(plain.notifications, "no toggle when devd does not report the mute")
         func facts(_ notifications: ShareView.Notifications?) -> M.Menu {
-            M.menu(sessionId: "dev-shop-cms", runtime: .tmux, agent: "claude",
+            M.menu(sessionId: "dev-shop-cms", runtime: .tmux, agent: "claude", host: nil,
                    facts: M.Facts(accountId: nil, canShare: true, notifications: notifications), claude: accounts, codex: codexAccounts)
         }
         XCTAssertTrue(facts(.on).canShare)
@@ -364,6 +364,12 @@ final class MacSessionActionsTests: XCTestCase {
         task.cancel()
         await task.value
         XCTAssertNil(model.codex["dev-shop-cms"])
+    }
+
+    func testAMacCodexSessionHasNoAccountMenuAndAMacClaudeSessionKeepsIt() {
+        XCTAssertNil(M.menu(sessionId: "dev-mac-notes", runtime: .tmux, agent: "codex", host: .mac, facts: nil, claude: .loaded([]), codex: .loading).account)
+        XCTAssertEqual(M.menu(sessionId: "dev-mac-notes", runtime: .tmux, agent: "claude", host: .mac, facts: nil, claude: .loaded([]), codex: .loading).account?.pool, .claude)
+        XCTAssertEqual(M.menu(sessionId: "dev-acme-web", runtime: .tmux, agent: "codex", host: .vps, facts: nil, claude: .loaded([]), codex: .loading).account?.pool, .codex)
     }
 }
 

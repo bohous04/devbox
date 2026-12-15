@@ -111,4 +111,34 @@ final class MacSessionHostTests: XCTestCase {
         XCTAssertEqual(req.httpMethod, "POST")
         XCTAssertEqual(project, MacProject(name: "notes", path: "/Users/o/My-Repositories/notes", origin: nil))
     }
+
+    private func decodeEnded(_ extra: String) throws -> EndedSession {
+        let json = #"{"id":"e","sessionId":"dev-mac-notes","runtime":"tmux","title":"t","project":"mac","repo":"notes","agent":"claude","endedAt":1,"continueMode":"resume"\#(extra)}"#
+        return try JSONDecoder().decode(EndedSession.self, from: Data(json.utf8))
+    }
+
+    func testEndedMacTranscriptOffersOnlyTheMacAgentsAndPicksUpItsKeptWorktree() throws {
+        let e = try decodeEnded(#","host":"mac","keptWorktree":"/work/notes-mac-1""#)
+        XCTAssertEqual(e.host, .mac)
+        let opts = InboxView.continueAgentOptions(e)
+        XCTAssertNil(opts.first { $0.value == "codex" }!.disabled)
+        XCTAssertTrue(opts.filter { $0.value != "codex" }.allSatisfy { $0.disabled == "Mac sessions run Claude or Codex" })
+        XCTAssertEqual(InboxView.keptWorktreeNote(e), "Uncommitted work from this session was kept on the Mac at /work/notes-mac-1. Continuing picks it up there.")
+        let gone = try decodeEnded(#","host":"mac","keptWorktree":"/work/notes-mac-1","keptWorktreeRemoved":true"#)
+        XCTAssertEqual(InboxView.keptWorktreeNote(gone), "Uncommitted work from this session was kept at /work/notes-mac-1, since removed.")
+    }
+
+    func testEndedMacCodexTranscriptOffersClaude() throws {
+        let json = #"{"id":"e","sessionId":"dev-mac-notes","runtime":"tmux","title":"t","project":"mac","repo":"notes","agent":"codex","endedAt":1,"continueMode":"resume","host":"mac"}"#
+        let e = try JSONDecoder().decode(EndedSession.self, from: Data(json.utf8))
+        XCTAssertNil(InboxView.continueAgentOptions(e).first { $0.value == "claude" }!.disabled)
+    }
+
+    func testEndedSessionWithoutHostDecodesAsBefore() throws {
+        let e = try decodeEnded(#","keptWorktree":"/srv/_sessions/a""#)
+        XCTAssertNil(e.host)
+        XCTAssertEqual(InboxView.keptWorktreeNote(e), "Uncommitted work from this session was kept on disk at /srv/_sessions/a. Continuing starts a new worktree without it.")
+        XCTAssertEqual(InboxView.continueAgentOptions(e).filter { $0.disabled != nil }.map { [$0.value, $0.disabled!] }, [["vibe", "Mistral Vibe runs only in chat sessions"]])
+        XCTAssertEqual(try decodeEnded(#","host":"moon""#).host, .unknown)
+    }
 }
