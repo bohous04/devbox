@@ -277,7 +277,6 @@ enum InboxView {
         }
     }
 
-    /// What the transcript says about itself when it is not whole; nil when it is.
     /// Where the ended session's uncommitted work stayed (endedView.ts keptWorktreeNote); nil when the worktree went.
     static func keptWorktreeNote(_ e: EndedSession) -> String? {
         e.keptWorktree.map {
@@ -287,6 +286,7 @@ enum InboxView {
         }
     }
 
+    /// What the transcript says about itself when it is not whole; nil when it is.
     static func transcriptNote(_ t: EndedSession.TranscriptState) -> String? {
         switch t {
         case .truncated: return "The end of this conversation may be missing: the last read before the session ended stopped short."
