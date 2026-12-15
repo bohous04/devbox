@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Hono } from "hono";
 import type { MacTypeResult } from "../../shared/macHost";
-import type { MirrorResponse } from "../../shared/mirror";
+import type { MirrorInfo, MirrorResponse } from "../../shared/mirror";
 import type { ThreadItem } from "../../shared/thread";
 import { CODEX_CHUNK_BYTES, CODEX_LINE_CAP } from "../src/codexMirror";
 import { EventBus } from "../src/eventBus";
@@ -226,6 +226,26 @@ test("a malformed Claude chunk fails the read; the last read before an end is th
   t.mac.transcriptAnswer = () => ({ id: SID, lines: "not a list" });
   expect(await t.mirror.finalRefresh(MAC.id)).toEqual({ truncated: true });
   expect(t.logs.at(-1)).toContain("the listener's answer is not a transcript chunk");
+});
+
+test("a transcript the Mac keeps failing to give is no live chat: the composer is locked with the reason until a read works", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  await t.mirror.refresh(MAC.id);
+  expect(t.mirror.info(MAC.id).state).toBe("live");
+  const infos: unknown[] = [];
+  t.mirror.subscribe(MAC.id, (d) => { if (typeof d === "object" && d !== null && "mirror" in d) infos.push((d as { mirror: unknown }).mirror); });
+  t.mac.transcriptAnswer = () => ({ id: SID, lines: "not a list" });
+  await t.mirror.refresh(MAC.id);
+  await t.mirror.refresh(MAC.id);
+  const failed: MirrorInfo = { state: "unresolved", agent: "Claude Code", conversationId: null, activity: null, terminalPrompt: null,
+    sendBlock: { code: "conversation-unknown", message: "devd could not read the conversation from the Mac: the listener's answer is not a transcript chunk. Use the terminal." } };
+  expect(t.mirror.info(MAC.id)).toEqual(failed);
+  // Each failed refresh says it once, never live in between.
+  expect(infos).toEqual([failed]);
+  t.mac.transcriptAnswer = null;
+  await t.mirror.refresh(MAC.id);
+  expect(t.mirror.info(MAC.id)).toMatchObject({ state: "live", conversationId: SID, sendBlock: null });
 });
 
 test("a long backlog is read a few chunks per refresh; the last read before an end reads it all, within its time", async () => {
