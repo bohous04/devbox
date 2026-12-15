@@ -225,9 +225,11 @@ key has a default and every path must be absolute:
 | `worktreeRoot` | `~/My-Repositories/.devbox-worktrees` |
 | `sessionsDir` | `~/.devbox/sessions` (one `<id>/` per session, mode 0700, removed on end) |
 | `claudePoolDir` | `~/.claude-pool/accounts` |
+| `claudeProjectsDir` | `~/.claude/projects` (the one transcripts folder every Claude pool profile's `projects` links to) |
 | `codexPoolDir` | `~/.codex-pool/accounts` |
 | `tmuxBin`, `claudeBin`, `codexBin` | `/opt/homebrew/bin/tmux`, `…/claude`, `…/codex` |
 | `gitBin`, `pythonBin` | `/usr/bin/git`, `/usr/bin/python3` |
+| `psBin`, `lsofBin` | `/bin/ps`, `/usr/sbin/lsof` |
 | `tmuxSocket` | `devbox` |
 | `claudeSettingsBase` | `~/.claude/settings.json` (the session settings start from it, without its hooks) |
 | `disabledPlugins` | `["warp@claude-code-warp"]`; add every plugin whose MCP servers read secrets from a wrapper (the vault MCP config replaces them) |
@@ -250,6 +252,12 @@ on an account that has no profile here is refused with the account named.
   login in the Keychain, so the listener can only check that the profile folder exists. A folder
   that was never logged in starts the session at Claude's login prompt; it never runs on another
   account.
+
+  The first Claude start on a profile links its `projects` to `claudeProjectsDir` (creating
+  that folder), so a conversation stays readable after an account switch. A profile that already
+  has its own `projects` folder, or a link elsewhere, is refused with `profile-projects`; the
+  listener never moves anything. Move what the folder holds into `claudeProjectsDir`, remove it,
+  then `ln -s <claudeProjectsDir> ~/.claude-pool/accounts/<id>/projects`.
 - Codex:
 
       CODEX_HOME=~/.codex-pool/accounts/<id> codex login

@@ -8,12 +8,15 @@ export interface MacConfig {
   worktreeRoot: string;
   sessionsDir: string;
   claudePoolDir: string;
+  claudeProjectsDir: string;
   codexPoolDir: string;
   tmuxBin: string;
   tmuxSocket: string;
   claudeBin: string;
   codexBin: string;
   gitBin: string;
+  psBin: string;
+  lsofBin: string;
   pythonBin: string;
   claudeSettingsBase: string;
   disabledPlugins: string[];
@@ -31,19 +34,22 @@ function macDefaults(home: string): MacConfig {
     worktreeRoot: join(home, "My-Repositories", ".devbox-worktrees"),
     sessionsDir: join(home, ".devbox", "sessions"),
     claudePoolDir: join(home, ".claude-pool", "accounts"),
+    claudeProjectsDir: join(home, ".claude", "projects"),
     codexPoolDir: join(home, ".codex-pool", "accounts"),
     tmuxBin: "/opt/homebrew/bin/tmux",
     tmuxSocket: "devbox",
     claudeBin: "/opt/homebrew/bin/claude",
     codexBin: "/opt/homebrew/bin/codex",
     gitBin: "/usr/bin/git",
+    psBin: "/bin/ps",
+    lsofBin: "/usr/sbin/lsof",
     pythonBin: "/usr/bin/python3",
     claudeSettingsBase: join(home, ".claude", "settings.json"),
     disabledPlugins: ["warp@claude-code-warp"],
   };
 }
 
-const PATH_FIELDS = ["worktreeRoot", "sessionsDir", "claudePoolDir", "codexPoolDir", "tmuxBin", "claudeBin", "codexBin", "gitBin", "pythonBin", "claudeSettingsBase"] as const;
+const PATH_FIELDS = ["worktreeRoot", "sessionsDir", "claudePoolDir", "claudeProjectsDir", "codexPoolDir", "tmuxBin", "claudeBin", "codexBin", "gitBin", "psBin", "lsofBin", "pythonBin", "claudeSettingsBase"] as const;
 
 function validateMac(m: MacConfig): MacConfig {
   const bad = (what: string) => new ListenerConfigError(`Invalid mac config: ${what}`);

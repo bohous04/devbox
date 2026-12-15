@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { MacStartRequest } from "../../shared/macHost";
 import { loadListenerConfig, type MacConfig } from "../src/config";
 import { realRunner, type Runner } from "../src/git";
-import { loginShellPath, MacSessionHost } from "../src/macSessions";
+import { CODEX_TITLE, loginShellPath, MacSessionHost } from "../src/macSessions";
 
 const repoRoot = resolve(import.meta.dir, "../..");
 const launcher = join(repoRoot, "listener", "bin", "mac-agent-launch.sh");
@@ -362,7 +362,7 @@ test("codex: CODEX_HOME is the pool profile, devd hooks are seeded there, MCP go
   expect(envOf(t).CODEX_HOME).toBe(join(codexPool, "acc1"));
   expect(envOf(t).CLAUDE_CONFIG_DIR).toBeUndefined();
   expect(envOf(t).CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS).toBeUndefined();
-  expect(commandOf(t)).toEqual(["/bin/sh", launcher, codexBin, "-c", "check_for_update_on_startup=false",
+  expect(commandOf(t)).toEqual(["/bin/sh", launcher, codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE,
     "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "-c", 'mcp_servers.plane={command="uvx"}', "--", "fix the build"]);
   const hooks = JSON.parse(readFileSync(join(codexPool, "acc1", "hooks.json"), "utf8")).hooks;
   expect(hooks.Stop[0].hooks[0].command).toContain("/image/vendor/devd-hooks/devd-hook.sh stop");
@@ -621,4 +621,66 @@ describe("end, changes, copyModeCancel", () => {
     await expect(host.copyModeCancel(id, "main; kill-server")).rejects.toMatchObject({ status: 400 });
     await expect(host.copyModeCancel(id, "-t")).rejects.toMatchObject({ status: 400 });
   });
+});
+
+test("a Claude start links the profile's projects to the shared dir when it has none", async () => {
+  await host.start(req({ agent: "claude", accountId: "acc1" }));
+  expect(readlinkSync(join(claudePool, "acc1", "projects"))).toBe(cfg.claudeProjectsDir);
+  expect(statSync(cfg.claudeProjectsDir).isDirectory()).toBe(true);
+});
+
+test("a profile whose projects already links to the shared dir starts unchanged", async () => {
+  mkdirSync(cfg.claudeProjectsDir, { recursive: true });
+  const link = join(claudePool, "acc1", "projects");
+  symlinkSync(cfg.claudeProjectsDir, link);
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).resolves.toMatchObject({ tmux: "dev-lnrt-web-2" });
+  expect(lstatSync(link).isSymbolicLink()).toBe(true);
+  expect(readlinkSync(link)).toBe(cfg.claudeProjectsDir);
+});
+
+test("a link to a shared dir that does not exist yet is not read as absent: the dir is created and the link kept", async () => {
+  const link = join(claudePool, "acc1", "projects");
+  symlinkSync(cfg.claudeProjectsDir, link);
+  expect(existsSync(cfg.claudeProjectsDir)).toBe(false);
+  await host.start(req({ agent: "claude", accountId: "acc1" }));
+  expect(statSync(cfg.claudeProjectsDir).isDirectory()).toBe(true);
+  expect(readlinkSync(link)).toBe(cfg.claudeProjectsDir);
+});
+
+test("a profile with its own projects directory, or a link elsewhere, refuses the start and creates nothing", async () => {
+  const link = join(claudePool, "acc1", "projects");
+  const message = `${link} must be a link to ${cfg.claudeProjectsDir}, so a conversation survives an account switch: move what it holds there, then ln -s ${cfg.claudeProjectsDir} ${link} (docs/mac.md, section 8)`;
+  mkdirSync(link);
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).rejects.toMatchObject({ status: 409, code: "profile-projects", message });
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+  expect(existsSync(join(sessionsDir, "dev-lnrt-web-2"))).toBe(false);
+  expect(tmuxCalls.some((c) => c.includes("new-session"))).toBe(false);
+  rmSync(link, { recursive: true });
+  const elsewhere = join(tmp, "elsewhere"); mkdirSync(elsewhere);
+  symlinkSync(elsewhere, link);
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).rejects.toMatchObject({ status: 409, code: "profile-projects", message });
+  expect(readlinkSync(link)).toBe(elsewhere);
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+  rmSync(link);
+  symlinkSync(join(tmp, "gone"), link); // dangling, and not the shared dir
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).rejects.toMatchObject({ status: 409, code: "profile-projects", message });
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+});
+
+test("codex starts with its thread id in the terminal title", async () => {
+  await host.start(req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } }));
+  expect(commandOf(newSession()!).slice(0, 7)).toEqual(["/bin/sh", launcher, codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE]);
+  expect(CODEX_TITLE).toBe('tui.terminal_title=["activity","project-name","thread-id"]');
+});
+
+test("session() returns the recorded agent and account; null without a session dir; an unreadable one throws", async () => {
+  await host.start(req());
+  expect(host.session("dev-lnrt-web-2")).toEqual({ repoPath: repo, worktree: join(wtRoot, "web-2"), agent: "claude", accountId: "acc1" });
+  expect(host.session("dev-none")).toBeNull();
+  expect(() => host.session("../x")).toThrow(/not a Mac session id/);
+  const file = join(sessionsDir, "dev-lnrt-web-2", "session.json");
+  const rec = JSON.parse(readFileSync(file, "utf8"));
+  delete rec.agent;
+  writeFileSync(file, JSON.stringify(rec));
+  expect(() => host.session("dev-lnrt-web-2")).toThrow(expect.objectContaining({ status: 500, code: "session-unreadable" }));
 });

@@ -1,6 +1,6 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { macTmuxName, type MacEndResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
+import { macTmuxName, type MacAgent, type MacEndResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
 import { buildClaudeSettings } from "./claudeSettings";
 import type { MacConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
@@ -20,6 +20,11 @@ const NO_SERVER = /no server running|error connecting to .*\((No such file or di
 const GROUPED_NAME = /^web-[A-Za-z0-9._-]+$/;
 
 type Undo = () => unknown;
+
+// The same value image/co passes to Codex: devd reads the thread id back from the pane title.
+export const CODEX_TITLE = 'tui.terminal_title=["activity","project-name","thread-id"]';
+
+export interface MacSessionInfo { repoPath: string; worktree: string; agent: MacAgent; accountId: string }
 
 // Same form as devd's endedBranch (devd/src/git.ts).
 const endedBranch = (branch: string, at: Date) =>
@@ -158,7 +163,7 @@ export class MacSessionHost {
   }
 
   // null: the session was never recorded here (or is already gone).
-  private readSession(id: string): { repoPath: string; worktree: string } | null {
+  private readSession(id: string): MacSessionInfo | null {
     const file = join(this.d.cfg.sessionsDir, id, "session.json");
     const unreadable = (why: string) => new MacHostError(500, "session-unreadable", `${file} is unreadable: ${why}`);
     let text: string;
@@ -170,9 +175,16 @@ export class MacSessionHost {
     let v: unknown;
     try { v = JSON.parse(text); } catch (e) { throw unreadable((e as Error).message); }
     if (!isObject(v) || typeof v.repoPath !== "string" || typeof v.worktree !== "string") throw unreadable("repoPath or worktree is missing");
+    if ((v.agent !== "claude" && v.agent !== "codex") || typeof v.accountId !== "string" || !v.accountId) throw unreadable("agent or accountId is missing");
     // `worktree remove --force` deletes the folder, so it only ever targets one this listener made.
     if (dirname(v.worktree) !== this.d.cfg.worktreeRoot) throw unreadable(`${v.worktree} is not directly inside ${this.d.cfg.worktreeRoot}`);
-    return { repoPath: v.repoPath, worktree: v.worktree };
+    return { repoPath: v.repoPath, worktree: v.worktree, agent: v.agent, accountId: v.accountId };
+  }
+
+  // null: the session was never recorded here (or is already gone).
+  session(id: string): MacSessionInfo | null {
+    this.checkId(id);
+    return this.readSession(id);
   }
 
   // null: git could not read the status.
@@ -266,7 +278,30 @@ export class MacSessionHost {
     // Claude keeps its credentials in the Keychain, so only Codex has a file to check.
     const auth = join(profile, "auth.json");
     if (agent === "codex" && (!existsSync(auth) || statSync(auth).size === 0)) throw missing(auth);
+    if (agent === "claude") this.linkProjects(profile);
     return profile;
+  }
+
+  // Every Claude profile shares one transcripts folder, so a conversation stays readable after an account switch.
+  // Not rolled back: the profile is shared with the owner's other sessions. Nothing is moved or merged here.
+  private linkProjects(profile: string): void {
+    const shared = this.d.cfg.claudeProjectsDir;
+    const link = join(profile, "projects");
+    try { mkdirSync(shared, { recursive: true }); }
+    catch (e) { throw new MacHostError(500, "fs-failed", `${shared} could not be created: ${(e as Error).message}`); }
+    let st;
+    try { st = lstatSync(link); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new MacHostError(500, "fs-failed", `${link} could not be read: ${(e as Error).message}`);
+      try { symlinkSync(shared, link); }
+      catch (e2) { throw new MacHostError(500, "fs-failed", `${link} could not be linked to ${shared}: ${(e2 as Error).message}`); }
+      return;
+    }
+    // A link elsewhere that dangles has no realpath: it is a link to another place all the same.
+    const target = st.isSymbolicLink() ? (() => { try { return realpathSync(link); } catch { return null; } })() : null;
+    if (target !== null && target === realpathSync(shared)) return;
+    throw new MacHostError(409, "profile-projects",
+      `${link} must be a link to ${shared}, so a conversation survives an account switch: move what it holds there, then ln -s ${shared} ${link} (docs/mac.md, section 8)`);
   }
 
   private async base(repo: string): Promise<string> {
@@ -391,7 +426,7 @@ export class MacSessionHost {
       };
       const agent = req.agent === "claude"
         ? [cfg.claudeBin, "--dangerously-skip-permissions", "--settings", settings, "--mcp-config", req.claude!.mcpConfig]
-        : [cfg.codexBin, "-c", "check_for_update_on_startup=false", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+        : [cfg.codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE, "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
           ...req.codex!.configOverrides.flatMap((o) => ["-c", o])];
       live();
       const t = await run(this.tmux("new-session", "-d", "-s", tmuxName, "-c", wt, "-x", "200", "-y", "50",
