@@ -60,6 +60,9 @@ export class MacAccountSwitch {
   // one before it on the old. Read when the error is answered, from the same record a later switch compares against.
   private withAccount(id: string, e: unknown): unknown {
     if (!(e instanceof MacHostError)) return e;
+    // Another start, end or switch of the session owns its record then: one mid-switch may write an account it later
+    // rolls back, and devd would move the lease to it.
+    if (/^(?:start|end|switch)-in-progress$/.test(e.code)) return e;
     let session;
     try { session = this.d.sessions.session(id); }
     catch (r) {

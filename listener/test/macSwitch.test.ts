@@ -390,7 +390,10 @@ test("a second switch of the same session is refused while one runs; an end and 
   const first = sw.switchAccount(ID, REQ_ACC2);
   await Promise.resolve();
   expect(host.switching(ID)).toBe(true);
-  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 409, code: "switch-in-progress" });
+  // A busy refusal names no account: the running switch may still roll back what the session's record says now.
+  const busy = await sw.switchAccount(ID, REQ_ACC2).catch((e: unknown) => e);
+  expect(busy).toMatchObject({ status: 409, code: "switch-in-progress" });
+  expect((busy as { accountId?: string }).accountId).toBeUndefined();
   await expect(host.end(ID, { force: true, keepWorktree: false })).rejects.toMatchObject({ status: 409, code: "switch-in-progress" });
   await expect(host.start(req({ id: ID, worktreeName: "notes-2", branch: "session/notes-2" }))).rejects.toMatchObject({ status: 409, code: "switch-in-progress" });
   mirror.gate = null; open();
@@ -401,7 +404,9 @@ test("a second switch of the same session is refused while one runs; an end and 
 
 test("a switch while the session ends is refused (end-in-progress)", async () => {
   const end = host.end(ID, { force: true, keepWorktree: false });
-  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 409, code: "end-in-progress" });
+  const busy = await sw.switchAccount(ID, REQ_ACC2).catch((e: unknown) => e);
+  expect(busy).toMatchObject({ status: 409, code: "end-in-progress" });
+  expect((busy as { accountId?: string }).accountId).toBeUndefined();
   expect(await end).toMatchObject({ keptWorktree: null });
   expect(tmux.sent).toEqual([]);
 });

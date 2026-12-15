@@ -8,9 +8,10 @@ import { branchHead, MacHostError, mustGit, registered, type Runner } from "./gi
 import { findClaudeTranscript, UUID } from "./macMirror";
 import { isSafeName } from "./projects";
 
-/** Where a continue runs. `set-aside-copy`: the worktree and branch are the request's own, cut from `ref`. */
+/** Where a continue runs. `set-aside-copy`: the worktree and branch are the request's own, cut from `ref`.
+ *  `kept-worktree`: `head` is the commit it is on, the recorded one or a later one the owner committed there. */
 export type ContinueSource =
-  | { kind: "kept-worktree"; worktree: string; branch: string }
+  | { kind: "kept-worktree"; worktree: string; branch: string; head: string }
   | { kind: "branch"; worktree: string; branch: string }
   | { kind: "set-aside-copy"; ref: string };
 
@@ -43,7 +44,14 @@ export async function resolveContinue(d: Deps, repo: string, c: MacStartContinue
     if (r.code !== 0 && r.code !== 1) throw new MacHostError(500, "git-failed", `git symbolic-ref HEAD in ${wt} failed: ${r.stderr.trim()}`);
     const on = r.code === 0 ? r.stdout.trim() : null;
     if (on !== c.branch) throw changed(`is no longer on ${c.branch} (${on === null ? "its HEAD is detached" : `it is on ${on}`})`);
-    return { kind: "kept-worktree", worktree: wt, branch: c.branch };
+    const at = (await mustGit(d, wt, "rev-parse", "--verify", "HEAD^{commit}")).trim();
+    if (at !== c.head) {
+      // 1: not an ancestor; anything else (an unknown commit included) is git failing, never read as either answer.
+      const a = await d.run([d.cfg.gitBin, "-C", wt, "merge-base", "--is-ancestor", c.head, at]);
+      if (a.code === 1) throw changed(`is at ${at.slice(0, 7)}, which does not follow ${c.head.slice(0, 7)}, the commit the session ended on`);
+      if (a.code !== 0) throw new MacHostError(500, "git-failed", `git merge-base --is-ancestor in ${wt} failed: ${a.stderr.trim()}`);
+    }
+    return { kind: "kept-worktree", worktree: wt, branch: c.branch, head: at };
   }
   const at = await branchHead(d, repo, c.branch);
   const inUse = (await mustGit(d, repo, "worktree", "list", "--porcelain")).split("\n").includes(`branch refs/heads/${c.branch}`);
@@ -67,7 +75,7 @@ const DATE_PART = { year: /^\d{4}$/, part: /^\d{2}$/ };
 
 /** The rollout of Codex thread `threadId` in `home`: `<home>/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`; null when there
  *  is none. Only real folders and a regular file count (the agent writes here; a link would make another account's
- *  conversation look like this one's), as in MIRROR_CODEX_READ; more than one is no rollout either. */
+ *  conversation look like this one's), as in MIRROR_CODEX_READ. More than one throws 409 transcript-ambiguous. */
 export function findCodexRollout(home: string, threadId: string): string | null {
   let root: string;
   try { root = realpathSync(home); }

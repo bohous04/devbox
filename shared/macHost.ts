@@ -20,7 +20,7 @@ export const HANDOFF_PATH_TOKEN = "{{ended-transcript}}";
 /** A start that continues an ended session on its branch, at the commit it ended on. */
 export interface MacStartContinue {
   branch: string;         // the ended session's branch (session/<name>)
-  head: string;           // the 40-hex commit it ended on (MacEndResult.head)
+  head: string;           // the 40- or 64-hex commit it ended on (MacEndResult.head)
   adoptWorktree: boolean; // the ended session kept its worktree <worktreeRoot>/<name>: take it over in place
   resume?: string;        // conversation id: claude --resume <id> / codex resume <id>
   handoff?: string;       // the ended transcript as Markdown (at most 16 MiB); written to <sessionDir>/ended-transcript.md

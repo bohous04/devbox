@@ -164,7 +164,7 @@ describe("a continue of an ended session", () => {
       { continue: cont({ resume: undefined, handoff: "# t" }), prompt: `${HANDOFF_PATH_TOKEN} ${HANDOFF_PATH_TOKEN}` },
       { continue: cont({ resume: undefined, handoff: 5 as never }), prompt: HANDOFF_PATH_TOKEN },
       { continue: cont({ resume: "not-a-uuid" }) },
-      { continue: cont({ head: "abc" }) }, { continue: cont({ head: "F".repeat(40) }) },
+      { continue: cont({ head: "abc" }) }, { continue: cont({ head: "F".repeat(40) }) }, { continue: cont({ head: "a".repeat(63) }) },
       { continue: cont({ branch: "feature/x" }) }, { continue: cont({ branch: "session/../main" }) },
       { continue: cont({ branch: "session/a/b" }) }, { continue: cont({ branch: "session/.hidden" }) },
       { continue: cont({ adoptWorktree: "yes" as never }) }, { continue: "session/web-2" as never },
@@ -173,6 +173,8 @@ describe("a continue of an ended session", () => {
     await expect(host.start(next({ prompt: HANDOFF_PATH_TOKEN, continue: cont({ resume: undefined, handoff: "é".repeat(8 * 1024 * 1024 + 1) }) })))
       .rejects.toMatchObject({ status: 413, code: "too-large" });
     expect(calls).toEqual([]);
+    // A SHA-256 repo's commit is taken as a head: this repo has no such commit, so git, not the check, refuses it.
+    await expect(host.start(next({ continue: cont({ head: "a".repeat(64) }) }))).rejects.toMatchObject({ status: 409, code: "branch-gone" });
   });
 });
 
@@ -186,6 +188,25 @@ describe("a kept worktree", () => {
     expect(calls.some((c) => c.includes("worktree") && c.includes("add"))).toBe(false);
     expect(cwdOf(newSession()!)).toBe(join(wtRoot, "web-2"));
     expect(sessionRecord("dev-lnrt-web-3")).toMatchObject({ worktree: join(wtRoot, "web-2"), branch: "session/web-2" });
+  });
+
+  test("one the owner committed on since is taken over, and the start reports the commit it is on as its base", async () => {
+    const wt = join(wtRoot, "web-2");
+    git(wt, "commit", "-q", "--allow-empty", "-m", "by hand");
+    const now = git(wt, "rev-parse", "HEAD").trim();
+    const r = await host.start(next({ continue: cont({ adoptWorktree: true }) }));
+    expect(r).toEqual({ worktree: wt, branch: "session/web-2", base: now, archivedBranch: null, tmux: "dev-lnrt-web-3", continued: "kept-worktree" });
+  });
+
+  test("one whose branch no longer follows the commit the session ended on is refused kept-worktree-changed, naming both", async () => {
+    const wt = join(wtRoot, "web-2");
+    git(wt, "commit", "-q", "--amend", "--allow-empty", "-m", "rewritten");
+    const now = git(wt, "rev-parse", "HEAD").trim();
+    await expect(host.start(next({ continue: cont({ adoptWorktree: true }) }))).rejects.toMatchObject({ status: 409, code: "kept-worktree-changed",
+      message: `the kept worktree ${wt} is at ${now.slice(0, 7)}, which does not follow ${head.slice(0, 7)}, the commit the session ended on` });
+    expect(existsSync(join(sessionsDir, "dev-lnrt-web-3"))).toBe(false);
+    expect(newSession()).toBeUndefined();
+    expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("draft");
   });
 
   test("one no longer on the branch, gone, or no longer a worktree of the repo is refused kept-worktree-changed", async () => {

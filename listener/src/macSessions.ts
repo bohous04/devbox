@@ -24,7 +24,8 @@ const OWN_ENV = new Set(["PATH", "LANG", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEV
 // (Permission denied, …) is a broken tmux that must not read as every session gone.
 const NO_SERVER = /no server running|error connecting to .*\((No such file or directory|Connection refused)\)/;
 const GROUPED_NAME = /^web-[A-Za-z0-9._-]+$/;
-const COMMIT = /^[0-9a-f]{40}$/;
+// SHA-1, or SHA-256 in a repo that uses it: devd records either (endMacLocked).
+const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_HANDOFF_BYTES = 16 * 1024 * 1024;
 
 type Undo = () => unknown;
@@ -115,7 +116,7 @@ function checkContinue(r: MacStartRequest): void {
   if (!safeBranch(c.branch) || !c.branch.startsWith("session/")) throw bad(`continue.branch ${String(c.branch)} is not a safe session branch (session/...)`);
   // Its worktree is <worktreeRoot>/<name>: a name of more than one path segment would put it where no end can find it.
   if (!isSafeName(c.branch.slice("session/".length))) throw bad(`continue.branch ${c.branch} is not session/ followed by a safe worktree name`);
-  if (typeof c.head !== "string" || !COMMIT.test(c.head)) throw bad("continue.head must be a 40-hex commit");
+  if (typeof c.head !== "string" || !COMMIT.test(c.head)) throw bad("continue.head must be a 40- or 64-hex commit");
   if (typeof c.adoptWorktree !== "boolean") throw bad("continue.adoptWorktree must be a boolean");
   if ((c.resume === undefined) === (c.handoff === undefined)) throw bad("a continue either resumes a conversation or hands off a transcript, not both or neither");
   if (c.resume !== undefined) {
@@ -644,8 +645,9 @@ export class MacSessionHost {
         live();
         await this.cutBranch(repo, req.branch, wt, base, undos);
       } else {
-        // No fetch: the ended work is on this Mac, and the commit it ended on is what the session continues from.
-        base = req.continue!.head;
+        // No fetch: the ended work is on this Mac, and the commit it ended on is what the session continues from (a kept
+        // worktree: the commit it is on now).
+        base = source.kind === "kept-worktree" ? source.head : req.continue!.head;
         if (source.kind === "set-aside-copy") {
           archivedBranch = await this.setAsideBranch(repo, req.branch, undos);
           live();
