@@ -5,8 +5,8 @@ import { HANDOFF_PATH_TOKEN, type MacStartContinue, type MacStartRequest } from 
 import { checkConversation, findCodexRollout } from "../src/macContinue";
 import { CODEX_TITLE } from "../src/macSessions";
 import {
-  calls, cfg, claudeBin, codexBin, codexPool, commandOf, fake, git, host, launcher, makeHost, newSession, repo, req, sessionsDir, tmuxCalls,
-  tmuxSessions, useMacHostFixture, wtRoot,
+  callOpts, calls, cfg, claudeBin, codexBin, codexPool, commandOf, envOf, fake, git, host, launcher, makeHost, newSession, relayCalls, repo, repoRoot, req,
+  SESSION_PATH, sessionsDir, tmuxCalls, tmuxSessions, useMacHostFixture, wtRoot,
 } from "./helpers/macHostFixture";
 
 useMacHostFixture();
@@ -22,7 +22,7 @@ const next = (o: Partial<MacStartRequest> = {}) => req({ id: "dev-lnrt-web-3", w
 const sessionRecord = (id: string) => JSON.parse(readFileSync(join(sessionsDir, id, "session.json"), "utf8"));
 const added = () => calls.find((c) => c[3] === "worktree" && c[4] === "add")?.slice(3);
 const cwdOf = (t: string[]) => t[t.indexOf("-c") + 1];
-const forget = () => { calls.length = 0; tmuxCalls.length = 0; };
+const forget = () => { calls.length = 0; callOpts.length = 0; tmuxCalls.length = 0; };
 
 // The ended session: the default start (worktree web-2, branch session/web-2), one commit, an end.
 async function endSession(o: { keepWorktree: boolean; untracked?: string } = { keepWorktree: false }): Promise<string> {
@@ -61,6 +61,17 @@ describe("a continue of an ended session", () => {
     expect(sessionRecord("dev-lnrt-web-3")).toMatchObject({ worktree: join(wtRoot, "web-2"), branch: "session/web-2" });
     expect(existsSync(join(wtRoot, "web-3"))).toBe(false);
     expect(git(repo, "branch", "--list", "session/web-3").trim()).toBe("");
+  });
+
+  test("a continue opens the session's ssh relay like a start: its socket and srv on PATH, devdUrl recorded", async () => {
+    relayCalls.length = 0;
+    await host.start(next());
+    expect(relayCalls).toEqual([["open", "dev-lnrt-web-3", "http://100.64.0.1:4300"]]);
+    const env = envOf(newSession()!);
+    expect(env.SRV_AGENT_SOCK).toBe(join(sessionsDir, "dev-lnrt-web-3", "ssh-agent.sock"));
+    expect(env.PATH).toBe(`${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}`);
+    expect(callOpts[calls.indexOf(newSession()!)]!.env).toEqual({ PATH: env.PATH });
+    expect(sessionRecord("dev-lnrt-web-3").devdUrl).toBe("http://100.64.0.1:4300");
   });
 
   test("a branch name a later session reused is not taken: the set-aside copy at the recorded commit is continued on the new session's branch", async () => {
@@ -198,7 +209,13 @@ describe("a continue whose tmux start fails leaves the ended branch and an adopt
   test("branch: only the worktree it added goes; the ended branch stays at its commit", async () => {
     head = await endSession();
     fake.tmuxFails = true;
+    relayCalls.length = 0;
+    const dirThere: boolean[] = [];
+    fake.relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, "dev-lnrt-web-3"))); };
     await expect(host.start(next())).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
+    // The relay opened for it is closed before its session dir goes, as on a start.
+    expect(relayCalls).toEqual([["open", "dev-lnrt-web-3", "http://100.64.0.1:4300"], ["close", "dev-lnrt-web-3"]]);
+    expect(dirThere).toEqual([true]);
     expect(added()).toEqual(["worktree", "add", join(wtRoot, "web-2"), "session/web-2"]);
     expect(git(repo, "rev-parse", "session/web-2").trim()).toBe(head);
     expect(existsSync(join(wtRoot, "web-2"))).toBe(false);

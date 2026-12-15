@@ -3,7 +3,10 @@ import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync }
 import { join } from "node:path";
 import type { MacSwitchRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
 import { MacAccountSwitch, MIN_CALL_MS, SWITCH_WAIT } from "../src/macSwitch";
-import { callOpts, calls, cfg, claudeBin, claudePool, fake, host, launcher, req, run, sessionsDir, tmuxBin, tmuxCalls, useMacHostFixture, wtRoot } from "./helpers/macHostFixture";
+import {
+  callOpts, calls, cfg, claudeBin, claudePool, envOf, fake, host, launcher, newSession, repoRoot, req, run, SESSION_PATH, sessionsDir, tmuxBin, tmuxCalls,
+  useMacHostFixture, wtRoot,
+} from "./helpers/macHostFixture";
 
 useMacHostFixture();
 
@@ -35,7 +38,9 @@ let callCost: number;
 // The pane: the history (-S) capture shows `before` until Claude exited and `after` once it did; a viewport capture takes
 // the next of `viewport` (the last one stays). `exits`: whether /exit + Enter ends Claude.
 let screens: { before: string; after: string; viewport: string[] };
-let tmux: { sent: string[][]; exits: boolean; exited: boolean; respawnFails: boolean; setEnvFails: boolean };
+let tmux: { sent: string[][]; exits: boolean; exited: boolean; respawnFails: boolean; setEnvFails: boolean; showEnvFails: boolean };
+// The environment the start gave the tmux session; show-environment answers from it.
+let sessionEnv: Record<string, string>;
 let sw: MacAccountSwitch;
 
 const sessionJson = () => JSON.parse(readFileSync(join(sessionsDir, ID, "session.json"), "utf8"));
@@ -55,6 +60,11 @@ function answerTmux(cmd: string[]) {
     if (keys[0] === "Enter" && tmux.sent.at(-2)?.[1] === "/exit" && tmux.exits) tmux.exited = true;
     return ok();
   }
+  if (sub === "show-environment") {
+    if (tmux.showEnvFails) return { code: 1, stdout: "", stderr: "no server\n" };
+    const k = cmd.at(-1)!;
+    return k in sessionEnv ? ok(`${k}=${sessionEnv[k]}\n`) : { code: 1, stdout: "", stderr: `unknown variable: ${k}\n` };
+  }
   if (sub === "respawn-pane") return tmux.respawnFails ? { code: 1, stdout: "", stderr: "can't find pane\n" } : ok();
   if (sub === "set-environment") return tmux.setEnvFails ? { code: 1, stdout: "", stderr: "no server\n" } : ok();
   return undefined;
@@ -73,8 +83,9 @@ beforeEach(async () => {
     async paneReady(id, x) { this.readyCalls.push([id, x]); return this.ready; },
   };
   screens = { before: "prompt", after: `prompt\n${BANNER}$ `, viewport: [""] };
-  tmux = { sent: [], exits: true, exited: false, respawnFails: false, setEnvFails: false };
+  tmux = { sent: [], exits: true, exited: false, respawnFails: false, setEnvFails: false, showEnvFails: false };
   await host.start(req({ id: ID, worktreeName: "notes-1", branch: "session/notes-1", accountId: "acc1" }));
+  sessionEnv = envOf(newSession()!);
   mkdirSync(join(claudePool, "acc2"));
   symlinkSync(cfg.claudeProjectsDir, join(claudePool, "acc2", "projects"));
   mkdirSync(join(cfg.claudeProjectsDir, "-wt"), { recursive: true });
@@ -112,6 +123,11 @@ test("switch exits Claude, relaunches it on the target profile with --resume of 
     [tmuxBin, "-u", "-L", "devbox", "set-environment", "-t", `=${ID}`, "CLAUDE_CONFIG_DIR", join(claudePool, "acc2")],
   ]);
   expect(tmuxCalls.indexOf(respawn)).toBeLessThan(tmuxCalls.indexOf(setEnv[0]!));
+  // The relaunched Claude keeps the start's srv socket and PATH: tmux takes the pane's PATH from its client, so the
+  // respawn runs with the session's; neither is replaced in the session's environment.
+  expect(sessionEnv.SRV_AGENT_SOCK).toBe(join(sessionsDir, ID, "ssh-agent.sock"));
+  expect(callOpts[calls.indexOf(respawn)]!.env).toEqual({ PATH: `${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}` });
+  expect(respawn.some((a) => a.startsWith("PATH=") || a.startsWith("SRV_AGENT_SOCK="))).toBe(false);
   expect(host.session(ID)!.accountId).toBe("acc2");
   expect(sessionJson()).toEqual({ ...before, accountId: "acc2" });
   const settings = JSON.parse(settingsText());
@@ -297,6 +313,15 @@ test("a failed respawn restores session.json and settings.json and says nothing 
   expect(sessionJson().accountId).toBe("acc1");
   expect(settingsText()).toBe(settings);
   expect(tmuxCalls.some((c) => c.includes("set-environment"))).toBe(false);
+});
+
+test("a session PATH tmux cannot answer fails the switch before the respawn, nothing relaunched", async () => {
+  tmux.showEnvFails = true;
+  const failed = sw.switchAccount(ID, REQ_ACC2);
+  await expect(failed).rejects.toMatchObject({ status: 500, code: "tmux-failed", accountId: "acc1" });
+  await expect(failed).rejects.toThrow(/PATH could not be read from tmux: no server.*nothing was relaunched/);
+  expect(respawned()).toBe(false);
+  expect(sessionJson().accountId).toBe("acc1");
 });
 
 test("a set-environment that fails after the respawn keeps the new account and says new panes would start on the old one", async () => {

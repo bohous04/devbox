@@ -729,6 +729,11 @@ describe("the ssh relay follows the session", () => {
     expect(JSON.parse(readFileSync(join(sessionsDir, id, "session.json"), "utf8")).devdUrl).toBe("http://100.64.0.1:4300");
   });
 
+  test("the tmux client of a start runs with the session's PATH: tmux gives the pane its client's PATH, not -e PATH", async () => {
+    await host.start(req());
+    expect(callOpts[calls.indexOf(newSession()!)]!.env).toEqual({ PATH: `${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}` });
+  });
+
   test("the session dir is 0700 when the relay opens", async () => {
     let mode = 0;
     const open = relay.open;
