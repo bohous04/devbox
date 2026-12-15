@@ -1,7 +1,7 @@
 import type { ContinueMode, ContinueResult, EndedRemoved, EndedSession } from "../../shared/ended";
 import type { InboxItem } from "../../shared/thread";
 import { sessionTitle } from "./inboxView";
-import { AGENT_IDS, AGENT_PROFILES, chatRuntimeBlock, profileFor, tmuxRuntimeBlock } from "./newSession";
+import { AGENT_IDS, AGENT_PROFILES, chatRuntimeBlock, macAgentBlock, profileFor, tmuxRuntimeBlock } from "./newSession";
 import type { SwitchOption } from "./switchView";
 
 /** An SSE `inbox-ended` event: a transcript that was just kept replaces its row, a hidden or purged one leaves. */
@@ -44,11 +44,13 @@ export function transcriptNote(t: EndedSession["transcript"]): string | null {
   return null;
 }
 
-/** Where the ended session's uncommitted work stayed (EndedSession.keptWorktree): continue starts a new worktree, so
- *  the transcript page says it; null when the worktree went with the session. */
-export function keptWorktreeNote(e: Pick<EndedSession, "keptWorktree" | "keptWorktreeRemoved">): string | null {
+/** Where the ended session's uncommitted work stayed (EndedSession.keptWorktree): continuing a VPS session starts a new
+ *  worktree, a Mac session's continue takes the kept one over; the transcript page says which. null when the worktree
+ *  went with the session. */
+export function keptWorktreeNote(e: Pick<EndedSession, "keptWorktree" | "keptWorktreeRemoved" | "host">): string | null {
   if (!e.keptWorktree) return null;
   if (e.keptWorktreeRemoved) return `Uncommitted work from this session was kept at ${e.keptWorktree}, since removed.`;
+  if (e.host === "mac") return `Uncommitted work from this session was kept on the Mac at ${e.keptWorktree}. Continuing picks it up there.`;
   return `Uncommitted work from this session was kept on disk at ${e.keptWorktree}. Continuing starts a new worktree without it.`;
 }
 
@@ -60,11 +62,11 @@ export function canContinue(e: Pick<EndedSession, "transcript" | "continueMode">
 /** "Continue in…" on the transcript page: every agent but the ended session's own (that one is the Continue button).
  *  Another agent cannot take the conversation, so devd hands it the transcript (POST /api/ended/:id/continue with
  *  `agent`): none without one. The ones the session's runtime cannot run are disabled with devd's reason. */
-export function continueAgentOptions(e: Pick<EndedSession, "agent" | "runtime" | "transcript">): SwitchOption[] {
+export function continueAgentOptions(e: Pick<EndedSession, "agent" | "runtime" | "transcript" | "host">): SwitchOption[] {
   if (e.transcript === "missing") return [];
   return AGENT_IDS.filter((id) => id !== e.agent).map((id) => ({
     value: id, label: AGENT_PROFILES[id].label, detail: null, current: false, warning: null,
-    disabled: e.runtime === "chat" ? chatRuntimeBlock(id) : tmuxRuntimeBlock(id),
+    disabled: e.host === "mac" ? macAgentBlock(id) ?? tmuxRuntimeBlock(id) : e.runtime === "chat" ? chatRuntimeBlock(id) : tmuxRuntimeBlock(id),
   }));
 }
 

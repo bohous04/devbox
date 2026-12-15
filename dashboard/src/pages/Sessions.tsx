@@ -273,7 +273,8 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
                 </div>
               )}
 
-              {running && currentAgent === "codex" && (
+              {/* devd refuses a Codex account switch for a Mac session. */}
+              {running && currentAgent === "codex" && s.host !== "mac" && (
                 <SessionCodexAccount sessionId={s.id} onChanged={onChanged} />
               )}
 
