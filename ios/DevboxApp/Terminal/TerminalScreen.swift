@@ -400,7 +400,7 @@ private struct TerminalHostView: NSViewRepresentable {
             pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak view] event in
                 guard let self, let view, event.window === view.window, view.window?.firstResponder === view else { return event }
                 let isPaste = ComposerPaste.isPasteKey(flags: event.modifierFlags, key: event.charactersIgnoringModifiers ?? "")
-                let images = isPaste ? ComposerPaste.images(in: ImagePasteboard.pasteboard).count : 0
+                let images = isPaste ? TerminalPaste.imageCount(in: ImagePasteboard.pasteboard) : 0
                 guard TerminalPaste.input(isPasteKey: isPaste, agentReadsPasteboard: model.agentReadsPasteboard,
                                           granted: model.granted, images: images) != nil else { return event }
                 return model.sendImagePasteKey() ? nil : event
@@ -448,12 +448,15 @@ struct TerminalScreen: View {
     private let closable: Bool
     /// Why the terminal opened instead of Chat (MirrorView.chatUnavailable), shown under the header.
     private let notice: String?
+    /// Kept in the model on every change: the row this comes from may load after the tab first builds.
+    private let agentReadsPasteboard: Bool
 
     init(sessionId: String, title: String, client: DevdClient, closable: Bool = true, notice: String? = nil,
          agentReadsPasteboard: Bool = false) {
         self.title = title
         self.closable = closable
         self.notice = notice
+        self.agentReadsPasteboard = agentReadsPasteboard
         let model = TerminalScreenModel(sessionId: sessionId, client: client)
         model.agentReadsPasteboard = agentReadsPasteboard
         _model = StateObject(wrappedValue: model)
@@ -490,6 +493,7 @@ struct TerminalScreen: View {
             }
         }
         .background { terminalBackground.ignoresSafeArea() }
+        .onChange(of: agentReadsPasteboard, initial: true) { _, reads in model.agentReadsPasteboard = reads }
         .onAppear { model.connect() }
         .onDisappear { model.disconnect() }
     }

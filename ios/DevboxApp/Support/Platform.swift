@@ -273,6 +273,12 @@ extension View {
 enum TerminalPaste {
     static let ctrlV = "\u{16}"
 
+    /// The images that make the paste Ctrl+V: image data only. A Finder-copied image file is left to the terminal (its
+    /// name pastes as text), since the agent's own clipboard read may not attach a file.
+    static func imageCount(in pb: NSPasteboard) -> Int {
+        ImagePasteboard.imageFiles(in: pb).isEmpty ? ComposerPaste.images(in: pb).count : 0
+    }
+
     /// The input to send in place of the paste; nil = the terminal pastes as usual.
     static func input(isPasteKey: Bool, agentReadsPasteboard: Bool, granted: Bool, images: Int) -> String? {
         isPasteKey && agentReadsPasteboard && granted && images > 0 ? ctrlV : nil
