@@ -18,8 +18,9 @@ interface OpenFile { path: string; meta: unknown }
 
 // The Mac probes run against sh stubs for tmux, ps and lsof, named in the probe config the way the listener passes
 // it. `psNameless`: one more process whose ucomm prints empty. `psPad`: pad ucomm to 16 columns as macOS ps does. `noSession`: display-message fails (no such tmux session).
-// `onPaste`: shell run by the fake tmux on paste-buffer in place of the paste.
-function fakeMac(opts: { status: string; agent?: string; procStart?: string; noSession?: boolean; claudeConfig?: boolean; codexHome?: string; open?: OpenFile[]; psPad?: boolean; psNameless?: boolean; onPaste?: string }) {
+// `onPaste`: shell run by the fake tmux on paste-buffer in place of the paste. `onLoad`, `onDelete`: shell run on
+// load-buffer (after it took the text) and on delete-buffer.
+function fakeMac(opts: { status: string; agent?: string; procStart?: string; noSession?: boolean; claudeConfig?: boolean; codexHome?: string; open?: OpenFile[]; psPad?: boolean; psNameless?: boolean; onPaste?: string; onLoad?: string; onDelete?: string }) {
   const dir = mkdtempSync(join(tmpdir(), "mac-probe-"));
   dirs.push(dir);
   const bin = join(dir, "bin");
@@ -45,7 +46,8 @@ function fakeMac(opts: { status: string; agent?: string; procStart?: string; noS
   // Same cases as the container's fake tmux, after the socket arguments the listener puts first.
   writeFileSync(join(bin, "tmux"), `#!/bin/sh\necho "$@" >> '${log}'\nshift 3\ncase "$1" in\n`
     + `  display-message) ${opts.noSession ? "exit 1" : "printf '10\\t0\\tdev\\n'"} ;;\n`
-    + `  load-buffer) cat > '${join(dir, "pasted")}' ;;\n`
+    + `  load-buffer) cat > '${join(dir, "pasted")}'; ${opts.onLoad ?? ":"} ;;\n`
+    + `  delete-buffer) ${opts.onDelete ?? ":"} ;;\n`
     + `  paste-buffer) ${opts.onPaste ?? `cp '${join(dir, "screen-after")}' '${join(dir, "screen")}'`} ;;\n`
     + `  send-keys) cp '${join(dir, "screen-enter")}' '${join(dir, "screen")}' ;;\n`
     + `  capture-pane) cat '${join(dir, "screen")}' ;;\nesac\n`, { mode: 0o755 });
@@ -163,6 +165,15 @@ test.skipIf(!Bun.which("python3"))("MAC_MIRROR_SEND deletes its buffer when the 
   const ok = fakeMac({ status: "idle" });
   expect(ok.run(MAC_MIRROR_SEND, args, "x").out.trim()).toBe('{"ok": true}');
   expect(ok.tmuxLog()).not.toContain("delete-buffer");
+}, 10_000);
+
+test.skipIf(!Bun.which("python3"))("a delete-buffer that hangs does not replace the send's refusal", () => {
+  const args = ["dev-mac-notes", "20", "claude,codex", "Mon Dec 4 09:00:00 2026", "claude", ""];
+  // The agent exits while the buffer loads, so the last check refuses; the cleanup then hangs past its own timeout.
+  const m = fakeMac({ status: "idle", onLoad: `printf '10 1 ${START} sh\\n' > "$(dirname "$0")/../ps-table"`, onDelete: "sleep 5" });
+  const r = m.run(MAC_MIRROR_SEND, args, "x");
+  expect([r.code, r.out.trim()]).toEqual([0, '{"error": "pane-changed"}']);
+  expect(r.err).toContain("delete-buffer");
 }, 10_000);
 
 test.skipIf(!Bun.which("python3"))("MAC_MIRROR_READY runs the send's checks and types nothing: ok on an empty prompt, the send's refusal otherwise", () => {

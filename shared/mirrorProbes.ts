@@ -326,7 +326,8 @@ def alarm_fired(signum, frame):
     raise AlarmFired("the send ran past its alarm")
 
 signal.signal(signal.SIGALRM, alarm_fired)
-# Below the docker exec timeout (15 s), so a hung tmux never leaves this running to type later.
+# With the buffer's cleanup after it (2 s at most, below), below the docker exec timeout (15 s), so a hung tmux never
+# leaves this running to type later.
 signal.alarm(12)
 text = sys.stdin.buffer.read()
 target = "=" + session + ":"
@@ -348,7 +349,11 @@ try:
 finally:
     if not pasted:
         signal.alarm(0)
-        subprocess.run(TMUX + ["delete-buffer", "-b", buf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        # A hung cleanup must not replace the result already on its way out (a refusal, or the error that got here).
+        try:
+            subprocess.run(TMUX + ["delete-buffer", "-b", buf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        except subprocess.TimeoutExpired:
+            sys.stderr.write("tmux delete-buffer " + buf + " timed out; the buffer may be left in tmux\n")
 # The agent takes the paste asynchronously; an Enter right behind it can land before the pasted text.
 time.sleep(0.3)
 # Enter only into the same agent whose prompt now holds the paste. Otherwise
