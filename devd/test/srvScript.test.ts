@@ -76,6 +76,10 @@ async function runSrv(args: string[], env: Record<string, string>) {
   return { stdout, stderr, code };
 }
 
+// srv always points ssh at the granted agent explicitly: an owner's `IdentityAgent` in ~/.ssh/config (e.g. a
+// 1Password agent under `Host *`) would otherwise beat SSH_AUTH_SOCK and offer every key but the granted one.
+const AGENT = ["-o", "IdentityAgent=SSH_AUTH_SOCK"];
+
 function argv(stdout: string): string[] {
   return stdout
     .split("\n")
@@ -102,7 +106,7 @@ test("explicit user@host always wins over an alias — target with port from -p,
   expect(posted).toHaveLength(1);
   expect(posted[0]!.target).toBe("root@1.2.3.4:2222");
   expect(posted[0]!.server).toBeUndefined();
-  expect(argv(stdout)).toEqual(["-o", "X", "-p", "2222", "root@1.2.3.4", "uptime"]);
+  expect(argv(stdout)).toEqual([...AGENT, "-o", "X", "-p", "2222", "root@1.2.3.4", "uptime"]);
 });
 
 test("key server alias → server in the request, ssh argv replaces the target with -p <port> <user>@<host>", async () => {
@@ -118,7 +122,7 @@ test("key server alias → server in the request, ssh argv replaces the target w
   expect(posted).toHaveLength(1);
   expect(posted[0]!.server).toBe("shop-root");
   expect(posted[0]!.target).toBeUndefined();
-  expect(argv(stdout)).toEqual(["-p", "22", "root@192.0.2.11"]);
+  expect(argv(stdout)).toEqual([...AGENT, "-p", "22", "root@192.0.2.11"]);
 });
 
 test("alias in the middle of ssh options and with a command — replaced only at the target position, the rest stays", async () => {
@@ -132,7 +136,7 @@ test("alias in the middle of ssh options and with a command — replaced only at
   expect(code).toBe(0);
   expect(posted).toHaveLength(1);
   expect(posted[0]!.server).toBe("shop-root");
-  expect(argv(stdout)).toEqual(["-o", "StrictHostKeyChecking=no", "-p", "22", "root@192.0.2.11", "uptime", "-a"]);
+  expect(argv(stdout)).toEqual([...AGENT, "-o", "StrictHostKeyChecking=no", "-p", "22", "root@192.0.2.11", "uptime", "-a"]);
 });
 
 test("unknown word without '@' and no alias match → target unchanged", async () => {
@@ -174,13 +178,13 @@ async function postedTarget(args: string[]) {
 test("glued -p2222 is taken as the port, ssh argv unchanged", async () => {
   const { body, argv: a } = await postedTarget(["-p2222", "root@1.2.3.4"]);
   expect(body.target).toBe("root@1.2.3.4:2222");
-  expect(a).toEqual(["-p2222", "root@1.2.3.4"]);
+  expect(a).toEqual([...AGENT, "-p2222", "root@1.2.3.4"]);
 });
 
 test("-p AFTER the target is still used as the target port in the request", async () => {
   const { body, argv: a } = await postedTarget(["root@1.2.3.4", "-p", "2222", "uptime"]);
   expect(body.target).toBe("root@1.2.3.4:2222");
-  expect(a).toEqual(["root@1.2.3.4", "-p", "2222", "uptime"]);
+  expect(a).toEqual([...AGENT, "root@1.2.3.4", "-p", "2222", "uptime"]);
 });
 
 test("-p in the command (after the first command word) is not treated as a port", async () => {
@@ -275,7 +279,7 @@ test("a request with no target and no ssh arguments ends with the connect hint",
   const r = await runSrv(["shop", "--why", "x"], { DEVD_URL: url, DEVD_SESSION_ID: "dev-mac-notes", SRV_AGENT_SOCK: sock });
   expect(r.stderr).toBe("");
   expect(r.code).toBe(0);
-  expect(r.stdout.trimEnd().split("\n").pop()).toBe(`Now connect: SSH_AUTH_SOCK=${sock} ssh user@host`);
+  expect(r.stdout.trimEnd().split("\n").pop()).toBe(`Now connect: SSH_AUTH_SOCK=${sock} ssh -o IdentityAgent=SSH_AUTH_SOCK user@host`);
 });
 
 test("the Mac wrapper runs the same script", async () => {
