@@ -1,10 +1,11 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_NAME, macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
 import { buildClaudeSettings } from "./claudeSettings";
 import type { MacConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
 import { guarded, isSafeName, repoKind } from "./projects";
+import type { SshRelay } from "./sshRelay";
 
 // fetch and `remote set-head --auto` are the only network calls of a start. Together they stay at
 // 90 s, below devd's 120 s start timeout, and never wait on a credential prompt nobody can answer.
@@ -12,7 +13,7 @@ const NETWORK = { env: { GIT_TERMINAL_PROMPT: "0" }, timeoutMs: 45_000 };
 const BRANCH = /^[A-Za-z0-9._/-]+$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // Set by the listener from the request's own fields; devd's `env` must not replace them.
-const OWN_ENV = new Set(["PATH", "LANG", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEVD_SESSION_ID", "DEVD_URL", "DEVBOX_SESSION_SECRET",
+const OWN_ENV = new Set(["PATH", "LANG", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEVD_SESSION_ID", "DEVD_URL", "DEVBOX_SESSION_SECRET", "SRV_AGENT_SOCK",
   "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"]);
 // Only a socket that is missing or has no server behind it means "no sessions"; any other connect error
 // (Permission denied, …) is a broken tmux that must not read as every session gone.
@@ -110,7 +111,7 @@ export class MacSessionHost {
   // A start that devd gave up on keeps running here; `end` of the same id must wait for it.
   private readonly inFlight = new Map<string, Promise<MacStartResult>>();
 
-  constructor(private readonly d: { cfg: MacConfig; run: Runner; repoRoot: string; now?: () => Date; sessionPath: () => Promise<string> }) {}
+  constructor(private readonly d: { cfg: MacConfig; run: Runner; repoRoot: string; now?: () => Date; sessionPath: () => Promise<string>; relay: Pick<SshRelay, "open" | "close" | "sockPath"> }) {}
 
   private tmux(...args: string[]) { return [this.d.cfg.tmuxBin, "-u", "-L", this.d.cfg.tmuxSocket, ...args]; }
   private git(repo: string, ...args: string[]) { return [this.d.cfg.gitBin, "-C", repo, ...args]; }
@@ -241,6 +242,7 @@ export class MacSessionHost {
       const dir = join(this.d.cfg.sessionsDir, id);
       if (!session) {
         if (await this.has(id)) await this.killTmux(macTmuxName(id));
+        this.d.relay.close(id);
         rmSync(dir, { recursive: true, force: true });
         return { keptWorktree: null };
       }
@@ -259,9 +261,48 @@ export class MacSessionHost {
         // Never fall back to rm: a worktree git still tracks must not be deleted behind its back.
         if (r.code !== 0) throw new MacHostError(500, "worktree-remove-failed", `git worktree remove ${wt} failed: ${r.stderr.trim()}`);
       }
+      this.d.relay.close(id);
       rmSync(dir, { recursive: true, force: true });
       return { keptWorktree: present && o.keepWorktree ? wt : null };
     });
+  }
+
+  // After a listener restart the relay sockets are gone while their sessions live on. It never asks tmux: a session
+  // dir exists from start to end, and a relay for a session whose tmux is gone is harmless until its end.
+  restoreRelays(): { opened: string[]; skipped: { id: string; reason: string }[] } {
+    const opened: string[] = [];
+    const skipped: { id: string; reason: string }[] = [];
+    let names: string[];
+    try { names = readdirSync(this.d.cfg.sessionsDir); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { opened, skipped };
+      throw new MacHostError(500, "fs-failed", `${this.d.cfg.sessionsDir} could not be listed: ${(e as Error).message}`);
+    }
+    for (const id of names.sort()) {
+      if (!isSafeName(id) || !id.startsWith("dev-") || id.includes(".")) continue;
+      try {
+        const devdUrl = this.readDevdUrl(id);
+        if (devdUrl === null) {
+          skipped.push({ id, reason: "started before srv was available on the Mac: srv needs a new session" });
+          continue;
+        }
+        this.d.relay.open(id, devdUrl);
+        opened.push(id);
+      } catch (e) { skipped.push({ id, reason: (e as Error).message }); }
+    }
+    return { opened, skipped };
+  }
+
+  // null: the session was recorded before session.json carried devdUrl.
+  private readDevdUrl(id: string): string | null {
+    const file = join(this.d.cfg.sessionsDir, id, "session.json");
+    const unreadable = (why: string) => new MacHostError(500, "session-unreadable", `${file} is unreadable: ${why}`);
+    let v: unknown;
+    try { v = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw unreadable((e as Error).message); }
+    if (!isObject(v)) throw unreadable("not an object");
+    if (v.devdUrl === undefined) return null;
+    if (typeof v.devdUrl !== "string" || !v.devdUrl) throw unreadable("devdUrl is not a string");
+    return v.devdUrl;
   }
 
   // git records the canonical path, so a worktree root reached through a symlink is resolved first.
@@ -434,7 +475,7 @@ export class MacSessionHost {
       mkdirSync(dir, { mode: 0o700 });
       undos.push(() => rmSync(dir, { recursive: true, force: true }));
       const write = (name: string, v: unknown) => writeFileSync(join(dir, name), JSON.stringify(v, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-      write("session.json", { id: req.id, repoPath: repo, worktree: wt, branch: req.branch, tmux: tmuxName, agent: req.agent, accountId: req.accountId });
+      write("session.json", { id: req.id, repoPath: repo, worktree: wt, branch: req.branch, tmux: tmuxName, agent: req.agent, accountId: req.accountId, devdUrl: req.devdUrl });
       const settings = join(dir, "settings.json");
       if (req.agent === "claude") {
         write("settings.json", buildClaudeSettings(readSettingsBase(cfg.claudeSettingsBase), { hook, env: req.env, disabledPlugins: cfg.disabledPlugins, denyTools: req.claude!.denyTools }));
@@ -444,6 +485,10 @@ export class MacSessionHost {
         await this.seedCodexHooks(profile, hook);
       }
       live();
+      // The dir is 0700 (mkdirSync above), so only the owner can reach the socket the relay puts in it.
+      this.d.relay.open(req.id, req.devdUrl);
+      undos.push(() => this.d.relay.close(req.id));
+      live();
 
       let path = cfg.sessionPath;
       if (path === undefined) {
@@ -452,7 +497,7 @@ export class MacSessionHost {
       }
       const env: Record<string, string> = {
         ...req.env,
-        PATH: path,
+        PATH: `${join(this.d.repoRoot, "listener", "session-bin")}:${path}`,
         LANG: process.env.LANG ?? "en_US.UTF-8",
         ...(req.agent === "claude"
           ? { CLAUDE_CONFIG_DIR: profile, CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS: "1" }
@@ -460,6 +505,9 @@ export class MacSessionHost {
         DEVD_SESSION_ID: req.id,
         DEVD_URL: req.devdUrl,
         DEVBOX_SESSION_SECRET: req.secret,
+        // Not SSH_AUTH_SOCK: git over SSH in the session keeps the owner's own agent. `srv` hands this socket to the
+        // ssh it runs after a grant.
+        SRV_AGENT_SOCK: this.d.relay.sockPath(req.id),
       };
       const agent = req.agent === "claude"
         ? [cfg.claudeBin, "--dangerously-skip-permissions", "--settings", settings, "--mcp-config", req.claude!.mcpConfig]

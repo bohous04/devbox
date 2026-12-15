@@ -7,10 +7,15 @@ import { MacMirror } from "./macMirror";
 import { ptyHandlers } from "./macPty";
 import { loginShellPath, MacSessionHost } from "./macSessions";
 import { createListener } from "./server";
+import { SshRelay } from "./sshRelay";
 
 const cfg = loadListenerConfig();
 const repoRoot = resolve(import.meta.dir, "../..");
-const sessions = new MacSessionHost({ cfg: cfg.mac, run: realRunner, repoRoot, sessionPath: () => loginShellPath(realRunner) });
+const relay = new SshRelay({ sessionsDir: cfg.mac.sessionsDir, token: cfg.token });
+const sessions = new MacSessionHost({ cfg: cfg.mac, run: realRunner, repoRoot, sessionPath: () => loginShellPath(realRunner), relay });
+const restored = sessions.restoreRelays();
+for (const id of restored.opened) console.log(`ssh relay reopened for ${id}`);
+for (const s of restored.skipped) console.warn(`ssh relay of ${s.id} not reopened: ${s.reason}`);
 const pty = ptyHandlers({ cfg: cfg.mac, repoRoot, hasSession: (tmux) => sessions.has(tmux) });
 const mirror = new MacMirror({ cfg: cfg.mac, run: realRunner, session: (id) => sessions.session(id) });
 const listener = createListener(cfg, realActions(undefined, undefined, { dashboardUrl: cfg.dashboardUrl }), { run: realRunner, sessions, pty, mirror });

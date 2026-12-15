@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import type { MacStartRequest } from "../../shared/macHost";
 import { loadListenerConfig, type MacConfig } from "../src/config";
 import { realRunner, type Runner } from "../src/git";
+import { MacHostError } from "../src/git";
 import { CODEX_TITLE, loginShellPath, MacSessionHost } from "../src/macSessions";
 
 const repoRoot = resolve(import.meta.dir, "../..");
@@ -17,6 +18,7 @@ const saved: Record<string, string | undefined> = {};
 let tmp: string, root: string, seed: string, origin: string, repo: string, wtRoot: string, sessionsDir: string, claudePool: string, codexPool: string;
 let cfg: MacConfig, host: MacSessionHost;
 let calls: string[][], callOpts: (Parameters<Runner>[1])[], tmuxCalls: string[][];
+let relayCalls: string[][], relayOpenError: MacHostError | null, relayAtClose: (() => void) | null;
 let tmuxSessions: Set<string>, tmuxFails: boolean, tmuxList: string | null, afterRun: ((cmd: string[]) => void) | null;
 
 const git = (cwd: string, ...args: string[]) => {
@@ -51,8 +53,14 @@ const run: Runner = async (cmd, o) => {
   return r;
 };
 
+const relay = {
+  open: (id: string, devdUrl: string) => { relayCalls.push(["open", id, devdUrl]); if (relayOpenError) throw relayOpenError; },
+  close: (id: string) => { relayCalls.push(["close", id]); relayAtClose?.(); },
+  sockPath: (id: string) => join(sessionsDir, id, "ssh-agent.sock"),
+};
+
 const makeHost = (over: Partial<ConstructorParameters<typeof MacSessionHost>[0]> = {}) =>
-  new MacSessionHost({ cfg, run, repoRoot, now: () => new Date("2026-12-14T12:00:00Z"), sessionPath: async () => SESSION_PATH, ...over });
+  new MacSessionHost({ cfg, run, repoRoot, now: () => new Date("2026-12-14T12:00:00Z"), sessionPath: async () => SESSION_PATH, relay, ...over });
 
 beforeEach(() => {
   tmp = realpathSync(mkdtempSync(join(tmpdir(), "mac-sess-")));
@@ -75,7 +83,7 @@ beforeEach(() => {
   cfg = loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", join(tmp, "home")).mac;
   Object.assign(cfg, { projectRoots: [root], worktreeRoot: wtRoot, sessionsDir, claudePoolDir: claudePool, codexPoolDir: codexPool,
     tmuxBin, claudeBin, codexBin, gitBin });
-  calls = []; callOpts = []; tmuxCalls = [];
+  calls = []; callOpts = []; tmuxCalls = []; relayCalls = []; relayOpenError = null; relayAtClose = null;
   tmuxSessions = new Set(); tmuxFails = false; tmuxList = ""; afterRun = null;
   host = makeHost();
 });
@@ -122,7 +130,7 @@ test("start cuts a new --no-track branch from fetched origin/<default> into .dev
   expect(t.slice(0, 9)).toEqual([tmuxBin, "-u", "-L", "devbox", "new-session", "-d", "-s", "dev-lnrt-web-2", "-c"]);
   expect(t.slice(9, 14)).toEqual([join(wtRoot, "web-2"), "-x", "200", "-y", "50"]);
   expect(envOf(t)).toMatchObject({ CLAUDE_CONFIG_DIR: join(claudePool, "acc1"), DEVD_SESSION_ID: "dev-lnrt-web-2", DEVD_URL: "http://100.64.0.1:4300",
-    DEVBOX_SESSION_SECRET: "s".repeat(64), CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS: "1", PATH: SESSION_PATH,
+    DEVBOX_SESSION_SECRET: "s".repeat(64), CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS: "1", PATH: `${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}`,
     OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-lnrt-web-2,devbox.host=mac" });
   expect(envOf(t).CODEX_HOME).toBeUndefined();
   expect(envOf(t).LANG).toBeTruthy();
@@ -132,7 +140,7 @@ test("start cuts a new --no-track branch from fetched origin/<default> into .dev
   expect(statSync(join(sessionsDir, "dev-lnrt-web-2", "settings.json")).mode & 0o777).toBe(0o600);
   expect(statSync(join(sessionsDir, "dev-lnrt-web-2", "session.json")).mode & 0o777).toBe(0o600);
   expect(JSON.parse(readFileSync(join(sessionsDir, "dev-lnrt-web-2", "session.json"), "utf8"))).toEqual({ id: "dev-lnrt-web-2", repoPath: repo,
-    worktree: join(wtRoot, "web-2"), branch: "session/web-2", tmux: "dev-lnrt-web-2", agent: "claude", accountId: "acc1" });
+    worktree: join(wtRoot, "web-2"), branch: "session/web-2", tmux: "dev-lnrt-web-2", agent: "claude", accountId: "acc1", devdUrl: "http://100.64.0.1:4300" });
   const settings = JSON.parse(readFileSync(join(sessionsDir, "dev-lnrt-web-2", "settings.json"), "utf8"));
   expect(settings.hooks.Stop[0].hooks[0].command).toBe(`'${repoRoot}/image/vendor/devd-hooks/devd-hook.sh' stop`);
   expect(settings.env).toEqual({ OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-lnrt-web-2,devbox.host=mac" });
@@ -273,7 +281,7 @@ test("start refuses unsafe names, an unknown agent, a missing agent block and en
     { branch: "session/../main" }, { branch: "session web" }, { branch: "-delete" }, { accountId: "../acc1" },
     { agent: "grok" as never }, { claude: undefined }, { claude: { mcpConfig: "{}" } as never }, { claude: { mcpConfig: "{}", denyTools: [5] } as never },
     { branch: "main" }, { branch: "feature/x" }, { agent: "codex", claude: undefined }, { secret: "" }, { devdUrl: 5 as never },
-    { env: { DEVD_SESSION_ID: "dev-other" } }, { env: { PATH: "/tmp/evil" } }, { env: { "A=B": "1" } }, { env: { X: 1 as never } }, { prompt: 5 as never },
+    { env: { DEVD_SESSION_ID: "dev-other" } }, { env: { PATH: "/tmp/evil" } }, { env: { SRV_AGENT_SOCK: "x" } }, { env: { "A=B": "1" } }, { env: { X: 1 as never } }, { prompt: 5 as never },
   ];
   for (const b of bad) await expect(host.start(req(b))).rejects.toMatchObject({ status: 400, code: "bad-request" });
   expect(calls.some((c) => c.includes("fetch"))).toBe(false);
@@ -328,7 +336,7 @@ test("a session PATH that cannot be read refuses and rolls back; a configured se
   cfg.sessionPath = "/custom/bin:/usr/bin";
   const configured = makeHost({ sessionPath: async () => { throw new Error("must not be read"); } });
   await configured.start(req());
-  expect(envOf(newSession()!).PATH).toBe("/custom/bin:/usr/bin");
+  expect(envOf(newSession()!).PATH).toBe(`${join(repoRoot, "listener", "session-bin")}:/custom/bin:/usr/bin`);
 });
 
 test("loginShellPath reads PATH from a zsh login shell and refuses an empty one", async () => {
@@ -736,5 +744,93 @@ describe("saveInboxImage", () => {
     host.saveInboxImage(id, NAME, PNG);
     await host.end(id, { force: true, keepWorktree: false });
     expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+});
+
+describe("the ssh relay follows the session", () => {
+  const id = "dev-lnrt-web-2";
+
+  test("a start opens the session's ssh relay and gives the agent its socket and srv on PATH, leaving SSH_AUTH_SOCK alone", async () => {
+    await host.start(req({ agent: "claude" }));
+    expect(relayCalls).toEqual([["open", id, "http://100.64.0.1:4300"]]);
+    const env = envOf(newSession()!);
+    expect(env.SRV_AGENT_SOCK).toBe(join(sessionsDir, id, "ssh-agent.sock"));
+    expect(env.PATH).toBe(`${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}`);
+    expect(env).not.toHaveProperty("SSH_AUTH_SOCK");
+    expect(JSON.parse(readFileSync(join(sessionsDir, id, "session.json"), "utf8")).devdUrl).toBe("http://100.64.0.1:4300");
+  });
+
+  test("the session dir is 0700 when the relay opens", async () => {
+    let mode = 0;
+    const open = relay.open;
+    const h = makeHost({ relay: { ...relay, open: (i, u) => { mode = statSync(join(sessionsDir, i)).mode & 0o777; open(i, u); } } });
+    await h.start(req());
+    expect(mode).toBe(0o700);
+  });
+
+  test("a start that fails after the relay opened closes it", async () => {
+    tmuxFails = true;
+    await expect(host.start(req())).rejects.toMatchObject({ code: "tmux-failed" });
+    expect(relayCalls).toEqual([["open", id, "http://100.64.0.1:4300"], ["close", id]]);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("a relay that cannot open refuses the start with its reason and rolls back", async () => {
+    relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
+    await expect(host.start(req())).rejects.toMatchObject({ status: 409, code: "socket-path-too-long" });
+    expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+    expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("");
+    expect(newSession()).toBeUndefined();
+  });
+
+  test("end closes the relay before removing the session dir", async () => {
+    await host.start(req());
+    relayCalls = [];
+    const dirThere: boolean[] = [];
+    relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, id))); };
+    await host.end(id, { force: true, keepWorktree: false });
+    expect(relayCalls).toEqual([["close", id]]);
+    expect(dirThere).toEqual([true]);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("end of a session with no session.json closes the relay before removing its dir", async () => {
+    mkdirSync(join(sessionsDir, "dev-orphan-1"), { recursive: true });
+    const dirThere: boolean[] = [];
+    relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, "dev-orphan-1"))); };
+    await host.end("dev-orphan-1", { force: false, keepWorktree: false });
+    expect(relayCalls).toEqual([["close", "dev-orphan-1"]]);
+    expect(dirThere).toEqual([true]);
+    expect(existsSync(join(sessionsDir, "dev-orphan-1"))).toBe(false);
+  });
+
+  test("SRV_AGENT_SOCK from devd's env is refused", async () => {
+    await expect(host.start(req({ env: { SRV_AGENT_SOCK: "x" } }))).rejects.toMatchObject({ status: 400, code: "bad-request" });
+    expect(relayCalls).toEqual([]);
+  });
+
+  test("restoreRelays opens every recorded session and names the ones it skips", () => {
+    const put = (name: string, text: string | null) => {
+      mkdirSync(join(sessionsDir, name), { recursive: true });
+      if (text !== null) writeFileSync(join(sessionsDir, name, "session.json"), text);
+    };
+    put("dev-a", JSON.stringify({ devdUrl: "http://100.64.0.1:4300" }));
+    put("dev-b", JSON.stringify({ id: "dev-b" }));
+    put("dev-c", "{ not json");
+    put("notes", JSON.stringify({ devdUrl: "http://100.64.0.1:4300" }));
+    expect(host.restoreRelays()).toEqual({ opened: ["dev-a"], skipped: [
+      { id: "dev-b", reason: "started before srv was available on the Mac: srv needs a new session" },
+      { id: "dev-c", reason: expect.stringContaining("is unreadable") },
+    ] });
+    expect(relayCalls).toEqual([["open", "dev-a", "http://100.64.0.1:4300"]]);
+  });
+
+  test("restoreRelays names a session whose relay cannot open, and has nothing to do without a sessions dir", () => {
+    expect(host.restoreRelays()).toEqual({ opened: [], skipped: [] });
+    mkdirSync(join(sessionsDir, "dev-a"), { recursive: true });
+    writeFileSync(join(sessionsDir, "dev-a", "session.json"), JSON.stringify({ devdUrl: "http://100.64.0.1:4300" }));
+    relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
+    expect(host.restoreRelays()).toEqual({ opened: [], skipped: [{ id: "dev-a", reason: "the socket path is too long" }] });
   });
 });
