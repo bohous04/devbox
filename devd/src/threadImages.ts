@@ -1,12 +1,9 @@
 import { existsSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { join } from "node:path";
-
-/** Images a chat message may carry, by the extension they are stored under, with their media type. */
-export const THREAD_IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif" } as const;
+import { MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_NAME, THREAD_IMAGE_TYPES } from "../../shared/macHost";
+export { MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_TYPES };
 export type ThreadImageExt = keyof typeof THREAD_IMAGE_TYPES;
 export const THREAD_IMAGE_KINDS = "png, jpeg, webp or gif";
-/** Per image, whoever uploads it (the dashboard sends at most 4 MB and 2048 px; Claude takes up to 5 MB and 8000 px). */
-export const MAX_THREAD_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_THREAD_IMAGE_SIDE = 8000;
 
 /** A chat image devd refuses: 415 for what is not a readable png/jpeg/webp/gif, 413 for one over the caps. */
@@ -91,7 +88,11 @@ export function stageThreadImage(root: string, sessionId: string, bytes: Uint8Ar
   return `/inbox/${sessionId}/${name}`;
 }
 
-const NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/;
+/** Removes one image stageThreadImage stored for this session; a name it did not give throws. */
+export function unstageThreadImage(root: string, sessionId: string, name: string): void {
+  if (!THREAD_IMAGE_NAME.test(name)) throw new Error(`not a staged image name: ${name}`);
+  rmSync(join(sessionDir(root, sessionId), name), { force: true });
+}
 
 /** The host file behind `name` when it is an image `stageThreadImage` stored for this session; null otherwise. */
 export function threadImageByName(root: string, sessionId: string, name: string): { file: string; type: string } | null {
@@ -100,7 +101,7 @@ export function threadImageByName(root: string, sessionId: string, name: string)
 
 /** The image `name` (a name stageThreadImage gave) in `dir`, or null: also for an ended session's archived images. */
 export function imageInDir(dir: string, name: string): { file: string; type: string } | null {
-  const m = NAME.exec(name);
+  const m = THREAD_IMAGE_NAME.exec(name);
   if (!m) return null;
   const file = join(dir, name);
   if (!existsSync(file) || !lstatSync(file).isFile()) return null;

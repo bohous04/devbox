@@ -13,6 +13,7 @@ import { ThreadStore } from "../src/threadStore";
 import { stageThreadImage } from "../src/threadImages";
 import { png } from "./helpers/images";
 import type { BridgeCommand } from "../../image/agent-bridge/src/protocol";
+import type { EndedSession } from "../../shared/ended";
 import type { BridgeEvent, LoggedEvent, ThreadItem, ThreadSnapshot } from "../../shared/thread";
 
 const cleanups: (() => void)[] = [];
@@ -31,6 +32,8 @@ const said = (runId: string, itemId: string, text: string): BridgeEvent => ({ ty
 const asked = (runId: string, requestId: string): BridgeEvent => ({ type: "request.opened", runId, requestId, kind: "question", prompt: "Which one?" });
 
 function setup(opts: { sendError?: Error; open?: (t: unknown) => Promise<unknown>; untilReset?: (s: SessionRow) => ResetTarget; noUntilReset?: boolean; bridgeVersion?: string | null;
+  /** The request's address (unset: none, as before). */
+  remote?: string;
   worktree?: (s: SessionRow) => Promise<{ changes: string[] | null; unpushed: number | null }> } = {}) {
   const db = openDb(":memory:");
   for (const r of [CHAT, CHAT2, TMUX]) insertSession(db, r);
@@ -69,6 +72,7 @@ function setup(opts: { sendError?: Error; open?: (t: unknown) => Promise<unknown
     cloneQueue: {} as never, configRepo: { read: () => ({ version: 1, settings: { autoStopHours: 4, portRangeStart: 40100, portsPerSession: 10, diskWarnPercent: 80 }, folders: {} }) } as never, dashboardDir: dir, agentEvents: hub,
     links, threads, bus, inbox, bridgeVersion: () => (opts.bridgeVersion === undefined ? "1.4.0" : opts.bridgeVersion), untilReset: opts.noUntilReset ? undefined : opts.untilReset ?? (() => ({ reason: "No usage limit is active on this account" })),
     worktree: opts.worktree ?? (async () => ({ changes: [], unpushed: 0 })),
+    ...(opts.remote === undefined ? {} : { remoteAddr: () => opts.remote }),
   } as never);
   /** Applies events to a session's store and publishes them like index.ts does (store first, then the bus). */
   const feed = (id: string, events: BridgeEvent[]) => {
@@ -456,6 +460,26 @@ test("SSE without a session gets inbox events but no thread events", async () =>
   expect(got.length).toBe(1);
   expect(got[0].event).toBe("inbox");
   expect(got[0].data).toMatchObject({ sessionId: CHAT.id, attention: { section: "working" } });
+});
+
+test("SSE inbox-ended: a Mac session's topic and last text reach only a trusted subscriber; a VPS one and a removal are unchanged", async () => {
+  const ended = (host: "vps" | "mac", id: string): EndedSession => ({
+    id, sessionId: "dev-mac-notes", runtime: "tmux", title: "mac/notes", folder: "mac", project: "mac", repo: "notes", agent: "claude",
+    branch: null, topic: "List the files", lastText: "Done.", endedAt: 1, continueMode: "handoff", transcript: "complete",
+    keptWorktree: null, keptWorktreeRemoved: false, threadNote: null, host, localPath: null,
+  });
+  const frames = async (remote: string) => {
+    const t = setup({ remote });
+    const res = await t.a.fetch(req("GET", "/api/stream"));
+    const events = readEvents(res, 3);
+    await Bun.sleep(10);
+    t.bus.publish("inbox-ended", ended("mac", "e-mac"));
+    t.bus.publish("inbox-ended", ended("vps", "e-vps"));
+    t.bus.publish("inbox-ended", { id: "e-mac", removed: true });
+    return (await events).map((e) => e.data);
+  };
+  expect(await frames("172.18.0.5")).toEqual([{ ...ended("mac", "e-mac"), topic: null, lastText: null }, ended("vps", "e-vps"), { id: "e-mac", removed: true }]);
+  expect(await frames("100.64.1.2")).toEqual([ended("mac", "e-mac"), ended("vps", "e-vps"), { id: "e-mac", removed: true }]);
 });
 
 test("SSE sends a comment at once, so a browser EventSource opens before the first event or ping", async () => {

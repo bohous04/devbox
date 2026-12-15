@@ -8,22 +8,30 @@
 // its own status (idle/busy/waiting); `procStart` rules out a file of another process with the same pid (the
 // directory is shared by all containers). One `docker exec` per poll reads that, plus the pane's process tree.
 //
+// A Mac session (host "mac") runs in a tmux pane on the owner's Mac: the listener runs the pane probe and reads the
+// transcript there (MacMirrorOps), devd names only the session, account and conversation.
+//
 // The mapped events go into a ThreadStore of its own (`_mirrors/<id>.sqlite`), so the snapshot, paging and SSE replay
 // work exactly like a chat thread's. Polling runs only while a client watches (SSE) and on the session's hook events.
 // Transcript content never goes to logs.
-import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, read as readFd, readdirSync, readSync } from "node:fs";
-import { promisify } from "node:util";
-import { createHash } from "node:crypto";
+import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import type { MacTranscriptRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
 import type { MirrorInfo, MirrorSendError } from "../../shared/mirror";
+import { MIRROR_LOCATE, MIRROR_SEND } from "../../shared/mirrorProbes";
+import { codexTitleThread, locateFrom as locateAmong, type PaneAgent } from "../../shared/paneAgent";
 import type { BridgeEvent, LoggedEvent } from "../../shared/thread";
+import { CHUNK_BYTES, HEAD_BYTES, headHash, LINE_CAP, readChunk, rewritten, type Chunk } from "../../shared/transcriptChunk";
 import { AGENT_RUNTIMES, AGENTS } from "./agents";
 import { CODEX_PROFILE_ROOT } from "./codexAccountProfiles";
-import { CODEX_CHUNK_BYTES, CODEX_LINE_CAP, mapCodexLines, MIRROR_CODEX_READ, newCodexMapState, parseCodexRead, type CodexMapState } from "./codexMirror";
+import { CODEX_CHUNK_BYTES, CODEX_LINE_CAP, codexReadFrom, mapCodexLines, MIRROR_CODEX_READ, newCodexMapState, parseCodexRead, type CodexMapState, type CodexRead } from "./codexMirror";
 import type { AgentLiveSnapshot } from "./agentEvents";
-import { agentProcsUnder, type ExecResult, type Proc } from "./ccUpkeep";
+import type { ExecResult } from "./ccUpkeep";
 import { getSession, type SessionRow } from "./db";
 import type { EventBus } from "./eventBus";
+import { ListenerError } from "./listener";
+import { isMacSession } from "./macGate";
+import { MacUnavailableError } from "./macHost";
 import { withDir } from "./noFollowFs";
 import { storedRuntime } from "./sessions";
 import { ThreadStore } from "./threadStore";
@@ -34,326 +42,31 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const POLL_MS = 2_000;
 /** A sent message that has not shown up in the transcript by then gets a warn notice. */
 export const SEEN_TIMEOUT_MS = 15_000;
-/** Bytes read per chunk; a backlog is read chunk by chunk within one poll. */
-export const CHUNK_BYTES = 8 * 1024 * 1024;
-/** A transcript line longer than this is skipped unparsed (a huge tool result); its tool then stays open. */
-export const LINE_CAP = 16 * 1024 * 1024;
 const OUTPUT_CHARS = 16 * 1024;
 const INPUT_STRING_CHARS = 4_000;
-const HEAD_BYTES = 256;
 export const MAX_MESSAGE_CHARS = 100_000;
 
-// ── In-container probes ──────────────────────────────────────────────────────────────
-// Only metadata leaves the container: the pane's pid, the process table (pid, ppid, comm), for each claude process
-// whose session file verifies its session id and status, and each codex process's CODEX_HOME and the thread ids of the
-// rollouts it has open.
-const PY_LOCATE_FN = String.raw`
-import json, os, re, subprocess, sys
-
-ROLLOUT = re.compile(r"/rollout-[^/]*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
-
-def main_rollout(path):
-    """A rollout whose session_meta says it is not a subagent's (a spawned agent's thread has a rollout of its own,
-    possibly written by the same process); one whose first line cannot be read is not trusted to be a main one."""
-    # Non-blocking: the fd could be a FIFO the agent named like a rollout.
-    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as h:
-        first = h.readline(4 << 20)
-    try:
-        meta = json.loads(first)
-    except (ValueError, RecursionError):
-        return False
-    payload = meta.get("payload") if isinstance(meta, dict) else None
-    if not isinstance(meta, dict) or meta.get("type") != "session_meta" or not isinstance(payload, dict):
-        return False
-    source = payload.get("source")
-    return not (isinstance(source, dict) and "subagent" in source)
-
-def locate(session):
-    out = {"pane": None, "procs": [], "claude": {}, "codex": {}}
-    # The title last: whatever the agent set it to may hold a tab.
-    r = subprocess.run(["tmux", "display-message", "-p", "-t", "=" + session + ":", "#{pane_pid}\t#{pane_in_mode}\t#{pane_title}"],
-                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
-    f = r.stdout.rstrip("\n").split("\t", 2)
-    if r.returncode == 0 and len(f) == 3 and f[0].isdigit():
-        out["pane"] = {"pid": int(f[0]), "inMode": f[1] == "1", "title": f[2]}
-    for d in os.listdir("/proc"):
-        if not d.isdigit():
-            continue
-        try:
-            with open("/proc/" + d + "/stat") as h:
-                st = h.read()
-        except OSError:
-            continue
-        i = st.rindex(")")
-        rest = st[i + 2:].split()
-        comm = st[st.index("(") + 1:i]
-        out["procs"].append([int(d), int(rest[1]), comm, rest[19]])
-        if comm == "codex":
-            try:
-                with open("/proc/" + d + "/environ", "rb") as h:
-                    env = dict(e.split(b"=", 1) for e in h.read().split(b"\0") if b"=" in e)
-                home = env.get(b"CODEX_HOME", b"").decode() or env[b"HOME"].decode() + "/.codex"
-                opened = []
-                for fd in os.listdir("/proc/" + d + "/fd"):
-                    try:
-                        m = ROLLOUT.search(os.readlink("/proc/" + d + "/fd/" + fd))
-                        if m and m.group(1) not in opened and main_rollout("/proc/" + d + "/fd/" + fd):
-                            opened.append(m.group(1))
-                    except OSError:
-                        continue
-                out["codex"][d] = {"home": home, "open": sorted(opened)}
-            except (OSError, KeyError, ValueError, UnicodeDecodeError):
-                pass
-            continue
-        if comm != "claude":
-            continue
-        try:
-            with open("/proc/" + d + "/environ", "rb") as h:
-                env = dict(e.split(b"=", 1) for e in h.read().split(b"\0") if b"=" in e)
-            # Claude's own default when CLAUDE_CONFIG_DIR is unset is ~/.claude.
-            config = env.get(b"CLAUDE_CONFIG_DIR", b"").decode() or env[b"HOME"].decode() + "/.claude"
-            with open(config + "/sessions/" + d + ".json") as h:
-                s = json.load(h)
-            if s.get("pid") != int(d) or str(s.get("procStart")) != rest[19]:
-                continue
-            out["claude"][d] = {"sid": s.get("sessionId"), "status": s.get("status")}
-        except (OSError, KeyError, IndexError, ValueError, UnicodeDecodeError):
-            continue
-    return out
-`;
-
-export const MIRROR_LOCATE = `# MIRROR_LOCATE${PY_LOCATE_FN}
-import signal
-# Below the docker exec timeout (10 s).
-signal.alarm(8)
-print(json.dumps(locate(sys.argv[1])))
-`;
-
-// Checks right before typing, inside the container so the window to the paste is as short as it gets: the same claude
-// process is still the pane's nearest agent, it is not waiting for an answer, the pane is not scrolled back, and the
-// screen shows Claude's empty prompt (no dialog, nothing typed). The text goes in through a tmux buffer from stdin
-// (never through a shell) as a bracketed paste, so its newlines do not submit; Enter (Codex: Tab, below) submits it
-// unless a dialog opened meanwhile. Then the prompt has to empty: one that still holds the text after SUBMIT_WAIT
-// means something else took the key (an @-file suggestion, a popup), reported as not-submitted. A busy agent queues
-// the message and empties its prompt too. Any other screen after the key (a dialog the new turn opened) is taken as
-// submitted; devd's pending check then warns if the message never shows up in the conversation (SEEN_TIMEOUT_MS).
-//
-// Multi-line text relies on Claude enabling bracketed paste (verified on 2.1.325: a pasted multi-line text stays one
-// draft). tmux exposes no way to check that per pane, so without it each line would be submitted on its own; that is
-// why send() refuses a command at the start of ANY line, not only the first.
-//
-// The screen: Claude's selection dialogs (trust, question, permission) end with a "Enter to confirm/select … Esc to
-// cancel" footer; its prompt box is a `❯` line right below a rule, running to the next rule, and the placeholder in an
-// empty prompt is dim (`\e[2m` up to a reset). Verified on Claude Code 2.1.325.
-//
-// Codex (verified on 0.172.0 in tmux): its composer line starts with a bold `›` (`\e[1m›\e[0m `), followed by the dim
-// placeholder when empty or the typed text. Past prompts in the history start with a dim bold `›` on a background and
-// a popup's selected row with a reverse one, so neither passes for the composer. A popup ends with a hint: "enter
-// select · esc back" (a picker over the composer), "to confirm", "to cancel" (approvals), "to submit answer"
-// (questions); these replace the composer. While the composer holds an `@…` or `$…`, a mention or skill popup opens
-// right above it, its last line "enter/tab insert · esc close · ↑/↓ select · ←/→ filter": Enter there inserts instead
-// of submitting. Next to the composer a hint counts only with its key in bold (`\e[1menter`, `\e[0;1mesc`), as Codex
-// draws hints: the status line below the composer names the thread after its first prompt ("… · write a form to
-// submit orders") and chat text can read like a hint, neither is a dialog. With no composer on screen the last lines
-// count as they read. A composer line without its placeholder could be the first, empty line of a longer draft: not
-// ready.
-//
-// Codex submits with Tab, not Enter: idle, Tab sends like Enter; during a turn, Enter steers the running turn (the
-// response in flight is dropped and the message joins that turn) while Tab queues the message as the next turn, as
-// Claude does (verified on 0.172). Codex also takes a
-// bracketed paste as one draft. Its title names the thread it is on (codexTitleThread), checked with the process.
-export const MIRROR_SEND = String.raw`# MIRROR_SEND${PY_LOCATE_FN}
-import re, signal, time, uuid
-
-ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
-DIM = re.compile(r"\x1b\[2m.*?(?:\x1b\[0?m|\x1b\[22m|$)")
-RULE = re.compile(r"^\s*─{8,}\s*$")
-PROMPT = re.compile(r"^\s*❯")
-DIALOG = re.compile(r"Enter to (confirm|select)|Esc to cancel")
-CODEX_PROMPT = "\x1b[1m\u203a\x1b[0m"
-CODEX_DIALOG = re.compile(r"\benter\b.{0,12}\b(select|confirm|submit|insert)|\btab\b.{0,6}\binsert\b|\besc\b.{0,12}\b(back|cancel|close)|\bto (confirm|cancel|submit)\b", re.I)
-# Seconds the prompt has to empty after Enter.
-SUBMIT_WAIT = 3
-HINT_KEY = re.compile(r"\x1b\[(?:0;)?1m(?:enter|esc|tab)\b", re.I)
-TITLE_THREAD = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{0,12}")
-
-def capture(target):
-    r = subprocess.run(["tmux", "capture-pane", "-e", "-p", "-t", target], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if r.returncode != 0:
-        return None
-    raw = r.stdout.decode("utf-8", "replace").split("\n")
-    return raw, [ANSI.sub("", l) for l in raw]
-
-def codex_screen(target):
-    got = capture(target)
-    if got is None:
-        return "unknown"
-    raw, plain = got
-    at = next((i for i in range(len(raw) - 1, -1, -1) if raw[i].lstrip(" ").startswith(CODEX_PROMPT)), None)
-    if at is None:
-        hints = [l for l in plain if l.strip()][-4:]
-    else:
-        near = raw[at + 1:] + [next((l for l in reversed(raw[:at]) if ANSI.sub("", l).strip()), "")]
-        hints = [ANSI.sub("", l) for l in near if HINT_KEY.search(l)]
-    if any(CODEX_DIALOG.search(l) for l in hints):
-        return "dialog"
-    if at is None:
-        return "unknown"
-    rest = raw[at].lstrip(" ")[len(CODEX_PROMPT):]
-    if ANSI.sub("", DIM.sub("", rest)).replace("\u00a0", " ").strip():
-        return "draft"
-    return "ready" if DIM.search(rest) and ANSI.sub("", rest).strip() else "unknown"
-
-def screen(target):
-    if kind == "codex":
-        return codex_screen(target)
-    got = capture(target)
-    if got is None:
-        return "unknown"
-    raw, plain = got
-    if any(DIALOG.search(l) for l in plain[-25:]):
-        return "dialog"
-    for i in range(len(plain) - 1, 0, -1):
-        if not PROMPT.match(plain[i]) or not RULE.match(plain[i - 1]):
-            continue
-        end = i + 1
-        while end < len(plain) and not RULE.match(plain[end]):
-            end += 1
-        if end == len(plain):
-            return "unknown"
-        typed = [ANSI.sub("", DIM.sub("", l)).replace("\u00a0", " ") for l in raw[i:end]]
-        typed[0] = PROMPT.sub("", typed[0])
-        return "draft" if any(t.strip() for t in typed) else "ready"
-    return "unknown"
-
-def fail(code):
-    print(json.dumps({"error": code}))
-    sys.exit(0)
-
-def check(session, expected, agents):
-    """None when the pane still runs the expected agent process (pid and start), not waiting and not scrolled back;
-    else the refusal."""
-    now = locate(session)
-    pane = now["pane"]
-    if pane is None:
-        return "pane-changed"
-    children, comm, starts = {}, {}, {}
-    for pid, ppid, c, start in now["procs"]:
-        children.setdefault(ppid, []).append(pid)
-        comm[pid] = c
-        starts[pid] = start
-    nearest, queue, seen = None, [pane["pid"]], set()
-    while queue:
-        p = queue.pop(0)
-        if p in seen:
-            continue
-        seen.add(p)
-        if comm.get(p) in agents:
-            nearest = p
-            break
-        queue.extend(sorted(children.get(p, [])))
-    if nearest != expected or starts.get(nearest) != expected_start:
-        return "pane-changed"
-    if kind == "codex":
-        ids = TITLE_THREAD.findall(pane.get("title") or "")
-        if len(ids) != 1 or len(ids[0]) < 24 or not thread.startswith(ids[0]):
-            return "conversation-unknown"
-    elif (now["claude"].get(str(expected)) or {}).get("status") == "waiting":
-        return "agent-waiting-in-terminal"
-    if pane["inMode"]:
-        return "terminal-scrolled"
-    return None
-
-# Below the docker exec timeout (15 s), so a hung tmux never leaves this running to type later.
-signal.alarm(12)
-session, expected, agents, expected_start = sys.argv[1], int(sys.argv[2]), set(sys.argv[3].split(",")), sys.argv[4]
-# "claude", or "codex" with the thread its title must name.
-kind, thread = sys.argv[5], sys.argv[6]
-text = sys.stdin.buffer.read()
-target = "=" + session + ":"
-refused = check(session, expected, agents)
-if refused:
-    fail(refused)
-state = screen(target)
-if state != "ready":
-    fail({"dialog": "agent-waiting-in-terminal", "draft": "terminal-has-draft"}.get(state, "terminal-not-ready"))
-buf = "devd-mirror-" + uuid.uuid4().hex
-subprocess.run(["tmux", "load-buffer", "-b", buf, "-"], input=text, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-# The last check before the paste: the agent may have exited while the buffer loaded.
-refused = check(session, expected, agents)
-if refused:
-    subprocess.run(["tmux", "delete-buffer", "-b", buf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    fail(refused)
-subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", buf, "-t", target], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-# The agent takes the paste asynchronously; an Enter right behind it can land before the pasted text.
-time.sleep(0.3)
-# Enter only into the same agent whose prompt now holds the paste. Otherwise
-# nothing more is typed: the pasted text is not cleared either, since a key sent to whatever now has the pane (a shell,
-# a dialog) is exactly what this avoids.
-if check(session, expected, agents) or screen(target) != "draft":
-    fail("not-submitted")
-subprocess.run(["tmux", "send-keys", "-t", target, "Tab" if kind == "codex" else "Enter"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-deadline = time.time() + SUBMIT_WAIT
-while screen(target) == "draft":
-    if time.time() >= deadline:
-        fail("not-submitted")
-    time.sleep(0.1)
-print(json.dumps({"ok": True}))
-`;
-
-/** What the pane runs, from MIRROR_LOCATE's output. */
-export type PaneAgent =
-  | { kind: "no-pane" }
-  | { kind: "no-agent"; inMode: boolean }
-  | { kind: "other"; runtime: string; inMode: boolean }
-  | { kind: "claude"; pid: number; start: string; inMode: boolean; sid: string | null; status: "idle" | "busy" | "waiting" | null }
-  /** `open`: thread ids of the rollouts the process has open. `titleThread`: the thread id (a prefix of it) the pane's
-   *  title shows (codexTitleThread), null when it shows none. */
-  | { kind: "codex"; pid: number; start: string; inMode: boolean; home: string | null; open: string[]; titleThread: string | null };
-
-// agent-launch has Codex put its thread id in the terminal title (image/co, `tui.terminal_title` item "thread-id"),
-// truncated by Codex to 29 characters and "..." (verified on 0.172.0). Unlike its rollouts and hooks, the title
-// changes the moment `/new` or `/resume` switches the conversation, so it tells whether a message typed in now lands in
-// the conversation the chat shows. 24 characters (up to the fourth group) is the least taken as an id.
-const TITLE_THREAD = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{0,12}/g;
-
-/** The one thread id (or its truncated prefix) in a Codex pane's title; null for none, a short one, or several. */
-export function codexTitleThread(title: string): string | null {
-  const ids = title.match(TITLE_THREAD) ?? [];
-  return ids.length === 1 && ids[0]!.length >= 24 ? ids[0]! : null;
-}
+// The in-container probes live in shared/ with the Mac ones the listener runs.
+export { MIRROR_LOCATE, MIRROR_SEND };
+// The pane probe's parser lives in shared/, where the Mac listener's account switch reads the probe with it too.
+export { codexTitleThread, type PaneAgent };
+// The chunk read lives in shared/, where the listener reads a Mac session's transcript with it too.
+export { CHUNK_BYTES, LINE_CAP, readChunk, type Chunk };
 
 /** null when the output is not what MIRROR_LOCATE prints. */
 export function parseLocate(stdout: string): PaneAgent | null {
   let raw: unknown;
   try { raw = JSON.parse(stdout); } catch { return null; }
-  if (typeof raw !== "object" || raw === null) return null;
-  const o = raw as { pane?: unknown; procs?: unknown; claude?: unknown; codex?: unknown };
-  if (o.pane === null) return { kind: "no-pane" };
-  const pane = o.pane as { pid?: unknown; inMode?: unknown; title?: unknown } | undefined;
-  if (typeof pane?.pid !== "number" || typeof pane.inMode !== "boolean" || !Array.isArray(o.procs) || typeof o.claude !== "object" || o.claude === null
-    || typeof o.codex !== "object" || o.codex === null) return null;
-  const procs: Proc[] = [];
-  const starts = new Map<number, string>();
-  for (const p of o.procs) {
-    if (!Array.isArray(p) || typeof p[0] !== "number" || typeof p[1] !== "number" || typeof p[2] !== "string" || typeof p[3] !== "string") return null;
-    procs.push({ pid: p[0], ppid: p[1], etimes: 0, comm: p[2] });
-    starts.set(p[0], p[3]);
-  }
-  const nearest = agentProcsUnder(pane.pid, procs, AGENT_RUNTIMES)[0];
-  if (!nearest) return { kind: "no-agent", inMode: pane.inMode };
-  if (nearest.comm === "codex") {
-    const info = (o.codex as Record<string, { home?: unknown; open?: unknown }>)[String(nearest.pid)];
-    const home = typeof info?.home === "string" && codexHomeAllowed(info.home) ? info.home : null;
-    const open = Array.isArray(info?.open) ? info.open.filter((t): t is string => typeof t === "string" && UUID.test(t)) : [];
-    const titleThread = typeof pane.title === "string" ? codexTitleThread(pane.title) : null;
-    return { kind: "codex", pid: nearest.pid, start: starts.get(nearest.pid)!, inMode: pane.inMode, home, open, titleThread };
-  }
-  if (nearest.comm !== "claude") return { kind: "other", runtime: nearest.comm, inMode: pane.inMode };
-  const info = (o.claude as Record<string, { sid?: unknown; status?: unknown }>)[String(nearest.pid)];
-  const sid = typeof info?.sid === "string" && UUID.test(info.sid) ? info.sid : null;
-  const status = info?.status === "idle" || info?.status === "busy" || info?.status === "waiting" ? info.status : null;
-  return { kind: "claude", pid: nearest.pid, start: starts.get(nearest.pid)!, inMode: pane.inMode, sid, status };
+  return locateFrom(raw, codexHomeAllowed);
+}
+
+/** On the Mac a Codex pane's `home` is its account id (the listener's probe names the session's account). */
+const MAC_ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** null when `raw` is not what MIRROR_LOCATE (or MAC_MIRROR_LOCATE) prints. A Codex `home` that `homeOk` refuses is
+ *  never read (null). Every devd agent runtime counts as the pane's agent. */
+export function locateFrom(raw: unknown, homeOk: (home: string) => boolean): PaneAgent | null {
+  return locateAmong(raw, homeOk, AGENT_RUNTIMES);
 }
 
 /** The Codex account (as `co` names it) whose home `home` is; `home` is one codexHomeAllowed accepts. */
@@ -369,46 +82,6 @@ export function codexHomeAllowed(home: string): boolean {
 }
 
 const runtimeLabel = (runtime: string): string => Object.values(AGENTS).find((a) => a.runtime === runtime)?.label ?? runtime;
-
-// ── Reading the transcript ───────────────────────────────────────────────────────────
-
-const readFdAsync = promisify(readFd);
-
-export interface Chunk { lines: string[]; next: number; skipped: number }
-
-/** Complete lines from `offset` (at most `budget` bytes, or one line up to `lineCap`); an unfinished last line is left
- *  for the next read. A line longer than `lineCap` is skipped unparsed (`skipped` counts them). */
-export async function readChunk(fd: number, offset: number, size: number, budget = CHUNK_BYTES, lineCap = LINE_CAP): Promise<Chunk> {
-  // Async (the thread pool reads it): a transcript never mirrored before is read whole before an end.
-  const read = async (at: number, n: number): Promise<Buffer> => {
-    const b = Buffer.alloc(n);
-    const { bytesRead } = await readFdAsync(fd, b, 0, n, at);
-    return b.subarray(0, bytesRead);
-  };
-  if (offset >= size) return { lines: [], next: offset, skipped: 0 };
-  let buf = await read(offset, Math.min(size - offset, budget));
-  let nl = buf.lastIndexOf(0x0a);
-  if (nl === -1) {
-    // One line longer than the budget: read it whole while it fits the cap.
-    if (size - offset <= budget) return { lines: [], next: offset, skipped: 0 }; // still being written
-    buf = await read(offset, Math.min(size - offset, lineCap + 1));
-    nl = buf.indexOf(0x0a);
-    if (nl === -1) {
-      if (buf.length <= lineCap) return { lines: [], next: offset, skipped: 0 }; // still being written
-      // Over the cap: find its end without keeping it.
-      let at = offset + buf.length;
-      while (at < size) {
-        const part = await read(at, Math.min(size - at, 1024 * 1024));
-        const i = part.indexOf(0x0a);
-        if (i !== -1) return { lines: [], next: at + i + 1, skipped: 1 };
-        at += part.length;
-      }
-      return { lines: [], next: offset, skipped: 0 }; // its end is not written yet
-    }
-  }
-  const lines = buf.subarray(0, nl).toString("utf8").split("\n").filter((l) => l.trim() !== "");
-  return { lines, next: offset + nl + 1, skipped: 0 };
-}
 
 // ── Mapping Claude's transcript onto thread events ───────────────────────────────────
 
@@ -577,8 +250,22 @@ export const SEND_MESSAGES: Record<MirrorSendError, string> = {
   "not-submitted": "The message was typed into the terminal but not submitted (the terminal changed, or a popup or suggestion took the Enter); it may still be in the terminal's prompt. Check the terminal.",
 };
 
+/** A send that may have typed into the pane, or may not: said so, and never retried. */
+const SEND_UNKNOWN = "devd could not confirm the message reached the terminal. Check the terminal before sending again.";
+
 /** The lock while the title names another Codex thread than the one mirrored. */
 const CODEX_MOVED = "The terminal is on another Codex conversation than this chat shows (after /new or /resume). Send its first prompt in the terminal and the chat follows, or use the terminal.";
+
+/** What the mirror asks of the owner's Mac for a Mac session (MacHost): each call refuses with its reason. */
+export interface MacMirrorOps {
+  /** Throws MacOfflineError / MacUnavailableError. */
+  requireOnline(): void;
+  /** MAC_MIRROR_LOCATE's output for the session's pane. */
+  pane(id: string): Promise<unknown>;
+  /** A MacTranscriptChunk, unchecked. */
+  transcript(req: MacTranscriptRequest): Promise<unknown>;
+  type(id: string, req: MacTypeRequest): Promise<MacTypeResult>;
+}
 
 export interface MirrorDeps {
   db: Parameters<typeof getSession>[0];
@@ -595,6 +282,8 @@ export interface MirrorDeps {
   log?: (msg: string) => void;
   /** How long the last read before an end may take (FINAL_READ_MS); tests shorten it. */
   finalReadMs?: number;
+  /** Mac sessions' pane and transcript; unset while Mac sessions are not configured. */
+  mac?: MacMirrorOps;
 }
 
 /** The last read before an end reads a Codex backlog to its end, not CODEX_TICK_CHUNKS of it, but for at most this
@@ -613,6 +302,18 @@ interface CodexWatch { proc: string; known: string[]; waitAfter: number | null }
 
 /** Chunks of a Codex backlog read per refresh. */
 export const CODEX_TICK_CHUNKS = 4;
+
+/** Starting over (another conversation, a rewritten file): a run left open there is over. */
+function closeOpenRun(cur: Cursor, pre: BridgeEvent[]): void {
+  if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
+}
+
+/** A Claude transcript read again from its start (another inode, shorter, another head). */
+function restartClaude(cur: Cursor, pre: BridgeEvent[]): Cursor {
+  closeOpenRun(cur, pre);
+  pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
+  return { ...cur, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+}
 
 export class TranscriptMirror {
   private stores = new Map<string, ThreadStore>();
@@ -635,8 +336,16 @@ export class TranscriptMirror {
   private cutShort = new Set<string>();
   /** Sessions whose final live read could not reach the pane (finalRefresh), for the read after the stop (finalTail). */
   private finalLocateFailed = new Set<string>();
+  /** Mac sessions whose pane the last refresh could not read: why (the Mac offline, a refused probe), which the
+   *  composer's lock shows. */
+  private macPaneFailed = new Map<string, string>();
 
   constructor(private d: MirrorDeps) {}
+
+  private mac(): MacMirrorOps {
+    if (!this.d.mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
+    return this.d.mac;
+  }
 
   private ending(id: string): boolean { return this.d.isEnding(id) && !this.finalizing.has(id); }
 
@@ -732,7 +441,8 @@ export class TranscriptMirror {
    *  before a restart: the cursor is in the store). Without one, the session's own projects dir decides, but only
    *  when it holds exactly one conversation; with several none is picked and `threadNote` says so. `truncated`: the
    *  read failed, or the final live read could not reach the pane, so the agent may have moved to another
-   *  conversation since the cursor's. null for an agent other than Claude: its live read was the last. Never throws. */
+   *  conversation since the cursor's. null for an agent other than Claude: its live read was the last. Never throws.
+   *  A Mac session: the read after the Mac ended it (macTail). */
   async finalTail(id: string): Promise<{ truncated: boolean; threadNote?: string } | null> {
     const s = getSession(this.d.db, id);
     if (!s || (s.agent ?? "claude") !== "claude") { this.finalLocateFailed.delete(id); return null; }
@@ -743,6 +453,7 @@ export class TranscriptMirror {
     let threadNote: string | undefined;
     let nothingToAdd = false;
     const run = (async () => {
+      if (isMacSession(s)) { threadNote = await this.macTail(s, unsure); return; }
       // A pinned conversation whose file is not in the projects dir (a Codex thread in a Claude session's pane):
       // nothing to add here, the live read's result stands.
       const pinned = this.pinned(id);
@@ -800,6 +511,45 @@ export class TranscriptMirror {
     return `The session holds ${all.length} Claude conversations and no read of its terminal named the one it ended on, so none was picked.`;
   }
 
+  /** finalTail of a Mac session: the cursor's conversation, or without one the conversation the session's newest prompt
+   *  hook named, read to its end through the listener. Hooks decide only here, with no pane left to ask: a hook names a
+   *  conversation, not what the pane runs now (a /clear or /resume before the next prompt). Claude's folder for the
+   *  worktree is never listed for candidates: worktree names are reused, so it can hold an earlier session's
+   *  conversations. Returns the thread note. */
+  private async macTail(s: SessionRow, unsure: boolean): Promise<string | undefined> {
+    const id = s.id;
+    const gen = this.gen(id);
+    const current = () => gen === this.gen(id) && !this.ending(id);
+    const pinned = this.pinned(id);
+    const hook = this.hookConversation(s);
+    const sid = pinned ?? hook;
+    if (unsure) this.cutShort.add(id);
+    if (sid === null) return "No read of the session's terminal and no hook named its conversation, so none was picked.";
+    const missing = await this.readRemote(id, sid, true, current) === "no-file";
+    if (pinned === null) {
+      if (!missing) return undefined;
+      this.cutShort.add(id);
+      return `No transcript of the conversation the session's hooks named (${sid}) was found on the Mac.`;
+    }
+    // A prompt in another conversation than the pinned one (a /clear or /resume nobody watched): the session may have
+    // ended there. A pinned conversation with no file yet adds nothing, as on the VPS.
+    if (hook !== null && hook !== pinned) {
+      this.cutShort.add(id);
+      return `The session's newest prompt was in Claude conversation (${hook}), not the one the last read of its terminal named (${pinned}); the transcript is that one.`;
+    }
+    return undefined;
+  }
+
+  /** The conversation the session's newest prompt hook named; null when none did. Only rows from this session's life
+   *  count: ids are reused (nextSessionId), and so is the worktree and Claude's folder for it, so an earlier session's
+   *  prompt would name its own conversation, whose file is still there. */
+  private hookConversation(s: SessionRow): string | null {
+    const rows = this.d.db.query(`SELECT agent_session_id AS sid FROM notify_log
+      WHERE session_id = ? AND ts >= ? AND event = 'user_prompt_submit' AND agent_session_id IS NOT NULL
+      ORDER BY id DESC LIMIT 20`).all(s.id, s.created_at) as { sid: string }[];
+    return rows.find((r) => UUID.test(r.sid))?.sid ?? null;
+  }
+
   /** Session stopped or ended: closes the store. An ended session's store stays on disk for end() to archive. */
   release(id: string): void {
     this.generation.set(id, this.gen(id) + 1);
@@ -813,13 +563,28 @@ export class TranscriptMirror {
     this.infos.delete(id);
     this.panes.delete(id);
     this.codexWatch.delete(id);
+    this.macPaneFailed.delete(id);
     this.pending.delete(id);
   }
 
   private async locate(s: SessionRow): Promise<PaneAgent | null> {
+    if (isMacSession(s)) return this.locateMac(s.id);
     const r = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_LOCATE, MIRROR_PANE], 10_000);
     if (r.code !== 0 || r.timedOut) return null;
     return parseLocate(r.stdout);
+  }
+
+  /** null when the Mac's pane could not be read; the reason is kept for the info. */
+  private async locateMac(id: string): Promise<PaneAgent | null> {
+    let pane: PaneAgent | null;
+    try { pane = locateFrom(await this.mac().pane(id), (home) => MAC_ACCOUNT_ID.test(home)); }
+    catch (e) {
+      this.macPaneFailed.set(id, (e as Error).message);
+      return null;
+    }
+    if (pane === null) this.macPaneFailed.set(id, "the Mac's pane probe gave an unreadable answer");
+    else this.macPaneFailed.delete(id);
+    return pane;
   }
 
   private setInfo(id: string, info: MirrorInfo) {
@@ -832,7 +597,10 @@ export class TranscriptMirror {
   private infoFor(id: string, pane: PaneAgent | null, codex: CodexState | null = null): MirrorInfo {
     const base = { conversationId: null, activity: null, terminalPrompt: null } as const;
     const block = (code: MirrorSendError, message = SEND_MESSAGES[code]) => ({ code, message });
-    if (pane === null || pane.kind === "no-pane") return { ...base, state: "no-pane", agent: null, sendBlock: block("agent-not-running", "The terminal is not running.") };
+    if (pane === null || pane.kind === "no-pane") {
+      const failed = pane === null ? this.macPaneFailed.get(id) : undefined;
+      return { ...base, state: "no-pane", agent: null, sendBlock: block("agent-not-running", failed ?? "The terminal is not running.") };
+    }
     if (pane.kind === "no-agent") return { ...base, state: "agent-exited", agent: null, sendBlock: block("agent-not-running") };
     if (pane.kind === "other") {
       const label = runtimeLabel(pane.runtime);
@@ -883,13 +651,15 @@ export class TranscriptMirror {
     const gen = this.gen(id);
     const current = () => gen === this.gen(id) && !this.ending(id);
     const reachable = s.status === "running";
+    // A stopped Mac row is not asked: a reason from before does not describe it.
+    if (!reachable) this.macPaneFailed.delete(id);
     const pane = reachable ? await this.locate(s) : null;
     if (!current()) return;
     // A final read that could not ask the pane (a failed or timed-out exec) is no proof the pane is gone: what it shows
     // is unknown, so the transcript is not complete and the read after the stop does not trust the cursor either.
     // A container docker reports exited (the backup stopped it; the row says running until the end is done) certainly
-    // has no pane: nothing is unknown there.
-    if (reachable && pane === null && this.finalizing.has(id) && await this.d.containerState(s.container) !== "exited") {
+    // has no pane: nothing is unknown there. A Mac session has no container: a Mac that did not answer is unknown.
+    if (reachable && pane === null && this.finalizing.has(id) && (isMacSession(s) || await this.d.containerState(s.container) !== "exited")) {
       this.cutShort.add(id);
       this.finalLocateFailed.add(id);
       this.log(`mirror ${id}: the final read could not reach the pane`);
@@ -904,7 +674,10 @@ export class TranscriptMirror {
       this.panes.set(id, pane);
     } else {
       this.setInfo(id, this.infoFor(id, pane));
-      if (pane?.kind === "claude" && pane.sid !== null) await this.read(id, pane.sid, pane.status === "idle", current);
+      if (pane?.kind === "claude" && pane.sid !== null) {
+        if (isMacSession(s)) await this.readRemote(id, pane.sid, pane.status === "idle", current);
+        else await this.read(id, pane.sid, pane.status === "idle", current);
+      }
       if (!current()) return;
       this.panes.set(id, pane);
     }
@@ -916,12 +689,13 @@ export class TranscriptMirror {
    *  newest prompt row (codexHarvester attributes usage the same way); `last`: the newest hook row of any thread. The
    *  pane's thread falls out of the limit only after 100 other threads (Claude's included) had hooks in this session
    *  since its last one; hooks carry no pid to key by. notify_log keeps 14 days, so a thread with no hook for that long
-   *  is unknown until its next prompt. */
-  private codexHooks(id: string): { threads: { thread: string; hook: number; prompt: number }[]; last: number } {
+   *  is unknown until its next prompt. Rows from before the session started are an earlier session's with the same id
+   *  (ids are reused), never this one's. */
+  private codexHooks(s: SessionRow): { threads: { thread: string; hook: number; prompt: number }[]; last: number } {
     const rows = this.d.db.query(`SELECT agent_session_id AS thread, MAX(id) AS hook,
       COALESCE(MAX(CASE WHEN event = 'user_prompt_submit' THEN id END), 0) AS prompt
-      FROM notify_log WHERE session_id = ? AND agent_session_id IS NOT NULL
-      GROUP BY agent_session_id ORDER BY hook DESC LIMIT 100`).all(id) as { thread: string; hook: number; prompt: number }[];
+      FROM notify_log WHERE session_id = ? AND ts >= ? AND agent_session_id IS NOT NULL
+      GROUP BY agent_session_id ORDER BY hook DESC LIMIT 100`).all(s.id, s.created_at) as { thread: string; hook: number; prompt: number }[];
     return { threads: rows.filter((r) => UUID.test(r.thread)), last: rows[0]?.hook ?? 0 };
   }
 
@@ -935,8 +709,9 @@ export class TranscriptMirror {
    *  runs up to 300 s) does not.
    *
    *  Not detectable: `/new` before its first prompt. No rollout exists yet, so the old conversation shows until then. */
-  private codexThread(id: string, pane: Extract<PaneAgent, { kind: "codex" }>, cursor: Cursor): string | null {
-    const { threads, last } = this.codexHooks(id);
+  private codexThread(s: SessionRow, pane: Extract<PaneAgent, { kind: "codex" }>, cursor: Cursor): string | null {
+    const id = s.id;
+    const { threads, last } = this.codexHooks(s);
     const proc = `${pane.pid}:${pane.start}`;
     let watch = this.codexWatch.get(id) ?? cursor.watch;
     const chosen = threads.find((t) => pane.open.includes(t.thread));
@@ -956,12 +731,13 @@ export class TranscriptMirror {
   }
 
   /** Reads the pane's Codex rollout from where the cursor stopped, inside the container (the account volume is not
-   *  devd's to read), at most CODEX_TICK_CHUNKS chunks per refresh. null when it could not be read. */
+   *  devd's to read) or through the listener for a Mac session, at most CODEX_TICK_CHUNKS chunks per refresh. null when
+   *  it could not be read. On the Mac `pane.home` is the account id. */
   private async readCodex(id: string, s: SessionRow, pane: Extract<PaneAgent, { kind: "codex" }>, current: () => boolean): Promise<CodexState | null> {
     const store = this.store(id);
     const saved = store.mirrorCursor();
     let cur: Cursor = saved ? JSON.parse(saved) as Cursor : { sid: null, ino: 0, offset: 0, headLen: 0, headHash: "", map: newCodexMapState() };
-    const thread = pane.home === null ? null : this.codexThread(id, pane, cur);
+    const thread = pane.home === null ? null : this.codexThread(s, pane, cur);
     const watch = this.codexWatch.get(id);
     if (watch && JSON.stringify(watch) !== JSON.stringify(cur.watch)) {
       cur = { ...cur, watch };
@@ -969,33 +745,41 @@ export class TranscriptMirror {
     }
     if (pane.home === null || thread === null) return { thread: null, busy: false };
     const proc = `${pane.pid}:${pane.start}`;
-    const final = this.finalizing.has(id);
-    const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
+    const mac = isMacSession(s);
+    const { final, more } = this.chunkLimit(id);
     for (let chunk = 1; ; chunk++) {
-      const r = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_CODEX_READ, pane.home, thread,
-        JSON.stringify({ sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash, home: cur.home }),
-        String(CODEX_CHUNK_BYTES), String(CODEX_LINE_CAP)], 10_000);
-      if (!current()) return null;
-      const out = r.code === 0 && !r.timedOut ? parseCodexRead(r.stdout) : null;
-      if (out === null) {
-        this.log(`mirror ${id}: the Codex rollout could not be read`);
-        if (final) this.cutShort.add(id);
-        return null;
+      let out: CodexRead | null;
+      if (mac) {
+        const got = await this.macCodexChunk(id, store, pane.home, thread, cur, current);
+        if (!current()) return null;
+        ({ out, cur } = got);
+        if (out === null) {
+          if (final) this.cutShort.add(id);
+          return null;
+        }
+      } else {
+        const r = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_CODEX_READ, pane.home, thread,
+          JSON.stringify({ sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash, home: cur.home }),
+          String(CODEX_CHUNK_BYTES), String(CODEX_LINE_CAP)], 10_000);
+        if (!current()) return null;
+        out = r.code === 0 && !r.timedOut ? parseCodexRead(r.stdout) : null;
+        if (out === null) {
+          this.log(`mirror ${id}: the Codex rollout could not be read`);
+          if (final) this.cutShort.add(id);
+          return null;
+        }
       }
       if (out.id === null) return { thread: null, busy: false };
       const pre: BridgeEvent[] = [];
-      const closeOpenRun = () => {
-        if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
-      };
       const from = cur.sid === out.id && !out.rewritten ? cur.offset : 0;
-      const account = codexAccountOf(pane.home);
+      const account = mac ? pane.home : codexAccountOf(pane.home);
       if (cur.sid !== out.id) {
-        if (cur.sid !== null) { closeOpenRun(); pre.push({ type: "bridge.notice", text: "New conversation" }); }
+        if (cur.sid !== null) { closeOpenRun(cur, pre); pre.push({ type: "bridge.notice", text: "New conversation" }); }
         pre.push({ type: "thread.native", harness: "codex", nativeThreadId: out.id, account, model: null });
         cur = { ...cur, sid: out.id, map: newCodexMapState(), account };
       } else {
         if (out.rewritten) {
-          closeOpenRun();
+          closeOpenRun(cur, pre);
           pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
           cur = { ...cur, map: newCodexMapState() };
         }
@@ -1021,33 +805,77 @@ export class TranscriptMirror {
       if (advanced || pre.length || moved) this.commit(id, store, pre, mapped.events, cur);
       this.markSeen(id, mapped.seen);
       const done = !advanced || out.next >= out.size;
-      if (done) return { thread: out.id, busy: map.turn !== null };
-      // A long backlog continues on the next refresh, so one refresh stays a bounded read; the last one has no next.
-      if (!final && chunk >= CODEX_TICK_CHUNKS) return { thread: out.id, busy: map.turn !== null };
-      if (final && Date.now() >= deadline) {
-        this.cutShort.add(id);
-        this.log(`mirror ${id}: the last read stopped after ${chunk} chunks (${out.next} of ${out.size} bytes): the transcript is cut short`);
-        return { thread: out.id, busy: map.turn !== null };
-      }
+      if (done || !more(chunk, out)) return { thread: out.id, busy: map.turn !== null };
       if (!current()) return null;
+    }
+  }
+
+  /** One chunk of a Mac session's Codex rollout through the listener; `out` null: it could not be read (logged with
+   *  why). The listener refuses a cursor whose home is an account no longer on the Mac (removed from the pool): the
+   *  cursor then forgets that home, which reads on as from another home (an account switch), once. */
+  private async macCodexChunk(id: string, store: ThreadStore, account: string, thread: string, cur: Cursor, current: () => boolean): Promise<{ out: CodexRead | null; cur: Cursor }> {
+    for (;;) {
+      const cursor = { sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash, ...(cur.home === undefined ? {} : { home: cur.home }) };
+      let answer: unknown;
+      try {
+        answer = await this.mac().transcript({ agent: "codex", accountId: account, conversationId: thread, cursor, budget: CODEX_CHUNK_BYTES, lineCap: CODEX_LINE_CAP });
+      } catch (e) {
+        // Released or ended while it asked: the store is closed (the caller stops on current() too).
+        if (!current()) return { out: null, cur };
+        if (e instanceof ListenerError && e.code === "no-profile" && cur.home !== undefined && cur.home !== account) {
+          this.log(`mirror ${id}: ${e.message}; the rollout is read on from account ${account}`);
+          const { home: _gone, ...rest } = cur;
+          cur = rest;
+          store.applyBatch([], JSON.stringify(cur));
+          continue;
+        }
+        this.log(`mirror ${id}: the Codex rollout could not be read: ${(e as Error).message}`);
+        return { out: null, cur };
+      }
+      const out = codexReadFrom(answer);
+      if (out === null) this.log(`mirror ${id}: the Codex rollout could not be read: the listener's answer is not a rollout chunk`);
+      return { out, cur };
+    }
+  }
+
+  /** A Mac session's `<sid>.jsonl` through the listener, from where the cursor stopped: the same events as read(),
+   *  at most CODEX_TICK_CHUNKS chunks per refresh (each one a request to the Mac), and to the end on the last read
+   *  before an end, within finalReadMs. A chunk that cannot be read throws. "no-file": the Mac has no `<sid>.jsonl`. */
+  private async readRemote(id: string, sid: string, idle: boolean, current: () => boolean): Promise<"no-file" | undefined> {
+    const mac = this.mac();
+    const store = this.store(id);
+    let { cur, pre } = this.claudeCursor(store, sid);
+    const { more } = this.chunkLimit(id);
+    for (let chunk = 1; ; chunk++) {
+      const answer = await mac.transcript({ agent: "claude", conversationId: sid,
+        cursor: { sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash }, budget: CODEX_CHUNK_BYTES, lineCap: LINE_CAP });
+      // Released or ended while it read: the store is closed.
+      if (!current()) return;
+      const out = codexReadFrom(answer);
+      if (out === null) throw new Error("the listener's answer is not a transcript chunk");
+      // Claude writes the file with the first prompt: a new conversation has none yet.
+      if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); return "no-file"; }
+      if (out.id !== sid) throw new Error(`the listener answered conversation ${out.id} for ${sid}`);
+      if (out.rewritten) cur = restartClaude(cur, pre);
+      if (out.skipped > 0) this.log(`mirror ${id}: skipped ${out.skipped} transcript line(s) over ${LINE_CAP} bytes`);
+      const mapped = mapClaudeLines(out.lines, cur.map, this.now());
+      const advanced = out.next !== cur.offset;
+      cur = { ...cur, ino: out.ino, offset: out.next, headLen: out.headLen, headHash: out.headHash };
+      if (advanced || pre.length) this.commit(id, store, pre.splice(0), mapped.events, cur);
+      this.markSeen(id, mapped.seen);
+      const atEnd = out.next >= out.size;
+      if (!advanced || atEnd) {
+        if (idle && atEnd) this.closeIdleRun(id, store, cur, sid);
+        return;
+      }
+      if (!more(chunk, out)) return;
     }
   }
 
   /** Reads `<sid>.jsonl` from where the cursor stopped, never following a symlink the agent may have planted. */
   private async read(id: string, sid: string, idle: boolean, current: () => boolean): Promise<void> {
     const store = this.store(id);
-    const saved = store.mirrorCursor();
-    let cur: Cursor = saved ? JSON.parse(saved) as Cursor : { sid: null, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
-    const pre: BridgeEvent[] = [];
-    /** Starting over (another conversation, a rewritten file): a run left open there is over. */
-    const closeOpenRun = () => {
-      if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
-    };
-    if (cur.sid !== sid) {
-      if (cur.sid !== null) { closeOpenRun(); pre.push({ type: "bridge.notice", text: "New conversation" }); }
-      pre.push({ type: "thread.native", harness: "claude", nativeThreadId: sid, account: null, model: null });
-      cur = { sid, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
-    }
+    let { cur, pre } = this.claudeCursor(store, sid);
     let fd: number;
     try {
       fd = withDir(this.d.root, ["_claude-projects", id], false, (dir) => openSync(join(dir.path, `${sid}.jsonl`), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK));
@@ -1059,20 +887,11 @@ export class TranscriptMirror {
     try {
       const st = fstatSync(fd);
       if (!st.isFile()) throw new Error("the transcript is not a regular file");
-      const head = (n: number) => {
-        const b = Buffer.alloc(n);
-        readSync(fd, b, 0, n, 0);
-        return createHash("sha256").update(b).digest("hex");
-      };
-      if (cur.offset > 0 && (st.ino !== cur.ino || st.size < cur.offset || head(cur.headLen) !== cur.headHash)) {
-        closeOpenRun();
-        pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
-        cur = { ...cur, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
-      }
+      if (rewritten(st, cur, fd)) cur = restartClaude(cur, pre);
       cur.ino = st.ino;
       if (cur.headLen < HEAD_BYTES && st.size > cur.headLen) {
         cur.headLen = Math.min(HEAD_BYTES, st.size);
-        cur.headHash = head(cur.headLen);
+        cur.headHash = headHash(fd, cur.headLen);
       }
       for (;;) {
         const chunk = await readChunk(fd, cur.offset, st.size);
@@ -1085,12 +904,7 @@ export class TranscriptMirror {
         if (advanced || pre.length) this.commit(id, store, pre.splice(0), mapped.events, cur);
         this.markSeen(id, mapped.seen);
         if (!advanced || cur.offset >= st.size) {
-          // Claude says it is idle and everything written is read: a turn whose end entry never came is over.
-          if (idle && cur.map.openRun !== null && cur.offset >= st.size) {
-            pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: sid, usage: null, costUsd: null });
-            cur.map.openRun = null;
-            this.commit(id, store, pre.splice(0), [], cur);
-          }
+          if (idle && cur.offset >= st.size) this.closeIdleRun(id, store, cur, sid);
           break;
         }
         // A backlog of several chunks: let the event loop breathe between them.
@@ -1098,6 +912,44 @@ export class TranscriptMirror {
         if (!current()) return;
       }
     } finally { closeSync(fd); }
+  }
+
+  /** The store's cursor for Claude conversation `sid`, and the events that start it when the conversation is another
+   *  one than the cursor's (a /clear or /resume): a fresh cursor at the file's start. */
+  private claudeCursor(store: ThreadStore, sid: string): { cur: Cursor; pre: BridgeEvent[] } {
+    const saved = store.mirrorCursor();
+    let cur: Cursor = saved ? JSON.parse(saved) as Cursor : { sid: null, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+    const pre: BridgeEvent[] = [];
+    if (cur.sid !== sid) {
+      if (cur.sid !== null) { closeOpenRun(cur, pre); pre.push({ type: "bridge.notice", text: "New conversation" }); }
+      pre.push({ type: "thread.native", harness: "claude", nativeThreadId: sid, account: null, model: null });
+      cur = { sid, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+    }
+    return { cur, pre };
+  }
+
+  /** Claude says it is idle and everything written is read: a turn whose end entry never came is over. */
+  private closeIdleRun(id: string, store: ThreadStore, cur: Cursor, sid: string): void {
+    if (cur.map.openRun === null) return;
+    const done: BridgeEvent = { type: "run.completed", runId: cur.map.openRun, nativeThreadId: sid, usage: null, costUsd: null };
+    cur.map.openRun = null;
+    this.commit(id, store, [done], [], cur);
+  }
+
+  /** How far one read of a backlog goes. `more(chunk, at)` after chunk number `chunk` stopped at `at` short of the
+   *  file's end: a refresh reads CODEX_TICK_CHUNKS chunks (the rest on the next one, so a refresh stays a bounded
+   *  read); the last read before an end (`final`) reads on, but stops at finalReadMs and marks the transcript cut short. */
+  private chunkLimit(id: string): { final: boolean; more: (chunk: number, at: { next: number; size: number }) => boolean } {
+    const final = this.finalizing.has(id);
+    const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
+    const more = (chunk: number, at: { next: number; size: number }): boolean => {
+      if (!final) return chunk < CODEX_TICK_CHUNKS;
+      if (Date.now() < deadline) return true;
+      this.cutShort.add(id);
+      this.log(`mirror ${id}: the last read stopped after ${chunk} chunks (${at.next} of ${at.size} bytes): the transcript is cut short`);
+      return false;
+    };
+    return { final, more };
   }
 
   private commit(id: string, store: ThreadStore, pre: BridgeEvent[], mapped: Mapped["events"], cur: Cursor) {
@@ -1152,7 +1004,10 @@ export class TranscriptMirror {
     const r = this.session(id);
     if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
     const { s } = r;
+    // A stopped row answers agent-not-running even when the Mac sleeps: waking it would not help.
     if (s.status !== "running") throw new MirrorSendRefused("agent-not-running", "The session is not running.");
+    // Before the pane is read: a Mac known offline (or not configured) answers why with its own 503, nothing typed.
+    if (isMacSession(s)) this.mac().requireOnline();
     if (this.sending.has(id)) throw new MirrorSendRefused("pane-changed", "Another message is being sent to this terminal.");
     this.sending.add(id);
     try {
@@ -1166,12 +1021,17 @@ export class TranscriptMirror {
         throw new MirrorSendRefused(b.code, b.message);
       }
       const thread = pane.kind === "codex" ? info.conversationId! : "";
-      const sent = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_SEND, MIRROR_PANE, String(pane.pid), AGENT_RUNTIMES.join(","), pane.start, pane.kind, thread], 15_000, text);
       let out: { ok?: unknown; error?: unknown } | null = null;
-      try { out = JSON.parse(sent.stdout); } catch { out = null; }
-      if (sent.code !== 0 || sent.timedOut || out === null) {
-        // Unknown whether anything was typed: say so, never retry.
-        throw new MirrorSendRefused("pane-changed", "devd could not confirm the message reached the terminal. Check the terminal before sending again.");
+      if (isMacSession(s)) {
+        out = await this.typeOnMac(id, { pid: pane.pid, start: pane.start, agents: AGENT_RUNTIMES, kind: pane.kind, thread, text });
+      }
+      else {
+        const sent = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_SEND, MIRROR_PANE, String(pane.pid), AGENT_RUNTIMES.join(","), pane.start, pane.kind, thread], 15_000, text);
+        try { out = JSON.parse(sent.stdout); } catch { out = null; }
+        if (sent.code !== 0 || sent.timedOut || out === null) {
+          // Unknown whether anything was typed: say so, never retry.
+          throw new MirrorSendRefused("pane-changed", SEND_UNKNOWN);
+        }
       }
       if (out.ok !== true) {
         const code = typeof out.error === "string" && out.error in SEND_MESSAGES ? out.error as MirrorSendError : "pane-changed";
@@ -1190,5 +1050,29 @@ export class TranscriptMirror {
     const set = this.timers.get(id) ?? new Set();
     set.add(timer);
     this.timers.set(id, set);
+  }
+
+  /** The listener's answer, or the refusal when it gave none. Every failure but the listener's `no-session` leaves it
+   *  unknown whether the text was typed: no answer in time, the Mac gone (MacHost does not tell a request never sent
+   *  from one whose answer was lost), the pane probe after the paste failing (a 502). That is said as such and never
+   *  retried: a retry could submit the message twice. */
+  private async typeOnMac(id: string, req: MacTypeRequest): Promise<{ ok?: unknown; error?: unknown }> {
+    let out: unknown;
+    // Checked here, outside the try and right before the request: a Mac that went offline since send() looked, or is
+    // not configured, refuses with its own 503 because nothing was sent. MacHost.type() checks again synchronously, so
+    // an offline/unavailable error from the call below can only be one raised after the request went out: unknown.
+    this.mac().requireOnline();
+    try { out = await this.mac().type(id, req); }
+    catch (e) {
+      if (e instanceof ListenerError && e.code === "no-session") throw new MirrorSendRefused("agent-not-running", SEND_MESSAGES["agent-not-running"]);
+      this.log(`mirror ${id}: a message sent to the Mac pane has an unknown outcome: ${(e as Error).message}`);
+      throw new MirrorSendRefused("pane-changed", SEND_UNKNOWN);
+    }
+    const r = out as { ok?: unknown; error?: unknown } | null;
+    if (typeof r !== "object" || r === null || (r.ok !== true && typeof r.error !== "string")) {
+      this.log(`mirror ${id}: a message sent to the Mac pane has an unknown outcome: the listener's answer is neither ok nor a refusal`);
+      throw new MirrorSendRefused("pane-changed", SEND_UNKNOWN);
+    }
+    return r;
   }
 }

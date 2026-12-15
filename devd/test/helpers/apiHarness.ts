@@ -13,15 +13,21 @@ import type { Secrets } from "../../src/config";
 import type { ListenerClient } from "../../src/listener";
 
 /** Mac methods of ListenerClient for tests that build a listener literal and never touch Mac sessions. */
-export const macListenerStub: Pick<ListenerClient, "macProjects" | "macCreateProject" | "macClone" | "macStart" | "macSessions" | "macEnd" | "macChanges" | "macCopyModeCancel" | "macPty"> = {
+export const macListenerStub: Pick<ListenerClient, "macProjects" | "macCreateProject" | "macClone" | "macStart" | "macSessions" | "macEnd" | "macChanges" | "macCopyModeCancel" | "macPane" | "macTranscript" | "macType" | "macInboxImage" | "macSwitchAccount" | "macConversationCheck" | "macPty"> = {
   macProjects: async () => ({ roots: [], projects: [], skipped: [] }),
   macCreateProject: async (name) => ({ name, path: `/mac/${name}`, origin: null }),
   macClone: async (repo) => ({ path: `/mac/${repo}`, cloned: true }),
   macStart: async (req) => ({ worktree: `/mac/wt/${req.worktreeName}`, branch: req.branch, base: "main", archivedBranch: null, tmux: req.id }),
   macSessions: async () => ({ sessions: [] }),
-  macEnd: async () => ({ keptWorktree: null }),
+  macEnd: async () => ({ keptWorktree: null, head: null }),
   macChanges: async () => [],
   macCopyModeCancel: async () => {},
+  macPane: async () => { throw new Error("not used"); },
+  macTranscript: async () => { throw new Error("not used"); },
+  macType: async () => { throw new Error("not used"); },
+  macInboxImage: async () => { throw new Error("not used"); },
+  macSwitchAccount: async () => { throw new Error("not used"); },
+  macConversationCheck: async () => { throw new Error("not used"); },
   macPty: () => null,
 };
 

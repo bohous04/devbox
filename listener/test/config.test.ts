@@ -48,6 +48,16 @@ test("mac config defaults resolve under HOME", () => {
     sessionsDir: "/Users/o/.devbox/sessions", tmuxSocket: "devbox", disabledPlugins: ["warp@claude-code-warp"] });
 });
 
+test("mac defaults name the shared Claude projects dir, ps and lsof; a relative one is refused", () => {
+  const c = loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", "/Users/o");
+  expect(c.mac).toMatchObject({ claudeProjectsDir: "/Users/o/.claude/projects", psBin: "/bin/ps", lsofBin: "/usr/sbin/lsof" });
+  for (const field of ["claudeProjectsDir", "psBin", "lsofBin"]) {
+    const p = join(dir(), "config.json");
+    writeFileSync(p, JSON.stringify({ token: "t", mac: { [field]: "rel/path" } }));
+    expect(() => loadListenerConfig({}, p, "/Users/o")).toThrow(ListenerConfigError);
+  }
+});
+
 test("a mac block in the file overrides single fields only", () => {
   const p = join(dir(), "config.json");
   writeFileSync(p, JSON.stringify({ token: "t", mac: { projectRoots: ["/x"] } }));

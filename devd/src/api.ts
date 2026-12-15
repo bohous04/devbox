@@ -7,6 +7,7 @@ import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { OpRateLimited } from "./opRateLimit";
 import { upgradeWebSocket } from "hono/bun";
+import type { ServerWebSocket } from "bun";
 import { dashboardOrigins, originGuard, stateChangingGetGuard } from "./originGuard";
 import { shareHostFromEnv } from "./shareListener";
 import { compress } from "hono/compress";
@@ -57,9 +58,10 @@ import { readUpload, UploadError } from "./uploads";
 import { InboxNameError, stageFile, stageShared } from "./inbox";
 import { registerThreadRoutes, type ThreadApiDeps } from "./threadApi";
 import { registerEndedRoutes } from "./endedApi";
-import { continueMode, continuePlan, getEnded, handoffPrompt, handoffTranscript, TranscriptGone } from "./endedSessions";
+import { continueMode, continuePlan, endedHost, getEnded, handoffPrompt, handoffTranscript, TranscriptGone } from "./endedSessions";
+import { ContinueRefused } from "./macContinue";
 import type { ContinueResult } from "../../shared/ended";
-import { stageThreadImage, ThreadImageError } from "./threadImages";
+import { stageThreadImage, ThreadImageError, unstageThreadImage } from "./threadImages";
 import type { SshKeyRef } from "./op";
 import { resolveSshTarget, type SshServer } from "./sshServers";
 import { createScopeGrant, keyCovered, listScopeGrants, liveScopeGrant, revokeScopeGrant, scopeIssue, scopeLabel } from "./sshScopeGrants";
@@ -69,6 +71,7 @@ import { ListenerError, type ListenerClient } from "./listener";
 import { MacOfflineError, MacUnavailableError, type MacHost } from "./macHost";
 import { sh } from "./git";
 import { isMacSession, MacSessionError, macRefusal, vpsOnly } from "./macGate";
+import { bearerMatches, MAX_RELAYS_PER_SESSION, relayAgent } from "./sshRelay";
 import { agentContextTokens, ExternalStartError, FirstPromptRefused, MAX_FIRST_PROMPT_BYTES, resolveAgent, RestartError, SessionBusyError, sessionGit, storedRuntime, type MacOpenRequest, type SessionManager } from "./sessions";
 import { localEnvProfiles } from "./localEnv";
 import { parseOtlpMetrics, pointsToRows } from "./metrics";
@@ -97,10 +100,10 @@ import { isRangeKey } from "./beszel";
 import type { Hardware } from "./hardware";
 import type { SshAgents } from "./sshAgent";
 import {
-  activateApproval, parseGrantDuration, createApproval, decideApproval, getApproval,
+  activateApproval, parseGrantDuration, createApproval, decideApproval, getApproval, grantsSince,
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
-import { isApprovalAllowed } from "./network";
+import { isApprovalAllowed, isMacAddress, macAddresses, type MacAddresses } from "./network";
 import { createShare, extendShare, isShared, lastShareId, listActiveShares, listShareHistory, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
@@ -268,6 +271,12 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
    *  extra CIDRs/addresses added to the default loopback+tailnet list. Optional,
    *  empty array = no extension. */
   sshApprovalAllowExtra?: readonly string[];
+  /** The Mac's own addresses (network.ts `macAddresses`), from which a Mac session's requests are never
+   *  approvable (`macSelfApproval` below). Absent = refused as when DEVD_LISTENER_URL is not set. */
+  macAddresses?: MacAddresses;
+  /** secrets.listenerToken, late-bound: it arrives with the vault unlock. The listener presents it to open a Mac
+   *  session's ssh-agent relay, the same token devd presents to the listener. */
+  listenerToken?: () => string | undefined;
   /** Scan of unpushed commits across the whole workspace (unpushed.ts), built in the background
    *  (`backgroundSnapshot` in index.ts) — a scan can take minutes and the API must never wait for
    *  one. `?fresh=1` starts a rescan (Rescan button). Optional: route tests
@@ -297,6 +306,8 @@ const macOnly = (c: { json: (b: unknown, s: 409) => Response }, s: Parameters<ty
   const r = macRefusal(s, what);
   return r ? c.json({ error: r, code: "mac-session" }, 409) : null;
 };
+
+const MAC_SELF_APPROVAL = "a Mac session's request cannot be approved from the Mac itself: answer the Mac dialog, or approve on the iPhone or in the dashboard";
 
 // A Mac start or project call that failed, answered with the status that says why: the Mac did not answer or Mac sessions
 // cannot run here (503), the listener's own refusal (its status, code and files), a busy id, then any error carrying
@@ -417,6 +428,15 @@ export function createApp(d: ApiDeps): Hono {
   /** The owner's devices (dashboard, phone, Mac app), never a container: the one trust boundary of everything that acts on
    *  the owner's Mac (start, projects, terminal, forced end), since a Mac session runs with the owner's accounts and disk. */
   const macTrusted = (c: Context) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []);
+  /** `srv` of a Mac session runs on the Mac and calls devd for the session's credentials: only from the owner's devices,
+   *  and only with the session's own secret, which is what binds the request to that session (the header alone is claimed
+   *  by whoever sends it). VPS rows and unknown ids pass: their containers have no secret. */
+  const macSrvRefusal = (c: Context, row: SessionRow | null): Response | null => {
+    if (!row || !isMacSession(row)) return null;
+    if (!macTrusted(c)) return c.json({ error: "a Mac session's srv requests come only from the Mac" }, 403);
+    const refusal = macHookRefusal(d.db, row, c.req.header(SESSION_SECRET_HEADER));
+    return refusal ? c.json({ error: refusal }, 403) : null;
+  };
   /** Shared or tainted (shareTaint.ts) session — same restrictions. */
   const restricted = (sessionId: string) => sharedSessions.current().has(sessionId);
   /** Approval prompts (SSH key, prod-db, production SQL) from a shared/tainted session
@@ -438,10 +458,10 @@ export function createApp(d: ApiDeps): Hono {
     return c.json(buildWeeklyUsage(d.db,range.from,range.to,now));
   });
   app.route("/api/live-activities", liveActivitiesRoutes(d.db, d.liveActivities));
-  if (d.mirror) registerMirrorRoutes(app, d.mirror);
-  if (d.bus) registerEndedRoutes(app, { db: d.db, bus: d.bus });
+  if (d.mirror) registerMirrorRoutes(app, d.mirror, { macTrusted });
+  if (d.bus) registerEndedRoutes(app, { db: d.db, bus: d.bus, macTrusted });
   registerThreadRoutes(app, d.links && d.threads && d.bus && d.inbox && d.bridgeVersion
-    ? { db: d.db, root: d.root, mgr: d.mgr, links: d.links, threads: d.threads, bus: d.bus, inbox: d.inbox, bridgeVersion: d.bridgeVersion, switcher: d.switcher, untilReset: d.untilReset, worktree: d.worktree } : null);
+    ? { db: d.db, root: d.root, mgr: d.mgr, links: d.links, threads: d.threads, bus: d.bus, inbox: d.inbox, bridgeVersion: d.bridgeVersion, switcher: d.switcher, untilReset: d.untilReset, worktree: d.worktree, macTrusted } : null);
 
   // The git proxy MUST be registered first: further down the file is a catch-all that
   // serves the dashboard SPA, and Hono matches in registration order — otherwise requests
@@ -457,6 +477,7 @@ export function createApp(d: ApiDeps): Hono {
   const codexSwitchFailed = "Could not check or switch this session's Codex account. Refresh the accounts and try again.";
   app.on(["GET", "POST"], "/api/sessions/:id/codex-account", async (c) => {
     c.header("Cache-Control", "no-store");
+    const mac = macOnly(c, getSession(d.db, c.req.param("id")), "Codex account switching"); if (mac) return mac;
     const service = d.codexSessionAccounts;
     if (!service) return c.json({ error: "Codex account switching is not configured." }, 503);
     const id = c.req.param("id");
@@ -591,6 +612,9 @@ export function createApp(d: ApiDeps): Hono {
       catch { return { candidates: [], blocks: [{ code: "discovery_unavailable", category: "connection" as const, message: "Coolify discovery is unavailable.", action: "Unlock the vault and check the Coolify connection." }] }; }
     },
   });
+  // Mac sessions get srv but no production database: no DB proxy reaches the Mac, and no request,
+  // URL or SQL proposal may be recorded for one.
+  const macProdDb = (c: Context) => macOnly(c, getSession(d.db, c.req.header("x-devbox-session")?.trim() ?? ""), "Production database access");
   // Existing agent identity and human approval boundaries are reused throughout.
   const requestGate = (c: Context, id: number) => {
     const denied = sessionGate(c); if (denied) return denied;
@@ -620,6 +644,7 @@ export function createApp(d: ApiDeps): Hono {
     requestAccess(c.req.header("x-devbox-session")?.trim() || null, name, why, scope);
   app.post("/api/prod-db/requests", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
+    const mac = macProdDb(c); if (mac) return mac;
     const b = await c.req.json().catch(() => ({}));
     if (typeof b.wanted !== "string" || !/^[a-z_][a-z0-9_]{0,62}$/.test(b.wanted.trim())) return c.json({ error: "wanted must be a database identifier" }, 400);
     if (typeof b.why !== "string" || !b.why.trim()) return c.json({ error: "why is required" }, 400);
@@ -720,6 +745,7 @@ export function createApp(d: ApiDeps): Hono {
     const locked = vaultGate(c); if (locked) return locked;
     const id = Number(c.req.param("id"));
     const row = getOperation(d.db, id);
+    const self = macSelfApproval(c, row?.session_id); if (self) return self;
     if (!row) return c.json({ error: "unknown proposal" }, 404);
     if (row.op === "db-onboard") {
       try { return c.json(onboarding.approve(id), 202); }
@@ -787,6 +813,24 @@ export function createApp(d: ApiDeps): Hono {
     if (isApprovalAllowed(addr, d.sshApprovalAllowExtra ?? [])) return null;
     console.warn(`SSH approval: denied (${c.req.method} ${c.req.path}) — address ${addr ?? "unknown"} is not in the allowlist`);
     return c.json({ error: "this network address has no access to SSH approvals" }, 403);
+  };
+
+  const macAddrs = d.macAddresses ?? macAddresses(undefined, undefined);
+  /** An agent in a Mac session runs on the Mac, whose tailnet address passes `approvalGate`: without this
+   *  it could approve its own srv request, operation or production SQL. A human answers it in the Mac
+   *  dialog (the listener's callback, not an approve route), on the iPhone or in the dashboard. Called
+   *  after `approvalGate`/`vaultGate`, with the session of a row found by a pure lookup: a refused call must
+   *  change nothing. Not knowing the Mac's address refuses every address (fail closed). */
+  const macSelfApproval = (c: Context, sessionId: string | null | undefined): Response | null => {
+    if (!sessionId) return null;
+    // A request can outlive its session: the id then belongs to whatever host the session that ended was on.
+    const row = getSession(d.db, sessionId);
+    if (!(row ? isMacSession(row) : endedHost(d.db, sessionId) === "mac")) return null;
+    if (!macAddrs.ok) return c.json({ error: macAddrs.reason, code: "mac-address-unknown" }, 403);
+    const addr = d.remoteAddr?.(c);
+    if (!isMacAddress(addr, macAddrs.addrs)) return null;
+    console.warn(`Mac session approval: denied (${c.req.method} ${c.req.path}) — address ${addr} is the Mac's own`);
+    return c.json({ error: MAC_SELF_APPROVAL, code: "mac-self-approval" }, 403);
   };
 
   // --- Limits and caller identity for the SSH gate ---------------------------------
@@ -894,6 +938,7 @@ export function createApp(d: ApiDeps): Hono {
   });
   app.get("/api/prod-db/:name/url", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
+    const mac = macProdDb(c); if (mac) return mac;
     const session = c.req.header("x-devbox-session")?.trim() ?? "", project = prodDbKey(session), name = c.req.param("name").trim();
     if (!/^[a-z_][a-z0-9_]{0,62}$/.test(name)) return c.json({ error: "invalid database identifier" }, 400);
     if (!d.prodCatalog) return c.json({ error: "host database catalog is not configured", code: "catalog_unconfigured" }, 503);
@@ -917,6 +962,7 @@ export function createApp(d: ApiDeps): Hono {
   });
   app.post("/api/prod-db/:name/write", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
+    const mac = macProdDb(c); if (mac) return mac;
     const session = c.req.header("x-devbox-session")?.trim() || null, name = c.req.param("name").trim();
     const body = await c.req.json().catch(() => ({}));
     if (!/^[a-z_][a-z0-9_]{0,62}$/.test(name)) return c.json({ error: "invalid database identifier" }, 400);
@@ -974,6 +1020,8 @@ export function createApp(d: ApiDeps): Hono {
   app.post("/api/prod-db/writes/:id/approve", async (c) => {
     const denied = approvalGate(c); if (denied) return denied;
     const locked = vaultGate(c); if (locked) return locked;
+    // getProposal, not writeView: writeView can flip blocked/pending and notify, and a refused call must change nothing.
+    const self = macSelfApproval(c, getProposal(d.db, Number(c.req.param("id")))?.session_id); if (self) return self;
     const id = Number(c.req.param("id")), w = writeView(id);
     if (!w || w.status !== "pending") return c.json({ error: "write is not ready for approval", write: w }, 409);
     const reason = blockedWrite(w); if (reason) return c.json({ error: reason, write: w }, 409);
@@ -1255,14 +1303,14 @@ export function createApp(d: ApiDeps): Hono {
   /** Continues an ended session's work in a new session of the same repo and runtime (endedSessions.ts
    *  continuePlan), on the ended session's agent or the one the body names (`{ agent }`, shared/ended.ts
    *  ContinueRequest). The response says how: `resume` (the agent starts on the ended conversation) or `handoff` (the
-   *  new session's first message points at the whole transcript), and `reason` why a resume became a handoff. */
+   *  new session's first message points at the whole transcript), and `reason` why a resume became a handoff. An ended
+   *  Mac session continues on the Mac (SessionManager.openMac, macContinue.ts), and the response also says where. */
   /** Ended sessions a continue is starting a session for. */
   const continuing = new Set<string>();
   app.post("/api/ended/:id/continue", async (c) => {
     noIdleTimeout(c);
     const row = getEnded(d.db, c.req.param("id"));
     if (!row) return c.json({ error: "unknown ended session" }, 404);
-    const mac = macOnly(c, row, "Continuing"); if (mac) return mac;
     // The new session starts with instructions, so the same rule as a first prompt (POST /api/sessions).
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "an ended session can only be continued from the dashboard or a trusted device, not from a container" }, 403);
     // Clients from before `agent` send no body; anything else must be a JSON object, so a mangled request for another
@@ -1277,6 +1325,24 @@ export function createApp(d: ApiDeps): Hono {
     if (requested !== undefined && !isAgentName(requested)) return c.json({ error: `unknown agent ${String(requested)} (${AGENT_IDS.join("|")})` }, 400);
     const agent = requested ?? row.agent;
     if (!isAgentName(agent)) return c.json({ error: `the ended session's agent ${row.agent} is no longer known` }, 409);
+    // An ended Mac session continues on the Mac, on its branch (macContinue.ts), never on the VPS.
+    if (row.host === "mac") {
+      if (agent !== "claude" && agent !== "codex") return c.json({ error: "Mac sessions run Claude or Codex" }, 409);
+      if (continuing.has(row.id)) return c.json({ error: "this ended session is already being continued" }, 409);
+      continuing.add(row.id);
+      try {
+        const r = await d.mgr.openMac({ source: { kind: "ended", row }, agent });
+        d.inbox?.changedSafe(r.session.id);
+        const how = r.continued!; // an ended source always answers it, or throws
+        const out: ContinueResult = { mode: how.mode, sessionId: r.session.id, runtime: "tmux", reason: how.reason, agent, source: how.source, branch: r.session.branch! };
+        return c.json(out, 201);
+      } catch (e) {
+        if (e instanceof ContinueRefused) return c.json({ error: e.message }, 409);
+        return macFailure(c, e);
+      } finally {
+        continuing.delete(row.id);
+      }
+    }
     if (row.runtime === "chat") {
       const blocked = chatRuntimeBlock(agent);
       if (blocked) return c.json({ error: blocked }, 409);
@@ -1832,19 +1898,92 @@ export function createApp(d: ApiDeps): Hono {
     };
   }));
 
+  // ssh-agent relay of a Mac session: the listener carries agent-protocol bytes between the session's agent socket on the
+  // Mac and its ssh-agent here, so the private key never leaves the VPS. Only the listener opens it.
+  const relayCounts = new Map<string, number>();
+  app.get("/api/sessions/:id/ssh-agent", upgradeWebSocket((c) => {
+    const id = c.req.param("id") ?? ""; // param typing does not propagate into the upgradeWebSocket callback
+    // Read here, not in onOpen: after the upgrade getConnInfo no longer knows the address (undefined there).
+    const trusted = macTrusted(c);
+    const token = d.listenerToken?.();
+    const authed = bearerMatches(c.req.header("authorization"), token);
+    let relay: ReturnType<typeof relayAgent> | null = null;
+    let counted = false;
+    return {
+      onOpen(_evt, ws) {
+        if (!trusted) { ws.close(1008, "the ssh-agent relay opens only from the dashboard's trusted devices, not from a container"); return; }
+        if (!token) { ws.close(1011, "the listener token is unknown: unlock the vault"); return; }
+        if (!authed) { ws.close(1008, "unauthorized"); return; }
+        const row = getSession(d.db, id);
+        if (!row || !isMacSession(row)) { ws.close(1008, `${id} is not a Mac session`); return; }
+        if (row.status !== "running") { ws.close(1008, `${id} is not running`); return; }
+        if (!d.sshAgents) { ws.close(1011, "ssh-agent broker is not configured"); return; }
+        const n = relayCounts.get(id) ?? 0;
+        if (n >= MAX_RELAYS_PER_SESSION) { ws.close(1013, "too many ssh-agent connections"); return; }
+        relayCounts.set(id, n + 1); counted = true;
+        console.log(`ssh-agent relay ${id}: opened`);
+        // Hono's send discards Bun's result, which is how a dropped message shows; the raw socket returns it.
+        const raw = ws.raw as ServerWebSocket;
+        try {
+          relay = relayAgent(id, d.sshAgents.sockPathFor(id), { send: (b) => raw.send(b), close: (code, reason) => ws.close(code, reason) });
+        } catch (e) {
+          // Undo the count here: onClose still runs, but a dead relay must not hold a slot until then.
+          relayCounts.set(id, n); if (n === 0) relayCounts.delete(id); counted = false;
+          ws.close(1011, (e as Error).message);
+        }
+      },
+      onMessage(evt, ws) {
+        if (typeof evt.data === "string") { relay?.closed(); ws.close(1003, "binary frames only"); return; }
+        relay?.message(new Uint8Array(evt.data as ArrayBuffer));
+      },
+      onClose(evt) {
+        relay?.closed();
+        if (!counted) return;
+        const n = (relayCounts.get(id) ?? 1) - 1; if (n <= 0) relayCounts.delete(id); else relayCounts.set(id, n);
+        console.log(`ssh-agent relay ${id}: closed (${evt.code}${evt.reason ? ` ${evt.reason}` : ""})`);
+      },
+    };
+  }));
+
   // Browser uploads bypass the optional desktop listener. Only operator networks may
-  // write the shared inbox; guest terminals and containers cannot upload via this API.
+  // write the shared inbox (approvalGate is also the trusted-device gate of a Mac session's image); guest terminals and containers cannot upload via this API.
   app.post("/api/sessions/:id/inbox", async (c) => {
     const denied = approvalGate(c); if (denied) return denied;
     const session = getSession(d.db, c.req.param("id"));
     if (!session) return c.json({ error: "unknown session" }, 404);
-    const mac = macOnly(c, session, "File inbox"); if (mac) return mac;
+    const forThread = c.req.query("for") === "thread";
+    const onMac = isMacSession(session);
+    if (!forThread) { const mac = macOnly(c, session, "File inbox"); if (mac) return mac; }
     if (session.status !== "running") return c.json({ error: "session is not running" }, 409);
     if (c.req.header("content-type") !== "application/octet-stream")
       return c.json({ error: "Content-Type must be application/octet-stream" }, 415);
     // A chat image (`?for=thread`): stored in the session's own dir under a uuid name, so a message can only carry
-    // images uploaded for its session (threadApi checks it).
-    if (c.req.query("for") === "thread") {
+    // images uploaded for its session (threadApi checks it). A Mac session's image is also pushed to the Mac, and
+    // the answer is the path there; devd's copy stays for the archived transcript.
+    if (forThread && onMac) {
+      let staged: string | null = null;
+      try {
+        const mac = macHostOf(d);
+        mac.requireOnline();
+        const bytes = await readUpload(c.req.raw);
+        staged = stageThreadImage(d.root, session.id, bytes).split("/").pop()!;
+        const { path } = await mac.inboxImage(session.id, staged, bytes);
+        if (!path.startsWith("/") || !path.endsWith(`/inbox/${staged}`)) {
+          unstageThreadImage(d.root, session.id, staged); staged = null;
+          return c.json({ error: `the Mac answered an unexpected path: ${path}`, code: "bad-mac-path" }, 502);
+        }
+        logEvent(d.db, session.id, "file_inbox", { name: staged, size: bytes.length, source: "browser", thread: true, host: "mac" });
+        return c.json({ path, size: bytes.length }, 201);
+      } catch (e) {
+        if (staged !== null) unstageThreadImage(d.root, session.id, staged);
+        if (e instanceof UploadError || e instanceof ThreadImageError) return c.json({ error: e.message }, e.status);
+        if (e instanceof ListenerError) {
+          return c.json({ error: e.message, ...(e.code ? { code: e.code } : {}) }, (e.status < 500 ? e.status : 502) as ContentfulStatusCode);
+        }
+        return macFailure(c, e);
+      }
+    }
+    if (forThread) {
       try {
         const bytes = await readUpload(c.req.raw);
         const path = stageThreadImage(d.root, session.id, bytes);
@@ -2028,8 +2167,7 @@ export function createApp(d: ApiDeps): Hono {
       }
     }
     d.agentEvents.handle(s, body.event as AgentEvent, hookMeta(body));
-    // A Mac session has no container transcript to mirror.
-    if (!isMacSession(s)) d.mirror?.poke(s.id);
+    d.mirror?.poke(s.id);
     d.liveActivities?.request();
     d.inbox?.changedSafe(s.id);
     return c.json({ ok: true });
@@ -2206,6 +2344,8 @@ export function createApp(d: ApiDeps): Hono {
     const session = c.req.header("x-devbox-session") || body.session || "";
     if (!session) return c.json({ error: "session required" }, 400);
     const row = getSession(d.db, session);
+    const refused = macSrvRefusal(c, row); if (refused) return refused;
+    const since = grantsSince(row);
     // `target`/`server` are optional, but when present they must be strings —
     // otherwise typeof below would silently drop them and the request would pass as "no target".
     if (body.target !== undefined && typeof body.target !== "string") return c.json({ error: "target must be a string" }, 400);
@@ -2224,7 +2364,7 @@ export function createApp(d: ApiDeps): Hono {
       // Recheck the grant for THIS target (or the scope grant); the kill, though, is key-level:
       // the agent holds the key for every target, so it stays while the session is still
       // covered by another grant of the same key (keyCovered, see sshScopeGrants.ts).
-      const grant = why === "grant" ? liveGrant(d.db, session, body.title!, target, Date.now(), fromShared(session))
+      const grant = why === "grant" ? liveGrant(d.db, session, body.title!, target, Date.now(), fromShared(session), since)
         : why === "scope" && row ? liveScopeGrant(d.db, row, body.title!) : undefined;
       if (why !== "bypass" && !grant) {
         if (!keyCovered(d.db, session, body.title!)) await d.sshAgents!.kill(session, body.title!);
@@ -2249,7 +2389,7 @@ export function createApp(d: ApiDeps): Hono {
     // A shared/tainted session must not silently use a grant the owner approved earlier
     // for their agent — it asks the owner again, with a label (final review I4). A grant the owner
     // gave to such a labelled request lasts its chosen duration, but only while that share lives.
-    if (liveGrant(d.db, session, body.title, resolved.target, Date.now(), fromShared(session))) return await issue("grant", resolved.target);
+    if (liveGrant(d.db, session, body.title, resolved.target, Date.now(), fromShared(session), since)) return await issue("grant", resolved.target);
     // A key granted from the dashboard to many sessions (all, a folder, a project, a repo) —
     // same exception for shared sessions as above.
     if (!fromShared(session) && row && liveScopeGrant(d.db, row, body.title)) return await issue("scope");
@@ -2315,6 +2455,7 @@ export function createApp(d: ApiDeps): Hono {
   app.post("/api/ssh-approvals/:id/approve", async (c) => {
     const blocked = approvalGate(c); if (blocked) return blocked;
     const locked = vaultGate(c); if (locked) return locked;
+    const self = macSelfApproval(c, getApproval(d.db, c.req.param("id"))?.session_id); if (self) return self;
     const b: unknown = await c.req.json().catch(() => null);
     const now = Date.now();
     const duration = parseGrantDuration(b, now);
@@ -2353,7 +2494,9 @@ export function createApp(d: ApiDeps): Hono {
     const session = c.req.header("x-devbox-session") || "";
     const row = getApproval(d.db, id);
     if (!row) return c.json({ error: "unknown request" }, 404);
-    if (!activateApproval(d.db, id, session)) return c.json({ error: "cannot activate" }, 403);
+    const sessionRow = getSession(d.db, session);
+    const refused = macSrvRefusal(c, sessionRow); if (refused) return refused;
+    if (!activateApproval(d.db, id, session, Date.now(), grantsSince(sessionRow))) return c.json({ error: "cannot activate" }, 403);
     try {
       const { agentSock } = await d.sshAgents.activate(session, row.title);
       const current = getApproval(d.db, id);
@@ -2965,13 +3108,17 @@ export function createApp(d: ApiDeps): Hono {
   // delegates to ccUpkeep.ts.
   app.post("/api/sessions/:id/switch-account", async (c) => {
     noIdleTimeout(c);
-    const mac = macOnly(c, getSession(d.db, c.req.param("id")), "Account switching"); if (mac) return mac;
+    const mac = isMacSession(getSession(d.db, c.req.param("id")));
+    if (mac && !macTrusted(c)) return c.json({ error: "a Mac session's account can only be switched from the dashboard or a trusted device" }, 403);
     const acc = needAccounts(); if (!acc) return c.json({ error: "account pool is not configured" }, 503);
     // Optional body `{ accountId }` = a manually picked target (F9); no body = automatic choice.
     const body = (await c.req.json().catch(() => null)) as { accountId?: unknown } | null;
     if (body?.accountId !== undefined && (typeof body.accountId !== "string" || !body.accountId))
       return c.json({ error: "accountId must be a non-empty string" }, 400);
-    const r = await acc.switchAccount(c.req.param("id"), body?.accountId as string | undefined);
+    let r: SwitchAccountResult;
+    // A Mac switch throws the Mac's own answer (offline, unavailable, the listener's refusal with its code).
+    try { r = await acc.switchAccount(c.req.param("id"), body?.accountId as string | undefined); }
+    catch (e) { if (mac) return macFailure(c, e); throw e; }
     switch (r.status) {
       case "unknown-session": return c.json({ error: "unknown session" }, 404);
       case "not-running": return c.json({ error: "session is not running" }, 409);

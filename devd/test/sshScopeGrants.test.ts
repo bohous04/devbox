@@ -104,3 +104,34 @@ test("scopeLabel", () => {
   expect(scopeLabel({ folder: "apps", project: null, repo: null })).toBe("apps");
   expect(scopeLabel({ folder: "apps", project: "apps", repo: "shop" })).toBe("apps/apps/shop");
 });
+
+test("liveScopeGrant and keyCovered ignore an all-sessions grant for a Mac row", () => {
+  const { db, shop } = setup();
+  const mac: SessionRow = { ...session("dev-mac-notes", "mac", "mac", "notes"), host: "mac" };
+  insertSession(db, mac);
+  createScopeGrant(db, { title: KEY, ...permanent }, NOW);
+  expect(liveScopeGrant(db, shop, KEY, NOW)).toBeDefined();
+  expect(keyCovered(db, shop.id, KEY, NOW)).toBe(true);
+  expect(liveScopeGrant(db, mac, KEY, NOW)).toBeUndefined();
+  expect(keyCovered(db, mac.id, KEY, NOW)).toBe(false);
+  // The ones that name the Mac row's own folder, project and repo do not cover it either.
+  createScopeGrant(db, { title: KEY, folder: "mac", project: "mac", repo: "notes", ...permanent }, NOW);
+  expect(liveScopeGrant(db, mac, KEY, NOW)).toBeUndefined();
+  expect(keyCovered(db, mac.id, KEY, NOW)).toBe(false);
+});
+
+test("keyCovered counts a Mac row's own grant only when it was asked after the row was created", () => {
+  const { db } = setup();
+  const vps: SessionRow = { ...session("dev-apps-shop-3", "apps", "apps", "shop"), created_at: NOW };
+  insertSession(db, vps);
+  const old = createApproval(db, { session: vps.id, title: KEY, why: "x" }, NOW);
+  decideApproval(db, old, { status: "approved", by: "dashboard", grantPermanent: true }, NOW);
+  expect(keyCovered(db, vps.id, KEY, NOW + 10)).toBe(true);
+  // The VPS session ends and a Mac session of the same repo gets its id.
+  db.query("DELETE FROM sessions WHERE id=?").run(vps.id);
+  insertSession(db, { ...vps, created_at: NOW + 1000, host: "mac", container: "" });
+  expect(keyCovered(db, vps.id, KEY, NOW + 2000)).toBe(false);
+  const own = createApproval(db, { session: vps.id, title: KEY, why: "y" }, NOW + 1500);
+  decideApproval(db, own, { status: "approved", by: "ios", grantPermanent: true }, NOW + 1500);
+  expect(keyCovered(db, vps.id, KEY, NOW + 2000)).toBe(true);
+});

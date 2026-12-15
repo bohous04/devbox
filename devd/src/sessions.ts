@@ -1,8 +1,9 @@
 import { loadRemoteRoute, inspectRemoteContainer, prepareRemoteWorkspace, restoreExactSession, retainRemoteWorkspace, type RemoteRoute } from "../../infra/codex-remote/restoreSession";
 import { archiveChats, archiveStamp } from "./chatArchive";
 import { archiveThreadImages, removeThreadImages } from "./threadImages";
-import { endedAlready, HANDOFF_TRANSCRIPT, recordEnded, type ResumeSeed } from "./endedSessions";
-import type { EndedSession } from "../../shared/ended";
+import { clearEndedKeptWorktree, clearOtherEndedKeptWorktree, endedAlready, getEnded, HANDOFF_TRANSCRIPT, recordEnded, toEnded, type EndedRow, type ResumeSeed } from "./endedSessions";
+import { ContinueRefused, macContinuePlan, type MacContinuePlan } from "./macContinue";
+import type { ContinueMode, EndedSession } from "../../shared/ended";
 import { codexRemoteLaunchScope } from "./codexRemoteLaunch";
 import type { Database } from "bun:sqlite";
 import { chmodSync, existsSync, fchownSync, lchownSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
@@ -148,12 +149,13 @@ export interface SessionDeps {
   /** Offsite backup of the session before its container is deleted (storageGuard.ts). It can take
    *  tens of minutes — End must wait for it, otherwise the storage guard refuses `docker rm`. */
   preserveForEnd?: (container: string) => Promise<void>;
-  /** The last read of a tmux session's transcript mirror while its container still runs (TranscriptMirror.finalRefresh):
-   *  end() archives the mirror as the ended session's transcript. `truncated`: the read stopped short. Never throws. */
+  /** The last read of a tmux session's transcript mirror while its container still runs (TranscriptMirror.finalRefresh;
+   *  a Mac session: before the Mac ends it): end() archives the mirror as the ended session's transcript. `truncated`:
+   *  the read stopped short. Never throws. */
   finalizeTranscript?: (s: SessionRow) => Promise<{ truncated: boolean }>;
   /** The read after the backup stopped the container (TranscriptMirror.finalTail): the pinned conversation to its end,
-   *  from the host. null: nothing to add to the live read. `threadNote`: why the conversation the session ended on is
-   *  not known (several, none pinned). Never throws. */
+   *  from the host (a Mac session: after the Mac ended it, through the listener). null: nothing to add to the live
+   *  read. `threadNote`: why the conversation the session ended on is not known (several, none pinned). Never throws. */
   finalizeTail?: (s: SessionRow) => Promise<{ truncated: boolean; threadNote?: string } | null>;
   /** An ended session's transcript was kept (endedSessions.ts): the inbox lists it (SSE `inbox-ended`). */
   onEnded?: (e: EndedSession) => void;
@@ -161,12 +163,16 @@ export interface SessionDeps {
   mac?: MacOps;
 }
 
-/** A new session on the Mac: a devbox repo (cloned onto the Mac on first use) or a local-only project folder.
+/** A new session on the Mac: a devbox repo (cloned onto the Mac on first use), a local-only project folder, or an ended
+ *  Mac session continued in its repo on its branch (POST /api/ended/:id/continue, macContinue.ts).
  *  `cloneUrl` is resolved before the open (POST /api/sessions), never guessed here. */
 export interface MacOpenRequest {
-  source: { kind: "devbox"; folder: string; project: string; repo: string; cloneUrl: string } | { kind: "local"; path: string };
+  source: { kind: "devbox"; folder: string; project: string; repo: string; cloneUrl: string } | { kind: "local"; path: string } | { kind: "ended"; row: EndedRow };
   agent: MacAgent; prompt?: string; requestId?: string;
 }
+
+/** How a Mac continue started: resume or handoff and why (MacContinuePlan), and where the listener ran it. */
+export interface MacContinued { mode: ContinueMode; reason: string | null; source: NonNullable<MacStartResult["continued"]> }
 
 /** Chat sessions share Codex threads, history and sqlite across accounts through one volume; tmux sessions keep
  *  their per-account volumes untouched. */
@@ -761,7 +767,7 @@ export class SessionManager {
   /** After the archive: the chat images go next to the transcript, and the transcript is listed as an ended session.
    *  Never throws (end() deletes the session row after this, the container is already gone); a failure is logged and,
    *  where the owner loses something, notified. `truncated`: the last mirror read stopped short. */
-  private keepTranscript(s: SessionRow, dest: string | null, truncated: boolean, keptWorktree: string | null, threadNote?: string) {
+  private keepTranscript(s: SessionRow, dest: string | null, truncated: boolean, keptWorktree: string | null, threadNote?: string, branchHead?: string | null) {
     const id = s.id;
     // A mirror store the archive did not take must not greet a later session that reuses the id.
     try { for (const x of ["", "-wal", "-shm"]) rmSync(join(this.d.root, "_mirrors", `${id}.sqlite${x}`), { force: true }); }
@@ -780,9 +786,12 @@ export class SessionManager {
         console.error(`${id}: its ended transcript is listed already (an end resumed after a restart), not listed again`);
         return;
       }
-      const ended = recordEnded(this.d.db, s, dest, this.now(), { id: `${id}-${archiveStamp(new Date(this.now()))}`, truncated, keptWorktree, threadNote });
+      const ended = recordEnded(this.d.db, s, dest, this.now(), { id: `${id}-${archiveStamp(new Date(this.now()))}`, truncated, keptWorktree, threadNote, branchHead });
       if (ended?.transcript === "truncated") console.error(`the ended transcript of ${id} is cut short: the last read did not reach the end`);
       if (ended) this.d.onEnded?.(ended);
+      if (ended && keptWorktree !== null && isMacSession(s)) {
+        for (const row of clearOtherEndedKeptWorktree(this.d.db, keptWorktree, ended.id)) this.d.onEnded?.(toEnded(row));
+      }
     } catch (e) {
       console.error(`listing the ended transcript of ${id} (${dest}) failed:`, e);
       this.d.notify?.("devbox", `${id} ended, but its transcript could not be listed in the inbox (${(e as Error).message})${dest ? `; it is archived in ${dest}` : ""}`);
@@ -1169,18 +1178,28 @@ export class SessionManager {
    *  worktree and starts the agent in tmux; devd keeps a container-less row, the pool lease and the hooks' secret.
    *  Everything it made is undone when the start fails (rollbackMac). The repo lock is held through a first clone
    *  onto the Mac, which blocks VPS opens of the same repo meanwhile. */
-  async openMac(t: MacOpenRequest): Promise<{ session: SessionRow; pull: PullResult; created: true; phases?: OpenPhase[] }> {
+  async openMac(t: MacOpenRequest): Promise<{ session: SessionRow; pull: PullResult; created: true; phases?: OpenPhase[]; continued?: MacContinued }> {
     const mac = this.d.mac;
     if (!mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
-    mac.requireReady();
     const src = t.source;
-    const key = src.kind === "devbox"
-      ? { folder: src.folder, project: src.project, repo: src.repo }
+    if (src.kind === "ended" && src.row.host !== "mac") throw new Error(`${src.row.id} did not run on the Mac`);
+    mac.requireReady();
+    const key = src.kind === "devbox" ? { folder: src.folder, project: src.project, repo: src.repo }
+      : src.kind === "ended" ? { folder: src.row.folder, project: src.row.project, repo: src.row.repo }
       : { folder: "mac", project: "mac", repo: basename(src.path) };
+    const local = src.kind === "local" || (src.kind === "ended" && src.row.folder === "mac" && src.row.project === "mac");
     return this.locked([openKey(key)], "open", async () => {
       // An ended Mac session that kept its worktree still holds `.devbox-worktrees/<repo>-<n>` with its branch checked
       // out on the Mac: handing its number out again would make every later start of that slot fail there.
-      const leftover = (id: string) => !!this.d.db.query(
+      // A continued session runs in its ended session's worktree under a new id, and may end keeping it, so a free id's
+      // own name can be held by another session too: such an id is skipped as well, instead of refusing this start and
+      // every later one on that name.
+      const taken = this.macTakenNames();
+      const nameHeld = (id: string) => {
+        try { macWorktreeName(key.project, key.repo, id, taken, local); return false; }
+        catch (e) { if (e instanceof MacNameTakenError) return true; throw e; }
+      };
+      const leftover = (id: string) => nameHeld(id) || !!this.d.db.query(
         `SELECT 1 FROM ended_sessions WHERE host='mac' AND session_id=? AND kept_worktree IS NOT NULL LIMIT 1`).get(id);
       const id = nextSessionId(this.d.db, key.project, key.repo, leftover);
       const phases = new OpenPhases(() => this.mono());
@@ -1190,7 +1209,7 @@ export class SessionManager {
         this.openProgress.set(openKey(key), { step, ...(t.requestId ? { requestId: t.requestId } : {}), phases: phases.snapshot() });
       };
       try {
-        const r = await this.locked([id], "open", () => this.openMacUnlocked(mac, t, key, id, progress));
+        const r = await this.locked([id], "open", () => this.openMacUnlocked(mac, t, key, id, local, progress));
         phases.finish();
         return { ...r, phases: phases.snapshot() };
       } finally {
@@ -1200,57 +1219,116 @@ export class SessionManager {
     });
   }
 
-  private async openMacUnlocked(mac: MacOps, t: MacOpenRequest, key: { folder: string; project: string; repo: string }, id: string,
-    progress: (step: OpenProgress["step"]) => void): Promise<{ session: SessionRow; pull: PullResult; created: true }> {
+  /** All worktrees share one `.devbox-worktrees/` on the Mac: the names every Mac row holds, and those ended sessions kept. */
+  private macTakenNames(): Set<string> {
+    const kept = this.d.db.query(`SELECT kept_worktree FROM ended_sessions WHERE host='mac' AND kept_worktree IS NOT NULL`).all() as { kept_worktree: string }[];
+    return new Set([
+      ...listSessions(this.d.db).filter((r) => isMacSession(r) && r.local_worktree).map((r) => basename(r.local_worktree!)),
+      ...kept.map((k) => basename(k.kept_worktree)),
+    ]);
+  }
+
+  private async openMacUnlocked(mac: MacOps, t: MacOpenRequest, key: { folder: string; project: string; repo: string }, id: string, local: boolean,
+    progress: (step: OpenProgress["step"]) => void): Promise<{ session: SessionRow; pull: PullResult; created: true; continued?: MacContinued }> {
     const { folder, project, repo } = key;
+    const ended = t.source.kind === "ended" ? t.source.row : null;
     let repoPath: string;
     if (t.source.kind === "devbox") {
       progress("clone");
       repoPath = (await mac.ensureRepo(repo, t.source.cloneUrl)).path;
-    } else repoPath = t.source.path;
-    // All worktrees share one `.devbox-worktrees/` on the Mac: every other Mac row's, and those ended sessions kept.
-    const kept = this.d.db.query(`SELECT kept_worktree FROM ended_sessions WHERE host='mac' AND kept_worktree IS NOT NULL`).all() as { kept_worktree: string }[];
-    const taken = new Set([
-      ...listSessions(this.d.db).filter((r) => isMacSession(r) && r.id !== id && r.local_worktree).map((r) => basename(r.local_worktree!)),
-      ...kept.map((k) => basename(k.kept_worktree)),
-    ]);
-    const worktreeName = macWorktreeName(project, repo, id, taken, t.source.kind === "local");
+    } else if (t.source.kind === "local") repoPath = t.source.path;
+    // An ended session's repo is on the Mac already, where it recorded it.
+    else if (t.source.row.local_path !== null) repoPath = t.source.row.local_path;
+    else throw new ContinueRefused("this session's folder on the Mac was not recorded, so there is no repo to continue it in; start a new session instead");
+    // The listener does not know which live session a worktree belongs to: two continues would both take it over.
+    if (ended?.kept_worktree) {
+      const holder = listSessions(this.d.db).find((r) => isMacSession(r) && r.local_worktree === ended.kept_worktree);
+      if (holder) throw new ContinueRefused(`the kept worktree ${ended.kept_worktree} is already taken over by session ${holder.id}`);
+    }
+    // Read again after a first clone waited: a start of another project's repo of the same name may have taken one.
+    const worktreeName = macWorktreeName(project, repo, id, this.macTakenNames(), local);
     const branch = macSessionBranch(worktreeName);
     const account = mac.lease(t.agent, id, `${project}/${repo}`, project, repo);
     const secret = randomBytes(32).toString("hex");
-    let req;
+    let req, plan: MacContinuePlan | null = null;
     try {
+      // After the lease: a Codex conversation resumes only in the account the session got.
+      if (ended) plan = await macContinuePlan(mac, ended, t.agent, account.accountId);
+      // The ssh-agent of this session puts its socket here and runs as uid 1000 (sshAgent.ts resolveWrap), like the
+      // container user of a VPS session (syncPromptFile). Made before the row exists, so a local disk error is a plain
+      // error: the listener was never asked to start anything, and the Mac is not blamed.
+      chmodSync(this.ensureControlDir(id), 0o777);
+      const prompt = plan ? plan.prompt : t.prompt;
       req = mac.startRequest({ id, project, repo, repoPath, worktreeName, branch, agent: t.agent, accountId: account.accountId,
-        accountLabel: account.label, secret, ...(t.prompt !== undefined ? { prompt: t.prompt } : {}) });
+        accountLabel: account.label, secret, ...(prompt !== undefined ? { prompt } : {}), ...(plan ? { continue: plan.start } : {}) });
     } catch (e) {
       releaseLeasesForSession(this.d.db, id, this.now());
+      rmSync(this.controlDir(id), { recursive: true, force: true });
       throw e;
     }
+    // A row that adopts a kept worktree names it from the start: if the start's answer is lost (the Mac drops, devd
+    // restarts), the row that stays behind still holds that worktree, so no second continue takes it over and no end
+    // removes it (endMacLocked).
+    const adopting = plan !== null && plan.start.adoptWorktree && ended?.kept_worktree ? { worktree: ended.kept_worktree, branch: plan.start.branch } : null;
     // One synchronous block: the row, its secret and the remembered agent appear together.
     const now = this.now();
-    insertSession(this.d.db, {
-      id, folder, project, repo, container: "", port_base: macPortBase(this.d.db), status: "running", solo: 0,
-      created_at: now, last_active_at: now, important: 0, agent: t.agent, branch, host: "mac", runtime: "tmux", local_path: repoPath,
-    });
-    setMacSessionSecret(this.d.db, id, secret);
-    setRepoAgent(this.d.db, folder, project, repo, t.agent, now);
+    try {
+      insertSession(this.d.db, {
+        id, folder, project, repo, container: "", port_base: macPortBase(this.d.db), status: "running", solo: 0,
+        created_at: now, last_active_at: now, important: 0, agent: t.agent, branch: adopting ? adopting.branch : branch, host: "mac", runtime: "tmux",
+        local_path: repoPath, ...(adopting ? { local_worktree: adopting.worktree } : {}),
+      });
+      setMacSessionSecret(this.d.db, id, secret);
+      setRepoAgent(this.d.db, folder, project, repo, t.agent, now);
+    } catch (e) {
+      // Same undo as a failed start request, plus the row when it was inserted before a later write threw.
+      releaseLeasesForSession(this.d.db, id, this.now());
+      deleteSession(this.d.db, id);
+      rmSync(this.controlDir(id), { recursive: true, force: true });
+      throw e;
+    }
     progress("worktree");
     let started: MacStartResult;
+    // An adopted worktree holds the ended session's uncommitted files: a forced end after no answer must keep it.
     try { started = await mac.start(req); }
-    catch (e) { throw await this.rollbackMac(mac, id, e); }
+    catch (e) { throw await this.rollbackMac(mac, id, e, adopting !== null); }
+    // A listener without continue ignores it and starts afresh on a new branch: that session is not the continue asked
+    // for. Its worktree is the fresh one it made, never the kept one.
+    if (plan && started.continued === undefined) {
+      throw await this.rollbackMac(mac, id, new MacUnavailableError("the Mac listener predates continuing a session; update it"), false);
+    }
+    // From here the session runs on the Mac: a failure in this bookkeeping leaves it running there and answers the client
+    // an error. setMacLocalWorktree comes first, so an adopted worktree stays guarded either way.
     setMacLocalWorktree(this.d.db, id, started.worktree);
     logEvent(this.d.db, id, "open", { host: "mac", base: started.base, worktree: started.worktree });
     if (started.archivedBranch) logEvent(this.d.db, id, "branch-archived", { from: branch, to: started.archivedBranch });
-    return { session: getSession(this.d.db, id)!, pull: { status: "clean" }, created: true };
+    if (!plan || !ended || !started.continued) return { session: getSession(this.d.db, id)!, pull: { status: "clean" }, created: true };
+    // The listener continues on the ended branch itself unless a later session took its name (set-aside-copy).
+    if (started.branch !== branch) setSessionBranch(this.d.db, id, started.branch);
+    if (started.continued === "kept-worktree") {
+      clearEndedKeptWorktree(this.d.db, ended.id);
+      const row = getEnded(this.d.db, ended.id);
+      if (row) this.d.onEnded?.(toEnded(row));
+    }
+    logEvent(this.d.db, id, "continue", { from: ended.id, mode: plan.mode, reason: plan.reason, source: started.continued });
+    return { session: getSession(this.d.db, id)!, pull: { status: "clean" }, created: true,
+      continued: { mode: plan.mode, reason: plan.reason, source: started.continued } };
   }
 
   /** Undoes a Mac start that failed after the row was inserted; answers the error to throw. A refusal from the listener
    *  means it rolled back its own side. Anything else (no answer, a timeout) leaves the Mac side unknown, so it is
-   *  ended there first; when that fails too the row stays, stopped, so the owner can end it once the Mac is back. */
-  private async rollbackMac(mac: MacOps, id: string, cause: unknown): Promise<unknown> {
-    const forget = () => { releaseLeasesForSession(this.d.db, id, this.now()); deleteSession(this.d.db, id); };
+   *  ended there first (`keepWorktree`: a continue's adopted worktree, which that end must not remove); when that fails
+   *  too the row stays, stopped, so the owner can end it once the Mac is back. A continue on the ended branch or on a
+   *  set-aside copy loses nothing that way: the end removes only the new worktree, and the ended branch and any
+   *  `ended/…` copy stay. */
+  private async rollbackMac(mac: MacOps, id: string, cause: unknown, keepWorktree: boolean): Promise<unknown> {
+    const forget = () => {
+      releaseLeasesForSession(this.d.db, id, this.now());
+      deleteSession(this.d.db, id);
+      rmSync(this.controlDir(id), { recursive: true, force: true });
+    };
     if (cause instanceof ListenerError) { forget(); return cause; }
-    try { await mac.end(id, { force: true, keepWorktree: false }); }
+    try { await mac.end(id, { force: true, keepWorktree }); }
     catch (e) {
       updateSession(this.d.db, id, { status: "stopped" });
       releaseLeasesForSession(this.d.db, id, this.now());
@@ -1925,8 +2003,8 @@ export class SessionManager {
   }
 
   /** A Mac session ends on the Mac: the listener stops its tmux session and removes the worktree (unless kept), and
-   *  refuses uncommitted changes unless forced. Only then does devd let go of its side: the transcript record, the
-   *  lease, the row and its hook secret. There is no container, Borg backup, dind or own bare clone to handle. A
+   *  refuses uncommitted changes unless forced. Only then does devd let go of its side: the transcript (the mirror's
+   *  store, read to its end), the lease, the row and its hook secret. There is no container, Borg backup, dind or own bare clone to handle. A
    *  refusal (or the Mac not answering) leaves everything as it was, so the owner can commit, force or retry. */
   private async endMacLocked(s: SessionRow, opts: { keepWorktree?: boolean; force?: boolean }) {
     const id = s.id;
@@ -1934,17 +2012,44 @@ export class SessionManager {
     if (!mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
     mac.requireOnline();
     const force = opts.force ?? false;
-    const r = await mac.end(id, { force, keepWorktree: opts.keepWorktree ?? false });
+    // A continue that adopted an ended session's kept worktree and never heard back left this row on it: until the
+    // adoption is confirmed (clearEndedKeptWorktree) it is the ended session's work, which no end may remove.
+    const keepWorktree = (opts.keepWorktree ?? false) || (!!s.local_worktree
+      && this.d.db.query(`SELECT 1 FROM ended_sessions WHERE host='mac' AND kept_worktree=? LIMIT 1`).get(s.local_worktree) !== null);
+    // Asked before the final transcript read, which can take a minute on a long session: the end route answers 202
+    // after 20 s, and the files list of this refusal must reach the client while it still waits. Only a files list
+    // refuses here. An unknown status (null: the worktree folder is gone, or git failed) and a session the listener has
+    // no record of (404 no-session) go on: the listener's own end decides, cleaning up what is gone and refusing
+    // status-unknown itself when the folder exists and git fails.
+    if (!force && !keepWorktree) {
+      let files: string[] | null;
+      try { files = await mac.changes(id); }
+      catch (e) { if (e instanceof ListenerError && e.status === 404 && e.code === "no-session") files = null; else throw e; }
+      if (files !== null && files.length > 0) throw new ListenerError(409, `${id} has uncommitted changes`, "uncommitted", files);
+    }
+    // As on the VPS: a live read while the pane is there pins the conversation the agent is on; the read after the
+    // Mac stopped the session takes it to its end. A refused end archives nothing: the mirror keeps its store.
+    const live = await this.d.finalizeTranscript?.(s);
+    const r = await mac.end(id, { force, keepWorktree });
+    const final: { truncated: boolean; threadNote?: string } | undefined = (await this.d.finalizeTail?.(s)) ?? live;
     this.revokeShares(id);
     await this.killSshAgent(id);
+    rmSync(this.controlDir(id), { recursive: true, force: true });
     this.d.releaseThread?.(id, true);
-    this.keepTranscript(s, this.keepChats(id), false, r.keptWorktree);
+    // The row cannot tell "the listener did not report a head" (an older listener, or a malformed answer) from "the
+    // branch is gone": both are NULL. The end event carries the difference; a continue (Task 5) must refuse on a
+    // NULL head with a message that covers both.
+    const reported = r.head === undefined ? "the listener did not report it"
+      : r.head !== null && !(typeof r.head === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(r.head)) ? "the listener reported an invalid commit" : null;
+    if (reported !== null && r.head !== undefined) console.error(`${id}: the listener's end answered an invalid branch head, recorded as unknown`);
+    const head = reported === null ? r.head : null;
+    this.keepTranscript(s, this.keepChats(id), final?.truncated ?? false, r.keptWorktree, final?.threadNote, head);
     deleteGitStat(this.d.db, id);
     // As on the VPS: the Mac side is already gone, so a failed release must not leave an orphaned row.
     try { releaseLeasesForSession(this.d.db, id, this.now()); }
     catch (e) { console.error(`release lease for ${id} failed:`, e); }
     deleteSession(this.d.db, id);
-    logEvent(this.d.db, id, "end", { host: "mac", force });
+    logEvent(this.d.db, id, "end", reported === null ? { host: "mac", force } : { host: "mac", force, branchHead: reported });
   }
 
   private async endLocked(s: SessionRow, soloAction: "keep" | "delete", opts: { keepWorktree?: boolean }) {

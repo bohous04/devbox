@@ -8,6 +8,7 @@
 // a restart in the middle of a live conversation must not make the DB claim something that did not happen (I4).
 
 import type { Database } from "bun:sqlite";
+import type { MacSwitchResult } from "../../shared/macHost";
 import { currentAccount, lastSwitchAt } from "./accountLease";
 import { chooseAccount, isExhausted, type PolicyDecision } from "./accountPolicy";
 import { toCandidates } from "./accounts";
@@ -17,7 +18,10 @@ import {
   PANES_CMD, PS_TREE_CMD, type RestartDeps, type RestartOutcome,
 } from "./ccUpkeep";
 import type { AccountPoolSettings } from "./config";
-import { getSession, insertLease, leaseHistory, releaseLeasesForSession } from "./db";
+import { getAccount, getSession, insertLease, leaseHistory, releaseLeasesForSession, type SessionRow } from "./db";
+import { ListenerError } from "./listener";
+import { isMacSession } from "./macGate";
+import { MacOfflineError, MacUnavailableError } from "./macHost";
 
 // The pane was ALREADY on the target profile, so it was not touched at all (no /exit) — it
 // sits next to RestartOutcome, not inside it, because RestartOutcome describes the result
@@ -63,6 +67,63 @@ export interface SwitchAccountDeps extends RestartDeps {
   // A concurrent call on a DIFFERENT session (another container) does no harm.
   inFlight: Set<string>;
   ensureProfile?: (container: string, accountId: string) => Promise<void>;
+  /** Mac sessions (MacHost); unset = Mac sessions are not configured. */
+  mac?: MacSwitchOps;
+}
+
+/** The Mac's switch of a Claude session (MacHost). `requireReady` refuses before any request; `switchAccount` throws
+ *  MacOfflineError, MacUnavailableError or the listener's ListenerError. */
+export interface MacSwitchOps {
+  requireReady(): void;
+  switchAccount(s: SessionRow, accountId: string, accountLabel: string): Promise<MacSwitchResult>;
+}
+
+/** The switch request left devd, but no answer came (timeout, dropped connection): the listener may still be switching. */
+export class MacSwitchUnknownError extends Error {
+  readonly status = 504;
+  readonly code = "switch-outcome-unknown";
+  constructor(label: string) {
+    super(`the Mac did not answer the switch; whether Claude was relaunched on ${label} is unknown; look at the Terminal tab; switching to ${label} again records the account it runs on`);
+    this.name = "MacSwitchUnknownError";
+  }
+}
+
+function moveLease(db: Database, s: SessionRow, accountId: string, now: number): void {
+  releaseLeasesForSession(db, s.id, now);
+  insertLease(db, { account_id: accountId, client: "mac", session_id: s.id, label: `${s.project}/${s.repo}`, created_at: now, released_at: null });
+}
+
+// A failed switch names the account the listener's session record holds when it answered: a failure after the relaunch
+// leaves the session on the new account. The lease follows that record; recording it must not hide the listener's error.
+function recordFailedSwitch(db: Database, s: SessionRow, e: ListenerError, current: string | null, now: number): void {
+  if (e.accountId === undefined || e.accountId === current) return;
+  if (!getAccount(db, e.accountId)) {
+    console.error(`mac switch of ${s.id}: the listener says the session runs on account "${e.accountId}", which is no pool account; the lease stays on ${current ?? "none"}`);
+    return;
+  }
+  try { moveLease(db, s, e.accountId, now); }
+  catch (m) { console.error(`mac switch of ${s.id}: recording account ${e.accountId} from the listener's ${e.code ?? e.status} failed: ${(m as Error).message}`); }
+}
+
+// The listener checks the pane itself (Claude's process, its conversation, the account it recorded for the session), so
+// devd writes the lease only from what the listener answered; no answer leaves it as it was.
+async function switchMac(deps: SwitchAccountDeps, s: SessionRow, decision: PolicyDecision & { accountId: string }, current: string | null, now: number): Promise<SwitchAccountResult> {
+  if (!deps.mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
+  const label = decision.label!;
+  deps.mac.requireReady();
+  let r: MacSwitchResult;
+  try { r = await deps.mac.switchAccount(s, decision.accountId, label); }
+  catch (e) {
+    if (e instanceof MacOfflineError) throw new MacSwitchUnknownError(label);
+    if (e instanceof ListenerError) recordFailedSwitch(deps.db, s, e, current, now);
+    throw e;
+  }
+  if (r === null || typeof r !== "object" || (r.outcome !== "restarted" && r.outcome !== "already-on-account")) {
+    throw new Error(`the Mac answered the switch with an unknown outcome: ${JSON.stringify(r)}; the account was not recorded`);
+  }
+  if (r.outcome === "already-on-account" && current === decision.accountId) return { status: "unchanged", accountId: decision.accountId, label };
+  moveLease(deps.db, s, decision.accountId, now);
+  return { status: "switched", accountId: decision.accountId, label, exhausted: decision.exhausted, panes: [{ target: s.id, outcome: r.outcome }] };
 }
 
 // Restarts only panes where claude really lives in their process tree — a pane
@@ -130,13 +191,15 @@ export async function switchAccount(deps: SwitchAccountDeps, sessionId: string, 
   // The Anthropic account pool only concerns profiles that really run on such an account.
   // We ask about a PROPERTY, not a name: `=== "codex"` would, after proxy profiles were added,
   // silently let the proxy profiles through and it would take a lease it does not use.
+  // A Mac row's agent is a MacAgent ("claude" | "codex", the listener's pane agents): only a Mac Claude session passes.
   if (!specFor(s.agent).anthropicAccount) return { status: "wrong-agent" };
   if (deps.inFlight.has(sessionId)) return { status: "in-progress" };
 
   deps.inFlight.add(sessionId);
   try {
     const now = deps.now();
-    const history = leaseHistory(deps.db, "devbox", sessionId);
+    const mac = isMacSession(s);
+    const history = leaseHistory(deps.db, mac ? "mac" : "devbox", sessionId);
     const current = currentAccount(history);
     // force: true — a manual `dev switch` is an explicit instruction, not a suggestion; cooldown
     // and hysteresis (which prevent ping-pong between almost equally loaded accounts) have
@@ -156,6 +219,7 @@ export async function switchAccount(deps: SwitchAccountDeps, sessionId: string, 
       });
     }
     if (decision.accountId === null) return { status: "no-account" };
+    if (mac) return await switchMac(deps, s, { ...decision, accountId: decision.accountId }, current, now);
 
     // "unchanged" used to be derived from leases (active rows / `current`) and in
     // THAT case `restartPanes` was not called at all. RECONSIDERED: a lease is

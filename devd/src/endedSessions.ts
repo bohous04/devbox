@@ -7,6 +7,7 @@ import { constants as C, existsSync, lstatSync, rmSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import type { ContinueMode, EndedSession, TranscriptState } from "../../shared/ended";
+import { HANDOFF_PATH_TOKEN } from "../../shared/macHost";
 import type { ThreadItem } from "../../shared/thread";
 import { threadTitle } from "../../shared/threadTitle";
 import { AGENTS, chatHarness, isAgentName } from "./agents";
@@ -32,6 +33,8 @@ export interface EndedRow {
   host: "vps" | "mac";
   /** A Mac session's repo folder on the Mac; null for VPS. */
   local_path: string | null;
+  /** The commit a Mac session's branch ended on; null for VPS and when the listener did not report it. */
+  branch_head: string | null;
 }
 
 const clip = (t: string, max: number) => (t.length > max ? `${t.slice(0, max)}…` : t);
@@ -50,6 +53,8 @@ export type ResumeSeed = { harness: "claude"; thread: string; jsonl: Buffer } | 
 export type ContinuePlan = { mode: "resume"; seed: ResumeSeed } | { mode: "handoff"; reason: string | null };
 
 const NO_CODEX_ACCOUNT = "the ended session did not record which Codex account held its conversation";
+/** A pool account id on the Mac: the name of its folder there (the listener's isSafeName). */
+const MAC_ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** Claude resumes because its jsonl sits in the session's own `_claude-projects/<id>`, which archiveChats moves into
  *  the archive: resume depends on that. A chat session's Codex thread lives in the `codex-v2-shared` volume
@@ -62,10 +67,18 @@ const NO_CODEX_ACCOUNT = "the ended session did not record which Codex account h
  *  from there into the account the new session gets (api.ts, codexResumeCopy.ts), where co forks it (agent-launch.sh),
  *  or hands off saying why it could not. */
 /** Why this transcript cannot resume, without reading the conversation: null when it can (as far as the archive
- *  shows); `wired: false` when resume does not exist for its agent at all. */
-function resumeBlock(row: EndedRow): { wired: boolean; reason: string } | null {
+ *  shows); `wired: false` when resume does not exist for its agent at all. A Mac session's conversation stays on the
+ *  Mac, which the archive cannot show: a continue asks the Mac for it (macContinue.ts), in the Codex account named here. */
+export function resumeBlock(row: EndedRow): { wired: boolean; reason: string } | null {
   if (row.thread_note !== null && row.native_thread === null && row.agent === "claude") return { wired: true, reason: row.thread_note };
   if (row.native_thread === null || !THREAD_ID.test(row.native_thread)) return { wired: false, reason: "" };
+  if (row.host === "mac") {
+    if (row.native_harness === "claude" && row.agent === "claude") return null;
+    if (row.native_harness === "codex" && row.agent === "codex") {
+      return row.native_account !== null && MAC_ACCOUNT_ID.test(row.native_account) ? null : { wired: true, reason: NO_CODEX_ACCOUNT };
+    }
+    return { wired: false, reason: "" };
+  }
   if (row.native_harness === "codex" && row.runtime === "chat" && isAgentName(row.agent) && chatHarness(row.agent) === "codex") return null;
   if (row.native_harness === "codex" && row.runtime === "tmux" && row.agent === "codex") {
     return row.native_account !== null && CODEX_ACCOUNT_ID.test(row.native_account) ? null : { wired: true, reason: NO_CODEX_ACCOUNT };
@@ -132,7 +145,7 @@ function archivedStoreFile(archiveDir: string, sessionId: string): string | null
  *  (TranscriptMirror.finalRefresh). Seals the store for read-only use (ThreadStore.sealArchive). Throws when the
  *  archived store cannot be read. */
 export function recordEnded(db: Database, s: SessionRow, archiveDir: string | null, endedAt: number,
-  o: { id?: string; truncated?: boolean; keptWorktree?: string | null; threadNote?: string } = {}): EndedSession | null {
+  o: { id?: string; truncated?: boolean; keptWorktree?: string | null; threadNote?: string; branchHead?: string | null } = {}): EndedSession | null {
   const file = archiveDir === null ? null : archivedStoreFile(archiveDir, s.id);
   const runtime = s.runtime === "chat" ? "chat" : "tmux";
   if (file === null && runtime !== "tmux") return null;
@@ -157,11 +170,11 @@ export function recordEnded(db: Database, s: SessionRow, archiveDir: string | nu
     archive_dir: archiveDir ?? "", store_file: file ?? "", native_harness: native?.harness ?? null, native_thread: native?.nativeThreadId ?? null,
     native_account: native?.account ?? null, hidden_at: null,
     transcript: file === null ? "missing" : o.truncated ? "truncated" : "complete", kept_worktree: o.keptWorktree ?? null,
-    thread_note: o.threadNote ?? null, host: s.host ?? "vps", local_path: s.local_path ?? null,
+    thread_note: o.threadNote ?? null, host: s.host ?? "vps", local_path: s.local_path ?? null, branch_head: o.branchHead ?? null,
   };
-  db.query(`INSERT OR REPLACE INTO ended_sessions (id,session_id,folder,project,repo,agent,runtime,title,branch,topic,last_text,ended_at,archive_dir,store_file,native_harness,native_thread,native_account,hidden_at,transcript,kept_worktree,thread_note,host,local_path)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)`).run(row.id, row.session_id, row.folder, row.project, row.repo, row.agent, row.runtime, row.title,
-    row.branch, row.topic, row.last_text, row.ended_at, row.archive_dir, row.store_file, row.native_harness, row.native_thread, row.native_account, row.transcript, row.kept_worktree, row.thread_note, row.host, row.local_path);
+  db.query(`INSERT OR REPLACE INTO ended_sessions (id,session_id,folder,project,repo,agent,runtime,title,branch,topic,last_text,ended_at,archive_dir,store_file,native_harness,native_thread,native_account,hidden_at,transcript,kept_worktree,thread_note,host,local_path,branch_head)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`).run(row.id, row.session_id, row.folder, row.project, row.repo, row.agent, row.runtime, row.title,
+    row.branch, row.topic, row.last_text, row.ended_at, row.archive_dir, row.store_file, row.native_harness, row.native_thread, row.native_account, row.transcript, row.kept_worktree, row.thread_note, row.host, row.local_path, row.branch_head);
   return toEnded(row);
 }
 
@@ -171,6 +184,11 @@ export function endedAlready(db: Database, s: SessionRow): boolean {
   return db.query(`SELECT 1 FROM ended_sessions WHERE session_id=? AND ended_at >= ?`).get(s.id, s.created_at) !== null;
 }
 
+/** The host of the latest ended session that had this id (ids are reused), null when none ended. */
+export function endedHost(db: Database, sessionId: string): string | null {
+  return (db.query(`SELECT host FROM ended_sessions WHERE session_id=? ORDER BY ended_at DESC LIMIT 1`).get(sessionId) as { host: string } | null)?.host ?? null;
+}
+
 /** Visible transcripts, newest first. */
 export function listEnded(db: Database): EndedSession[] {
   return (db.query(`SELECT * FROM ended_sessions WHERE hidden_at IS NULL ORDER BY ended_at DESC, id`).all() as EndedRow[]).map(toEnded);
@@ -178,6 +196,20 @@ export function listEnded(db: Database): EndedSession[] {
 
 export function getEnded(db: Database, id: string): EndedRow | null {
   return (db.query(`SELECT * FROM ended_sessions WHERE id=?`).get(id) as EndedRow | null) ?? null;
+}
+
+/** A continue took over the kept worktree of `id` (macContinue.ts): it is the new session's now, so the row lists none. */
+export function clearEndedKeptWorktree(db: Database, id: string): void {
+  db.query(`UPDATE ended_sessions SET kept_worktree=NULL WHERE id=?`).run(id);
+}
+
+/** A Mac end just recorded `worktree` as kept by ended row `owner`: the folder holds that session's work now, so no
+ *  other ended row lists it (it would pin the folder and continue its own older conversation on the later work).
+ *  Answers the rows it cleared, as they are now. */
+export function clearOtherEndedKeptWorktree(db: Database, worktree: string, owner: string): EndedRow[] {
+  const ids = (db.query(`SELECT id FROM ended_sessions WHERE host='mac' AND kept_worktree=? AND id<>?`).all(worktree, owner) as { id: string }[]).map((r) => r.id);
+  for (const id of ids) clearEndedKeptWorktree(db, id);
+  return ids.map((id) => getEnded(db, id)!);
 }
 
 /** Hides a transcript from the inbox (it is still purged on schedule). Returns whether there was one to hide. */
@@ -256,11 +288,15 @@ export function handoffTranscript(row: EndedRow): string {
 /** The new session's first message: what the ended session was about, its last message and where the rest is. */
 /** `notResumed`: why the ended Claude conversation itself could not be resumed (continuePlan), said first. `agent`:
  *  the agent the new session runs; another one is told whose the transcript's assistant messages are, so it does not
- *  take them for its own. */
-export function handoffPrompt(row: EndedRow, notResumed: string | null = null, agent: string = row.agent): string {
+ *  take them for its own. `transcriptPath`: where the new session reads the transcript; a Mac session's is
+ *  HANDOFF_PATH_TOKEN, which the listener replaces with the path it wrote. */
+export function handoffPrompt(row: EndedRow, notResumed: string | null = null, agent: string = row.agent, transcriptPath: string = HANDOFF_TRANSCRIPT): string {
   // What reaches the agent is devd's own text; the quoted parts came from the agent and may carry control characters.
+  // The listener refuses a prompt that names the token more than once, and quoted text must not steer where it puts
+  // the path: the token is broken up there.
   // eslint-disable-next-line no-control-regex -- the point of the replace
-  const plain = (t: string) => t.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
+  const clean = (t: string) => t.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
+  const plain = transcriptPath === HANDOFF_PATH_TOKEN ? (t: string) => clean(t).split(HANDOFF_PATH_TOKEN).join("{ {ended-transcript} }") : clean;
   const where = `${row.project}/${row.repo}${row.branch ? `, branch ${row.branch}` : ""}`;
   const ranOn = isAgentName(row.agent) ? AGENTS[row.agent].label : plain(row.agent);
   return [
@@ -269,6 +305,6 @@ export function handoffPrompt(row: EndedRow, notResumed: string | null = null, a
     ...(agent !== row.agent ? [`It ran on ${ranOn}, not on you: its assistant messages are ${ranOn}'s.`] : []),
     ...(row.topic ? [`It started with: ${plain(row.topic)}`] : []),
     ...(row.last_text ? [`Its last message was: ${plain(row.last_text)}`] : []),
-    `The whole earlier conversation is in ${HANDOFF_TRANSCRIPT}. Read it, then say in a few sentences where it left off and wait for what I want next.`,
+    `The whole earlier conversation is in ${transcriptPath}. Read it, then say in a few sentences where it left off and wait for what I want next.`,
   ].join("\n\n");
 }

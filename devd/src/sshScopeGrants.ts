@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { getSession, listSessions, type SessionRow } from "./db";
-import { liveKeyGrant, MAX_GRANT_TIMESTAMP } from "./sshApprovals";
+import { isMacSession } from "./macGate";
+import { grantsSince, liveKeyGrant, MAX_GRANT_TIMESTAMP } from "./sshApprovals";
 import type { SshAgents } from "./sshAgent";
 
 // A key granted to many sessions at once, from the dashboard: every session, one folder, one
@@ -61,10 +62,13 @@ export function listScopeGrants(db: Database, now = Date.now()): ScopeGrantRow[]
   return db.query(`SELECT * FROM ssh_scope_grants WHERE ${LIVE} ORDER BY created_at DESC`).all(now) as ScopeGrantRow[];
 }
 
-/** The live scope grant of `title` that covers this session, if any. */
+/** The live scope grant of `title` that covers this session, if any. Never for a Mac session: anyone on
+ *  the Mac can create a scope grant (its address passes approvalGate), so for an agent there it would be a
+ *  self-approval. Its srv always asks, and the answer comes from the Mac dialog, the iPhone or the dashboard. */
 export function liveScopeGrant(
-  db: Database, s: Pick<SessionRow, "folder" | "project" | "repo">, title: string, now = Date.now(),
+  db: Database, s: Pick<SessionRow, "folder" | "project" | "repo" | "host">, title: string, now = Date.now(),
 ): ScopeGrantRow | undefined {
+  if (isMacSession(s)) return undefined;
   return (db.query(`SELECT * FROM ssh_scope_grants
     WHERE title = ? AND ${LIVE}
       AND (folder IS NULL OR folder = ?) AND (project IS NULL OR project = ?) AND (repo IS NULL OR repo = ?)
@@ -76,8 +80,8 @@ export function liveScopeGrant(
  *  grant? Every path that kills a session's ssh-agent must ask this, not just liveKeyGrant:
  *  otherwise revoking a session's own grant would kill an agent a scope grant still covers. */
 export function keyCovered(db: Database, session: string | null, title: string, now = Date.now()): boolean {
-  if (liveKeyGrant(db, session, title, now)) return true;
   const row = session ? getSession(db, session) : null;
+  if (liveKeyGrant(db, session, title, now, grantsSince(row))) return true;
   return !!row && !!liveScopeGrant(db, row, title, now);
 }
 

@@ -3,11 +3,14 @@ import type { DbRequestReq } from "./dbPrompt";
 import { mapPath, type Actions, type NotifySession } from "./actions";
 import type { ListenerConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
+import { checkConversation } from "./macContinue";
+import type { MacMirror } from "./macMirror";
 import type { ptyHandlers } from "./macPty";
 import type { MacSessionHost } from "./macSessions";
+import type { MacAccountSwitch } from "./macSwitch";
 import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
-import type { MacStartRequest } from "../../shared/macHost";
+import { MAX_THREAD_IMAGE_BYTES, type MacConversationCheck, type MacStartRequest, type MacSwitchRequest, type MacTranscriptRequest, type MacTypeRequest } from "../../shared/macHost";
 
 // Allowed target for /open-url: only http(s) to a tailnet/private/loopback host
 // (the devbox tailscale IP is in CGNAT 100.64.0.0/10). Blocks file:, javascript:
@@ -49,16 +52,19 @@ export interface RequestSource { requestIP?(req: Request): { address: string } |
 
 const SESSION_CHANGES = /^\/sessions\/([A-Za-z0-9_-]+)\/changes$/;
 const SESSION_PTY = /^\/sessions\/([A-Za-z0-9_-]+)\/pty$/;
-const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel)$/;
+const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel|switch-account)$/;
+const SESSION_PANE = /^\/sessions\/([A-Za-z0-9_-]+)\/pane$/;
+const SESSION_INBOX = /^\/sessions\/([A-Za-z0-9_-]+)\/inbox\/([^/]+)$/;
+const SESSION_TYPE = /^\/sessions\/([A-Za-z0-9_-]+)\/type$/;
 
-export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers> }
+export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers>; mirror?: MacMirror; switcher?: MacAccountSwitch }
 
 // Bun wants the fetch handler to return nothing once the socket is upgraded; callers see Response.
 const UPGRADED = undefined as unknown as Response;
 
 function macError(e: unknown): Response {
   if (e instanceof MacHostError) {
-    return Response.json({ error: e.message, code: e.code, ...(e.files ? { files: e.files } : {}) }, { status: e.status });
+    return Response.json({ error: e.message, code: e.code, ...(e.files ? { files: e.files } : {}), ...(e.accountId !== undefined ? { accountId: e.accountId } : {}) }, { status: e.status });
   }
   throw e;
 }
@@ -117,6 +123,11 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
           if (!server?.upgrade) return Response.json({ error: "websocket upgrade is not available", code: "upgrade-failed" }, { status: 426 });
           try { return (await mac.pty.upgrade(req, { upgrade: (r, o) => server.upgrade!(r, o) }, pty[1]!)) ?? UPGRADED; } catch (e) { return macError(e); }
         }
+        const pane = url.pathname.match(SESSION_PANE);
+        if (pane) {
+          if (!mac?.mirror) return notConfigured();
+          try { return Response.json(await mac.mirror.pane(pane[1]!)); } catch (e) { return macError(e); }
+        }
         if (!mac?.sessions) return notConfigured();
         const changes = url.pathname.match(SESSION_CHANGES);
         try {
@@ -128,6 +139,20 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
       if (req.method !== "POST") return new Response(null, { status: 405 });
       if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+      const inbox = url.pathname.match(SESSION_INBOX);
+      if (inbox) {
+        if (!mac?.sessions) return notConfigured();
+        if (!(req.headers.get("content-type") ?? "").startsWith("application/octet-stream")) {
+          return Response.json({ error: "the image is sent as application/octet-stream", code: "bad-content-type" }, { status: 415 });
+        }
+        try {
+          // Refused before the body is read; the host checks the real length again.
+          if (Number(req.headers.get("content-length")) > MAX_THREAD_IMAGE_BYTES) {
+            throw new MacHostError(413, "too-large", `the image is over ${MAX_THREAD_IMAGE_BYTES} bytes`);
+          }
+          return Response.json(mac.sessions.saveInboxImage(inbox[1]!, inbox[2]!, new Uint8Array(await req.arrayBuffer())), { status: 201 });
+        } catch (e) { return macError(e); }
       }
       const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
       if (url.pathname === "/projects" || url.pathname === "/projects/clone") {
@@ -153,11 +178,29 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
           return Response.json(await mac.sessions.start(body as unknown as MacStartRequest, req.signal), { status: 201 });
         } catch (e) { return macError(e); }
       }
+      if (url.pathname === "/conversations/check") {
+        if (!mac) return notConfigured();
+        try { return Response.json(checkConversation(cfg.mac, body as unknown as MacConversationCheck)); } catch (e) { return macError(e); }
+      }
+      const typeInto = url.pathname.match(SESSION_TYPE);
+      if (typeInto || url.pathname === "/transcripts/read") {
+        if (!mac?.mirror) return notConfigured();
+        try {
+          if (typeInto) return Response.json(await mac.mirror.type(typeInto[1]!, body as unknown as MacTypeRequest));
+          return Response.json(await mac.mirror.transcript(body as unknown as MacTranscriptRequest));
+        } catch (e) { return macError(e); }
+      }
       const sessionAction = url.pathname.match(SESSION_ACTION);
       if (sessionAction) {
         if (!mac?.sessions) return notConfigured();
-        const [, id, action] = sessionAction as unknown as [string, string, "end" | "copy-mode-cancel"];
+        const [, id, action] = sessionAction as unknown as [string, string, "end" | "copy-mode-cancel" | "switch-account"];
         try {
+          if (action === "switch-account") {
+            if (!mac.switcher) return notConfigured();
+            // A missing body is refused by the switcher itself, so its error carries the session's account too.
+            server?.timeout?.(req, 0); // waiting for Claude to exit and come back can outlast Bun's idle timeout
+            return Response.json(await mac.switcher.switchAccount(id, body as unknown as MacSwitchRequest));
+          }
           if (action === "copy-mode-cancel") {
             if (typeof body?.name !== "string") throw new MacHostError(400, "bad-request", "missing name");
             await mac.sessions.copyModeCancel(id, body.name);

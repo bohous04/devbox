@@ -1,13 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, type SessionRow } from "../src/db";
 import {
-  continueMode, continuePlan, ENDED_RETENTION_MS, getEnded, HANDOFF_TRANSCRIPT, handoffPrompt, handoffTranscript, hideEnded, listEnded,
+  clearEndedKeptWorktree, continueMode, continuePlan, ENDED_RETENTION_MS, getEnded, HANDOFF_TRANSCRIPT, handoffPrompt, handoffTranscript, hideEnded, listEnded,
   openTranscript, purgeEnded, recordEnded, renderTranscript, TranscriptGone,
 } from "../src/endedSessions";
-import { ThreadStore } from "../src/threadStore";
+import { archivedStore } from "./helpers/endedStore";
+import { HANDOFF_PATH_TOKEN } from "../../shared/macHost";
 import type { BridgeEvent } from "../../shared/thread";
 
 const cleanups: (() => void)[] = [];
@@ -22,19 +23,6 @@ function tmp() {
   const root = mkdtempSync(join(tmpdir(), "ended-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   return root;
-}
-
-/** An archived store as archiveChats leaves it: `<dir>/<file>` with a short conversation. */
-function archivedStore(dir: string, file: string, events: BridgeEvent[]) {
-  mkdirSync(dir, { recursive: true });
-  const tmpRoot = tmp();
-  const store = ThreadStore.open(tmpRoot, "x");
-  events.forEach((event, i) => store.apply({ seq: i + 1, ts: 1000 * (i + 1), event }));
-  store.close();
-  for (const x of ["", "-wal", "-shm"]) {
-    const from = join(tmpRoot, "_threads", `x.sqlite${x}`);
-    if (existsSync(from)) writeFileSync(join(dir, `${file}${x}`), readFileSync(from));
-  }
 }
 
 const CONVO: BridgeEvent[] = [
@@ -350,4 +338,71 @@ test("a Mac session's kept worktree is on the Mac, so the VPS never reports it r
   db.query(`INSERT INTO ended_sessions (id, session_id, folder, project, repo, agent, runtime, title, ended_at, archive_dir, store_file, host, kept_worktree)
     VALUES ('e1', 'dev-mac-notes', 'mac', 'mac', 'notes', 'claude', 'tmux', 't', 1, '/a', '/s', 'mac', '/Users/o/My-Repositories/.devbox-worktrees/notes-mac-1')`).run();
   expect(listEnded(db)[0]).toMatchObject({ keptWorktree: "/Users/o/My-Repositories/.devbox-worktrees/notes-mac-1", keptWorktreeRemoved: false });
+});
+
+test("a VPS ended row has branch_head null; an older db gains the column", () => {
+  const db = openDb(":memory:");
+  const e = recordEnded(db, { ...S, runtime: "tmux" }, null, 1000, { id: "dev-acme-app-x" })!;
+  expect(getEnded(db, e.id)!.branch_head).toBeNull();
+  const m = recordEnded(db, { ...S, id: "dev-mac-notes", runtime: "tmux", host: "mac" }, null, 1000, { id: "dev-mac-notes-x", branchHead: "b".repeat(40) })!;
+  expect(getEnded(db, m.id)!.branch_head).toBe("b".repeat(40));
+
+  const dir = tmp();
+  const file = join(dir, "old.sqlite");
+  const old = openDb(file);
+  old.run("ALTER TABLE ended_sessions DROP COLUMN branch_head");
+  expect((old.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "branch_head")).toBe(false);
+  old.close();
+  const upgraded = openDb(file);
+  expect((upgraded.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "branch_head")).toBe(true);
+  upgraded.close();
+});
+
+const MAC_SID = "0b1c2d3e-0000-4000-8000-0000000000aa";
+const MAC_TID = "019b2c3d-0000-7000-8000-0000000000bb";
+
+test("a Mac Claude row is resumable as far as devd can tell, without an archive jsonl; a Mac Codex row needs its account", () => {
+  const db = openDb(":memory:");
+  recordEnded(db, { ...S, id: "dev-mac-notes", runtime: "tmux", host: "mac", local_path: "/Users/o/My-Repositories/notes" }, null, 1000, { id: "dev-mac-notes-x" });
+  const macRow = getEnded(db, "dev-mac-notes-x")!;
+  expect(continueMode({ ...macRow, native_harness: "claude", native_thread: MAC_SID, archive_dir: "" })).toBe("resume");
+  expect(continueMode({ ...macRow, agent: "codex", native_harness: "codex", native_thread: MAC_TID, native_account: null })).toBe("handoff");
+  expect(continueMode({ ...macRow, agent: "codex", native_harness: "codex", native_thread: MAC_TID, native_account: "acc1" })).toBe("resume");
+  // A pool account id is a folder name on the Mac: anything else is no account to resume in.
+  expect(continueMode({ ...macRow, agent: "codex", native_harness: "codex", native_thread: MAC_TID, native_account: "../acc1" })).toBe("handoff");
+  // A conversation of another harness than the session's agent is not wired; nor is a row without one.
+  expect(continueMode({ ...macRow, agent: "codex", native_harness: "claude", native_thread: MAC_SID })).toBe("handoff");
+  expect(continueMode({ ...macRow, native_harness: null, native_thread: null })).toBe("handoff");
+  // The thread note still explains a Claude row without a conversation.
+  expect(continueMode({ ...macRow, native_thread: null, thread_note: "it held 2 conversations" })).toBe("handoff");
+  // A VPS tmux Claude row still needs its jsonl in the archive.
+  expect(continueMode({ ...macRow, host: "vps", local_path: null, native_harness: "claude", native_thread: MAC_SID, archive_dir: "" })).toBe("handoff");
+});
+
+test("a Mac handoff names its transcript by the listener's token, which quoted text cannot carry", () => {
+  const root = tmp();
+  const db = openDb(":memory:");
+  const dir = join(root, "_chat-archive", "dev-acme-app-20261120-101500");
+  archivedStore(dir, "dev-acme-app.sqlite", CONVO);
+  const row = getEnded(db, recordEnded(db, S, dir, 5_000)!.id)!;
+  const quoted = { ...row, title: `see ${HANDOFF_PATH_TOKEN}`, topic: `the ${HANDOFF_PATH_TOKEN} token`, last_text: `${HANDOFF_PATH_TOKEN}{{ended-transcript}}` };
+  const mac = handoffPrompt(quoted, `no ${HANDOFF_PATH_TOKEN} here`, "claude", HANDOFF_PATH_TOKEN);
+  expect(mac.split(HANDOFF_PATH_TOKEN)).toHaveLength(2);
+  expect(mac).toContain(`The whole earlier conversation is in ${HANDOFF_PATH_TOKEN}. Read it`);
+  expect(mac).toContain("It started with: the { {ended-transcript} } token");
+  expect(mac).toContain("(The earlier conversation could not be resumed: no { {ended-transcript} } here. This is a handoff instead.)");
+  // The VPS prompt is as before: its own path, the quoted text verbatim.
+  expect(handoffPrompt(quoted, null, "claude")).toContain(`It started with: the ${HANDOFF_PATH_TOKEN} token`);
+  expect(handoffPrompt(quoted)).toContain(`The whole earlier conversation is in ${HANDOFF_TRANSCRIPT}.`);
+});
+
+test("clearEndedKeptWorktree forgets a kept worktree a continue took over, and only that row's", () => {
+  const db = openDb(":memory:");
+  const kept = "/Users/o/My-Repositories/.devbox-worktrees/notes-mac-1";
+  for (const id of ["e1", "e2"]) {
+    recordEnded(db, { ...S, id: "dev-mac-notes", runtime: "tmux", host: "mac" }, null, 1000, { id, keptWorktree: kept });
+  }
+  clearEndedKeptWorktree(db, "e1");
+  expect(getEnded(db, "e1")!.kept_worktree).toBeNull();
+  expect(getEnded(db, "e2")!.kept_worktree).toBe(kept);
 });

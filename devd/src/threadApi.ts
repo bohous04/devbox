@@ -1,11 +1,13 @@
 import type { Context, Hono } from "hono";
 import type { Database } from "bun:sqlite";
 import { EFFORT_MIN_BRIDGE_VERSION, effortBridgeTooOld, IMAGES_MIN_BRIDGE_VERSION, versionAtLeast } from "../../shared/bridgeVersion";
+import type { EndedRemoved, EndedSession } from "../../shared/ended";
 import { isKnownEffort, KNOWN_EFFORT_LEVELS } from "../../shared/effort";
 import type { LoggedEvent } from "../../shared/thread";
 import { AgentDisconnected, CommandFailed, CommandTimeout, type BridgeLinks } from "./bridgeLink";
 import { SwitchRefused, type ChatSwitch, type SwitchRequest } from "./chatSwitch";
 import { getSession, type SessionRow } from "./db";
+import { endedShown } from "./endedApi";
 import type { BusTopic, EventBus } from "./eventBus";
 import { isMacSession } from "./macGate";
 import { REQUEST_OPEN, settleConfirmation, type ResetTarget } from "./sessionAttention";
@@ -39,6 +41,9 @@ export interface ThreadApiDeps {
    *  settle's question; a session without a worktree of its own has none to lose. A Mac session's worktree is on the
    *  Mac (`local_worktree`), read there. Without it settle answers 503. */
   worktree?: (s: SessionRow) => Promise<{ changes: string[] | null; unpushed: number | null }>;
+  /** The request comes from the owner's device (api.ts): an `inbox-ended` frame of a Mac session carries its topic and
+   *  last text only to such a subscriber (endedShown). */
+  macTrusted: (c: Context) => boolean;
 }
 
 /** Unsettle or snooze while the settle's end runs: it cannot be taken back. */
@@ -335,7 +340,7 @@ export function registerThreadRoutes(app: Hono, d: ThreadApiDeps | null): void {
   });
 
   /** Server-sent events: `inbox` (InboxItem, coalesced per session by Inbox), `inbox-ended` (an EndedSession that was
-   *  just kept, or an EndedRemoved once hidden or purged: shared/ended.ts), `ping` every 25 s and, with
+   *  just kept, a Mac session's shown as endedShown says, or an EndedRemoved once hidden or purged: shared/ended.ts), `ping` every 25 s and, with
    *  `?session=<id>`, `thread` (LoggedEvent, `id: <seq>`) and `thread-notice` (a devd notice, ThreadItem with item id
    *  `notice:<n>`, no id) for that chat session only.
    *
@@ -353,6 +358,8 @@ export function registerThreadRoutes(app: Hono, d: ThreadApiDeps | null): void {
    *  idleTimeout. */
   app.get("/api/stream", (c) => {
     const sessionId = c.req.query("session");
+    // Once, at connect: the frames go out long after the request's context is gone.
+    const trusted = d.macTrusted(c);
     let store: ThreadStore | null = null;
     if (sessionId !== undefined) {
       const r = chat(c, sessionId);
@@ -385,7 +392,12 @@ export function registerThreadRoutes(app: Hono, d: ThreadApiDeps | null): void {
         const topics: BusTopic[] = sessionId === undefined ? ["inbox", "inbox-ended"] : ["inbox", "inbox-ended", `thread:${sessionId}`];
         // Subscribed BEFORE the store is read, so nothing published in between is lost.
         const unsubscribe = d.bus.subscribe(topics, (topic, data) => {
-          if (topic === "inbox" || topic === "inbox-ended") { send(sseFrame(topic, data)); return; }
+          if (topic === "inbox") { send(sseFrame(topic, data)); return; }
+          if (topic === "inbox-ended") {
+            const ended = data as EndedSession | EndedRemoved;
+            send(sseFrame(topic, "removed" in ended ? ended : endedShown(ended, trusted)));
+            return;
+          }
           // A devd notice (ThreadStore.addNotice) has no seq of its own: no id, so Last-Event-ID stays the bridge's.
           if (isRecord(data) && "notice" in data) { send(sseFrame("thread-notice", data.notice)); return; }
           const e = data as LoggedEvent;

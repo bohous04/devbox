@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { loadListenerConfig } from "../src/config";
 import { createListener, allowedPreviewUrl } from "../src/server";
 import { MacHostError } from "../src/git";
+import type { MacMirror } from "../src/macMirror";
+import type { MacAccountSwitch } from "../src/macSwitch";
 import type { MacSessionHost } from "../src/macSessions";
 import type { Actions } from "../src/actions";
 import type { SshApprovalAnswer, SshApprovalReq } from "../src/sshPrompt";
@@ -379,7 +381,7 @@ test("end, changes and copy-mode-cancel routes", async () => {
     end: async (id: string, o: unknown) => {
       calls.push(["end", id, o]);
       if (id === "dev-dirty") throw new MacHostError(409, "uncommitted", "uncommitted changes", ["?? a.txt"]);
-      return { keptWorktree: null };
+      return { keptWorktree: null, head: null };
     },
     changes: async (id: string) => { calls.push(["changes", id]); return ["?? a.txt"]; },
     copyModeCancel: async (id: string, name: string) => { calls.push(["cancel", id, name]); },
@@ -390,7 +392,7 @@ test("end, changes and copy-mode-cancel routes", async () => {
 
   const end = await post("/sessions/dev-x/end", { force: true, keepWorktree: false });
   expect(end.status).toBe(200);
-  expect(await end.json()).toEqual({ keptWorktree: null });
+  expect(await end.json()).toEqual({ keptWorktree: null, head: null });
   expect(calls[0]).toEqual(["end", "dev-x", { force: true, keepWorktree: false }]);
   expect(timeouts).toEqual([0]);
   await post("/sessions/dev-x/end", {});
@@ -412,4 +414,160 @@ test("end, changes and copy-mode-cancel routes", async () => {
 
   const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); } });
   expect((await off.fetch(new Request("http://l/sessions/dev-x/end", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+});
+
+test("GET /sessions/:id/pane, POST /sessions/:id/type and POST /transcripts/read need the token and answer MacHostError as {error, code}", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const calls: unknown[] = [];
+  const mirror = {
+    pane: async (id: string) => {
+      calls.push(["pane", id]);
+      if (id === "dev-gone") throw new MacHostError(404, "no-session", "dev-gone is not a Mac session on this Mac");
+      return { pane: null, procs: [], claude: {}, codex: {} };
+    },
+    type: async (id: string, req: unknown) => {
+      calls.push(["type", id, req]);
+      if (id === "dev-gone") throw new MacHostError(404, "no-session", "dev-gone is not a Mac session on this Mac");
+      return { error: "terminal-has-draft" };
+    },
+    transcript: async (req: unknown) => {
+      calls.push(["transcript", req]);
+      if ((req as { agent?: string } | null)?.agent === "codex") throw new MacHostError(404, "no-profile", "acc9 has no Codex profile on this Mac");
+      return { id: null };
+    },
+  } as unknown as MacMirror;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); }, mirror });
+  const get = (path: string, headers: Record<string, string> = auth) => app.fetch(new Request(`http://l${path}`, { headers }));
+  const post = (path: string, body: unknown, headers: Record<string, string> = auth) =>
+    app.fetch(new Request(`http://l${path}`, { method: "POST", headers, body: JSON.stringify(body) }));
+
+  expect((await get("/sessions/dev-x/pane", {})).status).toBe(401);
+  expect((await post("/sessions/dev-x/type", { text: "hi" }, {})).status).toBe(401);
+  expect((await post("/transcripts/read", { agent: "claude" }, {})).status).toBe(401);
+  expect(calls).toEqual([]);
+
+  const pane = await get("/sessions/dev-x/pane");
+  expect(pane.status).toBe(200);
+  expect(await pane.json()).toEqual({ pane: null, procs: [], claude: {}, codex: {} });
+  const gone = await get("/sessions/dev-gone/pane");
+  expect(gone.status).toBe(404);
+  expect(await gone.json()).toEqual({ error: "dev-gone is not a Mac session on this Mac", code: "no-session" });
+
+  const typed = await post("/sessions/dev-x/type", { text: "hi" });
+  expect(typed.status).toBe(200);
+  expect(await typed.json()).toEqual({ error: "terminal-has-draft" });
+  expect(calls.at(-1)).toEqual(["type", "dev-x", { text: "hi" }]);
+  expect((await post("/sessions/dev-gone/type", { text: "hi" })).status).toBe(404);
+
+  const read = await post("/transcripts/read", { agent: "claude" });
+  expect(read.status).toBe(200);
+  expect(await read.json()).toEqual({ id: null });
+  expect(calls.at(-1)).toEqual(["transcript", { agent: "claude" }]);
+  const noProfile = await post("/transcripts/read", { agent: "codex" });
+  expect(noProfile.status).toBe(404);
+  expect(await noProfile.json()).toEqual({ error: "acc9 has no Codex profile on this Mac", code: "no-profile" });
+
+  // Without the mirror, the routes say the listener is not configured for Mac sessions.
+  const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); } });
+  expect((await off.fetch(new Request("http://l/sessions/dev-x/pane", { headers: auth }))).status).toBe(503);
+  expect((await off.fetch(new Request("http://l/sessions/dev-x/type", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+  expect((await off.fetch(new Request("http://l/transcripts/read", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+});
+
+test("POST /sessions/:id/switch-account needs the token and answers MacHostError as {error, code}", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const calls: unknown[] = []; const timeouts: number[] = [];
+  const switcher = {
+    switchAccount: async (id: string, req: unknown) => {
+      calls.push([id, req]);
+      if (id === "dev-busy") throw Object.assign(new MacHostError(409, "agent-busy", "Claude in dev-busy is busy; switch once it is idle"), { accountId: "acc1" });
+      if (id === "dev-none") throw new MacHostError(404, "no-session", "no session dev-none on the Mac");
+      return { outcome: "restarted", conversationId: "5f0c2a8e-1b7d-4c3e-9a01-2b3c4d5e6f70" };
+    },
+  } as unknown as MacAccountSwitch;
+  const sessions = {} as MacSessionHost;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); }, sessions, switcher });
+  const post = (path: string, body: unknown, headers: Record<string, string> = auth) =>
+    app.fetch(new Request(`http://l${path}`, { method: "POST", headers, body: JSON.stringify(body) }), { timeout: (_r, s) => timeouts.push(s) });
+  const body = { accountId: "acc2", env: {}, claude: { mcpConfig: "{}", denyTools: [] } };
+
+  expect((await post("/sessions/dev-x/switch-account", body, {})).status).toBe(401);
+  expect(calls).toEqual([]);
+  const ok = await post("/sessions/dev-x/switch-account", body);
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toEqual({ outcome: "restarted", conversationId: "5f0c2a8e-1b7d-4c3e-9a01-2b3c4d5e6f70" });
+  expect(calls).toEqual([["dev-x", body]]);
+  // The switch waits for Claude to exit and come back, longer than Bun's idle timeout.
+  expect(timeouts).toEqual([0]);
+  const busy = await post("/sessions/dev-busy/switch-account", body);
+  expect(busy.status).toBe(409);
+  // The session's recorded account goes with the error, so devd can record where the session was left.
+  expect(await busy.json()).toEqual({ error: "Claude in dev-busy is busy; switch once it is idle", code: "agent-busy", accountId: "acc1" });
+  const none = await post("/sessions/dev-none/switch-account", body);
+  expect([none.status, await none.json()]).toEqual([404, { error: "no session dev-none on the Mac", code: "no-session" }]);
+  // A missing body reaches the switcher, which refuses it (and attaches the account).
+  const empty = await app.fetch(new Request("http://l/sessions/dev-x/switch-account", { method: "POST", headers: auth }), { timeout: () => {} });
+  expect(empty.status).toBe(200);
+  expect(calls.at(-1)).toEqual(["dev-x", null]);
+
+  const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); }, sessions });
+  expect((await off.fetch(new Request("http://l/sessions/dev-x/switch-account", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+});
+
+test("POST /sessions/:id/inbox/:name takes raw bytes with the token; a JSON content type is 415", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const NAME = "0f8fad5b-d9cb-469f-a165-70867728950e.png";
+  const saved: unknown[] = [];
+  const sessions = {
+    saveInboxImage: (id: string, name: string, bytes: Uint8Array) => {
+      saved.push([id, name, [...bytes]]);
+      if (id === "dev-full") throw new MacHostError(409, "exists", "already there");
+      return { path: `/sessions/${id}/inbox/${name}` };
+    },
+  } as unknown as MacSessionHost;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); }, sessions });
+  const post = (path: string, body: string | Uint8Array, headers: Record<string, string>) => app.fetch(new Request(`http://l${path}`, { method: "POST", headers, body }));
+  const octet = { ...auth, "content-type": "application/octet-stream" };
+
+  const ok = await post(`/sessions/dev-x/inbox/${NAME}`, new Uint8Array([1, 2, 3]), octet);
+  expect(ok.status).toBe(201);
+  expect(await ok.json()).toEqual({ path: `/sessions/dev-x/inbox/${NAME}` });
+  expect(saved).toEqual([["dev-x", NAME, [1, 2, 3]]]);
+
+  expect((await post(`/sessions/dev-x/inbox/${NAME}`, new Uint8Array([1]), { "content-type": "application/octet-stream" })).status).toBe(401);
+  expect((await post(`/sessions/dev-x/inbox/${NAME}`, "{}", { ...auth, "content-type": "application/json" })).status).toBe(415);
+
+  // A Request built in-process carries no Content-Length; a real client does, and that is what is refused unread.
+  const tooBig = 5 * 1024 * 1024 + 1;
+  const big = await post(`/sessions/dev-x/inbox/${NAME}`, new Uint8Array(tooBig), { ...octet, "content-length": String(tooBig) });
+  expect(big.status).toBe(413);
+  expect(await big.json()).toMatchObject({ code: "too-large" });
+  expect(saved.length).toBe(1);
+
+  const dup = await post(`/sessions/dev-full/inbox/${NAME}`, new Uint8Array([1]), octet);
+  expect(dup.status).toBe(409);
+  expect(await dup.json()).toEqual({ error: "already there", code: "exists" });
+
+  const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); } });
+  expect((await off.fetch(new Request(`http://l/sessions/dev-x/inbox/${NAME}`, { method: "POST", headers: octet, body: new Uint8Array([1]) }))).status).toBe(503);
+});
+
+test("POST /conversations/check needs the token and refuses a malformed body", async () => {
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); } });
+  const post = (body: string, headers: Record<string, string> = { authorization: "Bearer secret" }) =>
+    app.fetch(new Request("http://l/conversations/check", { method: "POST", headers, body }));
+  const sid = "11111111-2222-4333-8444-555555555555";
+  expect((await post(JSON.stringify({ agent: "claude", conversationId: sid }), {})).status).toBe(401);
+  for (const body of ["not json", "{}", JSON.stringify({ agent: "grok", conversationId: sid }), JSON.stringify({ agent: "codex", conversationId: sid })]) {
+    const r = await post(body);
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { code: string }).code).toBe("bad-request");
+  }
+  // The test config's home does not exist, so the Mac has no Claude conversation at all.
+  const r = await post(JSON.stringify({ agent: "claude", conversationId: sid }));
+  expect(r.status).toBe(200);
+  expect(await r.json()).toEqual({ found: false, reason: `the Claude conversation ${sid} is not on the Mac` });
+
+  const off = createListener(cfg, {} as Actions);
+  expect((await off.fetch(new Request("http://l/conversations/check", { method: "POST", headers: { authorization: "Bearer secret" }, body: "{}" }))).status).toBe(503);
 });

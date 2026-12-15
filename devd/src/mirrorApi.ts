@@ -2,7 +2,8 @@ import type { Context, Hono } from "hono";
 import type { MirrorResponse } from "../../shared/mirror";
 import type { LoggedEvent } from "../../shared/thread";
 import { SSE_PING_MS, sseFrame } from "./threadApi";
-import { macRefusal } from "./macGate";
+import { isMacSession } from "./macGate";
+import { MacOfflineError, MacUnavailableError } from "./macHost";
 import type { ThreadStore } from "./threadStore";
 import { MirrorSendRefused, type TranscriptMirror } from "./transcriptMirror";
 
@@ -19,13 +20,16 @@ function nonNegInt(raw: string): number | null {
  *  - `GET /api/sessions/:id/mirror` (afterSeq, beforeSeq, limit as for `/thread`) → MirrorResponse;
  *  - `GET /api/sessions/:id/mirror/stream`: the `/api/stream?session=` contract for the mirror's store (`thread-snapshot`
  *    on Last-Event-ID/afterSeq, then `thread` and `thread-notice`), plus `mirror` events with the MirrorInfo;
- *  - `POST /api/sessions/:id/mirror/messages` {text} → 202, 400 (a command, an empty text), 409 {error, message}. */
-export function registerMirrorRoutes(app: Hono, mirror: TranscriptMirror): void {
+ *  - `POST /api/sessions/:id/mirror/messages` {text} → 202, 400 (a command, an empty text), 409 {error, message};
+ *    a Mac session also 503 {error, code: "mac-offline" | "mac-unavailable"} before anything is typed.
+ *  A Mac session's chat reads and types into a pane on the owner's Mac: every route answers it 403 unless
+ *  `o.macTrusted` says the request comes from the owner's device, before anything asks the Mac. */
+export function registerMirrorRoutes(app: Hono, mirror: TranscriptMirror, o: { macTrusted?: (c: Context) => boolean } = {}): void {
   const session = (c: Context, id: string): Response | null => {
     const r = mirror.session(id);
     if (!("error" in r)) {
-      const refusal = macRefusal(r.s, "Chat view");
-      return refusal ? c.json({ error: refusal, code: "mac-session" }, 409) : null;
+      if (isMacSession(r.s) && o.macTrusted?.(c) !== true) return c.json({ error: "a Mac session's chat opens only from the dashboard or a trusted device" }, 403);
+      return null;
     }
     return c.json({ error: r.error }, r.error === "unknown-session" ? 404 : 409);
   };
@@ -76,6 +80,7 @@ export function registerMirrorRoutes(app: Hono, mirror: TranscriptMirror): void 
     }
     try { await mirror.send(id, body.text); }
     catch (e) {
+      if (e instanceof MacOfflineError || e instanceof MacUnavailableError) return c.json({ error: e.message, code: e.code }, 503);
       if (!(e instanceof MirrorSendRefused)) throw e;
       return e.status === 400 ? c.json({ error: e.message }, 400) : c.json({ error: e.code, message: e.message }, e.status);
     }

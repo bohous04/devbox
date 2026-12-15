@@ -91,3 +91,20 @@ test("an ended row is titled like a session row and says where it ran", () => {
 test("a transcript's images come from the ended session's archive", () => {
   expect(endedAttachmentUrl("dev-a-1", "/inbox/dev-a/0b4e.png")).toBe("/api/ended/dev-a-1/attachments/0b4e.png");
 });
+
+test("Continue in… on a Mac transcript offers Codex and disables the agents the Mac cannot run", () => {
+  const opts = continueAgentOptions(ended("e", 1, { runtime: "tmux", host: "mac" }));
+  expect(opts.find((o) => o.value === "codex")!.disabled).toBeNull();
+  expect(opts.filter((o) => o.value !== "codex").every((o) => o.disabled === "Mac sessions run Claude or Codex")).toBe(true);
+  // A Mac Codex transcript offers Claude.
+  expect(continueAgentOptions(ended("e", 1, { runtime: "tmux", host: "mac", agent: "codex" })).find((o) => o.value === "claude")!.disabled).toBeNull();
+});
+
+test("a Mac transcript's kept worktree is picked up by continue; the VPS note is unchanged", () => {
+  expect(keptWorktreeNote({ keptWorktree: "/work/notes-mac-1", keptWorktreeRemoved: false, host: "mac" }))
+    .toBe("Uncommitted work from this session was kept on the Mac at /work/notes-mac-1. Continuing picks it up there.");
+  expect(keptWorktreeNote({ keptWorktree: "/work/notes-mac-1", keptWorktreeRemoved: true, host: "mac" }))
+    .toBe("Uncommitted work from this session was kept at /work/notes-mac-1, since removed.");
+  expect(keptWorktreeNote({ keptWorktree: "/w/x", keptWorktreeRemoved: false, host: "vps" }))
+    .toBe("Uncommitted work from this session was kept on disk at /w/x. Continuing starts a new worktree without it.");
+});

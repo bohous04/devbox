@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { macTmuxName, type MacAgent, type MacEndResult, type MacProject, type MacProjectsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
-import { listSessions, updateSession } from "./db";
+import { macTmuxName, type MacAgent, type MacConversationCheck, type MacConversationFound, type MacEndResult, type MacInboxResult, type MacProject, type MacProjectsList, type MacStartContinue, type MacStartRequest, type MacStartResult, type MacSwitchRequest, type MacSwitchResult, type MacTranscriptRequest, type MacTypeRequest, type MacTypeResult } from "../../shared/macHost";
+import { listSessions, updateSession, type SessionRow } from "./db";
 import { isPlaneServer, macClaudeMcpConfig, macCodexMcpOverrides, macMcpServers, PLANE_DELETE_TOOLS } from "./claudeSetup";
 import { ListenerError, type ListenerClient } from "./listener";
 import { macOtelResourceAttributes } from "./sessions";
@@ -31,10 +31,12 @@ export interface MacOps {
   requireOnline(): void;
   ensureRepo(repo: string, cloneUrl: string): Promise<{ path: string; cloned: boolean }>;
   lease(agent: MacAgent, sessionId: string, label: string, project: string, repo: string): { accountId: string; label: string };
-  startRequest(x: { id: string; project: string; repo: string; repoPath: string; worktreeName: string; branch: string; agent: MacAgent; accountId: string; accountLabel: string; secret: string; prompt?: string }): MacStartRequest;
+  startRequest(x: { id: string; project: string; repo: string; repoPath: string; worktreeName: string; branch: string; agent: MacAgent; accountId: string; accountLabel: string; secret: string; prompt?: string; continue?: MacStartContinue }): MacStartRequest;
   start(req: MacStartRequest): Promise<MacStartResult>;
   end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult>;
   changes(id: string): Promise<string[] | null>;
+  /** Before a continue resumes: whether the Mac still has the ended session's conversation. */
+  conversation(req: MacConversationCheck): Promise<MacConversationFound>;
 }
 
 export interface MacHostDeps {
@@ -144,24 +146,10 @@ export class MacHost implements MacOps {
 
   startRequest(x: Parameters<MacOps["startRequest"]>[0]): MacStartRequest {
     const devdUrl = this.devdUrl();
-    const env = {
-      CLAUDE_CODE_ENABLE_TELEMETRY: "1",
-      OTEL_METRICS_EXPORTER: "otlp",
-      OTEL_EXPORTER_OTLP_PROTOCOL: "http/json",
-      OTEL_EXPORTER_OTLP_ENDPOINT: devdUrl,
-      OTEL_METRIC_EXPORT_INTERVAL: "10000",
-      OTEL_RESOURCE_ATTRIBUTES: macOtelResourceAttributes(x.id, x.project, x.repo, x.accountLabel),
-    };
+    const env = this.agentEnv(devdUrl, x.id, x.project, x.repo, x.accountLabel);
     const servers = this.d.mcpServers();
     let agentConfig: Pick<MacStartRequest, "claude" | "codex">;
-    if (x.agent === "claude") {
-      const mcpConfig = macClaudeMcpConfig(servers);
-      // The VPS blocks these with deny rules in the shared Claude settings, which a Mac session does not read.
-      const denyTools = Object.entries(macMcpServers(servers))
-        .filter(([, def]) => isPlaneServer((def as { args?: unknown }).args))
-        .flatMap(([name]) => PLANE_DELETE_TOOLS.map((t) => `mcp__${name}__${t}`));
-      agentConfig = { claude: { mcpConfig, denyTools } };
-    }
+    if (x.agent === "claude") agentConfig = { claude: this.claudeConfig(servers) };
     else {
       const { overrides, skipped } = macCodexMcpOverrides(servers);
       if (skipped.length) this.d.log?.(x.id, "mac-mcp-skipped", { names: skipped });
@@ -171,7 +159,37 @@ export class MacHost implements MacOps {
       id: x.id, repoPath: x.repoPath, worktreeName: x.worktreeName, branch: x.branch, agent: x.agent,
       accountId: x.accountId, secret: x.secret, devdUrl, env, ...agentConfig,
       ...(x.prompt !== undefined ? { prompt: x.prompt } : {}),
+      ...(x.continue !== undefined ? { continue: x.continue } : {}),
     };
+  }
+
+  private agentEnv(devdUrl: string, id: string, project: string, repo: string, accountLabel: string): Record<string, string> {
+    return {
+      CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+      OTEL_METRICS_EXPORTER: "otlp",
+      OTEL_EXPORTER_OTLP_PROTOCOL: "http/json",
+      OTEL_EXPORTER_OTLP_ENDPOINT: devdUrl,
+      OTEL_METRIC_EXPORT_INTERVAL: "10000",
+      OTEL_RESOURCE_ATTRIBUTES: macOtelResourceAttributes(id, project, repo, accountLabel),
+    };
+  }
+
+  private claudeConfig(servers: Record<string, unknown>): { mcpConfig: string; denyTools: string[] } {
+    const mcpConfig = macClaudeMcpConfig(servers);
+    // The VPS blocks these with deny rules in the shared Claude settings, which a Mac session does not read.
+    const denyTools = Object.entries(macMcpServers(servers))
+      .filter(([, def]) => isPlaneServer((def as { args?: unknown }).args))
+      .flatMap(([name]) => PLANE_DELETE_TOOLS.map((t) => `mcp__${name}__${t}`));
+    return { mcpConfig, denyTools };
+  }
+
+  /** The relaunched Claude gets what a start on `accountId` would send, so the MCP servers come from the vault. */
+  async switchAccount(s: SessionRow, accountId: string, accountLabel: string): Promise<MacSwitchResult> {
+    this.requireReady();
+    const req: MacSwitchRequest = {
+      accountId, env: this.agentEnv(this.devdUrl(), s.id, s.project, s.repo, accountLabel), claude: this.claudeConfig(this.d.mcpServers()),
+    };
+    return this.call(() => this.d.listener.macSwitchAccount(s.id, req));
   }
 
   ensureRepo(repo: string, cloneUrl: string): Promise<{ path: string; cloned: boolean }> {
@@ -183,6 +201,20 @@ export class MacHost implements MacOps {
   end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> { return this.call(() => this.d.listener.macEnd(id, o)); }
 
   changes(id: string): Promise<string[] | null> { return this.call(() => this.d.listener.macChanges(id)); }
+
+  conversation(req: MacConversationCheck): Promise<MacConversationFound> { return this.call(() => this.d.listener.macConversationCheck(req)); }
+
+  /** The chat mirror's and the composer's calls: refused with the reason while the Mac is known offline, before any request. */
+  async pane(id: string): Promise<unknown> { this.requireOnline(); return this.call(() => this.d.listener.macPane(id)); }
+
+  async transcript(req: MacTranscriptRequest): Promise<unknown> { this.requireOnline(); return this.call(() => this.d.listener.macTranscript(req)); }
+
+  async type(id: string, req: MacTypeRequest): Promise<MacTypeResult> { this.requireOnline(); return this.call(() => this.d.listener.macType(id, req)); }
+
+  async inboxImage(id: string, name: string, bytes: Uint8Array): Promise<MacInboxResult> {
+    this.requireOnline();
+    return this.call(() => this.d.listener.macInboxImage(id, name, bytes));
+  }
 
   projects(): Promise<MacProjectsList> { return this.call(() => this.d.listener.macProjects()); }
 

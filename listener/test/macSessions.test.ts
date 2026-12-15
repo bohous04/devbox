@@ -1,109 +1,18 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { beforeEach, describe, expect, test } from "bun:test";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { MacStartRequest } from "../../shared/macHost";
-import { loadListenerConfig, type MacConfig } from "../src/config";
 import { realRunner, type Runner } from "../src/git";
-import { loginShellPath, MacSessionHost } from "../src/macSessions";
+import { MacHostError } from "../src/git";
+import { CODEX_TITLE, loginShellPath } from "../src/macSessions";
+import {
+  callOpts, calls, cfg, claudeBin, claudePool, codexBin, codexPool, commandOf, envOf, fake, git, gitBin, host, launcher, makeHost, newSession, origin,
+  relay, relayCalls, repo, repoRoot, req, root, run, seed, SESSION_PATH, sessionsDir, tmp, tmuxBin, tmuxCalls, tmuxSessions, useMacHostFixture, wtRoot,
+} from "./helpers/macHostFixture";
 
-const repoRoot = resolve(import.meta.dir, "../..");
-const launcher = join(repoRoot, "listener", "bin", "mac-agent-launch.sh");
-const tmuxBin = "/fake/tmux", claudeBin = "/fake/claude", codexBin = "/fake/codex", gitBin = "git";
-const SESSION_PATH = "/opt/homebrew/bin:/usr/bin:/bin";
-const ENV = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"];
-const saved: Record<string, string | undefined> = {};
+useMacHostFixture();
 
-let tmp: string, root: string, seed: string, origin: string, repo: string, wtRoot: string, sessionsDir: string, claudePool: string, codexPool: string;
-let cfg: MacConfig, host: MacSessionHost;
-let calls: string[][], callOpts: (Parameters<Runner>[1])[], tmuxCalls: string[][];
-let tmuxSessions: Set<string>, tmuxFails: boolean, tmuxList: string | null, afterRun: ((cmd: string[]) => void) | null;
-
-const git = (cwd: string, ...args: string[]) => {
-  const r = Bun.spawnSync(["git", ...args], { cwd, env: process.env });
-  if (r.exitCode !== 0) throw new Error(r.stderr.toString());
-  return r.stdout.toString();
-};
-
-function fakeTmux(cmd: string[]) {
-  const ok = { code: 0, stdout: "", stderr: "" };
-  const target = () => cmd[cmd.indexOf("-t") + 1]!.replace(/^=/, "");
-  switch (cmd[4]) {
-    case "has-session": return tmuxSessions.has(target()) ? ok : { code: 1, stdout: "", stderr: `can't find session: ${target()}\n` };
-    case "new-session":
-      if (tmuxFails) return { code: 1, stdout: "", stderr: "create window failed\n" };
-      tmuxSessions.add(cmd[cmd.indexOf("-s") + 1]!);
-      return ok;
-    case "kill-session": tmuxSessions.delete(target()); return ok;
-    case "send-keys": return ok;
-    case "list-sessions":
-      return tmuxList === null ? { code: 1, stdout: "", stderr: "no server running on /private/tmp/tmux-501/devbox\n" } : { ...ok, stdout: tmuxList };
-  }
-  throw new Error(`unexpected tmux call: ${cmd.join(" ")}`);
-}
-
-const run: Runner = async (cmd, o) => {
-  calls.push(cmd); callOpts.push(o);
-  if (cmd[0] === tmuxBin) { tmuxCalls.push(cmd); return fakeTmux(cmd); }
-  if (cmd[0] === codexBin || cmd[0] === claudeBin || cmd[0] === "/bin/zsh") throw new Error(`must not run in tests: ${cmd.join(" ")}`);
-  const r = await realRunner(cmd, o);
-  afterRun?.(cmd);
-  return r;
-};
-
-const makeHost = (over: Partial<ConstructorParameters<typeof MacSessionHost>[0]> = {}) =>
-  new MacSessionHost({ cfg, run, repoRoot, now: () => new Date("2026-12-14T12:00:00Z"), sessionPath: async () => SESSION_PATH, ...over });
-
-beforeEach(() => {
-  tmp = realpathSync(mkdtempSync(join(tmpdir(), "mac-sess-")));
-  writeFileSync(join(tmp, "gitconfig"), "[user]\n\tname = T\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n");
-  for (const k of ENV) saved[k] = process.env[k];
-  process.env.GIT_CONFIG_GLOBAL = join(tmp, "gitconfig");
-  process.env.GIT_CONFIG_NOSYSTEM = "1";
-  root = join(tmp, "root"); mkdirSync(root);
-  seed = join(tmp, "seed"); mkdirSync(seed);
-  git(seed, "init", "-q"); git(seed, "commit", "-q", "--allow-empty", "-m", "one");
-  origin = join(tmp, "origin.git");
-  git(tmp, "clone", "-q", "--bare", seed, origin);
-  repo = join(root, "web");
-  git(tmp, "clone", "-q", origin, repo);
-  wtRoot = join(root, ".devbox-worktrees");
-  sessionsDir = join(tmp, "home", ".devbox", "sessions");
-  claudePool = join(tmp, "claude-pool"); mkdirSync(join(claudePool, "acc1"), { recursive: true });
-  codexPool = join(tmp, "codex-pool"); mkdirSync(join(codexPool, "acc1"), { recursive: true });
-  writeFileSync(join(codexPool, "acc1", "auth.json"), '{"tokens":{}}');
-  cfg = loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", join(tmp, "home")).mac;
-  Object.assign(cfg, { projectRoots: [root], worktreeRoot: wtRoot, sessionsDir, claudePoolDir: claudePool, codexPoolDir: codexPool,
-    tmuxBin, claudeBin, codexBin, gitBin });
-  calls = []; callOpts = []; tmuxCalls = [];
-  tmuxSessions = new Set(); tmuxFails = false; tmuxList = ""; afterRun = null;
-  host = makeHost();
-});
-afterEach(() => {
-  for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
-  rmSync(tmp, { recursive: true, force: true });
-});
-
-const req = (o: Partial<MacStartRequest> = {}): MacStartRequest => ({
-  id: "dev-lnrt-web-2", repoPath: repo, worktreeName: "web-2", branch: "session/web-2", agent: "claude", accountId: "acc1",
-  secret: "s".repeat(64), devdUrl: "http://100.64.0.1:4300", env: { OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-lnrt-web-2,devbox.host=mac" },
-  claude: { mcpConfig: '{"mcpServers":{}}', denyTools: [] }, ...o,
-});
-
-// new-session flags are pairs except -d; the command starts at the first word that is not a flag.
-function parseNewSession(t: string[]) {
-  const env: Record<string, string> = {};
-  let i = t.indexOf("new-session") + 1;
-  while (i < t.length && t[i]!.startsWith("-")) {
-    if (t[i] === "-d") { i++; continue; }
-    if (t[i] === "-e") { const kv = t[i + 1]!; env[kv.slice(0, kv.indexOf("="))] = kv.slice(kv.indexOf("=") + 1); }
-    i += 2;
-  }
-  return { env, command: t.slice(i) };
-}
-const envOf = (t: string[]) => parseNewSession(t).env;
-const commandOf = (t: string[]) => parseNewSession(t).command;
-const newSession = () => tmuxCalls.find((c) => c.includes("new-session"));
+const tip = () => git(repo, "rev-parse", "refs/heads/session/web-2").trim();
 
 test("start cuts a new --no-track branch from fetched origin/<default> into .devbox-worktrees/<name> and starts tmux <id> with the session env", async () => {
   git(seed, "commit", "-q", "--allow-empty", "-m", "two");
@@ -122,7 +31,7 @@ test("start cuts a new --no-track branch from fetched origin/<default> into .dev
   expect(t.slice(0, 9)).toEqual([tmuxBin, "-u", "-L", "devbox", "new-session", "-d", "-s", "dev-lnrt-web-2", "-c"]);
   expect(t.slice(9, 14)).toEqual([join(wtRoot, "web-2"), "-x", "200", "-y", "50"]);
   expect(envOf(t)).toMatchObject({ CLAUDE_CONFIG_DIR: join(claudePool, "acc1"), DEVD_SESSION_ID: "dev-lnrt-web-2", DEVD_URL: "http://100.64.0.1:4300",
-    DEVBOX_SESSION_SECRET: "s".repeat(64), CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS: "1", PATH: SESSION_PATH,
+    DEVBOX_SESSION_SECRET: "s".repeat(64), CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS: "1", PATH: `${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}`,
     OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-lnrt-web-2,devbox.host=mac" });
   expect(envOf(t).CODEX_HOME).toBeUndefined();
   expect(envOf(t).LANG).toBeTruthy();
@@ -132,7 +41,7 @@ test("start cuts a new --no-track branch from fetched origin/<default> into .dev
   expect(statSync(join(sessionsDir, "dev-lnrt-web-2", "settings.json")).mode & 0o777).toBe(0o600);
   expect(statSync(join(sessionsDir, "dev-lnrt-web-2", "session.json")).mode & 0o777).toBe(0o600);
   expect(JSON.parse(readFileSync(join(sessionsDir, "dev-lnrt-web-2", "session.json"), "utf8"))).toEqual({ id: "dev-lnrt-web-2", repoPath: repo,
-    worktree: join(wtRoot, "web-2"), branch: "session/web-2", tmux: "dev-lnrt-web-2", agent: "claude", accountId: "acc1" });
+    worktree: join(wtRoot, "web-2"), branch: "session/web-2", tmux: "dev-lnrt-web-2", agent: "claude", accountId: "acc1", devdUrl: "http://100.64.0.1:4300" });
   const settings = JSON.parse(readFileSync(join(sessionsDir, "dev-lnrt-web-2", "settings.json"), "utf8"));
   expect(settings.hooks.Stop[0].hooks[0].command).toBe(`'${repoRoot}/image/vendor/devd-hooks/devd-hook.sh' stop`);
   expect(settings.env).toEqual({ OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-lnrt-web-2,devbox.host=mac" });
@@ -273,7 +182,7 @@ test("start refuses unsafe names, an unknown agent, a missing agent block and en
     { branch: "session/../main" }, { branch: "session web" }, { branch: "-delete" }, { accountId: "../acc1" },
     { agent: "grok" as never }, { claude: undefined }, { claude: { mcpConfig: "{}" } as never }, { claude: { mcpConfig: "{}", denyTools: [5] } as never },
     { branch: "main" }, { branch: "feature/x" }, { agent: "codex", claude: undefined }, { secret: "" }, { devdUrl: 5 as never },
-    { env: { DEVD_SESSION_ID: "dev-other" } }, { env: { PATH: "/tmp/evil" } }, { env: { "A=B": "1" } }, { env: { X: 1 as never } }, { prompt: 5 as never },
+    { env: { DEVD_SESSION_ID: "dev-other" } }, { env: { PATH: "/tmp/evil" } }, { env: { SRV_AGENT_SOCK: "x" } }, { env: { "A=B": "1" } }, { env: { X: 1 as never } }, { prompt: 5 as never },
   ];
   for (const b of bad) await expect(host.start(req(b))).rejects.toMatchObject({ status: 400, code: "bad-request" });
   expect(calls.some((c) => c.includes("fetch"))).toBe(false);
@@ -302,7 +211,7 @@ test("a leftover session dir refuses (session-exists) and is left alone", async 
 });
 
 test("a tmux failure rolls back worktree, branch and session dir", async () => {
-  tmuxFails = true;
+  fake.tmuxFails = true;
   await expect(host.start(req())).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
   expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
   expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("");
@@ -313,7 +222,7 @@ test("a tmux failure rolls back worktree, branch and session dir", async () => {
 test("a rollback puts a set-aside branch back under its name", async () => {
   git(repo, "branch", "session/web-2");
   const before = git(repo, "rev-parse", "session/web-2");
-  tmuxFails = true;
+  fake.tmuxFails = true;
   await expect(host.start(req())).rejects.toMatchObject({ code: "tmux-failed" });
   expect(git(repo, "rev-parse", "session/web-2")).toBe(before);
   expect(git(repo, "branch", "--list", "ended/*").trim()).toBe("");
@@ -328,7 +237,7 @@ test("a session PATH that cannot be read refuses and rolls back; a configured se
   cfg.sessionPath = "/custom/bin:/usr/bin";
   const configured = makeHost({ sessionPath: async () => { throw new Error("must not be read"); } });
   await configured.start(req());
-  expect(envOf(newSession()!).PATH).toBe("/custom/bin:/usr/bin");
+  expect(envOf(newSession()!).PATH).toBe(`${join(repoRoot, "listener", "session-bin")}:/custom/bin:/usr/bin`);
 });
 
 test("loginShellPath reads PATH from a zsh login shell and refuses an empty one", async () => {
@@ -342,7 +251,7 @@ test("loginShellPath reads PATH from a zsh login shell and refuses an empty one"
 
 test("an aborted request rolls back before the agent starts", async () => {
   const ac = new AbortController();
-  afterRun = (cmd) => { if (cmd.includes("worktree") && cmd.includes("add")) ac.abort(); };
+  fake.afterRun = (cmd) => { if (cmd.includes("worktree") && cmd.includes("add")) ac.abort(); };
   await expect(host.start(req(), ac.signal)).rejects.toMatchObject({ code: "aborted" });
   expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
   expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("");
@@ -362,7 +271,7 @@ test("codex: CODEX_HOME is the pool profile, devd hooks are seeded there, MCP go
   expect(envOf(t).CODEX_HOME).toBe(join(codexPool, "acc1"));
   expect(envOf(t).CLAUDE_CONFIG_DIR).toBeUndefined();
   expect(envOf(t).CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS).toBeUndefined();
-  expect(commandOf(t)).toEqual(["/bin/sh", launcher, codexBin, "-c", "check_for_update_on_startup=false",
+  expect(commandOf(t)).toEqual(["/bin/sh", launcher, codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE,
     "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "-c", 'mcp_servers.plane={command="uvx"}', "--", "fix the build"]);
   const hooks = JSON.parse(readFileSync(join(codexPool, "acc1", "hooks.json"), "utf8")).hooks;
   expect(hooks.Stop[0].hooks[0].command).toContain("/image/vendor/devd-hooks/devd-hook.sh stop");
@@ -424,10 +333,10 @@ test("a devd hook that is not executable refuses a Claude or Codex start (hooks-
 });
 
 test("list returns dev-* sessions of the devbox socket only, [] when no server runs", async () => {
-  tmuxList = "dev-mac-notes\nother\ndev-lnrt-web-2\n";
+  fake.tmuxList = "dev-mac-notes\nother\ndev-lnrt-web-2\n";
   expect(await host.list()).toEqual({ sessions: [{ id: "dev-mac-notes", tmux: "dev-mac-notes" }, { id: "dev-lnrt-web-2", tmux: "dev-lnrt-web-2" }] });
   expect(tmuxCalls.at(-1)).toEqual([tmuxBin, "-u", "-L", "devbox", "list-sessions", "-F", "#{session_name}"]);
-  tmuxList = null; // exit 1 "no server running on …"
+  fake.tmuxList = null; // exit 1 "no server running on …"
   expect(await host.list()).toEqual({ sessions: [] });
 });
 
@@ -471,7 +380,7 @@ test("end clears the registration of a gone worktree also when the worktree root
   await h.start(req());
   rmSync(join(wtRoot, "web-2"), { recursive: true, force: true });
   expect(git(repo, "worktree", "list", "--porcelain")).toContain(join(wtRoot, "web-2"));
-  expect(await h.end("dev-lnrt-web-2", { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+  expect(await h.end("dev-lnrt-web-2", { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: tip() });
   expect(git(repo, "worktree", "list", "--porcelain")).not.toContain("web-2");
 });
 
@@ -483,7 +392,50 @@ describe("end, changes, copyModeCancel", () => {
   beforeEach(async () => {
     await host.start(req());
     wt = join(wtRoot, "web-2");
-    tmuxCalls = [];
+    tmuxCalls.length = 0;
+  });
+
+  test("end reports the commit the session's branch ended on", async () => {
+    git(wt, "commit", "-q", "--allow-empty", "-m", "work");
+    const head = git(repo, "rev-parse", "refs/heads/session/web-2").trim();
+    expect(head).not.toBe(git(origin, "rev-parse", "main").trim());
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head });
+  });
+
+  test("a commit made while tmux is being stopped is the head that is reported", async () => {
+    const racing = makeHost({ run: async (cmd, o) => {
+      const r = await run(cmd, o);
+      if (cmd[0] === tmuxBin && cmd[4] === "kill-session") git(wt, "commit", "-q", "--allow-empty", "-m", "late");
+      return r;
+    } });
+    const r = await racing.end(id, { force: false, keepWorktree: false });
+    expect(r.head).toBe(git(repo, "rev-parse", "refs/heads/session/web-2").trim());
+  });
+
+  test("end of a session whose branch is gone reports head null", async () => {
+    git(repo, "worktree", "remove", "--force", wt);
+    git(repo, "branch", "-D", "session/web-2");
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: null });
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("end of a session whose repo folder is gone still succeeds with head null", async () => {
+    rmSync(wt, { recursive: true, force: true });
+    const moved = repo + "-moved";
+    renameSync(repo, moved);
+    try {
+      expect(await host.end(id, { force: true, keepWorktree: false })).toEqual({ keptWorktree: null, head: null });
+      expect(existsSync(join(sessionsDir, id))).toBe(false);
+    } finally { renameSync(moved, repo); }
+  });
+
+  test("a git failure reading the head is a retryable 500 git-failed that leaves the session dir", async () => {
+    const failing = makeHost({ run: async (cmd, o) => (cmd.includes("rev-parse") && cmd.includes("--verify")
+      ? { code: 128, stdout: "", stderr: "fatal: bad\n" } : run(cmd, o)) });
+    await expect(failing.end(id, { force: false, keepWorktree: false })).rejects.toMatchObject({ status: 500, code: "git-failed" });
+    expect(existsSync(wt)).toBe(true);
+    expect(existsSync(join(sessionsDir, id))).toBe(true);
+    expect(await host.end(id, { force: false, keepWorktree: false })).toMatchObject({ keptWorktree: null });
   });
 
   test("end refuses uncommitted changes with the file list and changes nothing", async () => {
@@ -495,14 +447,14 @@ describe("end, changes, copyModeCancel", () => {
   });
 
   test("end of a clean session kills tmux, removes the worktree and keeps the branch", async () => {
-    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: tip() });
     expect(existsSync(wt)).toBe(false);
     expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("session/web-2");
   });
 
   test("end with force kills tmux, removes the worktree, keeps the branch and removes the session dir", async () => {
     writeFileSync(join(wt, "a.txt"), "x");
-    expect(await host.end(id, { force: true, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(await host.end(id, { force: true, keepWorktree: false })).toEqual({ keptWorktree: null, head: tip() });
     expect(killed()).toEqual([[tmuxBin, "-u", "-L", "devbox", "kill-session", "-t", "=" + id]]);
     expect(existsSync(wt)).toBe(false);
     expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("session/web-2");
@@ -511,22 +463,22 @@ describe("end, changes, copyModeCancel", () => {
 
   test("end with keepWorktree keeps a dirty worktree and says where", async () => {
     writeFileSync(join(wt, "a.txt"), "x");
-    expect(await host.end(id, { force: false, keepWorktree: true })).toEqual({ keptWorktree: wt });
+    expect(await host.end(id, { force: false, keepWorktree: true })).toEqual({ keptWorktree: wt, head: tip() });
     expect(existsSync(join(wt, "a.txt"))).toBe(true);
     expect(killed().length).toBe(1);
     expect(existsSync(join(sessionsDir, id))).toBe(false);
   });
 
-  test("end is idempotent: no session dir, no tmux -> {keptWorktree:null} and no kill", async () => {
+  test("end is idempotent: no session dir, no tmux -> {keptWorktree:null, head:null} and no kill", async () => {
     await host.end(id, { force: true, keepWorktree: false });
-    tmuxCalls = [];
-    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    tmuxCalls.length = 0;
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: null });
     expect(killed()).toEqual([]);
   });
 
   test("end with no session.json but a live tmux session kills it", async () => {
     tmuxSessions.add("dev-orphan-1");
-    expect(await host.end("dev-orphan-1", { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(await host.end("dev-orphan-1", { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: null });
     expect(killed()).toEqual([[tmuxBin, "-u", "-L", "devbox", "kill-session", "-t", "=dev-orphan-1"]]);
     expect(tmuxSessions.has("dev-orphan-1")).toBe(false);
   });
@@ -547,7 +499,7 @@ describe("end, changes, copyModeCancel", () => {
 
   test("end of a session whose worktree folder is already gone clears git's registration, so the next start on the slot works", async () => {
     rmSync(wt, { recursive: true, force: true });
-    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: tip() });
     expect(git(repo, "worktree", "list", "--porcelain")).not.toContain(wt);
     expect(existsSync(join(sessionsDir, id))).toBe(false);
     const r = await host.start(req());
@@ -557,7 +509,7 @@ describe("end, changes, copyModeCancel", () => {
   test("end of a session whose worktree is gone and no longer registered (pruned by the owner) still ends", async () => {
     rmSync(wt, { recursive: true, force: true });
     git(repo, "worktree", "prune");
-    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null });
+    expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: tip() });
     expect(existsSync(join(sessionsDir, id))).toBe(false);
   });
 
@@ -569,7 +521,7 @@ describe("end, changes, copyModeCancel", () => {
 
   test("end waits for an in-flight start of the same id and removes what it made", async () => {
     await host.end(id, { force: true, keepWorktree: false });
-    tmuxCalls = [];
+    tmuxCalls.length = 0;
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     let reached!: () => void;
@@ -586,19 +538,40 @@ describe("end, changes, copyModeCancel", () => {
     expect(ended).toBe(false);
     release();
     await started;
-    expect(await end).toEqual({ keptWorktree: null });
+    expect(await end).toEqual({ keptWorktree: null, head: tip() });
     expect(tmuxSessions.has(id)).toBe(false);
     expect(existsSync(wt)).toBe(false);
     expect(existsSync(join(sessionsDir, id))).toBe(false);
   });
 
+  test("a start of an id whose end is running is refused (end-in-progress)", async () => {
+    const end = host.end(id, { force: true, keepWorktree: false });
+    await expect(host.start(req())).rejects.toMatchObject({ status: 409, code: "end-in-progress" });
+    expect(await end).toEqual({ keptWorktree: null, head: tip() });
+    expect(tmuxCalls.some((c) => c[4] === "new-session")).toBe(false);
+  });
+
+  test("two ends of the same id run one after the other: the second finds the session already ended", async () => {
+    const from = calls.length;
+    const [first, second] = await Promise.all([host.end(id, { force: true, keepWorktree: false }), host.end(id, { force: true, keepWorktree: false })]);
+    expect(first).toEqual({ keptWorktree: null, head: tip() });
+    expect(second).toEqual({ keptWorktree: null, head: null });
+    expect(killed()).toHaveLength(1);
+    // The second asked tmux only after the first had removed the worktree.
+    const ended = calls.slice(from);
+    const removed = ended.findIndex((c) => c.includes("worktree") && c.includes("remove"));
+    const asked = ended.findIndex((c) => c[0] === tmuxBin && c[4] === "has-session");
+    expect(removed).toBeGreaterThan(-1);
+    expect(asked).toBeGreaterThan(removed);
+  });
+
   test("end after an in-flight start that failed still ends cleanly", async () => {
     await host.end(id, { force: true, keepWorktree: false });
-    tmuxFails = true;
+    fake.tmuxFails = true;
     const started = host.start(req());
     const end = host.end(id, { force: false, keepWorktree: false });
     await expect(started).rejects.toMatchObject({ code: "tmux-failed" });
-    expect(await end).toEqual({ keptWorktree: null });
+    expect(await end).toEqual({ keptWorktree: null, head: null });
   });
 
   test("changes lists porcelain entries, [] when clean, null when git fails", async () => {
@@ -620,5 +593,218 @@ describe("end, changes, copyModeCancel", () => {
     expect(last()).toEqual([tmuxBin, "-u", "-L", "devbox", "send-keys", "-t", "=web-dev-mac-notes-3", "-X", "cancel"]);
     await expect(host.copyModeCancel(id, "main; kill-server")).rejects.toMatchObject({ status: 400 });
     await expect(host.copyModeCancel(id, "-t")).rejects.toMatchObject({ status: 400 });
+  });
+});
+
+test("a Claude start links the profile's projects to the shared dir when it has none", async () => {
+  await host.start(req({ agent: "claude", accountId: "acc1" }));
+  expect(readlinkSync(join(claudePool, "acc1", "projects"))).toBe(cfg.claudeProjectsDir);
+  expect(statSync(cfg.claudeProjectsDir).isDirectory()).toBe(true);
+});
+
+test("a profile whose projects already links to the shared dir starts unchanged", async () => {
+  mkdirSync(cfg.claudeProjectsDir, { recursive: true });
+  const link = join(claudePool, "acc1", "projects");
+  symlinkSync(cfg.claudeProjectsDir, link);
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).resolves.toMatchObject({ tmux: "dev-lnrt-web-2" });
+  expect(lstatSync(link).isSymbolicLink()).toBe(true);
+  expect(readlinkSync(link)).toBe(cfg.claudeProjectsDir);
+});
+
+test("a link to a shared dir that does not exist yet is not read as absent: the dir is created and the link kept", async () => {
+  const link = join(claudePool, "acc1", "projects");
+  symlinkSync(cfg.claudeProjectsDir, link);
+  expect(existsSync(cfg.claudeProjectsDir)).toBe(false);
+  await host.start(req({ agent: "claude", accountId: "acc1" }));
+  expect(statSync(cfg.claudeProjectsDir).isDirectory()).toBe(true);
+  expect(readlinkSync(link)).toBe(cfg.claudeProjectsDir);
+});
+
+test("a profile with its own projects directory, or a link elsewhere, refuses the start and creates nothing", async () => {
+  const link = join(claudePool, "acc1", "projects");
+  const message = `${link} must be a link to ${cfg.claudeProjectsDir}, so a conversation survives an account switch: move what it holds there, then ln -s ${cfg.claudeProjectsDir} ${link} (docs/mac.md, section 8)`;
+  mkdirSync(link);
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).rejects.toMatchObject({ status: 409, code: "profile-projects", message });
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+  expect(existsSync(join(sessionsDir, "dev-lnrt-web-2"))).toBe(false);
+  expect(tmuxCalls.some((c) => c.includes("new-session"))).toBe(false);
+  rmSync(link, { recursive: true });
+  const elsewhere = join(tmp, "elsewhere"); mkdirSync(elsewhere);
+  symlinkSync(elsewhere, link);
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).rejects.toMatchObject({ status: 409, code: "profile-projects", message });
+  expect(readlinkSync(link)).toBe(elsewhere);
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+  rmSync(link);
+  symlinkSync(join(tmp, "gone"), link); // dangling, and not the shared dir
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).rejects.toMatchObject({ status: 409, code: "profile-projects", message });
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+});
+
+test("a projects link that cannot be resolved for another reason than a dangling target refuses with fs-failed naming the link", async () => {
+  const link = join(claudePool, "acc1", "projects");
+  mkdirSync(cfg.claudeProjectsDir, { recursive: true });
+  symlinkSync(link, link); // a loop: realpath fails with ELOOP
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).rejects.toMatchObject({ status: 500, code: "fs-failed", message: expect.stringContaining(`${link} could not be resolved`) });
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+});
+
+test("codex starts with its thread id in the terminal title", async () => {
+  await host.start(req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } }));
+  expect(commandOf(newSession()!).slice(0, 7)).toEqual(["/bin/sh", launcher, codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE]);
+  expect(CODEX_TITLE).toBe('tui.terminal_title=["activity","project-name","thread-id"]');
+});
+
+test("session() returns the recorded agent and account; null without a session dir; an unreadable one throws", async () => {
+  await host.start(req());
+  expect(host.session("dev-lnrt-web-2")).toEqual({ repoPath: repo, worktree: join(wtRoot, "web-2"), branch: "session/web-2", agent: "claude", accountId: "acc1" });
+  expect(host.session("dev-none")).toBeNull();
+  expect(() => host.session("../x")).toThrow(/not a Mac session id/);
+  const file = join(sessionsDir, "dev-lnrt-web-2", "session.json");
+  const rec = JSON.parse(readFileSync(file, "utf8"));
+  const { branch, ...withoutBranch } = rec;
+  writeFileSync(file, JSON.stringify(withoutBranch));
+  expect(() => host.session("dev-lnrt-web-2")).toThrow(expect.objectContaining({ status: 500, code: "session-unreadable", message: expect.stringContaining("branch is missing") }));
+  writeFileSync(file, JSON.stringify({ ...rec, branch }));
+  delete rec.agent;
+  writeFileSync(file, JSON.stringify(rec));
+  expect(() => host.session("dev-lnrt-web-2")).toThrow(expect.objectContaining({ status: 500, code: "session-unreadable" }));
+});
+
+describe("saveInboxImage", () => {
+  const id = "dev-lnrt-web-2";
+  const NAME = "0f8fad5b-d9cb-469f-a165-70867728950e.png";
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  beforeEach(async () => { await host.start(req()); });
+
+  test("an inbox image lands in the session's own dir, 0600 inside a 0700 inbox, and its Mac path comes back", () => {
+    const r = host.saveInboxImage(id, NAME, PNG);
+    expect(r).toEqual({ path: join(sessionsDir, id, "inbox", NAME) });
+    expect(statSync(join(sessionsDir, id, "inbox")).mode & 0o777).toBe(0o700);
+    expect(statSync(r.path).mode & 0o777).toBe(0o600);
+    expect(readFileSync(r.path)).toEqual(Buffer.from(PNG));
+  });
+
+  test("refuses an unknown session, a name that is not <uuid>.<png|jpg|webp|gif>, an empty or over-5-MB body, and a second write of the same name", () => {
+    expect(() => host.saveInboxImage("dev-none", NAME, PNG)).toThrow(expect.objectContaining({ status: 404, code: "no-session" }));
+    for (const bad of ["../x.png", "a.png", NAME.replace(".png", ".svg")]) {
+      expect(() => host.saveInboxImage(id, bad, PNG)).toThrow(expect.objectContaining({ status: 400, code: "bad-request" }));
+    }
+    expect(() => host.saveInboxImage(id, NAME, new Uint8Array(0))).toThrow(expect.objectContaining({ status: 400, code: "bad-request" }));
+    expect(() => host.saveInboxImage(id, NAME, new Uint8Array(5 * 1024 * 1024 + 1))).toThrow(expect.objectContaining({ status: 413, code: "too-large" }));
+    expect(existsSync(join(sessionsDir, id, "inbox"))).toBe(false);
+    host.saveInboxImage(id, NAME, PNG);
+    expect(() => host.saveInboxImage(id, NAME, PNG)).toThrow(expect.objectContaining({ status: 409, code: "exists" }));
+    expect(readFileSync(join(sessionsDir, id, "inbox", NAME))).toEqual(Buffer.from(PNG));
+  });
+
+  test("a symlink where the inbox belongs refuses with fs-failed and writes nothing through it", () => {
+    const elsewhere = join(tmp, "elsewhere"); mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(sessionsDir, id, "inbox"));
+    expect(() => host.saveInboxImage(id, NAME, PNG)).toThrow(expect.objectContaining({ status: 500, code: "fs-failed" }));
+    expect(existsSync(join(elsewhere, NAME))).toBe(false);
+  });
+
+  test("a filesystem error comes out as a MacHostError, not a raw throw", () => {
+    writeFileSync(join(sessionsDir, id, "inbox"), "a file, not a directory");
+    expect(() => host.saveInboxImage(id, NAME, PNG)).toThrow(expect.objectContaining({ status: 500, code: "fs-failed" }));
+  });
+
+  test("end removes the inbox with the session dir", async () => {
+    host.saveInboxImage(id, NAME, PNG);
+    await host.end(id, { force: true, keepWorktree: false });
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+});
+
+describe("the ssh relay follows the session", () => {
+  const id = "dev-lnrt-web-2";
+
+  test("a start opens the session's ssh relay and gives the agent its socket and srv on PATH, leaving SSH_AUTH_SOCK alone", async () => {
+    await host.start(req({ agent: "claude" }));
+    expect(relayCalls).toEqual([["open", id, "http://100.64.0.1:4300"]]);
+    const env = envOf(newSession()!);
+    expect(env.SRV_AGENT_SOCK).toBe(join(sessionsDir, id, "ssh-agent.sock"));
+    expect(env.PATH).toBe(`${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}`);
+    expect(env).not.toHaveProperty("SSH_AUTH_SOCK");
+    expect(JSON.parse(readFileSync(join(sessionsDir, id, "session.json"), "utf8")).devdUrl).toBe("http://100.64.0.1:4300");
+  });
+
+  test("the tmux client of a start runs with the session's PATH: tmux gives the pane its client's PATH, not -e PATH", async () => {
+    await host.start(req());
+    expect(callOpts[calls.indexOf(newSession()!)]!.env).toEqual({ PATH: `${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}` });
+  });
+
+  test("the session dir is 0700 when the relay opens", async () => {
+    let mode = 0;
+    const open = relay.open;
+    const h = makeHost({ relay: { ...relay, open: (i, u) => { mode = statSync(join(sessionsDir, i)).mode & 0o777; open(i, u); } } });
+    await h.start(req());
+    expect(mode).toBe(0o700);
+  });
+
+  test("a start that fails after the relay opened closes it", async () => {
+    fake.tmuxFails = true;
+    await expect(host.start(req())).rejects.toMatchObject({ code: "tmux-failed" });
+    expect(relayCalls).toEqual([["open", id, "http://100.64.0.1:4300"], ["close", id]]);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("a relay that cannot open refuses the start with its reason and rolls back", async () => {
+    fake.relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
+    await expect(host.start(req())).rejects.toMatchObject({ status: 409, code: "socket-path-too-long" });
+    expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+    expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("");
+    expect(newSession()).toBeUndefined();
+  });
+
+  test("end closes the relay before removing the session dir", async () => {
+    await host.start(req());
+    relayCalls.length = 0;
+    const dirThere: boolean[] = [];
+    fake.relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, id))); };
+    await host.end(id, { force: true, keepWorktree: false });
+    expect(relayCalls).toEqual([["close", id]]);
+    expect(dirThere).toEqual([true]);
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("end of a session with no session.json closes the relay before removing its dir", async () => {
+    mkdirSync(join(sessionsDir, "dev-orphan-1"), { recursive: true });
+    const dirThere: boolean[] = [];
+    fake.relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, "dev-orphan-1"))); };
+    await host.end("dev-orphan-1", { force: false, keepWorktree: false });
+    expect(relayCalls).toEqual([["close", "dev-orphan-1"]]);
+    expect(dirThere).toEqual([true]);
+    expect(existsSync(join(sessionsDir, "dev-orphan-1"))).toBe(false);
+  });
+
+  test("SRV_AGENT_SOCK from devd's env is refused", async () => {
+    await expect(host.start(req({ env: { SRV_AGENT_SOCK: "x" } }))).rejects.toMatchObject({ status: 400, code: "bad-request" });
+    expect(relayCalls).toEqual([]);
+  });
+
+  test("restoreRelays opens every recorded session and names the ones it skips", () => {
+    const put = (name: string, text: string | null) => {
+      mkdirSync(join(sessionsDir, name), { recursive: true });
+      if (text !== null) writeFileSync(join(sessionsDir, name, "session.json"), text);
+    };
+    put("dev-a", JSON.stringify({ devdUrl: "http://100.64.0.1:4300" }));
+    put("dev-b", JSON.stringify({ id: "dev-b" }));
+    put("dev-c", "{ not json");
+    put("notes", JSON.stringify({ devdUrl: "http://100.64.0.1:4300" }));
+    expect(host.restoreRelays()).toEqual({ opened: ["dev-a"], skipped: [
+      { id: "dev-b", reason: "started before srv was available on the Mac: srv needs a new session" },
+      { id: "dev-c", reason: expect.stringContaining("is unreadable") },
+    ] });
+    expect(relayCalls).toEqual([["open", "dev-a", "http://100.64.0.1:4300"]]);
+  });
+
+  test("restoreRelays names a session whose relay cannot open, and has nothing to do without a sessions dir", () => {
+    expect(host.restoreRelays()).toEqual({ opened: [], skipped: [] });
+    mkdirSync(join(sessionsDir, "dev-a"), { recursive: true });
+    writeFileSync(join(sessionsDir, "dev-a", "session.json"), JSON.stringify({ devdUrl: "http://100.64.0.1:4300" }));
+    fake.relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
+    expect(host.restoreRelays()).toEqual({ opened: [], skipped: [{ id: "dev-a", reason: "the socket path is too long" }] });
   });
 });

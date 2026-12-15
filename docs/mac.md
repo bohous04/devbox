@@ -206,6 +206,25 @@ another address and gets 403, add that address to `DEVD_APPROVAL_ALLOW` (see
 [configuration.md](configuration.md)). `DEVD_SSH_APPROVAL=off` disables the gate as a
 break-glass. The dashboard then shows a red banner.
 
+**Mac sessions.** A request from a Mac session is approved in the Mac dialog, on the iPhone or in
+the dashboard. The Mac app's Approve button, and any approve call from the Mac's own addresses
+(the IP in `DEVD_LISTENER_URL` plus `DEVD_MAC_ADDRS`), get 403 `mac-self-approval`. A dashboard
+opened on the Mac over the tailnet counts as the Mac; over the Cloudflare tunnel it does not.
+Scope grants do not cover Mac sessions: every Mac `srv` without its own live grant asks.
+
+Deploy requirement: `DEVD_LISTENER_URL` must carry an IP, or `DEVD_MAC_ADDRS` must be set. It
+takes single IP addresses, comma-separated; a CIDR range is not accepted. devd cannot tell the
+Mac's address in two cases: `DEVD_LISTENER_URL` holds a hostname and `DEVD_MAC_ADDRS` is unset, or
+a `DEVD_MAC_ADDRS` entry is not a valid IP address (any invalid entry spoils the whole list). It
+then fails closed: a Mac session's requests are refused from every address, the iPhone and the
+dashboard included. SSH requests can still be approved in the Mac dialog; operations and
+production SQL have no Mac dialog, so they cannot be approved at all until the address is
+configured. devd logs a warning at startup in that case.
+
+The guard stops accidental self-approval, not a determined agent: the Mac is trusted and treated
+as single-owner. For example, `srv` passes the session secret to curl as a header on its command
+line, which other local users of the Mac can see in `ps` while curl runs.
+
 ## 8. Mac sessions
 
 devd can run a Claude Code or Codex session in tmux on this Mac instead of in a container on
@@ -225,9 +244,11 @@ key has a default and every path must be absolute:
 | `worktreeRoot` | `~/My-Repositories/.devbox-worktrees` |
 | `sessionsDir` | `~/.devbox/sessions` (one `<id>/` per session, mode 0700, removed on end) |
 | `claudePoolDir` | `~/.claude-pool/accounts` |
+| `claudeProjectsDir` | `~/.claude/projects` (the one transcripts folder every Claude pool profile's `projects` links to) |
 | `codexPoolDir` | `~/.codex-pool/accounts` |
 | `tmuxBin`, `claudeBin`, `codexBin` | `/opt/homebrew/bin/tmux`, `…/claude`, `…/codex` |
 | `gitBin`, `pythonBin` | `/usr/bin/git`, `/usr/bin/python3` |
+| `psBin`, `lsofBin` | `/bin/ps`, `/usr/sbin/lsof` |
 | `tmuxSocket` | `devbox` |
 | `claudeSettingsBase` | `~/.claude/settings.json` (the session settings start from it, without its hooks) |
 | `disabledPlugins` | `["warp@claude-code-warp"]`; add every plugin whose MCP servers read secrets from a wrapper (the vault MCP config replaces them) |
@@ -250,6 +271,12 @@ on an account that has no profile here is refused with the account named.
   login in the Keychain, so the listener can only check that the profile folder exists. A folder
   that was never logged in starts the session at Claude's login prompt; it never runs on another
   account.
+
+  The first Claude start on a profile links its `projects` to `claudeProjectsDir` (creating
+  that folder), so a conversation stays readable after an account switch. A profile that already
+  has its own `projects` folder, or a link elsewhere, is refused with `profile-projects`; the
+  listener never moves anything. Move what the folder holds into `claudeProjectsDir`, remove it,
+  then `ln -s <claudeProjectsDir> ~/.claude-pool/accounts/<id>/projects`.
 - Codex:
 
       CODEX_HOME=~/.codex-pool/accounts/<id> codex login
@@ -258,9 +285,77 @@ on an account that has no profile here is refused with the account named.
   default Codex account id is `default`. A profile without a non-empty `auth.json` is refused.
   Each start writes the devd hooks into the profile's `hooks.json`.
 
+**Session id length.** The session's ssh-agent socket path (`<sessionsDir>/<id>/ssh-agent.sock`) must fit macOS's 103-byte limit, so a very long project or repository name (an id over about 55 bytes with the default `sessionsDir`) refuses the start with `socket-path-too-long`: use a shorter name.
+
 **tmux.** Sessions run on their own tmux socket, apart from your own tmux:
 `tmux -L devbox ls` lists them, `tmux -L devbox attach -t <id>` attaches. When the agent exits,
 the pane stays open as a login shell.
+
+### Chat, images and paste
+
+- The Chat tab works for Mac sessions on every client (the Mac app, the iPhone, the dashboard).
+- Images attached in the composer are stored under `~/.devbox/sessions/<id>/inbox/` on the Mac and
+  removed when the session ends; the agent is sent that path.
+- In the Mac app's Terminal tab, after "Take control", Ctrl+V pastes a screenshot into the agent
+  (Claude Code reads the pasteboard itself). The app also sends Cmd+V as Ctrl+V when the pasteboard
+  holds only an image. This works when the app runs on the same Mac as the session, because the
+  agent reads that Mac's pasteboard; text still pastes as usual, and VPS sessions are unchanged.
+- Codex: not verified that Codex attaches an image on Ctrl+V; check it before relying on it.
+- The dashboard terminal's file upload stays unavailable for Mac sessions.
+
+### srv and SSH approvals
+
+`srv` works in Mac sessions. The key stays on the VPS; only ssh-agent protocol bytes cross the
+tailnet, relayed by the listener. The session's socket is `$SRV_AGENT_SOCK`
+(`~/.devbox/sessions/<id>/ssh-agent.sock`). `SSH_AUTH_SOCK` stays yours, so git over SSH is
+unchanged. For plain `ssh` after a grant: `SSH_AUTH_SOCK=$SRV_AGENT_SOCK ssh ...`.
+
+The session's `srv` comes from the listener's `session-bin` on the session's PATH. A `srv` alias
+or function in your shell config would shadow it; check with `type srv`. Sessions started before
+this release have no `srv` (and no socket): start a new one. Production DB access is not
+available for Mac sessions (409 `mac-session`). Approvals: see [section 7](#7-ssh-approvals).
+
+**Switching accounts.** "Switch account" on a Mac Claude session restarts Claude in the same
+pane on the other account's profile and resumes the same conversation; the Chat tab keeps its
+history. It is refused:
+
+- while Claude is working or waiting on a question (switch once it is idle);
+- when the target account has no profile on this Mac (see the pool setup above);
+- when the session has not had a turn yet, since there is no conversation to resume (a switch
+  to the account the session is already on says so first);
+- when the vault is locked, because the relaunched agent takes its MCP servers from it. After
+  a devd restart, unlock first.
+
+A Mac Codex session has no account switch.
+
+**Continuing an ended session.** "Continue" on a Settled Mac session starts a new session on
+this Mac:
+
+- on the session's own branch when it is still at the commit the session ended on; when a later
+  session has taken the branch name, on the new session's own branch, `session/<worktree name>`
+  (`<repo>-<n>`, `<repo>-<project>-<n>` when that name is taken, `<repo>-mac-<n>` for
+  a local folder), cut from the set-aside copy at that commit;
+- in the session's kept worktree when there is one, so its uncommitted files are there; commits
+  made there by hand since the end are kept;
+- with `--resume` when the conversation is still on this Mac, otherwise as a handoff whose
+  first message names the transcript file.
+
+Continuing in the other agent (Claude to Codex or back) is always a handoff. So is a Codex
+conversation that ran in another account than the one the new session gets: the handoff names
+both accounts. Mac sessions ended before this release recorded no commit and cannot be continued
+on their branch: Continue is still shown for them and refuses with the reason.
+
+Continue is refused, with nothing started, when:
+
+- the session's branch is not a session branch (`session/...`);
+- the branch has moved since the end or is gone, and no set-aside copy is at the commit the
+  session ended on (`branch-gone`);
+- the branch is at that commit but is checked out in another worktree (`branch-in-use`), or a
+  folder of the worktree's name is already there (`worktree-exists`);
+- the kept worktree is gone, no longer a worktree of the repo, on another branch, or at a commit
+  that does not follow the one the session ended on (`kept-worktree-changed`, naming both
+  commits);
+- a running session already took the kept worktree over (end that session first).
 
 ## Where things live on the Mac
 

@@ -178,12 +178,12 @@ test("a Mac session without a stored secret is refused, never let through", asyn
   expect((await a.fetch(postH("/api/agent-event", { sessionId: MAC_ROW.id, event: "stop" }, withSecret(SECRET)))).status).toBe(403);
 });
 
-test("a Mac event does not poke the transcript mirror; a VPS event does", async () => {
+test("a hook event of a Mac session pokes its mirror; a VPS one still does", async () => {
   const poked: string[] = [];
   const { a, db } = app([MAC_ROW], { poke: (id) => { poked.push(id); } });
   setMacSessionSecret(db, MAC_ROW.id, SECRET);
   await a.fetch(postH("/api/agent-event", { sessionId: MAC_ROW.id, event: "stop" }, withSecret(SECRET)));
-  expect(poked).toEqual([]);
+  expect(poked).toEqual([MAC_ROW.id]);
   await a.fetch(post("/api/agent-event", { sessionId: ROW.id, event: "stop" }));
-  expect(poked).toEqual([ROW.id]);
+  expect(poked).toEqual([MAC_ROW.id, ROW.id]);
 });

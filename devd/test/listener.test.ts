@@ -286,3 +286,103 @@ test("macPty builds ws:// from http:// with the token header", () => {
     .toEqual({ url: "ws://100.64.0.2:7777/sessions/dev-mac-notes/pty?name=web-dev-mac-notes-1&cols=80&rows=24", headers: { authorization: "Bearer t" } });
   expect(createListenerClient("https://mac.example/", "t").macPty("dev-mac-notes", "n", 1, 2)!.url).toStartWith("wss://mac.example/sessions/");
 });
+
+const TYPE_REQ = { pid: 42, start: "Mon Dec 14 10:00:00 2026", agents: ["claude"], kind: "claude" as const, thread: "c1", text: "hello" };
+
+test("macType posts once with the bearer token and returns the listener's answer; a 502 becomes ListenerError probe-failed", async () => {
+  let n = 0;
+  const f = macFake(() => ++n === 1 ? Response.json({ error: "terminal-has-draft" }) : Response.json({ error: "probe failed", code: "probe-failed" }, { status: 502 }));
+  const c = createListenerClient(f.url, "t");
+  expect(await c.macType("dev-mac-notes", TYPE_REQ)).toEqual({ error: "terminal-has-draft" });
+  await expect(c.macType("dev-mac-notes", TYPE_REQ)).rejects.toMatchObject({ status: 502, code: "probe-failed" });
+  f.srv.stop(true);
+  expect(f.seen.map((s) => [s.method, s.path, s.auth])).toEqual([
+    ["POST", "/sessions/dev-mac-notes/type", "Bearer t"], ["POST", "/sessions/dev-mac-notes/type", "Bearer t"]]);
+  expect(f.seen[0].body).toEqual(TYPE_REQ);
+});
+
+test("macInboxImage sends the bytes as octet-stream to the session's inbox; a refusal is a ListenerError", async () => {
+  const NAME = "img-1.png";
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 255, 10]);
+  let got: { path: string; type: string | null; bytes: Uint8Array } | undefined;
+  const srv = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      const path = new URL(req.url).pathname;
+      got = { path, type: req.headers.get("content-type"), bytes: new Uint8Array(await req.arrayBuffer()) };
+      return path.endsWith("/bad.png") ? Response.json({ error: "too large", code: "too-large" }, { status: 413 })
+        : Response.json({ path: "/mac/sessions/dev-mac-notes/inbox/" + NAME }, { status: 201 });
+    },
+  });
+  const c = createListenerClient(`http://127.0.0.1:${srv.port}`, "t");
+  expect(await c.macInboxImage("dev-mac-notes", NAME, PNG)).toEqual({ path: "/mac/sessions/dev-mac-notes/inbox/" + NAME });
+  expect(got).toEqual({ path: `/sessions/dev-mac-notes/inbox/${NAME}`, type: "application/octet-stream", bytes: PNG });
+  await expect(c.macInboxImage("dev-mac-notes", "bad.png", PNG)).rejects.toMatchObject({ status: 413, code: "too-large", message: "too large" });
+  srv.stop(true);
+});
+
+test("macPane and macTranscript return the JSON body as is", async () => {
+  const pane = { pid: 7, start: "s", agents: ["claude"] };
+  const chunk = { id: null };
+  const f = macFake((_r, path) => Response.json(path.endsWith("/pane") ? pane : chunk));
+  const c = createListenerClient(f.url, "t");
+  const req = { agent: "claude" as const, conversationId: "c1", cursor: { sid: null, offset: 0, ino: 0, headLen: 0, headHash: "" }, budget: 100, lineCap: 10 };
+  expect(await c.macPane("dev-mac-notes")).toEqual(pane);
+  expect(await c.macTranscript(req)).toEqual(chunk);
+  f.srv.stop(true);
+  expect(f.seen.map((s) => [s.method, s.path, s.auth])).toEqual([
+    ["GET", "/sessions/dev-mac-notes/pane", "Bearer t"], ["POST", "/transcripts/read", "Bearer t"]]);
+  expect(f.seen[1].body).toEqual(req);
+});
+
+test("macConversationCheck posts the check and returns the answer as is", async () => {
+  const answers = [{ found: true }, { found: false, reason: "the Claude conversation c1 is not on the Mac" }];
+  const f = macFake(() => Response.json(answers.shift()));
+  const c = createListenerClient(f.url, "t");
+  const claude = { agent: "claude" as const, conversationId: "c1" };
+  const codex = { agent: "codex" as const, accountId: "acc1", conversationId: "c2" };
+  expect(await c.macConversationCheck(claude)).toEqual({ found: true });
+  expect(await c.macConversationCheck(codex)).toEqual({ found: false, reason: "the Claude conversation c1 is not on the Mac" });
+  f.srv.stop(true);
+  expect(f.seen).toEqual([
+    { method: "POST", path: "/conversations/check", auth: "Bearer t", body: claude },
+    { method: "POST", path: "/conversations/check", auth: "Bearer t", body: codex },
+  ]);
+  const refusing = macFake(() => Response.json({ error: "conversationId must be a UUID", code: "bad-request" }, { status: 400 }));
+  await expect(createListenerClient(refusing.url, "t").macConversationCheck(claude)).rejects.toMatchObject({ status: 400, code: "bad-request" });
+  refusing.srv.stop(true);
+});
+
+test("an unconfigured client refuses the four mirror and image calls with a permanent error", async () => {
+  const c = createListenerClient(undefined, undefined);
+  const calls = [
+    c.macPane("dev-mac-notes"), c.macTranscript({} as never), c.macType("dev-mac-notes", TYPE_REQ),
+    c.macInboxImage("dev-mac-notes", "a.png", new Uint8Array(1)),
+  ];
+  for (const p of calls) await expect(p).rejects.toMatchObject({ message: expect.stringContaining("not configured"), status: 400 });
+});
+
+const SWITCH_REQ = { accountId: "acc2", env: { OTEL_METRICS_EXPORTER: "otlp" }, claude: { mcpConfig: "{\"mcpServers\":{}}", denyTools: [] } };
+
+test("macSwitchAccount posts once with the bearer token; a 409 becomes ListenerError with its code and the session's account", async () => {
+  let n = 0;
+  const f = macFake(() => ++n === 1
+    ? Response.json({ outcome: "restarted", conversationId: "c1" })
+    : Response.json({ error: "Claude is busy; switch when it is idle", code: "agent-busy", accountId: "acc1" }, { status: 409 }));
+  const c = createListenerClient(f.url, "t");
+  // The listener's switch may take ~125 s: the call must wait longer than that and must not be retried.
+  const timeouts: number[] = [];
+  const realTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = (ms: number) => { timeouts.push(ms); return realTimeout.call(AbortSignal, ms); };
+  try {
+    expect(await c.macSwitchAccount("dev-mac-notes", SWITCH_REQ)).toEqual({ outcome: "restarted", conversationId: "c1" });
+    const err = await c.macSwitchAccount("dev-mac-notes", SWITCH_REQ).catch((e) => e);
+    expect(err).toBeInstanceOf(ListenerError);
+    expect(err).toMatchObject({ status: 409, code: "agent-busy", message: "Claude is busy; switch when it is idle", accountId: "acc1" });
+  } finally { AbortSignal.timeout = realTimeout; }
+  f.srv.stop(true);
+  expect(timeouts).toEqual([150_000, 150_000]);
+  expect(f.seen.map((s) => [s.method, s.path, s.auth])).toEqual([
+    ["POST", "/sessions/dev-mac-notes/switch-account", "Bearer t"], ["POST", "/sessions/dev-mac-notes/switch-account", "Bearer t"]]);
+  expect(f.seen[0].body).toEqual(SWITCH_REQ);
+});

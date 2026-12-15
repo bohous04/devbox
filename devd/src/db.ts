@@ -312,6 +312,11 @@ export function openDb(path: string): Database {
   if (!(db.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "native_account")) {
     db.run(`ALTER TABLE ended_sessions ADD COLUMN native_account TEXT`);
   }
+  // The commit a Mac session's branch ended on. Continuing that session checks the branch is still there, unmoved.
+  // NULL for VPS sessions and for Mac ends whose listener did not report it.
+  if (!(db.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "branch_head")) {
+    db.run(`ALTER TABLE ended_sessions ADD COLUMN branch_head TEXT`);
+  }
   // The PR of a session's pushed branch as the PR watch last saw it (prWatch.ts). Kept across devd restarts so a
   // CI failure is notified once and a merge settles once. One row per session, deleted with it (deleteSession).
   // First deploy of the PR watch: the table is new, so PRs that are already failing or merged are not news. The

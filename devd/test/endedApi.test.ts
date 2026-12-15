@@ -32,7 +32,7 @@ const THREAD = "0b1c2d3e-0000-4000-8000-000000000001";
 
 /** `claude`: the session's Claude conversation (thread.native) and its jsonl in the archive; `imageBlock`: what devd
  *  says about an image that cannot take a resume. */
-function setup(o: { runtime?: "chat" | "tmux"; remote?: string; open?: (t: Record<string, unknown>) => Promise<unknown>; claude?: boolean; codex?: boolean; imageBlock?: string;
+function setup(o: { runtime?: "chat" | "tmux"; host?: "mac"; remote?: string; open?: (t: Record<string, unknown>) => Promise<unknown>; claude?: boolean; codex?: boolean; imageBlock?: string;
   /** What devd finds about the Codex conversation in the shared home (null: it is there). */
   sharedRollout?: string | null;
   /** The Codex account the mirror read the conversation in, and what copying it for the new session gives. */
@@ -51,7 +51,7 @@ function setup(o: { runtime?: "chat" | "tmux"; remote?: string; open?: (t: Recor
   events_.forEach((event, i) => store.apply({ seq: i + 1, ts: 1000 * (i + 1), event }));
   store.close();
   if (o.claude) writeFileSync(join(dir, `${THREAD}.jsonl`), '{"type":"user"}\n');
-  recordEnded(db, { ...S, runtime: o.runtime ?? "chat", ...(o.codex ? { agent: "codex" } : {}) }, dir, 5_000);
+  recordEnded(db, { ...S, runtime: o.runtime ?? "chat", ...(o.codex ? { agent: "codex" } : {}), ...(o.host ? { host: o.host } : {}) }, dir, 5_000);
   const bus = new EventBus();
   const events: unknown[] = [];
   bus.subscribe(["inbox-ended"], (_t, data) => events.push(data));
@@ -112,6 +112,54 @@ test("the transcript's images are served from the archive", async () => {
   expect(r.status).toBe(200);
   expect(r.headers.get("content-type")).toBe("image/png");
   expect((await t.a.fetch(new Request(`http://x/api/ended/${ID}/attachments/..%2Fdev-acme-app.sqlite`))).status).toBe(404);
+});
+
+const CONTAINER = "172.18.0.5";
+const MAC_UNTRUSTED = { error: "a Mac session's transcript opens only from the dashboard or a trusted device" };
+const get = async (t: ReturnType<typeof setup>, path: string) => t.a.fetch(new Request(`http://x${path}`));
+const excerpts = async (t: ReturnType<typeof setup>) => {
+  const { items } = (await (await get(t, "/api/ended")).json()) as { items: EndedSession[] };
+  const one = (await (await get(t, `/api/ended/${ID}`)).json()) as EndedSession;
+  return [...items, one].map((e) => [e.id, e.topic, e.lastText]);
+};
+
+test("an ended Mac session's transcript and images are refused to a container before anything is read; its entries show no excerpt", async () => {
+  const t = setup({ runtime: "tmux", host: "mac", remote: CONTAINER });
+  for (const path of [`/api/ended/${ID}/transcript`, `/api/ended/${ID}/attachments/${IMG}`]) {
+    const r = await get(t, path);
+    expect(r.status).toBe(403);
+    expect(await r.json()).toEqual(MAC_UNTRUSTED);
+  }
+  expect(await excerpts(t)).toEqual([[ID, null, null], [ID, null, null]]);
+  // Refused before the archive is opened: with it gone the answer is still 403, not 410 or 404.
+  rmSync(join(t.root, "_chat-archive", ID), { recursive: true });
+  expect((await get(t, `/api/ended/${ID}/transcript`)).status).toBe(403);
+  expect((await get(t, `/api/ended/${ID}/attachments/${IMG}`)).status).toBe(403);
+});
+
+test("a trusted device reads an ended Mac session's transcript, images and excerpts", async () => {
+  const t = setup({ runtime: "tmux", host: "mac", remote: "100.64.1.2" });
+  expect(((await (await get(t, `/api/ended/${ID}/transcript`)).json()) as ThreadSnapshot).items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+  expect((await get(t, `/api/ended/${ID}/attachments/${IMG}`)).status).toBe(200);
+  const shown = [ID, "Make the header sticky", "Done: the header sticks to the top."];
+  expect(await excerpts(t)).toEqual([shown, shown]);
+});
+
+test("hiding an ended Mac session is refused to a container and works for a trusted device; a VPS row hides from a container", async () => {
+  const t = setup({ runtime: "tmux", host: "mac", remote: CONTAINER });
+  const r = await t.a.fetch(post(`/api/ended/${ID}/hide`));
+  expect([r.status, await r.json()]).toEqual([403, MAC_UNTRUSTED]);
+  expect(t.events).toEqual([]);
+  expect((await setup({ runtime: "tmux", host: "mac", remote: "100.64.1.2" }).a.fetch(post(`/api/ended/${ID}/hide`))).status).toBe(204);
+  expect((await setup({ runtime: "tmux", remote: CONTAINER }).a.fetch(post(`/api/ended/${ID}/hide`))).status).toBe(204);
+});
+
+test("an ended VPS session's transcript, images and excerpts are served to a container as before", async () => {
+  const t = setup({ runtime: "tmux", remote: CONTAINER });
+  expect(((await (await get(t, `/api/ended/${ID}/transcript`)).json()) as ThreadSnapshot).items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+  expect((await get(t, `/api/ended/${ID}/attachments/${IMG}`)).status).toBe(200);
+  const shown = [ID, "Make the header sticky", "Done: the header sticks to the top."];
+  expect(await excerpts(t)).toEqual([shown, shown]);
 });
 
 test("hide takes the transcript out of the list and tells the inbox stream", async () => {

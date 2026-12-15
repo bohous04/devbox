@@ -165,3 +165,32 @@ export function isWideCidr(cidr: string): boolean {
   const c = parseCidr(cidr);
   return c !== null && c.prefix < WIDE_THRESHOLD[c.family];
 }
+
+export type MacAddresses = { ok: true; addrs: string[] } | { ok: false; reason: string };
+
+/** The Mac's own tailnet addresses: the host of DEVD_LISTENER_URL when it is an IP literal, plus DEVD_MAC_ADDRS
+ *  (comma-separated single IPs, e.g. the Mac's tailnet IPv6). An agent in a Mac session calls devd from these,
+ *  so a Mac session's requests must never be approvable from them (see `macSelfApproval` in api.ts). Not ok =
+ *  the guard cannot tell the Mac apart, and refuses those approvals with the reason (fail closed). */
+export function macAddresses(listenerUrl: string | undefined, extra: string | undefined): MacAddresses {
+  if (!listenerUrl) return { ok: false, reason: "Mac sessions are not configured: DEVD_LISTENER_URL is not set" };
+  let host: string;
+  try { host = new URL(listenerUrl).hostname.replace(/^\[|\]$/g, ""); }
+  catch { return { ok: false, reason: `DEVD_LISTENER_URL is not a URL: ${listenerUrl}` }; }
+  // A range would also cover the phone, whose approvals must keep working; only single addresses name the Mac.
+  const isSingleIp = (s: string) => !s.includes("/") && parseCidr(s) !== null;
+  const listed = (extra ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const bad = listed.find((s) => !isSingleIp(s));
+  if (bad !== undefined) return { ok: false, reason: `DEVD_MAC_ADDRS has an entry that is not an IP address: ${bad}` };
+  const addrs = [...new Set([...(isSingleIp(host) ? [host] : []), ...listed])];
+  if (addrs.length === 0) {
+    return { ok: false, reason: "the Mac's own address is unknown: DEVD_LISTENER_URL names a host, not an IP; list the Mac's tailnet addresses in DEVD_MAC_ADDRS" };
+  }
+  return { ok: true, addrs };
+}
+
+/** Is `addr` one of the Mac's own addresses? Compared after normalisation, so the IPv4-mapped form
+ *  (`::ffff:a.b.c.d`) and an expanded IPv6 match too. A missing address is never the Mac. */
+export function isMacAddress(addr: string | undefined | null, addrs: readonly string[]): boolean {
+  return !!addr && addrs.some((a) => isAddressInCidr(addr, a));
+}

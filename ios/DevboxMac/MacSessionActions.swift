@@ -61,7 +61,7 @@ enum MacSessionMenu {
 
     /// `runtime` and `agent` come from the inbox item; `facts` from the live list (nil while it does not have the
     /// session).
-    static func menu(sessionId: String, runtime: InboxItem.Runtime, agent: String, facts: Facts?,
+    static func menu(sessionId: String, runtime: InboxItem.Runtime, agent: String, host: SessionHost?, facts: Facts?,
                      claude: Accounts, codex: Accounts) -> Menu {
         // devd refuses an agent or account switch on a chat session (409), as the F9 menu knows. A runtime this app
         // does not know is treated the same: devd may refuse it too.
@@ -70,8 +70,10 @@ enum MacSessionMenu {
         let agents = switches ? AgentProfiles.ids.map {
             Choice(id: $0.rawValue, label: AgentProfiles.profile(for: $0).label, current: $0 == current)
         } : []
+        // devd refuses a Codex account switch on a Mac session (the Mac Codex login is not pooled); Claude's works.
+        let accountSwitches = switches && !(host == .mac && agent == AgentName.codex.rawValue)
         return Menu(canRename: facts != nil, canShare: facts?.canShare == true, notifications: facts?.notifications, agents: agents,
-                    account: switches ? accountMenu(agent: agent, accountId: facts?.accountId, claude: claude, codex: codex) : nil)
+                    account: accountSwitches ? accountMenu(agent: agent, accountId: facts?.accountId, claude: claude, codex: codex) : nil)
     }
 
     /// Only native Claude Code (the Anthropic pool) and Codex switch accounts (F9: `specFor(agent).anthropicAccount`
@@ -410,7 +412,7 @@ struct MacSessionMenuItems: View {
 
     var body: some View {
         let session = live.live?.sessions.first { $0.id == item.sessionId }
-        let menu = MacSessionMenu.menu(sessionId: item.sessionId, runtime: item.runtime, agent: item.agent,
+        let menu = MacSessionMenu.menu(sessionId: item.sessionId, runtime: item.runtime, agent: item.agent, host: item.host,
                                        facts: session.map { .init(accountId: $0.accountId, canShare: ShareView.canShare($0),
                                                                   notifications: ShareView.notifications($0)) },
                                        claude: actions.claude, codex: actions.codex[item.sessionId] ?? .loading)
@@ -480,8 +482,9 @@ private struct MacSessionActionsHost: ViewModifier {
     @EnvironmentObject private var appModel: AppModel
 
     /// The terminal Codex sessions: each has its own account list (which accounts it can use, which it runs on).
+    /// Not those on the Mac: devd refuses their account list (409), and their menu offers no account switch.
     private var codexSessions: [String] {
-        (inbox.items ?? []).filter { $0.runtime == .tmux && $0.agent == AgentName.codex.rawValue }.map(\.sessionId)
+        (inbox.items ?? []).filter { $0.runtime == .tmux && $0.agent == AgentName.codex.rawValue && $0.host != .mac }.map(\.sessionId)
     }
 
     func body(content: Content) -> some View {

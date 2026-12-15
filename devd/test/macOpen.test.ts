@@ -1,58 +1,20 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { MacAgent, MacEndResult, MacStartRequest, MacStartResult } from "../../shared/macHost";
 import { leaseAccount } from "../src/accountLease";
 import { PLANE_DELETE_TOOLS } from "../src/claudeSetup";
 import { ACCOUNT_POOL_DEFAULTS, DEFAULT_CONFIG } from "../src/config";
-import { activeLeases, getMacSessionSecret, getRepoAgent, getSession, insertAccount, insertLease, insertSession, listEvents, openDb, upsertAccountUsage, type SessionRow } from "../src/db";
+import { activeLeases, getMacSessionSecret, getRepoAgent, getSession, insertAccount, insertSession, listEvents, openDb, upsertAccountUsage, type SessionRow } from "../src/db";
 import type { Database } from "bun:sqlite";
 import { ListenerError, type ListenerClient } from "../src/listener";
-import { MacHost, MacOfflineError, MacUnavailableError, type MacHostDeps, type MacOps } from "../src/macHost";
+import { MacHost, MacOfflineError, MacUnavailableError, type MacHostDeps } from "../src/macHost";
 import { SessionManager, type MacOpenRequest } from "../src/sessions";
 import { macListenerStub } from "./helpers/apiHarness";
+import { FakeOps } from "./helpers/macOps";
 
 const tmpDirs: string[] = [];
 afterEach(() => { while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true }); });
-
-/** A MacOps that records every call and leases like the real one (a lease row keyed by the session id). */
-class FakeOps implements MacOps {
-  leased: unknown[][] = []; ensured: [string, string][] = []; started: MacStartRequest[] = [];
-  ended: [string, { force: boolean; keepWorktree: boolean }][] = [];
-  notReady?: Error; startError?: unknown; endError?: unknown;
-  /** Held until released, to read the open's progress in the middle of a step. */
-  ensureGate?: Promise<void>; startGate?: Promise<void>;
-  constructor(private db: Database) {}
-  requireReady() { if (this.notReady) throw this.notReady; }
-  requireOnline() {}
-  async ensureRepo(repo: string, cloneUrl: string) {
-    this.ensured.push([repo, cloneUrl]);
-    await this.ensureGate;
-    return { path: `/Users/o/My-Repositories/${repo}`, cloned: true };
-  }
-  lease(agent: MacAgent, sessionId: string, label: string, project: string, repo: string) {
-    this.leased.push([agent, sessionId, label, project, repo]);
-    insertLease(this.db, { account_id: "acc1", client: "mac", session_id: sessionId, label, created_at: 1, released_at: null });
-    return { accountId: "acc1", label: "a@x.cz" };
-  }
-  startRequest(x: Parameters<MacOps["startRequest"]>[0]): MacStartRequest {
-    return { id: x.id, repoPath: x.repoPath, worktreeName: x.worktreeName, branch: x.branch, agent: x.agent, accountId: x.accountId,
-      secret: x.secret, devdUrl: "http://100.64.0.1:4300", env: {}, ...(x.prompt !== undefined ? { prompt: x.prompt } : {}) };
-  }
-  async start(req: MacStartRequest): Promise<MacStartResult> {
-    this.started.push(req);
-    await this.startGate;
-    if (this.startError) throw this.startError;
-    return { worktree: `/Users/o/My-Repositories/.devbox-worktrees/${req.worktreeName}`, branch: req.branch, base: "origin/main", archivedBranch: null, tmux: req.id };
-  }
-  async end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
-    this.ended.push([id, o]);
-    if (this.endError) throw this.endError;
-    return { keptWorktree: null };
-  }
-  async changes() { return []; }
-}
 
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "devd-mac-open-"));
@@ -60,7 +22,7 @@ function setup() {
   const db = openDb(":memory:");
   const ops = new FakeOps(db);
   const mgr = new SessionManager({ db, cfg: structuredClone(DEFAULT_CONFIG), root, image: "alpine:3", controlRoot: join(root, "ctl"), mac: ops });
-  return { db, ops, mgr };
+  return { db, ops, mgr, controlRoot: join(root, "ctl") };
 }
 
 const req: MacOpenRequest = { source: { kind: "devbox", folder: "lnrt", project: "lnrt", repo: "web", cloneUrl: "https://g/web.git" }, agent: "claude" };
@@ -120,7 +82,7 @@ test("two projects over the same Mac folder, live together, get distinct worktre
   expect(getSession(db, "dev-mac-web")!.branch).toBe("session/web-mac-1");
 });
 
-test("a worktree an ended Mac session of another project kept is taken; both names taken is a 409 refusal before any lease", async () => {
+test("a worktree an ended Mac session of another project kept is taken; an id whose both names are taken is skipped", async () => {
   const { db, ops, mgr } = setup();
   const kept = (id: string, sessionId: string, path: string) => db.query(`INSERT INTO ended_sessions
     (id, session_id, folder, project, repo, agent, runtime, title, ended_at, archive_dir, store_file, host, kept_worktree)
@@ -130,9 +92,9 @@ test("a worktree an ended Mac session of another project kept is taken; both nam
   expect(ops.started[0]).toMatchObject({ id: "dev-lnrt-web", worktreeName: "web-lnrt-1", branch: "session/web-lnrt-1" });
   kept("e2", "dev-mac-web-2", "/Users/o/My-Repositories/.devbox-worktrees/web-2");
   kept("e3", "dev-other-web-2", "/Users/o/My-Repositories/.devbox-worktrees/web-lnrt-2");
-  await expect(mgr.openMac(req)).rejects.toThrow(expect.objectContaining({ status: 409, code: "worktree-taken",
-    message: "worktree name web-2 is taken (and so is web-lnrt-2)" }));
-  expect(ops.leased).toHaveLength(1);
+  // No start could use number 2 (every later one would be refused on it), so the next number is taken.
+  expect((await mgr.openMac(req)).session.id).toBe("dev-lnrt-web-3");
+  expect(ops.started[1]).toMatchObject({ worktreeName: "web-3", branch: "session/web-3" });
   expect(getSession(db, "dev-lnrt-web-2")).toBeNull();
 });
 
@@ -385,22 +347,82 @@ test("a listener call that never got an answer is mac-offline; a listener refusa
   await expect(bare.projects()).rejects.toThrow(new MacUnavailableError("listener is not configured (DEVD_LISTENER_URL / secrets.listenerToken)"));
 });
 
+test("a continue's start request carries the continue as given; the conversation check asks the listener", async () => {
+  const cont = { branch: "session/notes-1", head: "a".repeat(40), adoptWorktree: false, resume: "0b1c2d3e-0000-4000-8000-0000000000aa" };
+  expect(new MacHost(hostDeps()).startRequest({ ...startArgs, agent: "claude", continue: cont }).continue).toEqual(cont);
+  expect(new MacHost(hostDeps()).startRequest({ ...startArgs, agent: "claude" }).continue).toBeUndefined();
+  const asked: unknown[] = [];
+  const host = new MacHost(hostDeps({ listener: { ...hostDeps().listener, macConversationCheck: async (r) => { asked.push(r); return { found: true }; } } }));
+  expect(await host.conversation({ agent: "claude", conversationId: "c1" })).toEqual({ found: true });
+  expect(asked).toEqual([{ agent: "claude", conversationId: "c1" }]);
+  const offline = new MacHost(hostDeps({ listener: { ...hostDeps().listener, macConversationCheck: async () => { throw new TypeError("fetch failed"); } } }));
+  await expect(offline.conversation({ agent: "claude", conversationId: "c1" })).rejects.toThrow(new MacOfflineError("fetch failed"));
+});
+
 test("ensureRepo, start, end and changes call the listener with the arguments as given", async () => {
   const seen: unknown[][] = [];
   const base = hostDeps().listener;
   const host = new MacHost(hostDeps({ listener: { ...base,
     macClone: async (repo, url) => { seen.push(["clone", repo, url]); return { path: `/Users/o/My-Repositories/${repo}`, cloned: false }; },
     macStart: async (r) => { seen.push(["start", r.id]); return base.macStart(r); },
-    macEnd: async (id, o) => { seen.push(["end", id, o]); return { keptWorktree: "/k" }; },
+    macEnd: async (id, o) => { seen.push(["end", id, o]); return { keptWorktree: "/k", head: null }; },
     macChanges: async (id) => { seen.push(["changes", id]); return ["a.ts"]; },
     macProjects: async () => { seen.push(["projects"]); return { roots: ["/r"], projects: [], skipped: [] }; },
     macCreateProject: async (name) => { seen.push(["create", name]); return { name, path: `/r/${name}`, origin: null }; } } }));
   expect(await host.ensureRepo("web", "https://g/web.git")).toEqual({ path: "/Users/o/My-Repositories/web", cloned: false });
   expect((await host.start(host.startRequest({ ...startArgs, agent: "claude" }))).tmux).toBe("dev-mac-notes");
-  expect(await host.end("dev-mac-notes", { force: true, keepWorktree: false })).toEqual({ keptWorktree: "/k" });
+  expect(await host.end("dev-mac-notes", { force: true, keepWorktree: false })).toEqual({ keptWorktree: "/k", head: null });
   expect(await host.changes("dev-mac-notes")).toEqual(["a.ts"]);
   expect(await host.projects()).toEqual({ roots: ["/r"], projects: [], skipped: [] });
   expect(await host.createProject("notes")).toEqual({ name: "notes", path: "/r/notes", origin: null });
   expect(seen).toEqual([["clone", "web", "https://g/web.git"], ["start", "dev-mac-notes"], ["end", "dev-mac-notes", { force: true, keepWorktree: false }],
     ["changes", "dev-mac-notes"], ["projects"], ["create", "notes"]]);
+});
+
+test("a Mac open makes the session's control dir for its ssh-agent, writable by the agent's uid", async () => {
+  const { mgr, controlRoot } = setup();
+  await mgr.openMac(req);
+  expect(statSync(join(controlRoot, "dev-lnrt-web")).mode & 0o777).toBe(0o777);
+});
+
+test("a Mac start the listener refused leaves no control dir", async () => {
+  const { ops, mgr, controlRoot } = setup();
+  ops.startError = new ListenerError(409, "account acc9 is not logged in on this Mac: run claude login", "profile-missing");
+  await expect(mgr.openMac(req)).rejects.toBe(ops.startError);
+  expect(existsSync(join(controlRoot, "dev-lnrt-web"))).toBe(false);
+});
+
+test("a start whose outcome is unknown removes the control dir once the Mac is cleaned up, and keeps it with the kept row", async () => {
+  const { ops, mgr, controlRoot } = setup();
+  ops.startError = new DOMException("timed out", "TimeoutError");
+  await expect(mgr.openMac(req)).rejects.toThrow(/timed out/);
+  expect(existsSync(join(controlRoot, "dev-lnrt-web"))).toBe(false);
+  ops.endError = new Error("unreachable");
+  await expect(mgr.openMac(req)).rejects.toThrow(/is kept/);
+  expect(existsSync(join(controlRoot, "dev-lnrt-web"))).toBe(true);
+});
+
+test("a control dir devd cannot make is a plain local error: no row, lease released, the Mac is never asked", async () => {
+  const { db, ops, mgr, controlRoot } = setup();
+  // A file where the control root should be: mkdir of the session's dir fails.
+  writeFileSync(controlRoot, "");
+  const err = (await mgr.openMac(req).then(() => null, (e: unknown) => e)) as Error;
+  expect(err.message).not.toMatch(/Mac/);
+  expect(ops.started).toEqual([]);
+  expect(ops.ended).toEqual([]);
+  expect(getSession(db, "dev-lnrt-web")).toBeNull();
+  expect(unreleased(db, "dev-lnrt-web")).toEqual([]);
+  chmodSync(controlRoot, 0o600);
+});
+
+test("a database write that throws after the lease and control dir release both, delete the row and rethrow the original error", async () => {
+  const { db, ops, mgr, controlRoot } = setup();
+  // The secret write is the second one of the block: the row is already inserted when it fails.
+  db.run(`CREATE TRIGGER fail_secret BEFORE INSERT ON mac_session_secrets BEGIN SELECT RAISE(ABORT, 'secret write failed'); END`);
+  await expect(mgr.openMac(req)).rejects.toThrow(/secret write failed/);
+  expect(ops.started).toEqual([]);
+  expect(ops.ended).toEqual([]);
+  expect(getSession(db, "dev-lnrt-web")).toBeNull();
+  expect(unreleased(db, "dev-lnrt-web")).toEqual([]);
+  expect(existsSync(join(controlRoot, "dev-lnrt-web"))).toBe(false);
 });
