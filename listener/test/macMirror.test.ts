@@ -20,8 +20,8 @@ let tmp: string, cfg: MacConfig, mirror: MacMirror;
 let calls: string[][], callOpts: (Parameters<Runner>[1])[], reply: { code: number; stdout: string; stderr: string };
 
 const SESSIONS: Record<string, MacSessionInfo> = {
-  "dev-mac-notes": { repoPath: "/r/notes", worktree: "/w/notes", agent: "claude", accountId: "acc1" },
-  "dev-mac-codex": { repoPath: "/r/notes", worktree: "/w/codex", agent: "codex", accountId: "acc2" },
+  "dev-mac-notes": { repoPath: "/r/notes", worktree: "/w/notes", branch: "session/notes-1", agent: "claude", accountId: "acc1" },
+  "dev-mac-codex": { repoPath: "/r/notes", worktree: "/w/codex", branch: "session/codex-1", agent: "codex", accountId: "acc2" },
 };
 
 const run: Runner = async (cmd, o) => { calls.push(cmd); callOpts.push(o); return reply; };

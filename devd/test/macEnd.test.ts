@@ -29,7 +29,7 @@ const VPS_ROW: SessionRow = {
 /** A MacOps that records end/changes; start-side methods are never reached here. */
 class FakeOps implements MacOps {
   ended: [string, { force: boolean; keepWorktree: boolean }][] = [];
-  endError: unknown = null; offline: Error | null = null; keptWorktree: string | null = null;
+  endError: unknown = null; offline: Error | null = null; keptWorktree: string | null = null; head: string | null = null;
   /** Runs when the Mac is asked to end, before it answers (the agent may still write until the kill). */
   onEnd: (() => void) | null = null;
   /** `log`: every end is also recorded here as ["end", id], next to the mirror's own Mac calls. */
@@ -45,7 +45,7 @@ class FakeOps implements MacOps {
     this.log.push(["end", id]);
     this.onEnd?.();
     if (this.endError) throw this.endError;
-    return { keptWorktree: this.keptWorktree };
+    return { keptWorktree: this.keptWorktree, head: this.head };
   }
   /** What the pre-end status check finds (null: git could not read it). */
   changed: string[] | null = [];
@@ -190,7 +190,7 @@ test("ending a Mac session with the vault locked succeeds (a devd restart locks 
   fakeDocker();
   const calls: unknown[] = [];
   const db0 = openDb(":memory:");
-  const host = macHostWith(db0, { macChanges: async () => [], macEnd: async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; } }, false);
+  const host = macHostWith(db0, { macChanges: async () => [], macEnd: async (id, o) => { calls.push([id, o]); return { keptWorktree: null, head: null }; } }, false);
   const { db, mgr } = setup(host);
   await mgr.end(MAC_ROW.id);
   expect(calls).toEqual([[MAC_ROW.id, { force: false, keepWorktree: false }]]);
@@ -248,7 +248,7 @@ test("POST /api/sessions/:id/end of a dirty Mac session answers 409 uncommitted 
   const { db, end } = apiSetup(async (id, o) => {
     calls.push([id, o]);
     if (!o.force) throw new ListenerError(409, "uncommitted changes", "uncommitted", ["?? a.txt"]);
-    return { keptWorktree: null };
+    return { keptWorktree: null, head: null };
   });
   const r = await end();
   expect(r.status).toBe(409);
@@ -262,7 +262,7 @@ test("POST /api/sessions/:id/end of a dirty Mac session answers 409 uncommitted 
 
 test("POST /api/sessions/:id/end with a non-boolean force is refused before anything ends", async () => {
   const calls: unknown[] = [];
-  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; });
+  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null, head: null }; });
   const r = await end({ force: "yes" });
   expect(r.status).toBe(400);
   expect(await r.json()).toEqual({ error: "force must be a boolean" });
@@ -272,7 +272,7 @@ test("POST /api/sessions/:id/end with a non-boolean force is refused before anyt
 
 test("POST /api/sessions/:id/end while the Mac is offline answers 503 mac-offline with the reason and the row stays", async () => {
   const calls: unknown[] = [];
-  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; }, { offline: true });
+  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null, head: null }; }, { offline: true });
   const r = await end();
   expect(r.status).toBe(503);
   expect(await r.json()).toEqual({ error: "the Mac is offline: no answer for 45 s", code: "mac-offline" });
@@ -289,7 +289,7 @@ test("POST /api/sessions/:id/end passes another listener refusal through with it
 
 test("POST /api/sessions/:id/end with force on a Mac row from a container is refused 403 and nothing ends", async () => {
   const calls: unknown[] = [];
-  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; }, { remoteAddr: "172.18.0.5" });
+  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null, head: null }; }, { remoteAddr: "172.18.0.5" });
   const r = await end({ force: true });
   expect(r.status).toBe(403);
   expect(await r.json()).toEqual({ error: "a Mac session's forced end comes only from the dashboard or a trusted device, not from a container" });
@@ -300,7 +300,7 @@ test("POST /api/sessions/:id/end with force on a Mac row from a container is ref
 test("POST /api/sessions/:id/end with force on a Mac row from a trusted device ends it", async () => {
   fakeDocker();
   const calls: unknown[] = [];
-  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; }, { remoteAddr: "100.64.1.2" });
+  const { db, end } = apiSetup(async (id, o) => { calls.push([id, o]); return { keptWorktree: null, head: null }; }, { remoteAddr: "100.64.1.2" });
   const r = await end({ force: true });
   expect(r.status).toBe(204);
   expect(calls).toEqual([[MAC_ROW.id, { force: true, keepWorktree: false }]]);
@@ -498,4 +498,31 @@ test("ending a Mac session kills its ssh-agent and removes the control dir", asy
   await mgr.end(MAC_ROW.id);
   expect(killed).toEqual([MAC_ROW.id]);
   expect(existsSync(join(root, "ctl", MAC_ROW.id))).toBe(false);
+});
+
+test("the ended Mac row records the commit its branch ended on", async () => {
+  fakeDocker();
+  const ops = new FakeOps();
+  ops.head = "a".repeat(40);
+  const { db, mgr } = setup(ops);
+  await mgr.end(MAC_ROW.id);
+  expect(getEnded(db, listEnded(db)[0]!.id)!.branch_head).toBe("a".repeat(40));
+  expect(listEvents(db, { session: MAC_ROW.id, type: "end" })[0]!.data).toBe(JSON.stringify({ host: "mac", force: false }));
+});
+
+test("a Mac end whose branch is gone records head null and says nothing about the listener", async () => {
+  fakeDocker();
+  const { db, mgr } = setup(new FakeOps());
+  await mgr.end(MAC_ROW.id);
+  expect(getEnded(db, listEnded(db)[0]!.id)!.branch_head).toBeNull();
+  expect(listEvents(db, { session: MAC_ROW.id, type: "end" })[0]!.data).toBe(JSON.stringify({ host: "mac", force: false }));
+});
+
+test("an older listener's end answer without head is recorded as unknown and the end event says the listener did not report it", async () => {
+  fakeDocker();
+  const host = macHostWith(openDb(":memory:"), { macChanges: async () => [], macEnd: async () => ({ keptWorktree: null }) as MacEndResult }, false);
+  const { db, mgr } = setup(host);
+  await mgr.end(MAC_ROW.id);
+  expect(getEnded(db, listEnded(db)[0]!.id)!.branch_head).toBeNull();
+  expect(listEvents(db, { session: MAC_ROW.id, type: "end" })[0]!.data).toBe(JSON.stringify({ host: "mac", force: false, branchHead: "the listener did not report it" }));
 });

@@ -32,6 +32,8 @@ export interface EndedRow {
   host: "vps" | "mac";
   /** A Mac session's repo folder on the Mac; null for VPS. */
   local_path: string | null;
+  /** The commit a Mac session's branch ended on; null for VPS and when the listener did not report it. */
+  branch_head: string | null;
 }
 
 const clip = (t: string, max: number) => (t.length > max ? `${t.slice(0, max)}…` : t);
@@ -132,7 +134,7 @@ function archivedStoreFile(archiveDir: string, sessionId: string): string | null
  *  (TranscriptMirror.finalRefresh). Seals the store for read-only use (ThreadStore.sealArchive). Throws when the
  *  archived store cannot be read. */
 export function recordEnded(db: Database, s: SessionRow, archiveDir: string | null, endedAt: number,
-  o: { id?: string; truncated?: boolean; keptWorktree?: string | null; threadNote?: string } = {}): EndedSession | null {
+  o: { id?: string; truncated?: boolean; keptWorktree?: string | null; threadNote?: string; branchHead?: string | null } = {}): EndedSession | null {
   const file = archiveDir === null ? null : archivedStoreFile(archiveDir, s.id);
   const runtime = s.runtime === "chat" ? "chat" : "tmux";
   if (file === null && runtime !== "tmux") return null;
@@ -157,11 +159,11 @@ export function recordEnded(db: Database, s: SessionRow, archiveDir: string | nu
     archive_dir: archiveDir ?? "", store_file: file ?? "", native_harness: native?.harness ?? null, native_thread: native?.nativeThreadId ?? null,
     native_account: native?.account ?? null, hidden_at: null,
     transcript: file === null ? "missing" : o.truncated ? "truncated" : "complete", kept_worktree: o.keptWorktree ?? null,
-    thread_note: o.threadNote ?? null, host: s.host ?? "vps", local_path: s.local_path ?? null,
+    thread_note: o.threadNote ?? null, host: s.host ?? "vps", local_path: s.local_path ?? null, branch_head: o.branchHead ?? null,
   };
-  db.query(`INSERT OR REPLACE INTO ended_sessions (id,session_id,folder,project,repo,agent,runtime,title,branch,topic,last_text,ended_at,archive_dir,store_file,native_harness,native_thread,native_account,hidden_at,transcript,kept_worktree,thread_note,host,local_path)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)`).run(row.id, row.session_id, row.folder, row.project, row.repo, row.agent, row.runtime, row.title,
-    row.branch, row.topic, row.last_text, row.ended_at, row.archive_dir, row.store_file, row.native_harness, row.native_thread, row.native_account, row.transcript, row.kept_worktree, row.thread_note, row.host, row.local_path);
+  db.query(`INSERT OR REPLACE INTO ended_sessions (id,session_id,folder,project,repo,agent,runtime,title,branch,topic,last_text,ended_at,archive_dir,store_file,native_harness,native_thread,native_account,hidden_at,transcript,kept_worktree,thread_note,host,local_path,branch_head)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`).run(row.id, row.session_id, row.folder, row.project, row.repo, row.agent, row.runtime, row.title,
+    row.branch, row.topic, row.last_text, row.ended_at, row.archive_dir, row.store_file, row.native_harness, row.native_thread, row.native_account, row.transcript, row.kept_worktree, row.thread_note, row.host, row.local_path, row.branch_head);
   return toEnded(row);
 }
 

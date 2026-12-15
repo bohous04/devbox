@@ -25,7 +25,7 @@ type Undo = () => unknown;
 // The same value image/co passes to Codex: devd reads the thread id back from the pane title.
 export const CODEX_TITLE = 'tui.terminal_title=["activity","project-name","thread-id"]';
 
-export interface MacSessionInfo { repoPath: string; worktree: string; agent: MacAgent; accountId: string }
+export interface MacSessionInfo { repoPath: string; worktree: string; branch: string; agent: MacAgent; accountId: string }
 
 // Same form as devd's endedBranch (devd/src/git.ts).
 const endedBranch = (branch: string, at: Date) =>
@@ -176,10 +176,11 @@ export class MacSessionHost {
     let v: unknown;
     try { v = JSON.parse(text); } catch (e) { throw unreadable((e as Error).message); }
     if (!isObject(v) || typeof v.repoPath !== "string" || typeof v.worktree !== "string") throw unreadable("repoPath or worktree is missing");
+    if (typeof v.branch !== "string" || !v.branch) throw unreadable("branch is missing");
     if ((v.agent !== "claude" && v.agent !== "codex") || typeof v.accountId !== "string" || !v.accountId) throw unreadable("agent or accountId is missing");
     // `worktree remove --force` deletes the folder, so it only ever targets one this listener made.
     if (dirname(v.worktree) !== this.d.cfg.worktreeRoot) throw unreadable(`${v.worktree} is not directly inside ${this.d.cfg.worktreeRoot}`);
-    return { repoPath: v.repoPath, worktree: v.worktree, agent: v.agent, accountId: v.accountId };
+    return { repoPath: v.repoPath, worktree: v.worktree, branch: v.branch, agent: v.agent, accountId: v.accountId };
   }
 
   // null: the session was never recorded here (or is already gone).
@@ -232,6 +233,14 @@ export class MacSessionHost {
     }
   }
 
+  // null: the branch no longer exists (git exits 1 for an unknown ref; anything else is a failure).
+  private async branchHead(repo: string, branch: string): Promise<string | null> {
+    const r = await this.d.run(this.git(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`));
+    if (r.code === 0) return r.stdout.trim();
+    if (r.code === 1) return null;
+    throw new MacHostError(500, "git-failed", `git rev-parse of ${branch} failed: ${r.stderr.trim()}`);
+  }
+
   end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
     return guarded(async () => {
       this.checkId(id);
@@ -244,7 +253,7 @@ export class MacSessionHost {
         if (await this.has(id)) await this.killTmux(macTmuxName(id));
         this.d.relay.close(id);
         rmSync(dir, { recursive: true, force: true });
-        return { keptWorktree: null };
+        return { keptWorktree: null, head: null };
       }
       const wt = session.worktree;
       const present = existsSync(wt);
@@ -254,6 +263,9 @@ export class MacSessionHost {
         if (files.length > 0) throw new MacHostError(409, "uncommitted", `${wt} has uncommitted changes`, files);
       }
       await this.killTmux(macTmuxName(id));
+      // Read after the agent stopped, so a commit it made last is included; before the worktree goes. A failure is
+      // retryable: a second end finds no tmux and comes here again.
+      const head = await this.branchHead(session.repoPath, session.branch);
       // A folder the owner deleted by hand is still registered with its branch, which would refuse every later start on
       // this slot (branch-in-use); remove clears it. Never `worktree prune`: that drops the owner's other missing worktrees.
       if (!o.keepWorktree && (present || (existsSync(session.repoPath) && (await this.registered(session.repoPath, wt))))) {
@@ -263,7 +275,7 @@ export class MacSessionHost {
       }
       this.d.relay.close(id);
       rmSync(dir, { recursive: true, force: true });
-      return { keptWorktree: present && o.keepWorktree ? wt : null };
+      return { keptWorktree: present && o.keepWorktree ? wt : null, head };
     });
   }
 

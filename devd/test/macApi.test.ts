@@ -32,7 +32,7 @@ class FakeOps implements MacOps {
     if (this.startError) throw this.startError;
     return { worktree: `/Users/o/My-Repositories/.devbox-worktrees/${req.worktreeName}`, branch: req.branch, base: "origin/main", archivedBranch: null, tmux: req.id };
   }
-  async end(): Promise<MacEndResult> { if (this.endError) throw this.endError; return { keptWorktree: null }; }
+  async end(): Promise<MacEndResult> { if (this.endError) throw this.endError; return { keptWorktree: null, head: null }; }
   async changes() { return []; }
 }
 

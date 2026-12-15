@@ -49,7 +49,7 @@ class FakeOps implements MacOps {
   async end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
     this.ended.push([id, o]);
     if (this.endError) throw this.endError;
-    return { keptWorktree: null };
+    return { keptWorktree: null, head: null };
   }
   async changes() { return []; }
 }
@@ -391,13 +391,13 @@ test("ensureRepo, start, end and changes call the listener with the arguments as
   const host = new MacHost(hostDeps({ listener: { ...base,
     macClone: async (repo, url) => { seen.push(["clone", repo, url]); return { path: `/Users/o/My-Repositories/${repo}`, cloned: false }; },
     macStart: async (r) => { seen.push(["start", r.id]); return base.macStart(r); },
-    macEnd: async (id, o) => { seen.push(["end", id, o]); return { keptWorktree: "/k" }; },
+    macEnd: async (id, o) => { seen.push(["end", id, o]); return { keptWorktree: "/k", head: null }; },
     macChanges: async (id) => { seen.push(["changes", id]); return ["a.ts"]; },
     macProjects: async () => { seen.push(["projects"]); return { roots: ["/r"], projects: [], skipped: [] }; },
     macCreateProject: async (name) => { seen.push(["create", name]); return { name, path: `/r/${name}`, origin: null }; } } }));
   expect(await host.ensureRepo("web", "https://g/web.git")).toEqual({ path: "/Users/o/My-Repositories/web", cloned: false });
   expect((await host.start(host.startRequest({ ...startArgs, agent: "claude" }))).tmux).toBe("dev-mac-notes");
-  expect(await host.end("dev-mac-notes", { force: true, keepWorktree: false })).toEqual({ keptWorktree: "/k" });
+  expect(await host.end("dev-mac-notes", { force: true, keepWorktree: false })).toEqual({ keptWorktree: "/k", head: null });
   expect(await host.changes("dev-mac-notes")).toEqual(["a.ts"]);
   expect(await host.projects()).toEqual({ roots: ["/r"], projects: [], skipped: [] });
   expect(await host.createProject("notes")).toEqual({ name: "notes", path: "/r/notes", origin: null });

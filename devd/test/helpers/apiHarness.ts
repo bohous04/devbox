@@ -19,7 +19,7 @@ export const macListenerStub: Pick<ListenerClient, "macProjects" | "macCreatePro
   macClone: async (repo) => ({ path: `/mac/${repo}`, cloned: true }),
   macStart: async (req) => ({ worktree: `/mac/wt/${req.worktreeName}`, branch: req.branch, base: "main", archivedBranch: null, tmux: req.id }),
   macSessions: async () => ({ sessions: [] }),
-  macEnd: async () => ({ keptWorktree: null }),
+  macEnd: async () => ({ keptWorktree: null, head: null }),
   macChanges: async () => [],
   macCopyModeCancel: async () => {},
   macPane: async () => { throw new Error("not used"); },

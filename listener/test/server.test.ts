@@ -380,7 +380,7 @@ test("end, changes and copy-mode-cancel routes", async () => {
     end: async (id: string, o: unknown) => {
       calls.push(["end", id, o]);
       if (id === "dev-dirty") throw new MacHostError(409, "uncommitted", "uncommitted changes", ["?? a.txt"]);
-      return { keptWorktree: null };
+      return { keptWorktree: null, head: null };
     },
     changes: async (id: string) => { calls.push(["changes", id]); return ["?? a.txt"]; },
     copyModeCancel: async (id: string, name: string) => { calls.push(["cancel", id, name]); },
@@ -391,7 +391,7 @@ test("end, changes and copy-mode-cancel routes", async () => {
 
   const end = await post("/sessions/dev-x/end", { force: true, keepWorktree: false });
   expect(end.status).toBe(200);
-  expect(await end.json()).toEqual({ keptWorktree: null });
+  expect(await end.json()).toEqual({ keptWorktree: null, head: null });
   expect(calls[0]).toEqual(["end", "dev-x", { force: true, keepWorktree: false }]);
   expect(timeouts).toEqual([0]);
   await post("/sessions/dev-x/end", {});

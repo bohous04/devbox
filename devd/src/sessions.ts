@@ -762,7 +762,7 @@ export class SessionManager {
   /** After the archive: the chat images go next to the transcript, and the transcript is listed as an ended session.
    *  Never throws (end() deletes the session row after this, the container is already gone); a failure is logged and,
    *  where the owner loses something, notified. `truncated`: the last mirror read stopped short. */
-  private keepTranscript(s: SessionRow, dest: string | null, truncated: boolean, keptWorktree: string | null, threadNote?: string) {
+  private keepTranscript(s: SessionRow, dest: string | null, truncated: boolean, keptWorktree: string | null, threadNote?: string, branchHead?: string | null) {
     const id = s.id;
     // A mirror store the archive did not take must not greet a later session that reuses the id.
     try { for (const x of ["", "-wal", "-shm"]) rmSync(join(this.d.root, "_mirrors", `${id}.sqlite${x}`), { force: true }); }
@@ -781,7 +781,7 @@ export class SessionManager {
         console.error(`${id}: its ended transcript is listed already (an end resumed after a restart), not listed again`);
         return;
       }
-      const ended = recordEnded(this.d.db, s, dest, this.now(), { id: `${id}-${archiveStamp(new Date(this.now()))}`, truncated, keptWorktree, threadNote });
+      const ended = recordEnded(this.d.db, s, dest, this.now(), { id: `${id}-${archiveStamp(new Date(this.now()))}`, truncated, keptWorktree, threadNote, branchHead });
       if (ended?.transcript === "truncated") console.error(`the ended transcript of ${id} is cut short: the last read did not reach the end`);
       if (ended) this.d.onEnded?.(ended);
     } catch (e) {
@@ -1972,13 +1972,16 @@ export class SessionManager {
     await this.killSshAgent(id);
     rmSync(this.controlDir(id), { recursive: true, force: true });
     this.d.releaseThread?.(id, true);
-    this.keepTranscript(s, this.keepChats(id), final?.truncated ?? false, r.keptWorktree, final?.threadNote);
+    // An older listener answers without `head`; that is recorded as unknown, not as "the branch is gone", and the
+    // event says so (a later continue refuses on the missing head).
+    const head = r.head === undefined ? null : r.head;
+    this.keepTranscript(s, this.keepChats(id), final?.truncated ?? false, r.keptWorktree, final?.threadNote, head);
     deleteGitStat(this.d.db, id);
     // As on the VPS: the Mac side is already gone, so a failed release must not leave an orphaned row.
     try { releaseLeasesForSession(this.d.db, id, this.now()); }
     catch (e) { console.error(`release lease for ${id} failed:`, e); }
     deleteSession(this.d.db, id);
-    logEvent(this.d.db, id, "end", { host: "mac", force });
+    logEvent(this.d.db, id, "end", r.head === undefined ? { host: "mac", force, branchHead: "the listener did not report it" } : { host: "mac", force });
   }
 
   private async endLocked(s: SessionRow, soloAction: "keep" | "delete", opts: { keepWorktree?: boolean }) {

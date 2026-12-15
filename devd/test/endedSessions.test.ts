@@ -351,3 +351,21 @@ test("a Mac session's kept worktree is on the Mac, so the VPS never reports it r
     VALUES ('e1', 'dev-mac-notes', 'mac', 'mac', 'notes', 'claude', 'tmux', 't', 1, '/a', '/s', 'mac', '/Users/o/My-Repositories/.devbox-worktrees/notes-mac-1')`).run();
   expect(listEnded(db)[0]).toMatchObject({ keptWorktree: "/Users/o/My-Repositories/.devbox-worktrees/notes-mac-1", keptWorktreeRemoved: false });
 });
+
+test("a VPS ended row has branch_head null; an older db gains the column", () => {
+  const db = openDb(":memory:");
+  const e = recordEnded(db, { ...S, runtime: "tmux" }, null, 1000, { id: "dev-acme-app-x" })!;
+  expect(getEnded(db, e.id)!.branch_head).toBeNull();
+  const m = recordEnded(db, { ...S, id: "dev-mac-notes", runtime: "tmux", host: "mac" }, null, 1000, { id: "dev-mac-notes-x", branchHead: "b".repeat(40) })!;
+  expect(getEnded(db, m.id)!.branch_head).toBe("b".repeat(40));
+
+  const dir = tmp();
+  const file = join(dir, "old.sqlite");
+  const old = openDb(file);
+  old.run("ALTER TABLE ended_sessions DROP COLUMN branch_head");
+  expect((old.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "branch_head")).toBe(false);
+  old.close();
+  const upgraded = openDb(file);
+  expect((upgraded.query("PRAGMA table_info(ended_sessions)").all() as { name: string }[]).some((c) => c.name === "branch_head")).toBe(true);
+  upgraded.close();
+});
