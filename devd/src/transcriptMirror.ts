@@ -345,6 +345,18 @@ interface CodexWatch { proc: string; known: string[]; waitAfter: number | null }
 /** Chunks of a Codex backlog read per refresh. */
 export const CODEX_TICK_CHUNKS = 4;
 
+/** Starting over (another conversation, a rewritten file): a run left open there is over. */
+function closeOpenRun(cur: Cursor, pre: BridgeEvent[]): void {
+  if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
+}
+
+/** A Claude transcript read again from its start (another inode, shorter, another head). */
+function restartClaude(cur: Cursor, pre: BridgeEvent[]): Cursor {
+  closeOpenRun(cur, pre);
+  pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
+  return { ...cur, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+}
+
 export class TranscriptMirror {
   private stores = new Map<string, ThreadStore>();
   private watchers = new Map<string, { count: number; timer: ReturnType<typeof setInterval> }>();
@@ -732,13 +744,12 @@ export class TranscriptMirror {
     }
     if (pane.home === null || thread === null) return { thread: null, busy: false };
     const proc = `${pane.pid}:${pane.start}`;
-    const final = this.finalizing.has(id);
     const mac = isMacSession(s);
-    const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
+    const { final, more } = this.chunkLimit(id);
     for (let chunk = 1; ; chunk++) {
       let out: CodexRead | null;
       if (mac) {
-        const got = await this.macCodexChunk(id, store, pane.home, thread, cur);
+        const got = await this.macCodexChunk(id, store, pane.home, thread, cur, current);
         if (!current()) return null;
         ({ out, cur } = got);
         if (out === null) {
@@ -759,18 +770,15 @@ export class TranscriptMirror {
       }
       if (out.id === null) return { thread: null, busy: false };
       const pre: BridgeEvent[] = [];
-      const closeOpenRun = () => {
-        if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
-      };
       const from = cur.sid === out.id && !out.rewritten ? cur.offset : 0;
       const account = mac ? pane.home : codexAccountOf(pane.home);
       if (cur.sid !== out.id) {
-        if (cur.sid !== null) { closeOpenRun(); pre.push({ type: "bridge.notice", text: "New conversation" }); }
+        if (cur.sid !== null) { closeOpenRun(cur, pre); pre.push({ type: "bridge.notice", text: "New conversation" }); }
         pre.push({ type: "thread.native", harness: "codex", nativeThreadId: out.id, account, model: null });
         cur = { ...cur, sid: out.id, map: newCodexMapState(), account };
       } else {
         if (out.rewritten) {
-          closeOpenRun();
+          closeOpenRun(cur, pre);
           pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
           cur = { ...cur, map: newCodexMapState() };
         }
@@ -796,14 +804,7 @@ export class TranscriptMirror {
       if (advanced || pre.length || moved) this.commit(id, store, pre, mapped.events, cur);
       this.markSeen(id, mapped.seen);
       const done = !advanced || out.next >= out.size;
-      if (done) return { thread: out.id, busy: map.turn !== null };
-      // A long backlog continues on the next refresh, so one refresh stays a bounded read; the last one has no next.
-      if (!final && chunk >= CODEX_TICK_CHUNKS) return { thread: out.id, busy: map.turn !== null };
-      if (final && Date.now() >= deadline) {
-        this.cutShort.add(id);
-        this.log(`mirror ${id}: the last read stopped after ${chunk} chunks (${out.next} of ${out.size} bytes): the transcript is cut short`);
-        return { thread: out.id, busy: map.turn !== null };
-      }
+      if (done || !more(chunk, out)) return { thread: out.id, busy: map.turn !== null };
       if (!current()) return null;
     }
   }
@@ -811,13 +812,15 @@ export class TranscriptMirror {
   /** One chunk of a Mac session's Codex rollout through the listener; `out` null: it could not be read (logged with
    *  why). The listener refuses a cursor whose home is an account no longer on the Mac (removed from the pool): the
    *  cursor then forgets that home, which reads on as from another home (an account switch), once. */
-  private async macCodexChunk(id: string, store: ThreadStore, account: string, thread: string, cur: Cursor): Promise<{ out: CodexRead | null; cur: Cursor }> {
+  private async macCodexChunk(id: string, store: ThreadStore, account: string, thread: string, cur: Cursor, current: () => boolean): Promise<{ out: CodexRead | null; cur: Cursor }> {
     for (;;) {
       const cursor = { sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash, ...(cur.home === undefined ? {} : { home: cur.home }) };
       let answer: unknown;
       try {
         answer = await this.mac().transcript({ agent: "codex", accountId: account, conversationId: thread, cursor, budget: CODEX_CHUNK_BYTES, lineCap: CODEX_LINE_CAP });
       } catch (e) {
+        // Released or ended while it asked: the store is closed (the caller stops on current() too).
+        if (!current()) return { out: null, cur };
         if (e instanceof ListenerError && e.code === "no-profile" && cur.home !== undefined && cur.home !== account) {
           this.log(`mirror ${id}: ${e.message}; the rollout is read on from account ${account}`);
           const { home: _gone, ...rest } = cur;
@@ -840,19 +843,8 @@ export class TranscriptMirror {
   private async readRemote(id: string, sid: string, idle: boolean, current: () => boolean): Promise<void> {
     const mac = this.mac();
     const store = this.store(id);
-    const saved = store.mirrorCursor();
-    let cur: Cursor = saved ? JSON.parse(saved) as Cursor : { sid: null, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
-    const pre: BridgeEvent[] = [];
-    const closeOpenRun = () => {
-      if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
-    };
-    if (cur.sid !== sid) {
-      if (cur.sid !== null) { closeOpenRun(); pre.push({ type: "bridge.notice", text: "New conversation" }); }
-      pre.push({ type: "thread.native", harness: "claude", nativeThreadId: sid, account: null, model: null });
-      cur = { sid, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
-    }
-    const final = this.finalizing.has(id);
-    const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
+    let { cur, pre } = this.claudeCursor(store, sid);
+    const { more } = this.chunkLimit(id);
     for (let chunk = 1; ; chunk++) {
       const answer = await mac.transcript({ agent: "claude", conversationId: sid,
         cursor: { sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash }, budget: CODEX_CHUNK_BYTES, lineCap: LINE_CAP });
@@ -863,11 +855,7 @@ export class TranscriptMirror {
       // Claude writes the file with the first prompt: a new conversation has none yet.
       if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); return; }
       if (out.id !== sid) throw new Error(`the listener answered conversation ${out.id} for ${sid}`);
-      if (out.rewritten) {
-        closeOpenRun();
-        pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
-        cur = { ...cur, offset: 0, map: { openRun: null, lastRun: null } };
-      }
+      if (out.rewritten) cur = restartClaude(cur, pre);
       if (out.skipped > 0) this.log(`mirror ${id}: skipped ${out.skipped} transcript line(s) over ${LINE_CAP} bytes`);
       const mapped = mapClaudeLines(out.lines, cur.map, this.now());
       const advanced = out.next !== cur.offset;
@@ -876,39 +864,17 @@ export class TranscriptMirror {
       this.markSeen(id, mapped.seen);
       const atEnd = out.next >= out.size;
       if (!advanced || atEnd) {
-        // Claude says it is idle and everything written is read: a turn whose end entry never came is over.
-        if (idle && atEnd && cur.map.openRun !== null) {
-          pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: sid, usage: null, costUsd: null });
-          cur.map.openRun = null;
-          this.commit(id, store, pre.splice(0), [], cur);
-        }
+        if (idle && atEnd) this.closeIdleRun(id, store, cur, sid);
         return;
       }
-      // A long backlog continues on the next refresh, so one refresh stays a bounded read; the last one has no next.
-      if (!final && chunk >= CODEX_TICK_CHUNKS) return;
-      if (final && Date.now() >= deadline) {
-        this.cutShort.add(id);
-        this.log(`mirror ${id}: the last read stopped after ${chunk} chunks (${out.next} of ${out.size} bytes): the transcript is cut short`);
-        return;
-      }
+      if (!more(chunk, out)) return;
     }
   }
 
   /** Reads `<sid>.jsonl` from where the cursor stopped, never following a symlink the agent may have planted. */
   private async read(id: string, sid: string, idle: boolean, current: () => boolean): Promise<void> {
     const store = this.store(id);
-    const saved = store.mirrorCursor();
-    let cur: Cursor = saved ? JSON.parse(saved) as Cursor : { sid: null, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
-    const pre: BridgeEvent[] = [];
-    /** Starting over (another conversation, a rewritten file): a run left open there is over. */
-    const closeOpenRun = () => {
-      if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
-    };
-    if (cur.sid !== sid) {
-      if (cur.sid !== null) { closeOpenRun(); pre.push({ type: "bridge.notice", text: "New conversation" }); }
-      pre.push({ type: "thread.native", harness: "claude", nativeThreadId: sid, account: null, model: null });
-      cur = { sid, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
-    }
+    let { cur, pre } = this.claudeCursor(store, sid);
     let fd: number;
     try {
       fd = withDir(this.d.root, ["_claude-projects", id], false, (dir) => openSync(join(dir.path, `${sid}.jsonl`), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK));
@@ -920,11 +886,7 @@ export class TranscriptMirror {
     try {
       const st = fstatSync(fd);
       if (!st.isFile()) throw new Error("the transcript is not a regular file");
-      if (rewritten(st, cur, fd)) {
-        closeOpenRun();
-        pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
-        cur = { ...cur, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
-      }
+      if (rewritten(st, cur, fd)) cur = restartClaude(cur, pre);
       cur.ino = st.ino;
       if (cur.headLen < HEAD_BYTES && st.size > cur.headLen) {
         cur.headLen = Math.min(HEAD_BYTES, st.size);
@@ -941,12 +903,7 @@ export class TranscriptMirror {
         if (advanced || pre.length) this.commit(id, store, pre.splice(0), mapped.events, cur);
         this.markSeen(id, mapped.seen);
         if (!advanced || cur.offset >= st.size) {
-          // Claude says it is idle and everything written is read: a turn whose end entry never came is over.
-          if (idle && cur.map.openRun !== null && cur.offset >= st.size) {
-            pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: sid, usage: null, costUsd: null });
-            cur.map.openRun = null;
-            this.commit(id, store, pre.splice(0), [], cur);
-          }
+          if (idle && cur.offset >= st.size) this.closeIdleRun(id, store, cur, sid);
           break;
         }
         // A backlog of several chunks: let the event loop breathe between them.
@@ -954,6 +911,44 @@ export class TranscriptMirror {
         if (!current()) return;
       }
     } finally { closeSync(fd); }
+  }
+
+  /** The store's cursor for Claude conversation `sid`, and the events that start it when the conversation is another
+   *  one than the cursor's (a /clear or /resume): a fresh cursor at the file's start. */
+  private claudeCursor(store: ThreadStore, sid: string): { cur: Cursor; pre: BridgeEvent[] } {
+    const saved = store.mirrorCursor();
+    let cur: Cursor = saved ? JSON.parse(saved) as Cursor : { sid: null, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+    const pre: BridgeEvent[] = [];
+    if (cur.sid !== sid) {
+      if (cur.sid !== null) { closeOpenRun(cur, pre); pre.push({ type: "bridge.notice", text: "New conversation" }); }
+      pre.push({ type: "thread.native", harness: "claude", nativeThreadId: sid, account: null, model: null });
+      cur = { sid, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+    }
+    return { cur, pre };
+  }
+
+  /** Claude says it is idle and everything written is read: a turn whose end entry never came is over. */
+  private closeIdleRun(id: string, store: ThreadStore, cur: Cursor, sid: string): void {
+    if (cur.map.openRun === null) return;
+    const done: BridgeEvent = { type: "run.completed", runId: cur.map.openRun, nativeThreadId: sid, usage: null, costUsd: null };
+    cur.map.openRun = null;
+    this.commit(id, store, [done], [], cur);
+  }
+
+  /** How far one read of a backlog goes. `more(chunk, at)` after chunk number `chunk` stopped at `at` short of the
+   *  file's end: a refresh reads CODEX_TICK_CHUNKS chunks (the rest on the next one, so a refresh stays a bounded
+   *  read); the last read before an end (`final`) reads on, but stops at finalReadMs and marks the transcript cut short. */
+  private chunkLimit(id: string): { final: boolean; more: (chunk: number, at: { next: number; size: number }) => boolean } {
+    const final = this.finalizing.has(id);
+    const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
+    const more = (chunk: number, at: { next: number; size: number }): boolean => {
+      if (!final) return chunk < CODEX_TICK_CHUNKS;
+      if (Date.now() < deadline) return true;
+      this.cutShort.add(id);
+      this.log(`mirror ${id}: the last read stopped after ${chunk} chunks (${at.next} of ${at.size} bytes): the transcript is cut short`);
+      return false;
+    };
+    return { final, more };
   }
 
   private commit(id: string, store: ThreadStore, pre: BridgeEvent[], mapped: Mapped["events"], cur: Cursor) {

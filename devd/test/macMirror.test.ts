@@ -6,6 +6,7 @@ import type { MirrorResponse } from "../../shared/mirror";
 import type { ThreadItem } from "../../shared/thread";
 import { CODEX_CHUNK_BYTES, CODEX_LINE_CAP } from "../src/codexMirror";
 import { EventBus } from "../src/eventBus";
+import { ListenerError } from "../src/listener";
 import { MacOfflineError } from "../src/macHost";
 import { registerMirrorRoutes } from "../src/mirrorApi";
 import { CODEX_TICK_CHUNKS, LINE_CAP, TranscriptMirror } from "../src/transcriptMirror";
@@ -157,6 +158,23 @@ test.skipIf(!Bun.which("python3"))("a Codex account whose profile is gone: the c
   }
   expect(t.logs.at(-1)).toBe(`mirror ${MAC.id}: the Codex rollout could not be read: Codex account acc2 has no profile on this Mac`);
   expect(t.mirror.info(MAC.id)).toMatchObject({ state: "unresolved" });
+});
+
+test.skipIf(!Bun.which("python3"))("a mirror released while the listener refuses the cursor's account leaves the stored cursor alone", async () => {
+  const t = setupMac({ title: CODEX_TITLE, codex: { home: ACCOUNT, open: [TID] } });
+  t.writeRollout(ACCOUNT, TID, [codexUser("u1", "List the files")]);
+  t.hook(TID);
+  await t.mirror.refresh(MAC.id);
+  t.pane.codex = { home: "acc2", open: [TID] };
+  const asked = transcriptCalls(t).length;
+  t.mac.transcriptAnswer = () => {
+    t.mirror.release(MAC.id); // the session stopped while the request was out
+    throw new ListenerError(404, "Codex account acc1 has no profile on this Mac", "no-profile");
+  };
+  await t.mirror.refresh(MAC.id);
+  expect(transcriptCalls(t).length).toBe(asked + 1);
+  expect(t.logs.filter((l) => l.includes("refresh failed"))).toEqual([]);
+  expect(JSON.parse(t.mirror.store(MAC.id).mirrorCursor()!).home).toBe(ACCOUNT);
 });
 
 test("a Codex chunk the listener sends malformed is a failed read with its reason, not a missing rollout", async () => {
