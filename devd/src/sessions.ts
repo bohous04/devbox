@@ -1972,16 +1972,20 @@ export class SessionManager {
     await this.killSshAgent(id);
     rmSync(this.controlDir(id), { recursive: true, force: true });
     this.d.releaseThread?.(id, true);
-    // An older listener answers without `head`; that is recorded as unknown, not as "the branch is gone", and the
-    // event says so (a later continue refuses on the missing head).
-    const head = r.head === undefined ? null : r.head;
+    // The row cannot tell "the listener did not report a head" (an older listener, or a malformed answer) from "the
+    // branch is gone": both are NULL. The end event carries the difference; a continue (Task 5) must refuse on a
+    // NULL head with a message that covers both.
+    const reported = r.head === undefined ? "the listener did not report it"
+      : r.head !== null && !(typeof r.head === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(r.head)) ? "the listener reported an invalid commit" : null;
+    if (reported !== null && r.head !== undefined) console.error(`${id}: the listener's end answered an invalid branch head, recorded as unknown`);
+    const head = reported === null ? r.head : null;
     this.keepTranscript(s, this.keepChats(id), final?.truncated ?? false, r.keptWorktree, final?.threadNote, head);
     deleteGitStat(this.d.db, id);
     // As on the VPS: the Mac side is already gone, so a failed release must not leave an orphaned row.
     try { releaseLeasesForSession(this.d.db, id, this.now()); }
     catch (e) { console.error(`release lease for ${id} failed:`, e); }
     deleteSession(this.d.db, id);
-    logEvent(this.d.db, id, "end", r.head === undefined ? { host: "mac", force, branchHead: "the listener did not report it" } : { host: "mac", force });
+    logEvent(this.d.db, id, "end", reported === null ? { host: "mac", force } : { host: "mac", force, branchHead: reported });
   }
 
   private async endLocked(s: SessionRow, soloAction: "keep" | "delete", opts: { keepWorktree?: boolean }) {

@@ -265,7 +265,8 @@ export class MacSessionHost {
       await this.killTmux(macTmuxName(id));
       // Read after the agent stopped, so a commit it made last is included; before the worktree goes. A failure is
       // retryable: a second end finds no tmux and comes here again.
-      const head = await this.branchHead(session.repoPath, session.branch);
+      // A repo folder the owner deleted or moved has no branch to read; the end still has to clean up what is left.
+      const head = existsSync(session.repoPath) ? await this.branchHead(session.repoPath, session.branch) : null;
       // A folder the owner deleted by hand is still registered with its branch, which would refuse every later start on
       // this slot (branch-in-use); remove clears it. Never `worktree prune`: that drops the owner's other missing worktrees.
       if (!o.keepWorktree && (present || (existsSync(session.repoPath) && (await this.registered(session.repoPath, wt))))) {

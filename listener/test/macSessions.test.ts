@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { MacStartRequest } from "../../shared/macHost";
@@ -517,6 +517,16 @@ describe("end, changes, copyModeCancel", () => {
     git(repo, "branch", "-D", "session/web-2");
     expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: null });
     expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+
+  test("end of a session whose repo folder is gone still succeeds with head null", async () => {
+    rmSync(wt, { recursive: true, force: true });
+    const moved = repo + "-moved";
+    renameSync(repo, moved);
+    try {
+      expect(await host.end(id, { force: true, keepWorktree: false })).toEqual({ keptWorktree: null, head: null });
+      expect(existsSync(join(sessionsDir, id))).toBe(false);
+    } finally { renameSync(moved, repo); }
   });
 
   test("a git failure reading the head is a retryable 500 git-failed that leaves the session dir", async () => {

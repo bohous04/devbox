@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -525,4 +525,18 @@ test("an older listener's end answer without head is recorded as unknown and the
   await mgr.end(MAC_ROW.id);
   expect(getEnded(db, listEnded(db)[0]!.id)!.branch_head).toBeNull();
   expect(listEvents(db, { session: MAC_ROW.id, type: "end" })[0]!.data).toBe(JSON.stringify({ host: "mac", force: false, branchHead: "the listener did not report it" }));
+});
+
+test("an end answer with a head that is not a commit id is recorded as unknown, loudly", async () => {
+  fakeDocker();
+  const errors: unknown[][] = [];
+  const spy = spyOn(console, "error").mockImplementation((...a: unknown[]) => { errors.push(a); });
+  try {
+    const host = macHostWith(openDb(":memory:"), { macChanges: async () => [], macEnd: async () => ({ keptWorktree: null, head: "refs/heads/x" }) }, false);
+    const { db, mgr } = setup(host);
+    await mgr.end(MAC_ROW.id);
+    expect(getEnded(db, listEnded(db)[0]!.id)!.branch_head).toBeNull();
+    expect(listEvents(db, { session: MAC_ROW.id, type: "end" })[0]!.data).toBe(JSON.stringify({ host: "mac", force: false, branchHead: "the listener reported an invalid commit" }));
+    expect(errors.some((a) => String(a[0]).includes("invalid branch head"))).toBe(true);
+  } finally { spy.mockRestore(); }
 });
