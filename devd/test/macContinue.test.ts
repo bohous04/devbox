@@ -49,7 +49,7 @@ function setup(o: { agent?: "claude" | "codex"; account?: string | null; keptWor
   const dir = join(root, "_chat-archive", "dev-mac-notes-20261215-100000");
   archivedStore(dir, "dev-mac-notes.mirror.sqlite", agent === "claude" ? convo("claude", SID, null) : convo("codex", TID, o.account ?? "acc1"));
   const e = recordEnded(db, { ...MAC_ROW, agent }, dir, 1_000, { keptWorktree: o.keptWorktree ?? null, branchHead: ENDED.branchHead })!;
-  return { db, ops, mgr, listed, row: getEnded(db, e.id)!, dir };
+  return { db, ops, mgr, listed, row: getEnded(db, e.id)!, dir, root };
 }
 
 const unreleased = (db: ReturnType<typeof openDb>) => db.query(`SELECT id FROM account_leases WHERE released_at IS NULL`).all();
@@ -143,6 +143,18 @@ test("a malformed conversation check is refused, never read as found or as a han
     .rejects.toThrow('the Mac listener answered the conversation check with {"found":false}, which is neither found nor a reason');
   expect(ops.started).toEqual([]);
   expect(unreleased(db)).toEqual([]);
+});
+
+test("a listener without the conversation check (a bare 404) refuses as one to update; a 404 with a code passes through", async () => {
+  const { db, ops, mgr, row } = setup();
+  ops.conversationError = new ListenerError(404, "listener returned 404");
+  await expect(mgr.openMac({ source: { kind: "ended", row }, agent: "claude" }))
+    .rejects.toThrow(new MacUnavailableError("the Mac listener predates continuing a session; update it"));
+  expect(ops.started).toEqual([]);
+  expect(unreleased(db)).toEqual([]);
+  expect(getSession(db, "dev-mac-notes")).toBeNull();
+  ops.conversationError = new ListenerError(404, "no such account", "no-account");
+  await expect(mgr.openMac({ source: { kind: "ended", row }, agent: "claude" })).rejects.toBe(ops.conversationError);
 });
 
 test("a kept worktree is taken over and the ended row stops listing it", async () => {
@@ -261,4 +273,46 @@ test("an ended row of the VPS is not continued on the Mac", async () => {
   const vps: EndedRow = { ...row, host: "vps", local_path: null };
   await expect(mgr.openMac({ source: { kind: "ended", row: vps }, agent: "claude" })).rejects.toThrow(`${row.id} did not run on the Mac`);
   expect(ops.leased).toEqual([]);
+});
+
+test("an end that keeps a worktree another ended row lists leaves only the newest row listing it", async () => {
+  const { db, ops, mgr, listed, row, root } = setup({ keptWorktree: KEPT });
+  // The listener answers the worktree it kept, as the real one does.
+  ops.endAnswer = (id, o) => ({ keptWorktree: o.keepWorktree ? getSession(db, id)!.local_worktree! : null, head: "b".repeat(40) });
+  ops.startError = new TypeError("fetch failed");
+  ops.endError = new TypeError("fetch failed");
+  await expect(mgr.openMac({ source: { kind: "ended", row }, agent: "claude" })).rejects.toThrow(/session dev-mac-notes-2 is kept/);
+  ops.startError = undefined; ops.endError = undefined;
+  // The lost session ran on in the kept worktree: its own conversation is what the folder holds now.
+  const SID2 = "0b1c2d3e-0000-4000-8000-0000000000cc";
+  archivedStore(join(root, "_mirrors"), "dev-mac-notes-2.sqlite", convo("claude", SID2, null));
+  await mgr.end("dev-mac-notes-2", "keep", { force: true });
+  expect(ops.ended.at(-1)).toEqual(["dev-mac-notes-2", { force: true, keepWorktree: true }]);
+  const listing = () => db.query(`SELECT id, session_id FROM ended_sessions WHERE kept_worktree=?`).all(KEPT);
+  const newest = db.query(`SELECT * FROM ended_sessions WHERE session_id='dev-mac-notes-2'`).get() as EndedRow;
+  expect(listing()).toEqual([{ id: newest.id, session_id: "dev-mac-notes-2" }]);
+  expect(newest).toMatchObject({ branch: ENDED.branch, branch_head: "b".repeat(40), native_thread: SID2 });
+  expect(listed).toContainEqual(expect.objectContaining({ id: row.id, keptWorktree: null }));
+  // Continuing the newest row takes the worktree over; the next end of that session is not forced to keep it.
+  const c = await mgr.openMac({ source: { kind: "ended", row: newest }, agent: "claude" });
+  expect(c.continued).toEqual({ mode: "resume", reason: null, source: "kept-worktree" });
+  expect(ops.started.at(-1)!.continue).toMatchObject({ branch: ENDED.branch, head: "b".repeat(40), adoptWorktree: true, resume: SID2 });
+  expect(listing()).toEqual([]);
+  ops.ended = [];
+  await mgr.end(c.session.id, "keep", { force: true });
+  expect(ops.ended).toEqual([[c.session.id, { force: true, keepWorktree: false }]]);
+});
+
+test("a continued local session in its old worktree name does not block the next local start", async () => {
+  const { db, ops, mgr, row, root } = setup();
+  // Two ended local sessions; the second (notes-mac-2) is continued first and gets the free base id.
+  const dir2 = join(root, "_chat-archive", "dev-mac-notes-2-20261215-110000");
+  archivedStore(dir2, "dev-mac-notes-2.mirror.sqlite", convo("claude", SID, null));
+  const e2 = recordEnded(db, { ...MAC_ROW, id: "dev-mac-notes-2", branch: "session/notes-mac-2" }, dir2, 2_000, { branchHead: "b".repeat(40) })!;
+  const c = await mgr.openMac({ source: { kind: "ended", row: getEnded(db, e2.id)! }, agent: "claude" });
+  expect(getSession(db, c.session.id)).toMatchObject({ id: "dev-mac-notes", local_worktree: `${FAKE_WORKTREE_ROOT}/notes-mac-2` });
+  // Number 2 would be notes-mac-2, which the continued session holds: the start takes number 3.
+  const r = await mgr.openMac({ source: { kind: "local", path: row.local_path! }, agent: "claude" });
+  expect(r.session.id).toBe("dev-mac-notes-3");
+  expect(ops.started.at(-1)).toMatchObject({ worktreeName: "notes-mac-3", branch: "session/notes-mac-3" });
 });

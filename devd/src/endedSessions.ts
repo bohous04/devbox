@@ -203,6 +203,15 @@ export function clearEndedKeptWorktree(db: Database, id: string): void {
   db.query(`UPDATE ended_sessions SET kept_worktree=NULL WHERE id=?`).run(id);
 }
 
+/** A Mac end just recorded `worktree` as kept by ended row `owner`: the folder holds that session's work now, so no
+ *  other ended row lists it (it would pin the folder and continue its own older conversation on the later work).
+ *  Answers the rows it cleared, as they are now. */
+export function clearOtherEndedKeptWorktree(db: Database, worktree: string, owner: string): EndedRow[] {
+  const ids = (db.query(`SELECT id FROM ended_sessions WHERE host='mac' AND kept_worktree=? AND id<>?`).all(worktree, owner) as { id: string }[]).map((r) => r.id);
+  for (const id of ids) clearEndedKeptWorktree(db, id);
+  return ids.map((id) => getEnded(db, id)!);
+}
+
 /** Hides a transcript from the inbox (it is still purged on schedule). Returns whether there was one to hide. */
 export function hideEnded(db: Database, id: string, now: number): boolean {
   return db.query(`UPDATE ended_sessions SET hidden_at=? WHERE id=? AND hidden_at IS NULL`).run(now, id).changes > 0;

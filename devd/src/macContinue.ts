@@ -5,7 +5,8 @@ import { basename } from "node:path";
 import type { ContinueMode } from "../../shared/ended";
 import { HANDOFF_PATH_TOKEN, type MacAgent, type MacConversationCheck, type MacStartContinue } from "../../shared/macHost";
 import { handoffPrompt, handoffTranscript, resumeBlock, TranscriptGone, type EndedRow } from "./endedSessions";
-import type { MacOps } from "./macHost";
+import { ListenerError } from "./listener";
+import { MacUnavailableError, type MacOps } from "./macHost";
 
 /** This ended session cannot be continued on the Mac, for the reason given (409). */
 export class ContinueRefused extends Error {
@@ -43,7 +44,13 @@ export async function macContinuePlan(mac: Pick<MacOps, "conversation">, row: En
       const thread = row.native_thread!;
       const check: MacConversationCheck = row.native_harness === "codex" ? { agent: "codex", accountId, conversationId: thread } : { agent: "claude", conversationId: thread };
       // The listener's answer as it came: one that is neither must not read as either.
-      const answer: { found?: unknown; reason?: unknown } | null = await mac.conversation(check);
+      let answer: { found?: unknown; reason?: unknown } | null;
+      try { answer = await mac.conversation(check); }
+      catch (e) {
+        // A listener without the route answers a bare 404 (no code): it predates continuing a session.
+        if (e instanceof ListenerError && e.status === 404 && e.code === undefined) throw new MacUnavailableError("the Mac listener predates continuing a session; update it");
+        throw e;
+      }
       if (answer?.found === true) return { mode: "resume", reason: null, start: { ...on, resume: thread } };
       if (answer?.found !== false || typeof answer.reason !== "string" || answer.reason === "") {
         throw new Error(`the Mac listener answered the conversation check with ${JSON.stringify(answer)}, which is neither found nor a reason`);

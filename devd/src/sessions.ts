@@ -1,7 +1,7 @@
 import { loadRemoteRoute, inspectRemoteContainer, prepareRemoteWorkspace, restoreExactSession, retainRemoteWorkspace, type RemoteRoute } from "../../infra/codex-remote/restoreSession";
 import { archiveChats, archiveStamp } from "./chatArchive";
 import { archiveThreadImages, removeThreadImages } from "./threadImages";
-import { clearEndedKeptWorktree, endedAlready, getEnded, HANDOFF_TRANSCRIPT, recordEnded, toEnded, type EndedRow, type ResumeSeed } from "./endedSessions";
+import { clearEndedKeptWorktree, clearOtherEndedKeptWorktree, endedAlready, getEnded, HANDOFF_TRANSCRIPT, recordEnded, toEnded, type EndedRow, type ResumeSeed } from "./endedSessions";
 import { ContinueRefused, macContinuePlan, type MacContinuePlan } from "./macContinue";
 import type { ContinueMode, EndedSession } from "../../shared/ended";
 import { codexRemoteLaunchScope } from "./codexRemoteLaunch";
@@ -789,6 +789,9 @@ export class SessionManager {
       const ended = recordEnded(this.d.db, s, dest, this.now(), { id: `${id}-${archiveStamp(new Date(this.now()))}`, truncated, keptWorktree, threadNote, branchHead });
       if (ended?.transcript === "truncated") console.error(`the ended transcript of ${id} is cut short: the last read did not reach the end`);
       if (ended) this.d.onEnded?.(ended);
+      if (ended && keptWorktree !== null && isMacSession(s)) {
+        for (const row of clearOtherEndedKeptWorktree(this.d.db, keptWorktree, ended.id)) this.d.onEnded?.(toEnded(row));
+      }
     } catch (e) {
       console.error(`listing the ended transcript of ${id} (${dest}) failed:`, e);
       this.d.notify?.("devbox", `${id} ended, but its transcript could not be listed in the inbox (${(e as Error).message})${dest ? `; it is archived in ${dest}` : ""}`);
@@ -1184,10 +1187,19 @@ export class SessionManager {
     const key = src.kind === "devbox" ? { folder: src.folder, project: src.project, repo: src.repo }
       : src.kind === "ended" ? { folder: src.row.folder, project: src.row.project, repo: src.row.repo }
       : { folder: "mac", project: "mac", repo: basename(src.path) };
+    const local = src.kind === "local" || (src.kind === "ended" && src.row.folder === "mac" && src.row.project === "mac");
     return this.locked([openKey(key)], "open", async () => {
       // An ended Mac session that kept its worktree still holds `.devbox-worktrees/<repo>-<n>` with its branch checked
       // out on the Mac: handing its number out again would make every later start of that slot fail there.
-      const leftover = (id: string) => !!this.d.db.query(
+      // A continued session runs in its ended session's worktree under a new id, and may end keeping it, so a free id's
+      // own name can be held by another session too: such an id is skipped as well, instead of refusing this start and
+      // every later one on that name.
+      const taken = this.macTakenNames();
+      const nameHeld = (id: string) => {
+        try { macWorktreeName(key.project, key.repo, id, taken, local); return false; }
+        catch (e) { if (e instanceof MacNameTakenError) return true; throw e; }
+      };
+      const leftover = (id: string) => nameHeld(id) || !!this.d.db.query(
         `SELECT 1 FROM ended_sessions WHERE host='mac' AND session_id=? AND kept_worktree IS NOT NULL LIMIT 1`).get(id);
       const id = nextSessionId(this.d.db, key.project, key.repo, leftover);
       const phases = new OpenPhases(() => this.mono());
@@ -1197,7 +1209,7 @@ export class SessionManager {
         this.openProgress.set(openKey(key), { step, ...(t.requestId ? { requestId: t.requestId } : {}), phases: phases.snapshot() });
       };
       try {
-        const r = await this.locked([id], "open", () => this.openMacUnlocked(mac, t, key, id, progress));
+        const r = await this.locked([id], "open", () => this.openMacUnlocked(mac, t, key, id, local, progress));
         phases.finish();
         return { ...r, phases: phases.snapshot() };
       } finally {
@@ -1207,7 +1219,16 @@ export class SessionManager {
     });
   }
 
-  private async openMacUnlocked(mac: MacOps, t: MacOpenRequest, key: { folder: string; project: string; repo: string }, id: string,
+  /** All worktrees share one `.devbox-worktrees/` on the Mac: the names every Mac row holds, and those ended sessions kept. */
+  private macTakenNames(): Set<string> {
+    const kept = this.d.db.query(`SELECT kept_worktree FROM ended_sessions WHERE host='mac' AND kept_worktree IS NOT NULL`).all() as { kept_worktree: string }[];
+    return new Set([
+      ...listSessions(this.d.db).filter((r) => isMacSession(r) && r.local_worktree).map((r) => basename(r.local_worktree!)),
+      ...kept.map((k) => basename(k.kept_worktree)),
+    ]);
+  }
+
+  private async openMacUnlocked(mac: MacOps, t: MacOpenRequest, key: { folder: string; project: string; repo: string }, id: string, local: boolean,
     progress: (step: OpenProgress["step"]) => void): Promise<{ session: SessionRow; pull: PullResult; created: true; continued?: MacContinued }> {
     const { folder, project, repo } = key;
     const ended = t.source.kind === "ended" ? t.source.row : null;
@@ -1224,14 +1245,8 @@ export class SessionManager {
       const holder = listSessions(this.d.db).find((r) => isMacSession(r) && r.local_worktree === ended.kept_worktree);
       if (holder) throw new ContinueRefused(`the kept worktree ${ended.kept_worktree} is already taken over by session ${holder.id}`);
     }
-    // All worktrees share one `.devbox-worktrees/` on the Mac: every other Mac row's, and those ended sessions kept.
-    const kept = this.d.db.query(`SELECT kept_worktree FROM ended_sessions WHERE host='mac' AND kept_worktree IS NOT NULL`).all() as { kept_worktree: string }[];
-    const taken = new Set([
-      ...listSessions(this.d.db).filter((r) => isMacSession(r) && r.id !== id && r.local_worktree).map((r) => basename(r.local_worktree!)),
-      ...kept.map((k) => basename(k.kept_worktree)),
-    ]);
-    const local = t.source.kind === "local" || (ended !== null && ended.folder === "mac" && ended.project === "mac");
-    const worktreeName = macWorktreeName(project, repo, id, taken, local);
+    // Read again after a first clone waited: a start of another project's repo of the same name may have taken one.
+    const worktreeName = macWorktreeName(project, repo, id, this.macTakenNames(), local);
     const branch = macSessionBranch(worktreeName);
     const account = mac.lease(t.agent, id, `${project}/${repo}`, project, repo);
     const secret = randomBytes(32).toString("hex");

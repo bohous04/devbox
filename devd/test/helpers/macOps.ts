@@ -15,9 +15,11 @@ export class FakeOps implements MacOps {
   asked: MacConversationCheck[] = []; found: MacConversationFound = { found: true };
   /** The account `lease` hands out. */
   account = { accountId: "acc1", label: "a@x.cz" };
-  notReady?: Error; startError?: unknown; endError?: unknown;
+  notReady?: Error; startError?: unknown; endError?: unknown; conversationError?: unknown;
   /** Replaces the start's answer (an older listener, a set-aside copy). */
   startAnswer?: (req: MacStartRequest) => MacStartResult;
+  /** Replaces the end's answer (a kept worktree, a head). */
+  endAnswer?: (id: string, o: { force: boolean; keepWorktree: boolean }) => MacEndResult;
   /** Held until released, to read the open's progress in the middle of a step. */
   ensureGate?: Promise<void>; startGate?: Promise<void>;
   constructor(private db: Database) {}
@@ -51,11 +53,13 @@ export class FakeOps implements MacOps {
   async end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
     this.ended.push([id, o]);
     if (this.endError) throw this.endError;
+    if (this.endAnswer) return this.endAnswer(id, o);
     return { keptWorktree: null, head: null };
   }
   async changes() { return []; }
   async conversation(req: MacConversationCheck): Promise<MacConversationFound> {
     this.asked.push(req);
+    if (this.conversationError) throw this.conversationError;
     return this.found;
   }
 }

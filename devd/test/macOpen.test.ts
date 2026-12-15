@@ -82,7 +82,7 @@ test("two projects over the same Mac folder, live together, get distinct worktre
   expect(getSession(db, "dev-mac-web")!.branch).toBe("session/web-mac-1");
 });
 
-test("a worktree an ended Mac session of another project kept is taken; both names taken is a 409 refusal before any lease", async () => {
+test("a worktree an ended Mac session of another project kept is taken; an id whose both names are taken is skipped", async () => {
   const { db, ops, mgr } = setup();
   const kept = (id: string, sessionId: string, path: string) => db.query(`INSERT INTO ended_sessions
     (id, session_id, folder, project, repo, agent, runtime, title, ended_at, archive_dir, store_file, host, kept_worktree)
@@ -92,9 +92,9 @@ test("a worktree an ended Mac session of another project kept is taken; both nam
   expect(ops.started[0]).toMatchObject({ id: "dev-lnrt-web", worktreeName: "web-lnrt-1", branch: "session/web-lnrt-1" });
   kept("e2", "dev-mac-web-2", "/Users/o/My-Repositories/.devbox-worktrees/web-2");
   kept("e3", "dev-other-web-2", "/Users/o/My-Repositories/.devbox-worktrees/web-lnrt-2");
-  await expect(mgr.openMac(req)).rejects.toThrow(expect.objectContaining({ status: 409, code: "worktree-taken",
-    message: "worktree name web-2 is taken (and so is web-lnrt-2)" }));
-  expect(ops.leased).toHaveLength(1);
+  // No start could use number 2 (every later one would be refused on it), so the next number is taken.
+  expect((await mgr.openMac(req)).session.id).toBe("dev-lnrt-web-3");
+  expect(ops.started[1]).toMatchObject({ worktreeName: "web-3", branch: "session/web-3" });
   expect(getSession(db, "dev-lnrt-web-2")).toBeNull();
 });
 
