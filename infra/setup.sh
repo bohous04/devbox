@@ -76,8 +76,11 @@ install_cloudflared() {
 
 install_bun() {
   command -v bun >/dev/null && return 0
-  # The pinned version (.bun-version), which devbox-update keeps in step from then on.
-  curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$(cat "$REPO_DIR/.bun-version")"
+  # The pinned version (.bun-version), which devbox-update keeps in step from then on. A separate assignment, so
+  # set -e stops on a missing file instead of installing "bun-v".
+  local version
+  version="$(cat "$REPO_DIR/.bun-version")"
+  curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$version"
 }
 
 install_tailscale() {

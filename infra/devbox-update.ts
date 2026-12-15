@@ -24,8 +24,7 @@
 
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export interface Proc { code: number; stdout: string; stderr: string }
 export type Run = (cmd: string[], opts?: { cwd?: string; timeoutMs?: number }) => Promise<Proc>;
@@ -49,7 +48,7 @@ export interface Config {
   healthTimeoutMs: number;
   endsWaitMs: number;      // how long a deploy that restarts devd waits for running end backups
   bunPath: string;         // the Bun binary devd.service runs
-  hostArch: string;        // `${process.platform}-${process.arch}`; Bun is only installed on linux-x64
+  hostArch: string;        // `${process.platform}-${process.arch}`; picks the Bun build (BUN_BUILDS)
 }
 
 export interface DeployState { commit: string; previous: string | null; at: string; restarted: boolean; rolledBack?: boolean }
@@ -95,7 +94,15 @@ export async function update(d: Deps, cfg: Config): Promise<Outcome> {
   if (fetched.code !== 0) return { kind: "failed", reason: `git fetch failed: ${fetched.stderr.trim()}` };
   const head = await out("rev-parse", "HEAD");
   const target = await out("rev-parse", `origin/${cfg.branch}`);
-  if (head === target) return { kind: "up-to-date" };
+  if (head === target) {
+    // Bun can drift between deploys (DEVBOX-357: replaced or left behind by hand). Only report it here: installing
+    // means a devd restart, which locks the vault at a time nobody expects.
+    const bun = await bunVersions(d, cfg, git, head);
+    if ("error" in bun) await d.notify(`devbox: cannot check the Bun that runs devd: ${bun.error}`);
+    else if (bun.from !== bun.to)
+      await d.notify(`devbox: devd runs Bun ${bun.from} but .bun-version pins ${bun.to}. The next deploy installs ${bun.to} and restarts devd; to fix it now, install it by hand and restart devd.`);
+    return { kind: "up-to-date" };
+  }
 
   const branch = await out("rev-parse", "--abbrev-ref", "HEAD");
   if (branch !== cfg.branch) return blocked(d, `the server checkout is on "${branch}", not ${cfg.branch}`);
@@ -114,21 +121,13 @@ export async function update(d: Deps, cfg: Config): Promise<Outcome> {
   const plan = planFor(changed);
   // The pin of the commit being deployed, read before the merge so a Bun change can make the deploy wait for end
   // backups like any other restart.
-  const pinned = await git("show", `${target}:.bun-version`);
-  const to = pinned.stdout.trim();
-  if (pinned.code !== 0 || !/^\d+\.\d+\.\d+$/.test(to)) {
-    const reason = `${short(target)} has no valid .bun-version (${pinned.code !== 0 ? pinned.stderr.trim() : JSON.stringify(to)}); not deploying`;
+  const bun = await bunVersions(d, cfg, git, target);
+  if ("error" in bun) {
+    const reason = `${bun.error}; not deploying`;
     await d.notify(`devbox update failed: ${reason}`);
     return { kind: "failed", reason };
   }
-  const installed = await d.run([cfg.bunPath, "--version"]);
-  if (installed.code !== 0) {
-    const reason = `could not read the installed Bun version (${cfg.bunPath} --version: ${installed.stderr.trim() || `exit ${installed.code}`}); not deploying`;
-    await d.notify(`devbox update failed: ${reason}`);
-    return { kind: "failed", reason };
-  }
-  const from = installed.stdout.trim();
-  if (from !== to) Object.assign(plan, { bun: { from, to }, restart: true });
+  if (bun.from !== bun.to) Object.assign(plan, { bun, restart: true });
   d.log(`deploying ${short(head)} → ${short(target)} (${changed.length} files): ${JSON.stringify(plan)}`);
   // Before the merge: a run killed while it waits has changed nothing, and no new dashboard meets the old devd.
   if (plan.restart) await waitForEndBackups(d, cfg);
@@ -211,6 +210,24 @@ async function rebuild(d: Deps, cfg: Config, plan: Plan, run: RunState) {
   }
 }
 
+/** The Bun pinned at `ref` and the one installed at cfg.bunPath, or why either could not be read. */
+async function bunVersions(d: Deps, cfg: Config, git: (...args: string[]) => Promise<Proc>, ref: string):
+    Promise<{ from: string; to: string } | { error: string }> {
+  const pinned = await git("show", `${ref}:.bun-version`);
+  const to = pinned.stdout.trim();
+  if (pinned.code !== 0 || !/^\d+\.\d+\.\d+$/.test(to))
+    return { error: `${short(ref)} has no valid .bun-version (${pinned.code !== 0 ? pinned.stderr.trim() : JSON.stringify(to)})` };
+  const installed = await d.run([cfg.bunPath, "--version"]);
+  const from = installed.stdout.trim();
+  // `from` names the backup file, so it must be a plain version.
+  if (installed.code !== 0 || !/^\d+\.\d+\.\d+([-+][\w.+-]*)?$/.test(from))
+    return { error: `could not read the installed Bun version (${cfg.bunPath} --version: ${installed.code !== 0 ? installed.stderr.trim() || `exit ${installed.code}` : JSON.stringify(from)})` };
+  return { from, to };
+}
+
+/** Release asset (without .zip) per host; it is also the directory inside the zip. */
+const BUN_BUILDS: Record<string, string> = { "linux-x64": "bun-linux-x64", "linux-arm64": "bun-linux-aarch64" };
+
 // The running devd and this updater execute the installed file, so it is never written in place (ETXTBSY, and a
 // crash mid-copy would leave no Bun): the new file is written next to it and renamed over it, which is atomic and
 // leaves running processes on the old inode.
@@ -226,21 +243,23 @@ async function installBun(d: Deps, cfg: Config, bun: { from: string; to: string 
     const r = await d.run(cmd);
     if (r.code !== 0) throw new Error(`Bun ${bun.to}: ${cmd.join(" ")}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
   };
-  // Only the build devd runs on in production; anything else would need another asset name.
-  if (cfg.hostArch !== "linux-x64") throw new Error(`Bun ${bun.to}: only linux-x64 is supported, this host is ${cfg.hostArch}`);
+  const build = BUN_BUILDS[cfg.hostArch];
+  if (!build) throw new Error(`Bun ${bun.to}: no Bun build is known for ${cfg.hostArch} (only ${Object.keys(BUN_BUILDS).join(", ")})`);
   d.log(`installing Bun ${bun.to} over ${bun.from} at ${cfg.bunPath}`);
   const release = `https://github.com/oven-sh/bun/releases/download/bun-v${bun.to}`;
-  const [zip, sums] = await Promise.all([d.download(`${release}/bun-linux-x64.zip`), d.download(`${release}/SHASUMS256.txt`)]);
-  const expected = new TextDecoder().decode(sums).match(/^([0-9a-f]{64}) [ *]bun-linux-x64\.zip$/m)?.[1];
-  if (!expected) throw new Error(`Bun ${bun.to}: SHASUMS256.txt has no entry for bun-linux-x64.zip`);
+  const [zip, sums] = await Promise.all([d.download(`${release}/${build}.zip`), d.download(`${release}/SHASUMS256.txt`)]);
+  const expected = new TextDecoder().decode(sums).match(new RegExp(`^([0-9a-f]{64}) [ *]${build}\\.zip$`, "m"))?.[1];
+  if (!expected) throw new Error(`Bun ${bun.to}: SHASUMS256.txt has no entry for ${build}.zip`);
   const actual = createHash("sha256").update(zip).digest("hex");
-  if (actual !== expected) throw new Error(`Bun ${bun.to}: bun-linux-x64.zip has sha256 ${actual}, SHASUMS256.txt says ${expected}; refusing to install it`);
+  if (actual !== expected) throw new Error(`Bun ${bun.to}: ${build}.zip has sha256 ${actual}, SHASUMS256.txt says ${expected}; refusing to install it`);
 
-  const dir = mkdtempSync(join(tmpdir(), "devbox-bun-"));
+  // Next to the installed binary rather than in /tmp: same filesystem as the final rename, and /tmp may be noexec
+  // or small.
+  const dir = mkdtempSync(join(dirname(cfg.bunPath), ".devbox-bun-"));
   try {
-    writeFileSync(join(dir, "bun-linux-x64.zip"), zip);
-    await must(["unzip", "-q", join(dir, "bun-linux-x64.zip"), "-d", dir]);
-    const fresh = join(dir, "bun-linux-x64", "bun");
+    writeFileSync(join(dir, `${build}.zip`), zip);
+    await must(["unzip", "-q", join(dir, `${build}.zip`), "-d", dir]);
+    const fresh = join(dir, build, "bun");
     const version = await d.run([fresh, "--version"]);
     if (version.code !== 0 || version.stdout.trim() !== bun.to)
       throw new Error(`Bun ${bun.to}: the downloaded binary reports "${version.stdout.trim() || version.stderr.trim()}", not ${bun.to}`);

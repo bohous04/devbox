@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ciVerdict, planFor, update, type CiState, type DeployState, type Deps, type Proc } from "./devbox-update";
 
 const sh = (cmd: string[], cwd?: string): Proc => {
@@ -33,13 +33,15 @@ function fixture() {
   return { server, push, head };
 }
 
-const BUN = "/test/bin/bun";
+// A real directory: the updater unpacks a new Bun next to the installed one. The binary itself is never touched,
+// since `run` is faked.
+const BUN = join(mkdtempSync(join(tmpdir(), "devbox-update-bin-")), "bun");
 const RELEASE = "https://github.com/oven-sh/bun/releases/download/bun-v1.4.2";
 const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 /** The two release files the updater downloads; `hash` is what SHASUMS256.txt claims for the zip. */
-function release(zip = new TextEncoder().encode("bun 1.4.2 zip"), hash = sha256(zip)): Record<string, Uint8Array> {
-  const sums = `${"0".repeat(64)}  bun-linux-x64-baseline.zip\n${hash}  bun-linux-x64.zip\n`;
-  return { [`${RELEASE}/bun-linux-x64.zip`]: zip, [`${RELEASE}/SHASUMS256.txt`]: new TextEncoder().encode(sums) };
+function release(zip = new TextEncoder().encode("bun 1.4.2 zip"), hash = sha256(zip), asset = "bun-linux-x64"): Record<string, Uint8Array> {
+  const sums = `${"0".repeat(64)}  ${asset}-baseline.zip\n${hash}  ${asset}.zip\n`;
+  return { [`${RELEASE}/${asset}.zip`]: zip, [`${RELEASE}/SHASUMS256.txt`]: new TextEncoder().encode(sums) };
 }
 
 /** Real git; bun/docker/systemctl/timedatectl are recorded and succeed unless told otherwise. The installed Bun
@@ -240,10 +242,13 @@ test("a Bun that differs from .bun-version is replaced by the pinned release and
   expect(r).toMatchObject({ kind: "deployed", plan: { restart: true, bun: { from: "1.3.14", to: "1.4.2" } } });
   expect(t.downloads.sort()).toEqual([`${RELEASE}/SHASUMS256.txt`, `${RELEASE}/bun-linux-x64.zip`]);
   const steps = installSteps(t.calls);
-  expect(steps[0]).toMatch(/^unzip -q \S+\/bun-linux-x64\.zip -d \S+$/);
+  // Unpacked next to the installed Bun (same filesystem as the rename), not in /tmp.
+  const tmp = steps[0].match(/^unzip -q (\S+)\/bun-linux-x64\.zip -d (\S+)$/);
+  expect(tmp?.[1]).toBe(tmp?.[2]);
+  expect(dirname(tmp![1])).toBe(dirname(BUN));
   expect(steps.slice(1)).toEqual([
     `cp -p ${BUN} ${BUN}-1.3.14.bak`,
-    expect.stringMatching(new RegExp(`^install -m 0755 \\S+/bun-linux-x64/bun ${BUN}\\.new$`)),
+    `install -m 0755 ${tmp![1]}/bun-linux-x64/bun ${BUN}.new`,
     `mv -f ${BUN}.new ${BUN}`,
   ]);
   // The new Bun is in place before anything is built with it, and devd restarts onto it.
@@ -276,14 +281,57 @@ test("a downloaded Bun that does not report the pinned version is not installed"
   expect(installSteps(t.calls).filter((c) => !c.startsWith("unzip"))).toEqual([]);
 });
 
-test("Bun is only installed on linux-x64: another host fails the deploy before downloading anything", async () => {
+test("an arm64 host gets the aarch64 build of the pinned release", async () => {
+  const f = fixture(); f.push({ "dashboard/src/x.ts": "x" });
+  const t = deps({ bunVersion: "1.3.14", release: release(undefined, undefined, "bun-linux-aarch64"), healthyCommit: () => f.head() });
+  expect((await update(t.d, { ...cfg(f.server), hostArch: "linux-arm64" })).kind).toBe("deployed");
+  expect(t.downloads.sort()).toEqual([`${RELEASE}/SHASUMS256.txt`, `${RELEASE}/bun-linux-aarch64.zip`]);
+  expect(t.calls.some((c) => /^install -m 0755 \S+\/bun-linux-aarch64\/bun /.test(c))).toBe(true);
+});
+
+test("a host with no known Bun build fails the deploy before downloading anything", async () => {
   const f = fixture(); const before = f.head(); f.push({ "dashboard/src/x.ts": "x" });
   const t = deps({ bunVersion: "1.3.14", release: release() });
-  const r = await update(t.d, { ...cfg(f.server), hostArch: "linux-arm64" });
+  const r = await update(t.d, { ...cfg(f.server), hostArch: "linux-ia32" });
   expect(r).toMatchObject({ kind: "rolled-back" });
-  expect((r as { reason: string }).reason).toContain("only linux-x64 is supported, this host is linux-arm64");
+  expect((r as { reason: string }).reason).toContain("no Bun build is known for linux-ia32");
   expect(f.head()).toBe(before);
   expect(t.downloads).toEqual([]);
+});
+
+test("a build that fails after Bun was replaced puts the previous Bun back before the old code is rebuilt, and devd never restarts", async () => {
+  const f = fixture(); const before = f.head(); f.push({ "dashboard/src/x.ts": "x" });
+  const t = deps({ bunVersion: "1.3.14", release: release(), fail: /build:dashboard/ });
+  expect((await update(t.d, cfg(f.server))).kind).toBe("rolled-back");
+  expect(f.head()).toBe(before);
+  const builds = t.calls.flatMap((c, i) => (c === "bun run build:dashboard" ? [i] : []));
+  expect(builds).toHaveLength(2);
+  const back = t.calls.indexOf(`install -m 0755 ${BUN}-1.3.14.bak ${BUN}.new`);
+  expect(back).toBeGreaterThan(builds[0]);
+  expect(t.calls[back + 1]).toBe(`mv -f ${BUN}.new ${BUN}`);
+  expect(back + 1).toBeLessThan(builds[1]);
+  expect(t.calls).not.toContain("systemctl restart devd");
+});
+
+test("Bun drift with nothing new on main is only reported: no install, no restart", async () => {
+  const f = fixture(); const t = deps({ bunVersion: "1.3.14", release: release() });
+  expect(await update(t.d, cfg(f.server))).toEqual({ kind: "up-to-date" });
+  expect(t.calls).toEqual([]);
+  expect(t.downloads).toEqual([]);
+  expect(t.notes).toHaveLength(1);
+  expect(t.notes[0]).toContain("devd runs Bun 1.3.14 but .bun-version pins 1.4.2");
+  expect(t.notes[0]).toContain("next deploy");
+});
+
+test("an unreadable installed Bun version fails the deploy loudly", async () => {
+  const f = fixture(); const before = f.head(); f.push({ "devd/src/a.ts": "x" });
+  const t = deps({ bunVersion: "error: ../../etc" });
+  const r = await update(t.d, cfg(f.server));
+  expect(r).toMatchObject({ kind: "failed" });
+  expect((r as { reason: string }).reason).toContain('"error: ../../etc"');
+  expect(f.head()).toBe(before);
+  expect(t.calls).toEqual([]);
+  expect(t.notes.some((n) => n.includes("could not read the installed Bun version"))).toBe(true);
 });
 
 test("rolling back after an unhealthy restart also puts the previous Bun back before devd restarts again", async () => {
