@@ -476,6 +476,7 @@ export function createApp(d: ApiDeps): Hono {
   const codexSwitchFailed = "Could not check or switch this session's Codex account. Refresh the accounts and try again.";
   app.on(["GET", "POST"], "/api/sessions/:id/codex-account", async (c) => {
     c.header("Cache-Control", "no-store");
+    const mac = macOnly(c, getSession(d.db, c.req.param("id")), "Codex account switching"); if (mac) return mac;
     const service = d.codexSessionAccounts;
     if (!service) return c.json({ error: "Codex account switching is not configured." }, 503);
     const id = c.req.param("id");
@@ -3088,13 +3089,17 @@ export function createApp(d: ApiDeps): Hono {
   // delegates to ccUpkeep.ts.
   app.post("/api/sessions/:id/switch-account", async (c) => {
     noIdleTimeout(c);
-    const mac = macOnly(c, getSession(d.db, c.req.param("id")), "Account switching"); if (mac) return mac;
+    const mac = isMacSession(getSession(d.db, c.req.param("id")));
+    if (mac && !macTrusted(c)) return c.json({ error: "a Mac session's account can only be switched from the dashboard or a trusted device" }, 403);
     const acc = needAccounts(); if (!acc) return c.json({ error: "account pool is not configured" }, 503);
     // Optional body `{ accountId }` = a manually picked target (F9); no body = automatic choice.
     const body = (await c.req.json().catch(() => null)) as { accountId?: unknown } | null;
     if (body?.accountId !== undefined && (typeof body.accountId !== "string" || !body.accountId))
       return c.json({ error: "accountId must be a non-empty string" }, 400);
-    const r = await acc.switchAccount(c.req.param("id"), body?.accountId as string | undefined);
+    let r: SwitchAccountResult;
+    // A Mac switch throws the Mac's own answer (offline, unavailable, the listener's refusal with its code).
+    try { r = await acc.switchAccount(c.req.param("id"), body?.accountId as string | undefined); }
+    catch (e) { if (mac) return macFailure(c, e); throw e; }
     switch (r.status) {
       case "unknown-session": return c.json({ error: "unknown session" }, 404);
       case "not-running": return c.json({ error: "session is not running" }, 409);

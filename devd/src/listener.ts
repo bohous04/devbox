@@ -1,5 +1,5 @@
 import type { NotifyExtra } from "./agentEvents";
-import type { MacEndResult, MacInboxResult, MacListenerError, MacProject, MacProjectsList, MacSessionsList, MacStartRequest, MacStartResult, MacTranscriptRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
+import type { MacEndResult, MacInboxResult, MacListenerError, MacProject, MacProjectsList, MacSessionsList, MacStartRequest, MacStartResult, MacSwitchRequest, MacSwitchResult, MacTranscriptRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
 import { httpError, permanentError, sendWithRetry } from "./sendRetry";
 import { parseGrantDuration, type SshApprovalRow } from "./sshApprovals";
 
@@ -59,6 +59,8 @@ export interface ListenerClient {
   macTranscript(req: MacTranscriptRequest): Promise<unknown>;
   macType(id: string, req: MacTypeRequest): Promise<MacTypeResult>;
   macInboxImage(id: string, name: string, bytes: Uint8Array): Promise<MacInboxResult>;
+  /** Moves a Claude session to another pool account in its pane; answers once Claude is back on its conversation. */
+  macSwitchAccount(id: string, req: MacSwitchRequest): Promise<MacSwitchResult>;
   /** WebSocket target for the session's tmux pane; null when the listener is not configured. */
   macPty(id: string, name: string, cols: number, rows: number): { url: string; headers: Record<string, string> } | null;
 }
@@ -112,6 +114,9 @@ export function createListenerClient(url: string | undefined, token: string | un
     macTranscript: (req) => call("POST", "/transcripts/read", req, 15_000),
     macType: (id, req) => call("POST", `/sessions/${encodeURIComponent(id)}/type`, req, 17_000),
     macInboxImage: (id, name, bytes) => call("POST", `/sessions/${encodeURIComponent(id)}/inbox/${encodeURIComponent(name)}`, bytes, 30_000),
+    // The listener's switch ends within a few seconds of its 120 s budget; a shorter wait would report the Mac offline
+    // while Claude is relaunched. One attempt: a repeat would /exit the conversation the first one just resumed.
+    macSwitchAccount: (id, req) => call("POST", `/sessions/${encodeURIComponent(id)}/switch-account`, req, 150_000),
     macPty(id, name, cols, rows) {
       if (!base || !token) return null;
       const q = new URLSearchParams({ name, cols: String(cols), rows: String(rows) });

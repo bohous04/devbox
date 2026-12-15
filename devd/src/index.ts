@@ -171,6 +171,7 @@ const listener: ListenerClient = {
   macTranscript: (r) => listenerInner.macTranscript(r),
   macType: (id, r) => listenerInner.macType(id, r),
   macInboxImage: (id, n, b) => listenerInner.macInboxImage(id, n, b),
+  macSwitchAccount: (id, r) => listenerInner.macSwitchAccount(id, r),
   macPty: (id, n, c, r) => listenerInner.macPty(id, n, c, r),
 };
 let pushoverInner = createPushover(secrets.pushover?.token, secrets.pushover?.user);
@@ -969,6 +970,7 @@ const accountSwitchDeps = () => ({
   settings: () => resolveAccountPool(freshCfg().settings),
   now: () => Date.now(),
   inFlight: accountSwitchInFlight,
+  mac: macHost,
 });
 
 // Chat sessions: model/account/harness switching through the agent bridge (late-bound into the link callbacks

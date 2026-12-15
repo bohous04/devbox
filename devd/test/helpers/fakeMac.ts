@@ -23,21 +23,22 @@ export const VPS: SessionRow = {
 };
 export const ACCOUNT = "acc1";
 
-/** What the Mac pane runs (agent process pid 20 under the pane's shell, pid 10). `sid` set: Claude's session file named
- *  it and the probe trusted it; unset: no session file the probe trusted. `codex` set: a codex runs instead. */
+/** What the Mac pane runs (agent process `pid`, 20 unless set, under the pane's shell, pid 10). `sid` set: Claude's session
+ *  file named it and the probe trusted it; unset: no session file the probe trusted. `codex` set: a codex runs instead. */
 export interface MacPane {
-  sid?: string; status?: string; inMode?: boolean; title?: string;
+  sid?: string; status?: string; inMode?: boolean; title?: string; pid?: number;
   codex?: { home: string; open: string[] };
 }
 
 /** What MAC_MIRROR_LOCATE prints for `p` (the Linux probe's keys; a Codex `home` is the account id). */
 export function macLocate(p: MacPane): unknown {
   const agent = p.codex ? "codex" : "claude";
+  const pid = p.pid ?? 20;
   return {
     pane: { pid: 10, inMode: p.inMode ?? false, title: p.title ?? "" },
-    procs: [[10, 1, "zsh", "Mon Dec 14 22:00:00 2026"], [20, 10, agent, "Mon Dec 14 22:08:57 2026"]],
-    claude: p.sid !== undefined ? { "20": { sid: p.sid, status: p.status ?? "idle" } } : {},
-    codex: p.codex ? { "20": p.codex } : {},
+    procs: [[10, 1, "zsh", "Mon Dec 14 22:00:00 2026"], [pid, 10, agent, "Mon Dec 14 22:08:57 2026"]],
+    claude: p.sid !== undefined ? { [pid]: { sid: p.sid, status: p.status ?? "idle" } } : {},
+    codex: p.codex ? { [pid]: p.codex } : {},
   };
 }
 

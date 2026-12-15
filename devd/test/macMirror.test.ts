@@ -62,6 +62,20 @@ test("appended lines follow from the cursor without duplicates; a rewritten tran
   expect(items(t).slice(-2)).toEqual(["notice: The transcript was rewritten; it is read again from the start", "user: Rewritten"]);
 });
 
+test("after an account switch the Chat view follows the same conversation from its cursor, without a rewritten notice", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  await t.mirror.refresh(MAC.id);
+  const before = items(t);
+  // The switch relaunched Claude in the same pane: another process, the same conversation and transcript.
+  t.pane = { sid: SID, status: "idle", pid: 30 };
+  t.write(SID, [userLine("s1", "After the switch")]);
+  await t.mirror.refresh(MAC.id);
+  expect(items(t)).toEqual([...before, "user: After the switch"]);
+  expect(items(t).filter((i) => i.includes("rewritten"))).toEqual([]);
+  expect(t.mirror.info(MAC.id)).toMatchObject({ state: "live", conversationId: SID });
+});
+
 test("an idle agent closes a turn whose end entry never came, as on the VPS", async () => {
   const t = setupMac({ sid: SID, status: "busy" });
   t.write(SID, [userLine("u1", "Work")]);

@@ -13,7 +13,7 @@ import type { Secrets } from "../../src/config";
 import type { ListenerClient } from "../../src/listener";
 
 /** Mac methods of ListenerClient for tests that build a listener literal and never touch Mac sessions. */
-export const macListenerStub: Pick<ListenerClient, "macProjects" | "macCreateProject" | "macClone" | "macStart" | "macSessions" | "macEnd" | "macChanges" | "macCopyModeCancel" | "macPane" | "macTranscript" | "macType" | "macInboxImage" | "macPty"> = {
+export const macListenerStub: Pick<ListenerClient, "macProjects" | "macCreateProject" | "macClone" | "macStart" | "macSessions" | "macEnd" | "macChanges" | "macCopyModeCancel" | "macPane" | "macTranscript" | "macType" | "macInboxImage" | "macSwitchAccount" | "macPty"> = {
   macProjects: async () => ({ roots: [], projects: [], skipped: [] }),
   macCreateProject: async (name) => ({ name, path: `/mac/${name}`, origin: null }),
   macClone: async (repo) => ({ path: `/mac/${repo}`, cloned: true }),
@@ -26,6 +26,7 @@ export const macListenerStub: Pick<ListenerClient, "macProjects" | "macCreatePro
   macTranscript: async () => { throw new Error("not used"); },
   macType: async () => { throw new Error("not used"); },
   macInboxImage: async () => { throw new Error("not used"); },
+  macSwitchAccount: async () => { throw new Error("not used"); },
   macPty: () => null,
 };
 
