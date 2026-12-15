@@ -18,7 +18,8 @@ interface OpenFile { path: string; meta: unknown }
 
 // The Mac probes run against sh stubs for tmux, ps and lsof, named in the probe config the way the listener passes
 // it. `psNameless`: one more process whose ucomm prints empty. `psPad`: pad ucomm to 16 columns as macOS ps does. `noSession`: display-message fails (no such tmux session).
-function fakeMac(opts: { status: string; agent?: string; procStart?: string; noSession?: boolean; claudeConfig?: boolean; codexHome?: string; open?: OpenFile[]; psPad?: boolean; psNameless?: boolean }) {
+// `onPaste`: shell run by the fake tmux on paste-buffer in place of the paste.
+function fakeMac(opts: { status: string; agent?: string; procStart?: string; noSession?: boolean; claudeConfig?: boolean; codexHome?: string; open?: OpenFile[]; psPad?: boolean; psNameless?: boolean; onPaste?: string }) {
   const dir = mkdtempSync(join(tmpdir(), "mac-probe-"));
   dirs.push(dir);
   const bin = join(dir, "bin");
@@ -45,7 +46,7 @@ function fakeMac(opts: { status: string; agent?: string; procStart?: string; noS
   writeFileSync(join(bin, "tmux"), `#!/bin/sh\necho "$@" >> '${log}'\nshift 3\ncase "$1" in\n`
     + `  display-message) ${opts.noSession ? "exit 1" : "printf '10\\t0\\tdev\\n'"} ;;\n`
     + `  load-buffer) cat > '${join(dir, "pasted")}' ;;\n`
-    + `  paste-buffer) cp '${join(dir, "screen-after")}' '${join(dir, "screen")}' ;;\n`
+    + `  paste-buffer) ${opts.onPaste ?? `cp '${join(dir, "screen-after")}' '${join(dir, "screen")}'`} ;;\n`
     + `  send-keys) cp '${join(dir, "screen-enter")}' '${join(dir, "screen")}' ;;\n`
     + `  capture-pane) cat '${join(dir, "screen")}' ;;\nesac\n`, { mode: 0o755 });
   const cfg: MacProbeConfig = {
@@ -144,6 +145,24 @@ test.skipIf(!Bun.which("python3"))("MAC_MIRROR_SEND pastes into the devbox socke
   expect(m.tmuxLog().trim().split("\n").filter((l) => !l.includes("capture-pane")).at(-1)).toBe("-u -L devbox send-keys -t =dev-mac-notes: Enter");
   expect(m.run(MAC_MIRROR_SEND, ["dev-mac-notes", "20", "claude", START, "claude", ""], "x").out.trim()).toBe('{"error": "pane-changed"}');
   expect(fakeMac({ status: "waiting" }).run(MAC_MIRROR_SEND, ["dev-mac-notes", "20", "claude", "Mon Dec 4 09:00:00 2026", "claude", ""], "x").out.trim()).toBe('{"error": "agent-waiting-in-terminal"}');
+}, 10_000);
+
+// A named buffer outlives the script: one left behind holds the message text in the owner's tmux.
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_SEND deletes its buffer when the paste fails or the alarm fires before it pasted", () => {
+  const args = ["dev-mac-notes", "20", "claude,codex", "Mon Dec 4 09:00:00 2026", "claude", ""];
+  const buffer = (log: string) => log.match(/load-buffer -b (devd-mirror-[0-9a-f]+)/)![1];
+  const failed = fakeMac({ status: "idle", onPaste: "exit 1" });
+  expect(failed.run(MAC_MIRROR_SEND, args, "x").code).not.toBe(0);
+  expect(failed.tmuxLog()).toContain(`-u -L devbox delete-buffer -b ${buffer(failed.tmuxLog())}`);
+  // The fake tmux's parent is the script: its alarm fires while tmux pastes.
+  const alarm = fakeMac({ status: "idle", onPaste: "kill -ALRM $PPID; sleep 5" });
+  const r = alarm.run(MAC_MIRROR_SEND, args, "x");
+  expect(r.code).not.toBe(0);
+  expect(r.err).toContain("alarm");
+  expect(alarm.tmuxLog()).toContain(`-u -L devbox delete-buffer -b ${buffer(alarm.tmuxLog())}`);
+  const ok = fakeMac({ status: "idle" });
+  expect(ok.run(MAC_MIRROR_SEND, args, "x").out.trim()).toBe('{"ok": true}');
+  expect(ok.tmuxLog()).not.toContain("delete-buffer");
 }, 10_000);
 
 test.skipIf(!Bun.which("python3"))("MAC_MIRROR_READY runs the send's checks and types nothing: ok on an empty prompt, the send's refusal otherwise", () => {
