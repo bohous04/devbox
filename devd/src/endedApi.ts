@@ -8,6 +8,12 @@ import { imageInDir } from "./threadImages";
 /** `macTrusted`: the request comes from the owner's device (api.ts), the one reader of what a Mac session wrote. */
 export interface EndedApiDeps { db: Database; bus: EventBus; macTrusted: (c: Context) => boolean; now?: () => number }
 
+/** What a caller sees of an ended session: a Mac session's topic and last text come from the transcript the owner's Mac
+ *  wrote, so only the owner's devices (`trusted`) get them. */
+export function endedShown(e: EndedSession, trusted: boolean): EndedSession {
+  return e.host === "mac" && !trusted ? { ...e, topic: null, lastText: null } : e;
+}
+
 /** A non-negative integer from a query value; null when it is anything else. */
 function nonNegInt(raw: string): number | null {
   if (!/^\d+$/.test(raw)) return null;
@@ -28,14 +34,16 @@ export function registerEndedRoutes(app: Hono, d: EndedApiDeps): void {
     if (r instanceof Response || r.host !== "mac" || d.macTrusted(c)) return r;
     return c.json({ error: "a Mac session's transcript opens only from the dashboard or a trusted device" }, 403);
   };
-  const shown = (c: Context, e: EndedSession): EndedSession => (e.host === "mac" && !d.macTrusted(c) ? { ...e, topic: null, lastText: null } : e);
 
-  app.get("/api/ended", (c) => c.json({ items: listEnded(d.db).map((e) => shown(c, e)) }));
+  app.get("/api/ended", (c) => {
+    const trusted = d.macTrusted(c);
+    return c.json({ items: listEnded(d.db).map((e) => endedShown(e, trusted)) });
+  });
 
   /** One transcript's EndedSession, a hidden one too (the transcript page opened from a link). */
   app.get("/api/ended/:id", (c) => {
     const r = row(c);
-    return r instanceof Response ? r : c.json(shown(c, toEnded(r)));
+    return r instanceof Response ? r : c.json(endedShown(toEnded(r), d.macTrusted(c)));
   });
 
   /** The same ThreadSnapshot as GET /api/sessions/:id/thread, with the same paging. */

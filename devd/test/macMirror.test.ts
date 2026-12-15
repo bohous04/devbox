@@ -134,6 +134,21 @@ test.skipIf(!Bun.which("python3"))("a Mac Codex pane reads its rollout by accoun
   expect(t.mirror.store(MAC.id).snapshot({ limit: 0 }).native).toMatchObject({ harness: "codex", nativeThreadId: TID, account: ACCOUNT });
 });
 
+test.skipIf(!Bun.which("python3"))("a Codex thread only an earlier session with the same id had hooks for is not this pane's conversation", async () => {
+  const t = setupMac({ title: CODEX_TITLE, codex: { home: ACCOUNT, open: [TID] } });
+  t.writeRollout(ACCOUNT, TID, [ev({ type: "task_started", turn_id: "a1" }), codexUser("u1", "List the files"), ev({ type: "task_complete", turn_id: "a1" })]);
+  const started = t.startedNow();
+  t.hook(TID, "user_prompt_submit", started - 60_000);
+  await t.mirror.refresh(MAC.id);
+  expect(t.mirror.info(MAC.id)).toMatchObject({ state: "unresolved", conversationId: null });
+  expect(transcriptCalls(t)).toEqual([]);
+  // This session's own prompt names it.
+  t.hook(TID);
+  await t.mirror.refresh(MAC.id);
+  expect(t.mirror.info(MAC.id)).toMatchObject({ state: "live", conversationId: TID });
+  expect(items(t)).toEqual(["user: List the files"]);
+});
+
 test.skipIf(!Bun.which("python3"))("a Codex account whose profile is gone: the cursor drops it once and reads on; the pane's own missing profile is no loop", async () => {
   const lines = [ev({ type: "task_started", turn_id: "a1" }), codexUser("u1", "List the files"), ev({ type: "task_complete", turn_id: "a1" })];
   const t = setupMac({ title: CODEX_TITLE, codex: { home: ACCOUNT, open: [TID] } });

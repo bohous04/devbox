@@ -376,6 +376,29 @@ test("with no read and no hook the session is listed without a transcript and sa
   expect(t.mac.calls.filter((c) => c[0] === "transcript")).toEqual([]); // the project folder is never listed for candidates
 });
 
+test("a prompt hook of an earlier session with the same id names nothing, though its conversation is in the reused folder", async () => {
+  const t = endSetup({});
+  t.mac.locate = () => NO_AGENT;
+  const started = t.startedNow();
+  t.hook(SID, "user_prompt_submit", started - 60_000);
+  t.write(SID, fixtureLines());
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "missing", threadNote: "No read of the session's terminal and no hook named its conversation, so none was picked." });
+  expect(t.mac.calls.filter((c) => c[0] === "transcript")).toEqual([]);
+});
+
+test("a prompt hook of an earlier session with the same id does not cut the pinned transcript short", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  const started = t.startedNow();
+  t.write(SID, fixtureLines());
+  t.write(SID2, fixtureLines().slice(0, 3));
+  t.hook(SID2, "user_prompt_submit", started - 60_000);
+  await t.mirror.refresh(MAC.id);
+  t.mac.locate = () => NO_AGENT;
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "complete", threadNote: null, topic: "List the files in the repository" });
+});
+
 test("a hook-named conversation with no transcript on the Mac is said, and the transcript is not complete", async () => {
   const t = endSetup({});
   t.mac.locate = () => NO_AGENT;

@@ -498,7 +498,7 @@ export class TranscriptMirror {
     let threadNote: string | undefined;
     let nothingToAdd = false;
     const run = (async () => {
-      if (isMacSession(s)) { threadNote = await this.macTail(id, unsure); return; }
+      if (isMacSession(s)) { threadNote = await this.macTail(s, unsure); return; }
       // A pinned conversation whose file is not in the projects dir (a Codex thread in a Claude session's pane):
       // nothing to add here, the live read's result stands.
       const pinned = this.pinned(id);
@@ -561,11 +561,12 @@ export class TranscriptMirror {
    *  conversation, not what the pane runs now (a /clear or /resume before the next prompt). Claude's folder for the
    *  worktree is never listed for candidates: worktree names are reused, so it can hold an earlier session's
    *  conversations. Returns the thread note. */
-  private async macTail(id: string, unsure: boolean): Promise<string | undefined> {
+  private async macTail(s: SessionRow, unsure: boolean): Promise<string | undefined> {
+    const id = s.id;
     const gen = this.gen(id);
     const current = () => gen === this.gen(id) && !this.ending(id);
     const pinned = this.pinned(id);
-    const hook = this.hookConversation(id);
+    const hook = this.hookConversation(s);
     const sid = pinned ?? hook;
     if (unsure) this.cutShort.add(id);
     if (sid === null) return "No read of the session's terminal and no hook named its conversation, so none was picked.";
@@ -584,10 +585,13 @@ export class TranscriptMirror {
     return undefined;
   }
 
-  /** The conversation the session's newest prompt hook named (notify_log keeps 14 days); null when none did. */
-  private hookConversation(id: string): string | null {
+  /** The conversation the session's newest prompt hook named; null when none did. Only rows from this session's life
+   *  count: ids are reused (nextSessionId), and so is the worktree and Claude's folder for it, so an earlier session's
+   *  prompt would name its own conversation, whose file is still there. */
+  private hookConversation(s: SessionRow): string | null {
     const rows = this.d.db.query(`SELECT agent_session_id AS sid FROM notify_log
-      WHERE session_id = ? AND event = 'user_prompt_submit' AND agent_session_id IS NOT NULL ORDER BY id DESC`).all(id) as { sid: string }[];
+      WHERE session_id = ? AND ts >= ? AND event = 'user_prompt_submit' AND agent_session_id IS NOT NULL
+      ORDER BY id DESC LIMIT 20`).all(s.id, s.created_at) as { sid: string }[];
     return rows.find((r) => UUID.test(r.sid))?.sid ?? null;
   }
 
@@ -730,12 +734,13 @@ export class TranscriptMirror {
    *  newest prompt row (codexHarvester attributes usage the same way); `last`: the newest hook row of any thread. The
    *  pane's thread falls out of the limit only after 100 other threads (Claude's included) had hooks in this session
    *  since its last one; hooks carry no pid to key by. notify_log keeps 14 days, so a thread with no hook for that long
-   *  is unknown until its next prompt. */
-  private codexHooks(id: string): { threads: { thread: string; hook: number; prompt: number }[]; last: number } {
+   *  is unknown until its next prompt. Rows from before the session started are an earlier session's with the same id
+   *  (ids are reused), never this one's. */
+  private codexHooks(s: SessionRow): { threads: { thread: string; hook: number; prompt: number }[]; last: number } {
     const rows = this.d.db.query(`SELECT agent_session_id AS thread, MAX(id) AS hook,
       COALESCE(MAX(CASE WHEN event = 'user_prompt_submit' THEN id END), 0) AS prompt
-      FROM notify_log WHERE session_id = ? AND agent_session_id IS NOT NULL
-      GROUP BY agent_session_id ORDER BY hook DESC LIMIT 100`).all(id) as { thread: string; hook: number; prompt: number }[];
+      FROM notify_log WHERE session_id = ? AND ts >= ? AND agent_session_id IS NOT NULL
+      GROUP BY agent_session_id ORDER BY hook DESC LIMIT 100`).all(s.id, s.created_at) as { thread: string; hook: number; prompt: number }[];
     return { threads: rows.filter((r) => UUID.test(r.thread)), last: rows[0]?.hook ?? 0 };
   }
 
@@ -749,8 +754,9 @@ export class TranscriptMirror {
    *  runs up to 300 s) does not.
    *
    *  Not detectable: `/new` before its first prompt. No rollout exists yet, so the old conversation shows until then. */
-  private codexThread(id: string, pane: Extract<PaneAgent, { kind: "codex" }>, cursor: Cursor): string | null {
-    const { threads, last } = this.codexHooks(id);
+  private codexThread(s: SessionRow, pane: Extract<PaneAgent, { kind: "codex" }>, cursor: Cursor): string | null {
+    const id = s.id;
+    const { threads, last } = this.codexHooks(s);
     const proc = `${pane.pid}:${pane.start}`;
     let watch = this.codexWatch.get(id) ?? cursor.watch;
     const chosen = threads.find((t) => pane.open.includes(t.thread));
@@ -776,7 +782,7 @@ export class TranscriptMirror {
     const store = this.store(id);
     const saved = store.mirrorCursor();
     let cur: Cursor = saved ? JSON.parse(saved) as Cursor : { sid: null, ino: 0, offset: 0, headLen: 0, headHash: "", map: newCodexMapState() };
-    const thread = pane.home === null ? null : this.codexThread(id, pane, cur);
+    const thread = pane.home === null ? null : this.codexThread(s, pane, cur);
     const watch = this.codexWatch.get(id);
     if (watch && JSON.stringify(watch) !== JSON.stringify(cur.watch)) {
       cur = { ...cur, watch };

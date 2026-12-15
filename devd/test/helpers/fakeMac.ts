@@ -135,8 +135,10 @@ export function setupMac(pane: MacPane, o: { finalReadMs?: number; isEnding?: (i
     /** Appends lines to `thread`'s rollout in `account`'s Codex home. */
     writeRollout: (account: string, thread: string, lines: string[]) =>
       appendFileSync(join(rollouts(account), `rollout-2026-01-01T00-00-00-${thread}.jsonl`), text(lines)),
+    /** The MAC row started now: hook rows from before are an earlier session's with the same id. Returns the time. */
+    startedNow: () => { const at = Date.now(); db.query(`UPDATE sessions SET created_at=? WHERE id=?`).run(at, MAC.id); return at; },
     removeProfile: (account: string) => rmSync(join(cfg.codexPoolDir, account), { recursive: true, force: true }),
-    /** A hook event of the Mac session naming agent thread `thread` (what Codex's hooks record). */
-    hook: (thread: string, event = "user_prompt_submit") => insertNotifyLog(db, { ts: Date.now(), session_id: MAC.id, event, decision: "sent", reason: null, inflight: 0, teammates: 0, agent_session_id: thread, detail: null }),
+    /** A hook event of the Mac session naming agent thread `thread` (what Codex's hooks record), at `ts`. */
+    hook: (thread: string, event = "user_prompt_submit", ts = Date.now()) => insertNotifyLog(db, { ts, session_id: MAC.id, event, decision: "sent", reason: null, inflight: 0, teammates: 0, agent_session_id: thread, detail: null }),
   });
 }
