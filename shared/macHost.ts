@@ -29,3 +29,15 @@ export type MacTranscriptChunk = { id: null }
 /** The pane's agent process devd expects (pid and ps start), and the conversation a Codex title must name. */
 export interface MacTypeRequest { pid: number; start: string; agents: string[]; kind: "claude" | "codex"; thread: string; text: string }
 export type MacTypeResult = { ok: true } | { error: string };
+
+/** Where a composer image lands in a Mac session's inbox: the absolute path on the Mac. */
+export interface MacInboxResult { path: string }
+
+// One home for what devd's chat-image staging and the listener's inbox both enforce, so a new image type
+// cannot make every Mac upload a 400.
+/** Images a chat message may carry, by the extension they are stored under, with their media type. */
+export const THREAD_IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif" } as const;
+/** Per image, whoever uploads it (the dashboard sends at most 4 MB and 2048 px; Claude takes up to 5 MB and 8000 px). */
+export const MAX_THREAD_IMAGE_BYTES = 5 * 1024 * 1024;
+/** A stored chat image's name: `<uuid>.<ext>`; group 1 is the extension. */
+export const THREAD_IMAGE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/;

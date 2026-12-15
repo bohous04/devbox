@@ -36,9 +36,13 @@ The Chat view of a Mac session (devd's tmux mirror), all with the token:
 - `POST /transcripts/read`: complete lines of a conversation's transcript from devd's cursor. Claude's
   is looked up by conversation id under `claudeProjectsDir`, Codex's in the account's home under
   `codexPoolDir`.
+- `POST /sessions/<id>/inbox/<name>` (`application/octet-stream`): stores a composer image as
+  `~/.devbox/sessions/<id>/inbox/<name>` (name `<uuid>.<png|jpg|webp|gif>`, at most 5 MB, written
+  once) and answers 201 `{path}`, the absolute path on the Mac. The inbox goes with the session on end.
 
 Errors are `{error, code}`: 400 `bad-request`, 404 `no-session` / `no-profile`, 409
-`transcript-ambiguous`, 502 `probe-failed` (the probe failed or timed out; for a type, whether the
+`transcript-ambiguous` / `exists`, 413 `too-large`, 415 `bad-content-type`, 502 `probe-failed` (the probe
+failed or timed out; for a type, whether the
 text reached the terminal is unknown).
 
 ## SMB automount

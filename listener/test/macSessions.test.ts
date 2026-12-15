@@ -684,3 +684,49 @@ test("session() returns the recorded agent and account; null without a session d
   writeFileSync(file, JSON.stringify(rec));
   expect(() => host.session("dev-lnrt-web-2")).toThrow(expect.objectContaining({ status: 500, code: "session-unreadable" }));
 });
+
+describe("saveInboxImage", () => {
+  const id = "dev-lnrt-web-2";
+  const NAME = "0f8fad5b-d9cb-469f-a165-70867728950e.png";
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  beforeEach(async () => { await host.start(req()); });
+
+  test("an inbox image lands in the session's own dir, 0600 inside a 0700 inbox, and its Mac path comes back", () => {
+    const r = host.saveInboxImage(id, NAME, PNG);
+    expect(r).toEqual({ path: join(sessionsDir, id, "inbox", NAME) });
+    expect(statSync(join(sessionsDir, id, "inbox")).mode & 0o777).toBe(0o700);
+    expect(statSync(r.path).mode & 0o777).toBe(0o600);
+    expect(readFileSync(r.path)).toEqual(Buffer.from(PNG));
+  });
+
+  test("refuses an unknown session, a name that is not <uuid>.<png|jpg|webp|gif>, an empty or over-5-MB body, and a second write of the same name", () => {
+    expect(() => host.saveInboxImage("dev-none", NAME, PNG)).toThrow(expect.objectContaining({ status: 404, code: "no-session" }));
+    for (const bad of ["../x.png", "a.png", NAME.replace(".png", ".svg")]) {
+      expect(() => host.saveInboxImage(id, bad, PNG)).toThrow(expect.objectContaining({ status: 400, code: "bad-request" }));
+    }
+    expect(() => host.saveInboxImage(id, NAME, new Uint8Array(0))).toThrow(expect.objectContaining({ status: 400, code: "bad-request" }));
+    expect(() => host.saveInboxImage(id, NAME, new Uint8Array(5 * 1024 * 1024 + 1))).toThrow(expect.objectContaining({ status: 413, code: "too-large" }));
+    expect(existsSync(join(sessionsDir, id, "inbox"))).toBe(false);
+    host.saveInboxImage(id, NAME, PNG);
+    expect(() => host.saveInboxImage(id, NAME, PNG)).toThrow(expect.objectContaining({ status: 409, code: "exists" }));
+    expect(readFileSync(join(sessionsDir, id, "inbox", NAME))).toEqual(Buffer.from(PNG));
+  });
+
+  test("a symlink where the inbox belongs refuses with fs-failed and writes nothing through it", () => {
+    const elsewhere = join(tmp, "elsewhere"); mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(sessionsDir, id, "inbox"));
+    expect(() => host.saveInboxImage(id, NAME, PNG)).toThrow(expect.objectContaining({ status: 500, code: "fs-failed" }));
+    expect(existsSync(join(elsewhere, NAME))).toBe(false);
+  });
+
+  test("a filesystem error comes out as a MacHostError, not a raw throw", () => {
+    writeFileSync(join(sessionsDir, id, "inbox"), "a file, not a directory");
+    expect(() => host.saveInboxImage(id, NAME, PNG)).toThrow(expect.objectContaining({ status: 500, code: "fs-failed" }));
+  });
+
+  test("end removes the inbox with the session dir", async () => {
+    host.saveInboxImage(id, NAME, PNG);
+    await host.end(id, { force: true, keepWorktree: false });
+    expect(existsSync(join(sessionsDir, id))).toBe(false);
+  });
+});

@@ -8,7 +8,7 @@ import type { ptyHandlers } from "./macPty";
 import type { MacSessionHost } from "./macSessions";
 import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
-import type { MacStartRequest, MacTranscriptRequest, MacTypeRequest } from "../../shared/macHost";
+import { MAX_THREAD_IMAGE_BYTES, type MacStartRequest, type MacTranscriptRequest, type MacTypeRequest } from "../../shared/macHost";
 
 // Allowed target for /open-url: only http(s) to a tailnet/private/loopback host
 // (the devbox tailscale IP is in CGNAT 100.64.0.0/10). Blocks file:, javascript:
@@ -52,6 +52,7 @@ const SESSION_CHANGES = /^\/sessions\/([A-Za-z0-9_-]+)\/changes$/;
 const SESSION_PTY = /^\/sessions\/([A-Za-z0-9_-]+)\/pty$/;
 const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel)$/;
 const SESSION_PANE = /^\/sessions\/([A-Za-z0-9_-]+)\/pane$/;
+const SESSION_INBOX = /^\/sessions\/([A-Za-z0-9_-]+)\/inbox\/([^/]+)$/;
 const SESSION_TYPE = /^\/sessions\/([A-Za-z0-9_-]+)\/type$/;
 
 export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers>; mirror?: MacMirror }
@@ -136,6 +137,20 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
       if (req.method !== "POST") return new Response(null, { status: 405 });
       if (req.headers.get("authorization") !== `Bearer ${cfg.token}`) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+      const inbox = url.pathname.match(SESSION_INBOX);
+      if (inbox) {
+        if (!mac?.sessions) return notConfigured();
+        if (!(req.headers.get("content-type") ?? "").startsWith("application/octet-stream")) {
+          return Response.json({ error: "the image is sent as application/octet-stream", code: "bad-content-type" }, { status: 415 });
+        }
+        try {
+          // Refused before the body is read; the host checks the real length again.
+          if (Number(req.headers.get("content-length")) > MAX_THREAD_IMAGE_BYTES) {
+            throw new MacHostError(413, "too-large", `the image is over ${MAX_THREAD_IMAGE_BYTES} bytes`);
+          }
+          return Response.json(mac.sessions.saveInboxImage(inbox[1]!, inbox[2]!, new Uint8Array(await req.arrayBuffer())), { status: 201 });
+        } catch (e) { return macError(e); }
       }
       const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
       if (url.pathname === "/projects" || url.pathname === "/projects/clone") {

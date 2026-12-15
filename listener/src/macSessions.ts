@@ -1,6 +1,6 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { macTmuxName, type MacAgent, type MacEndResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
+import { MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_NAME, macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
 import { buildClaudeSettings } from "./claudeSettings";
 import type { MacConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
@@ -185,6 +185,37 @@ export class MacSessionHost {
   session(id: string): MacSessionInfo | null {
     this.checkId(id);
     return this.readSession(id);
+  }
+
+  // Where devd puts a composer image so the agent can read it by path. Sync like `session`, so fs errors are
+  // mapped here (what `guarded` does for the async methods).
+  saveInboxImage(id: string, name: string, bytes: Uint8Array): MacInboxResult {
+    const bad = (m: string) => new MacHostError(400, "bad-request", m);
+    this.checkId(id);
+    if (!THREAD_IMAGE_NAME.test(name)) throw bad(`"${name}" is not <uuid>.<png|jpg|webp|gif>`);
+    if (bytes.length === 0) throw bad("the image is empty");
+    // The cap is devd's, from shared/macHost.ts: devd refuses larger images before it sends one.
+    if (bytes.length > MAX_THREAD_IMAGE_BYTES) {
+      throw new MacHostError(413, "too-large", `the image is ${bytes.length} bytes; at most ${MAX_THREAD_IMAGE_BYTES} are taken`);
+    }
+    try {
+      if (!this.readSession(id)) throw new MacHostError(404, "no-session", `no session ${id} on the Mac`);
+      const inbox = join(this.d.cfg.sessionsDir, id, "inbox");
+      try { mkdirSync(inbox, { mode: 0o700 }); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+      // lstat does not follow: a symlink here would send the image wherever it points.
+      if (!lstatSync(inbox).isDirectory()) throw new Error(`${inbox} must be a directory, not a symlink or file`);
+      const path = join(inbox, name);
+      try { writeFileSync(path, bytes, { flag: "wx", mode: 0o600 }); }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "EEXIST") throw new MacHostError(409, "exists", `${name} is already in the inbox of ${id}`);
+        throw e;
+      }
+      return { path };
+    } catch (e) {
+      if (e instanceof MacHostError) throw e;
+      throw new MacHostError(500, "fs-failed", (e as Error).message);
+    }
   }
 
   // null: git could not read the status.

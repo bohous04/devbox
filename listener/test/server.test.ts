@@ -472,3 +472,41 @@ test("GET /sessions/:id/pane, POST /sessions/:id/type and POST /transcripts/read
   expect((await off.fetch(new Request("http://l/sessions/dev-x/type", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
   expect((await off.fetch(new Request("http://l/transcripts/read", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
 });
+
+test("POST /sessions/:id/inbox/:name takes raw bytes with the token; a JSON content type is 415", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const NAME = "0f8fad5b-d9cb-469f-a165-70867728950e.png";
+  const saved: unknown[] = [];
+  const sessions = {
+    saveInboxImage: (id: string, name: string, bytes: Uint8Array) => {
+      saved.push([id, name, [...bytes]]);
+      if (id === "dev-full") throw new MacHostError(409, "exists", "already there");
+      return { path: `/sessions/${id}/inbox/${name}` };
+    },
+  } as unknown as MacSessionHost;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); }, sessions });
+  const post = (path: string, body: string | Uint8Array, headers: Record<string, string>) => app.fetch(new Request(`http://l${path}`, { method: "POST", headers, body }));
+  const octet = { ...auth, "content-type": "application/octet-stream" };
+
+  const ok = await post(`/sessions/dev-x/inbox/${NAME}`, new Uint8Array([1, 2, 3]), octet);
+  expect(ok.status).toBe(201);
+  expect(await ok.json()).toEqual({ path: `/sessions/dev-x/inbox/${NAME}` });
+  expect(saved).toEqual([["dev-x", NAME, [1, 2, 3]]]);
+
+  expect((await post(`/sessions/dev-x/inbox/${NAME}`, new Uint8Array([1]), { "content-type": "application/octet-stream" })).status).toBe(401);
+  expect((await post(`/sessions/dev-x/inbox/${NAME}`, "{}", { ...auth, "content-type": "application/json" })).status).toBe(415);
+
+  // A Request built in-process carries no Content-Length; a real client does, and that is what is refused unread.
+  const tooBig = 5 * 1024 * 1024 + 1;
+  const big = await post(`/sessions/dev-x/inbox/${NAME}`, new Uint8Array(tooBig), { ...octet, "content-length": String(tooBig) });
+  expect(big.status).toBe(413);
+  expect(await big.json()).toMatchObject({ code: "too-large" });
+  expect(saved.length).toBe(1);
+
+  const dup = await post(`/sessions/dev-full/inbox/${NAME}`, new Uint8Array([1]), octet);
+  expect(dup.status).toBe(409);
+  expect(await dup.json()).toEqual({ error: "already there", code: "exists" });
+
+  const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); } });
+  expect((await off.fetch(new Request(`http://l/sessions/dev-x/inbox/${NAME}`, { method: "POST", headers: octet, body: new Uint8Array([1]) }))).status).toBe(503);
+});
