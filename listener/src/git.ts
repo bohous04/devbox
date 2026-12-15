@@ -16,6 +16,8 @@ export const realRunner: Runner = async (cmd, o) => {
 };
 
 export class MacHostError extends Error {
+  /** A switch-account error: the account the session's session.json records when the error is answered. */
+  accountId?: string;
   constructor(public status: number, public code: string, message: string, public files?: string[]) {
     super(message);
   }

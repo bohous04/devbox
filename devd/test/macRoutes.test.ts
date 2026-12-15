@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/api";
-import type { SwitchAccountResult } from "../src/accountSwitch";
+import { MacSwitchUnknownError, type SwitchAccountResult } from "../src/accountSwitch";
 import { insertSession, type SessionRow } from "../src/db";
 import { recordEnded } from "../src/endedSessions";
 import { ListenerError } from "../src/listener";
@@ -211,7 +211,7 @@ test("a Mac switch from a container address is refused 403 and the listener is n
   expect(t.asked).toEqual([[MAC_ROW.id, "acc2"]]);
 });
 
-test("a Mac switch answers the listener's refusal with its status and code, and an offline Mac with 503 mac-offline", async () => {
+test("a Mac switch answers the listener's refusal with its status and code, a switch with no answer 504, and a Mac known offline 503", async () => {
   let error: Error = new ListenerError(409, "Claude in dev-mac-notes is busy; switch once it is idle", "agent-busy");
   const t = switchSetup(async () => { throw error; });
   const busy = await t.post(MAC_ROW.id, { accountId: "acc2" });
@@ -219,6 +219,10 @@ test("a Mac switch answers the listener's refusal with its status and code, and 
   error = new ListenerError(500, "Claude was relaunched on account acc2, but it did not come back idle", "did-not-return");
   const lost = await t.post(MAC_ROW.id, { accountId: "acc2" });
   expect([lost.status, await lost.json()]).toEqual([500, { error: "Claude was relaunched on account acc2, but it did not come back idle", code: "did-not-return" }]);
+  error = new MacSwitchUnknownError("Second");
+  const unknown = await t.post(MAC_ROW.id, { accountId: "acc2" });
+  expect([unknown.status, await unknown.json()]).toEqual([504, { code: "switch-outcome-unknown",
+    error: "the Mac did not answer the switch; whether Claude was relaunched on Second is unknown; look at the Terminal tab; switching to Second again records the account it runs on" }]);
   error = new MacOfflineError("The operation timed out.");
   const offline = await t.post(MAC_ROW.id, { accountId: "acc2" });
   expect([offline.status, await offline.json()]).toEqual([503, { error: "the Mac is offline: The operation timed out.", code: "mac-offline" }]);

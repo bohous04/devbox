@@ -63,7 +63,7 @@ const UPGRADED = undefined as unknown as Response;
 
 function macError(e: unknown): Response {
   if (e instanceof MacHostError) {
-    return Response.json({ error: e.message, code: e.code, ...(e.files ? { files: e.files } : {}) }, { status: e.status });
+    return Response.json({ error: e.message, code: e.code, ...(e.files ? { files: e.files } : {}), ...(e.accountId !== undefined ? { accountId: e.accountId } : {}) }, { status: e.status });
   }
   throw e;
 }
@@ -192,7 +192,7 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
         try {
           if (action === "switch-account") {
             if (!mac.switcher) return notConfigured();
-            if (!body) throw new MacHostError(400, "bad-request", "missing switch request");
+            // A missing body is refused by the switcher itself, so its error carries the session's account too.
             server?.timeout?.(req, 0); // waiting for Claude to exit and come back can outlast Bun's idle timeout
             return Response.json(await mac.switcher.switchAccount(id, body as unknown as MacSwitchRequest));
           }

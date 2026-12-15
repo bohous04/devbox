@@ -139,7 +139,8 @@ test("recordAccount rewrites only accountId: every other key of session.json sta
 test("a busy or waiting agent refuses the switch before anything is typed", async () => {
   for (const status of ["busy", "waiting"]) {
     mirror.answers = [PANE(20, status)];
-    await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 409, code: "agent-busy" });
+    // Refused before /exit: the session is still on its old account, and the error says so.
+    await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 409, code: "agent-busy", accountId: "acc1" });
   }
   expect(tmux.sent).toEqual([]);
   expect(mirror.readyCalls).toEqual([]);
@@ -186,8 +187,9 @@ test("a request the start would refuse is a 400 before anything is read or typed
     { ...REQ_ACC2, env: { DEVD_SESSION_ID: "dev-other" } },
     { ...REQ_ACC2, claude: { mcpConfig: "not json", denyTools: [] } },
     { ...REQ_ACC2, claude: undefined },
+    null,
   ]) {
-    await expect(sw.switchAccount(ID, bad as MacSwitchRequest)).rejects.toMatchObject({ status: 400, code: "bad-request" });
+    await expect(sw.switchAccount(ID, bad as MacSwitchRequest)).rejects.toMatchObject({ status: 400, code: "bad-request", accountId: "acc1" });
   }
   expect(mirror.readyCalls).toEqual([]);
   expect(tmux.sent).toEqual([]);
@@ -274,7 +276,7 @@ test("a confirmed dialog that stays on screen is stuck-on-dialog", async () => {
 
 test("a relaunch that never reports the conversation from a new process is did-not-return", async () => {
   mirror.answers = [PANE(20), NO_CLAUDE];
-  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 500, code: "did-not-return" });
+  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 500, code: "did-not-return", accountId: "acc2" });
   // session.json says acc2: the pane was launched on it.
   expect(sessionJson().accountId).toBe("acc2");
 
@@ -290,7 +292,7 @@ test("a failed respawn restores session.json and settings.json and says nothing 
   const settings = settingsText();
   tmux.respawnFails = true;
   const failed = sw.switchAccount(ID, REQ_ACC2);
-  await expect(failed).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
+  await expect(failed).rejects.toMatchObject({ status: 500, code: "tmux-failed", accountId: "acc1" });
   await expect(failed).rejects.toThrow(/respawn-pane failed: can't find pane.*nothing was relaunched/);
   expect(sessionJson().accountId).toBe("acc1");
   expect(settingsText()).toBe(settings);
@@ -300,7 +302,7 @@ test("a failed respawn restores session.json and settings.json and says nothing 
 test("a set-environment that fails after the respawn keeps the new account and says new panes would start on the old one", async () => {
   tmux.setEnvFails = true;
   const failed = sw.switchAccount(ID, REQ_ACC2);
-  await expect(failed).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
+  await expect(failed).rejects.toMatchObject({ status: 500, code: "tmux-failed", accountId: "acc2" });
   await expect(failed).rejects.toThrow(`Claude runs on account acc2 now, but new panes of ${ID} would start on the old account`);
   expect(sessionJson().accountId).toBe("acc2");
   expect(JSON.parse(settingsText()).env.OTEL_RESOURCE_ATTRIBUTES).toBe(REQ_ACC2.env.OTEL_RESOURCE_ATTRIBUTES);
@@ -370,4 +372,33 @@ test("a switch while the session ends is refused (end-in-progress)", async () =>
   await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 409, code: "end-in-progress" });
   expect(await end).toMatchObject({ keptWorktree: null });
   expect(tmux.sent).toEqual([]);
+});
+
+test("a tmux call that fails before /exit answers the old account; one that fails after the relaunch the new one", async () => {
+  const realIntercept = fake.intercept!;
+  // capture-pane of the history fails before anything is typed.
+  fake.intercept = (cmd, o) => cmd[0] === tmuxBin && cmd[4] === "capture-pane" ? { code: 1, stdout: "", stderr: "no server\n" } : realIntercept(cmd, o);
+  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 500, code: "tmux-failed", accountId: "acc1" });
+  expect(tmux.sent).toEqual([]);
+
+  // A viewport capture fails while waiting for the relaunched Claude.
+  fake.intercept = (cmd, o) => cmd[0] === tmuxBin && cmd[4] === "capture-pane" && !cmd.includes("-S") && respawned()
+    ? { code: 1, stdout: "", stderr: "no server\n" } : realIntercept(cmd, o);
+  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 500, code: "tmux-failed", accountId: "acc2" });
+  expect(sessionJson().accountId).toBe("acc2");
+});
+
+test("a switch error of a session the listener has no record of carries no account", async () => {
+  const err = await sw.switchAccount("dev-none", REQ_ACC2).catch((e) => e);
+  expect(err).toMatchObject({ status: 404, code: "no-session" });
+  expect(err.accountId).toBeUndefined();
+});
+
+test("a session record that cannot be read when the error is answered is named in the error, with no account", async () => {
+  // The pane probe runs after the first read of session.json; break the record before the refusal is answered.
+  mirror.pane = async () => { writeFileSync(join(sessionsDir, ID, "session.json"), "{"); return PANE(20, "busy"); };
+  const err = await sw.switchAccount(ID, REQ_ACC2).catch((e) => e);
+  expect(err).toMatchObject({ status: 409, code: "agent-busy" });
+  expect(err.accountId).toBeUndefined();
+  expect(err.message).toContain("; the session's recorded account could not be read: ");
 });

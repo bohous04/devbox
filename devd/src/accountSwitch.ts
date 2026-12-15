@@ -18,10 +18,10 @@ import {
   PANES_CMD, PS_TREE_CMD, type RestartDeps, type RestartOutcome,
 } from "./ccUpkeep";
 import type { AccountPoolSettings } from "./config";
-import { getSession, insertLease, leaseHistory, releaseLeasesForSession, type SessionRow } from "./db";
+import { getAccount, getSession, insertLease, leaseHistory, releaseLeasesForSession, type SessionRow } from "./db";
 import { ListenerError } from "./listener";
 import { isMacSession } from "./macGate";
-import { MacUnavailableError } from "./macHost";
+import { MacOfflineError, MacUnavailableError } from "./macHost";
 
 // The pane was ALREADY on the target profile, so it was not touched at all (no /exit) — it
 // sits next to RestartOutcome, not inside it, because RestartOutcome describes the result
@@ -71,31 +71,55 @@ export interface SwitchAccountDeps extends RestartDeps {
   mac?: MacSwitchOps;
 }
 
-/** The Mac's switch of a Claude session: throws MacOfflineError, MacUnavailableError or the listener's ListenerError. */
-export interface MacSwitchOps { switchAccount(s: SessionRow, accountId: string, accountLabel: string): Promise<MacSwitchResult> }
+/** The Mac's switch of a Claude session (MacHost). `requireReady` refuses before any request; `switchAccount` throws
+ *  MacOfflineError, MacUnavailableError or the listener's ListenerError. */
+export interface MacSwitchOps {
+  requireReady(): void;
+  switchAccount(s: SessionRow, accountId: string, accountLabel: string): Promise<MacSwitchResult>;
+}
 
-// The listener throws these only after it relaunched Claude on the requested account and recorded that account for the
-// session: the switch did not finish cleanly, but the pane runs on the new account, so the lease follows it.
-const RELAUNCHED_ON_TARGET = new Set(["did-not-return", "stuck-on-dialog"]);
+/** The switch request left devd, but no answer came (timeout, dropped connection): the listener may still be switching. */
+export class MacSwitchUnknownError extends Error {
+  readonly status = 504;
+  readonly code = "switch-outcome-unknown";
+  constructor(label: string) {
+    super(`the Mac did not answer the switch; whether Claude was relaunched on ${label} is unknown; look at the Terminal tab; switching to ${label} again records the account it runs on`);
+    this.name = "MacSwitchUnknownError";
+  }
+}
 
 function moveLease(db: Database, s: SessionRow, accountId: string, now: number): void {
   releaseLeasesForSession(db, s.id, now);
   insertLease(db, { account_id: accountId, client: "mac", session_id: s.id, label: `${s.project}/${s.repo}`, created_at: now, released_at: null });
 }
 
+// A failed switch names the account the listener's session record holds when it answered: a failure after the relaunch
+// leaves the session on the new account. The lease follows that record; recording it must not hide the listener's error.
+function recordFailedSwitch(db: Database, s: SessionRow, e: ListenerError, current: string | null, now: number): void {
+  if (e.accountId === undefined || e.accountId === current) return;
+  if (!getAccount(db, e.accountId)) {
+    console.error(`mac switch of ${s.id}: the listener says the session runs on account "${e.accountId}", which is no pool account; the lease stays on ${current ?? "none"}`);
+    return;
+  }
+  try { moveLease(db, s, e.accountId, now); }
+  catch (m) { console.error(`mac switch of ${s.id}: recording account ${e.accountId} from the listener's ${e.code ?? e.status} failed: ${(m as Error).message}`); }
+}
+
 // The listener checks the pane itself (Claude's process, its conversation, the account it recorded for the session), so
-// devd writes the lease only from what the listener answered; a refusal or no answer leaves it as it was.
+// devd writes the lease only from what the listener answered; no answer leaves it as it was.
 async function switchMac(deps: SwitchAccountDeps, s: SessionRow, decision: PolicyDecision & { accountId: string }, current: string | null, now: number): Promise<SwitchAccountResult> {
   if (!deps.mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
   const label = decision.label!;
+  deps.mac.requireReady();
   let r: MacSwitchResult;
   try { r = await deps.mac.switchAccount(s, decision.accountId, label); }
   catch (e) {
-    if (e instanceof ListenerError && e.code !== undefined && RELAUNCHED_ON_TARGET.has(e.code)) moveLease(deps.db, s, decision.accountId, now);
+    if (e instanceof MacOfflineError) throw new MacSwitchUnknownError(label);
+    if (e instanceof ListenerError) recordFailedSwitch(deps.db, s, e, current, now);
     throw e;
   }
-  if (r.outcome !== "restarted" && r.outcome !== "already-on-account") {
-    throw new Error(`the Mac answered the switch with an unknown outcome "${String(r.outcome)}"; the account was not recorded`);
+  if (r === null || typeof r !== "object" || (r.outcome !== "restarted" && r.outcome !== "already-on-account")) {
+    throw new Error(`the Mac answered the switch with an unknown outcome: ${JSON.stringify(r)}; the account was not recorded`);
   }
   if (r.outcome === "already-on-account" && current === decision.accountId) return { status: "unchanged", accountId: decision.accountId, label };
   moveLease(deps.db, s, decision.accountId, now);

@@ -480,7 +480,8 @@ test("POST /sessions/:id/switch-account needs the token and answers MacHostError
   const switcher = {
     switchAccount: async (id: string, req: unknown) => {
       calls.push([id, req]);
-      if (id === "dev-busy") throw new MacHostError(409, "agent-busy", "Claude in dev-busy is busy; switch once it is idle");
+      if (id === "dev-busy") throw Object.assign(new MacHostError(409, "agent-busy", "Claude in dev-busy is busy; switch once it is idle"), { accountId: "acc1" });
+      if (id === "dev-none") throw new MacHostError(404, "no-session", "no session dev-none on the Mac");
       return { outcome: "restarted", conversationId: "5f0c2a8e-1b7d-4c3e-9a01-2b3c4d5e6f70" };
     },
   } as unknown as MacAccountSwitch;
@@ -500,7 +501,14 @@ test("POST /sessions/:id/switch-account needs the token and answers MacHostError
   expect(timeouts).toEqual([0]);
   const busy = await post("/sessions/dev-busy/switch-account", body);
   expect(busy.status).toBe(409);
-  expect(await busy.json()).toEqual({ error: "Claude in dev-busy is busy; switch once it is idle", code: "agent-busy" });
+  // The session's recorded account goes with the error, so devd can record where the session was left.
+  expect(await busy.json()).toEqual({ error: "Claude in dev-busy is busy; switch once it is idle", code: "agent-busy", accountId: "acc1" });
+  const none = await post("/sessions/dev-none/switch-account", body);
+  expect([none.status, await none.json()]).toEqual([404, { error: "no session dev-none on the Mac", code: "no-session" }]);
+  // A missing body reaches the switcher, which refuses it (and attaches the account).
+  const empty = await app.fetch(new Request("http://l/sessions/dev-x/switch-account", { method: "POST", headers: auth }), { timeout: () => {} });
+  expect(empty.status).toBe(200);
+  expect(calls.at(-1)).toEqual(["dev-x", null]);
 
   const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); }, sessions });
   expect((await off.fetch(new Request("http://l/sessions/dev-x/switch-account", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);

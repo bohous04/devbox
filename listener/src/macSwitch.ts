@@ -45,11 +45,29 @@ export class MacAccountSwitch {
     sleep: (ms: number) => Promise<void>; now: () => number;
   }) {}
 
-  switchAccount(id: string, raw: MacSwitchRequest): Promise<MacSwitchResult> {
-    return guarded(async () => {
-      const req = checkSwitch(raw);
-      return this.d.sessions.asSwitch(id, () => this.doSwitch(id, req));
-    });
+  async switchAccount(id: string, raw: MacSwitchRequest): Promise<MacSwitchResult> {
+    try {
+      return await guarded(async () => {
+        const req = checkSwitch(raw);
+        return this.d.sessions.asSwitch(id, () => this.doSwitch(id, req));
+      });
+    } catch (e) {
+      throw this.withAccount(id, e);
+    }
+  }
+
+  // devd records the session's account from this: a failure after the relaunch leaves the session on the new account,
+  // one before it on the old. Read when the error is answered, from the same record a later switch compares against.
+  private withAccount(id: string, e: unknown): unknown {
+    if (!(e instanceof MacHostError)) return e;
+    let session;
+    try { session = this.d.sessions.session(id); }
+    catch (r) {
+      e.message += `; the session's recorded account could not be read: ${(r as Error).message}`;
+      return e;
+    }
+    if (session) e.accountId = session.accountId;
+    return e;
   }
 
   private async doSwitch(id: string, req: MacSwitchRequest): Promise<MacSwitchResult> {

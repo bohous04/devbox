@@ -346,11 +346,11 @@ test("an unconfigured client refuses the four mirror and image calls with a perm
 
 const SWITCH_REQ = { accountId: "acc2", env: { OTEL_METRICS_EXPORTER: "otlp" }, claude: { mcpConfig: "{\"mcpServers\":{}}", denyTools: [] } };
 
-test("macSwitchAccount posts once with the bearer token; a 409 becomes ListenerError with its code", async () => {
+test("macSwitchAccount posts once with the bearer token; a 409 becomes ListenerError with its code and the session's account", async () => {
   let n = 0;
   const f = macFake(() => ++n === 1
     ? Response.json({ outcome: "restarted", conversationId: "c1" })
-    : Response.json({ error: "Claude is busy; switch when it is idle", code: "agent-busy" }, { status: 409 }));
+    : Response.json({ error: "Claude is busy; switch when it is idle", code: "agent-busy", accountId: "acc1" }, { status: 409 }));
   const c = createListenerClient(f.url, "t");
   // The listener's switch may take ~125 s: the call must wait longer than that and must not be retried.
   const timeouts: number[] = [];
@@ -360,7 +360,7 @@ test("macSwitchAccount posts once with the bearer token; a 409 becomes ListenerE
     expect(await c.macSwitchAccount("dev-mac-notes", SWITCH_REQ)).toEqual({ outcome: "restarted", conversationId: "c1" });
     const err = await c.macSwitchAccount("dev-mac-notes", SWITCH_REQ).catch((e) => e);
     expect(err).toBeInstanceOf(ListenerError);
-    expect(err).toMatchObject({ status: 409, code: "agent-busy", message: "Claude is busy; switch when it is idle" });
+    expect(err).toMatchObject({ status: 409, code: "agent-busy", message: "Claude is busy; switch when it is idle", accountId: "acc1" });
   } finally { AbortSignal.timeout = realTimeout; }
   f.srv.stop(true);
   expect(timeouts).toEqual([150_000, 150_000]);

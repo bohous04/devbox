@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { MacSwitchRequest, MacSwitchResult } from "../../shared/macHost";
-import { switchAccount, type MacSwitchOps, type SwitchAccountDeps } from "../src/accountSwitch";
+import { MacSwitchUnknownError, switchAccount, type MacSwitchOps, type SwitchAccountDeps } from "../src/accountSwitch";
 import { macClaudeMcpConfig } from "../src/claudeSetup";
 import { ACCOUNT_POOL_DEFAULTS } from "../src/config";
 import { insertAccount, insertLease, insertSession, leaseHistory, openDb, upsertAccountUsage, type SessionRow } from "../src/db";
@@ -21,8 +21,14 @@ class FakeMacSwitch implements MacSwitchOps {
   calls: [string, string, string][] = [];
   answer: MacSwitchResult = { outcome: "restarted", conversationId: SID };
   error: Error | null = null;
+  /** Thrown by requireReady: the Mac is known offline, not configured, or the vault is locked. */
+  notReady: Error | null = null;
+  /** Runs inside the switch, before it answers. */
+  during: (() => Promise<void> | void) | null = null;
+  requireReady(): void { if (this.notReady) throw this.notReady; }
   async switchAccount(s: SessionRow, accountId: string, accountLabel: string): Promise<MacSwitchResult> {
     this.calls.push([s.id, accountId, accountLabel]);
+    await this.during?.();
     if (this.error) throw this.error;
     return this.answer;
   }
@@ -70,23 +76,84 @@ test("a listener refusal leaves the lease as it was and reaches the caller", asy
   expect(leaseHistory(db, "mac", MAC.id)).toHaveLength(1);
   expect(leaseHistory(db, "mac", MAC.id)[0]).toMatchObject({ account_id: "acc1", released_at: null });
   expect(deps.inFlight.size).toBe(0);
-  // A Claude that exited without naming its conversation was not relaunched: the session is still on acc1.
-  mac.error = new ListenerError(409, "Claude exited, but its exit banner did not name conversation", "unknown-session");
+  // A refusal that names the account the lease already has changes nothing either.
+  mac.error = new ListenerError(409, "Claude exited, but its exit banner did not name conversation", "unknown-session", undefined, "acc1");
   await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toMatchObject({ code: "unknown-session" });
-  expect(leaseHistory(db, "mac", MAC.id)).toHaveLength(1);
-  // An offline Mac said nothing at all.
-  mac.error = new MacOfflineError("connect timed out");
-  await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBeInstanceOf(MacOfflineError);
   expect(leaseHistory(db, "mac", MAC.id)).toHaveLength(1);
 });
 
-test("a relaunch that did not come back, or stuck on its dialog, moves the lease to the account it was relaunched on and still reaches the caller", async () => {
-  for (const code of ["did-not-return", "stuck-on-dialog"]) {
+const leases = (db: ReturnType<typeof setup>["db"]) => leaseHistory(db, "mac", MAC.id).map((l) => [l.account_id, l.released_at]);
+
+test("a failed switch moves the lease to the account the listener's session record names, and still reaches the caller", async () => {
+  // set-environment after the respawn, a capture while waiting for the return, or a pane probe after the relaunch.
+  for (const [status, code] of [[500, "tmux-failed"], [500, "did-not-return"], [502, "probe-failed"]] as const) {
     const { db, mac, deps } = setup();
-    mac.error = new ListenerError(500, "Claude was relaunched on account acc2, but …", code);
-    await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toMatchObject({ code, status: 500 });
-    expect(leaseHistory(db, "mac", MAC.id).map((l) => [l.account_id, l.released_at])).toEqual([["acc2", null], ["acc1", NOW]]);
+    mac.error = new ListenerError(status, "after the relaunch", code, undefined, "acc2");
+    await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
+    expect(leases(db)).toEqual([["acc2", null], ["acc1", NOW]]);
   }
+  // The same code before /exit names the old account: the lease stays.
+  const before = setup();
+  before.mac.error = new ListenerError(500, "capture-pane failed", "tmux-failed", undefined, "acc1");
+  await expect(switchAccount(before.deps, MAC.id, "acc2")).rejects.toMatchObject({ code: "tmux-failed" });
+  expect(leases(before.db)).toEqual([["acc1", null]]);
+  // No record of the session on the Mac: nothing to follow.
+  const none = setup();
+  none.mac.error = new ListenerError(404, "no session", "no-session");
+  await expect(switchAccount(none.deps, MAC.id, "acc2")).rejects.toMatchObject({ code: "no-session" });
+  expect(leases(none.db)).toEqual([["acc1", null]]);
+});
+
+test("an account the pool does not know is logged and leaves the lease; the listener's error still reaches the caller", async () => {
+  const { db, mac, deps } = setup();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    mac.error = new ListenerError(500, "after the relaunch", "did-not-return", undefined, "acc9");
+    await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
+    expect(logged.mock.calls.map((c) => String(c[0]))).toEqual([
+      `mac switch of ${MAC.id}: the listener says the session runs on account "acc9", which is no pool account; the lease stays on acc1`]);
+  } finally { logged.mockRestore(); }
+  expect(leases(db)).toEqual([["acc1", null]]);
+});
+
+test("a lease write that fails while a failed switch is recorded is logged and never hides the listener's error", async () => {
+  const { db, mac, deps } = setup();
+  mac.error = new ListenerError(500, "after the relaunch", "did-not-return", undefined, "acc2");
+  // The lease history was read before the switch; the write after it fails.
+  mac.during = () => { db.run("DROP TABLE account_leases"); };
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
+    expect(logged.mock.calls.map((c) => String(c[0]))).toEqual([
+      expect.stringMatching(new RegExp(`^mac switch of ${MAC.id}: recording account acc2 from the listener's did-not-return failed: .*account_leases`))]);
+  } finally { logged.mockRestore(); }
+});
+
+test("a Mac that does not answer the switch request is switch-outcome-unknown; one known offline before it is mac-offline", async () => {
+  const { db, mac, deps } = setup();
+  mac.error = new MacOfflineError("The operation timed out.");
+  const err = await switchAccount(deps, MAC.id, "acc2").catch((e) => e);
+  expect(err).toBeInstanceOf(MacSwitchUnknownError);
+  expect(err).toMatchObject({ status: 504, code: "switch-outcome-unknown",
+    message: "the Mac did not answer the switch; whether Claude was relaunched on Second is unknown; look at the Terminal tab; switching to Second again records the account it runs on" });
+  expect(leases(db)).toEqual([["acc1", null]]);
+  expect(mac.calls).toHaveLength(1);
+
+  mac.notReady = new MacOfflineError("connect refused");
+  await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toMatchObject({ code: "mac-offline", message: "the Mac is offline: connect refused" });
+  expect(mac.calls).toHaveLength(1);
+  expect(leases(db)).toEqual([["acc1", null]]);
+});
+
+test("a second concurrent switch of a Mac session is in-progress and never reaches the Mac", async () => {
+  const { mac, deps } = setup();
+  let release!: () => void;
+  mac.during = () => new Promise<void>((r) => { release = r; });
+  const first = switchAccount(deps, MAC.id, "acc2");
+  expect(await switchAccount(deps, MAC.id, "acc2")).toEqual({ status: "in-progress" });
+  expect(mac.calls).toEqual([[MAC.id, "acc2", "Second"]]);
+  release();
+  expect(await first).toMatchObject({ status: "switched" });
 });
 
 test("already on the account with the lease agreeing is unchanged; a lease that disagrees is fixed", async () => {
@@ -139,10 +206,16 @@ test("without Mac sessions configured a Mac row is refused with the reason", asy
   expect(leaseHistory(db, "mac", MAC.id)).toHaveLength(1);
 });
 
-test("an answer with an outcome devd does not know records nothing", async () => {
+test("an answer with an outcome devd does not know, or no object at all, records nothing", async () => {
   const { db, mac, deps } = setup();
   mac.answer = { outcome: "resumed", conversationId: SID } as unknown as MacSwitchResult;
-  await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toThrow('the Mac answered the switch with an unknown outcome "resumed"');
+  await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toThrow(
+    `the Mac answered the switch with an unknown outcome: {"outcome":"resumed","conversationId":"${SID}"}; the account was not recorded`);
+  for (const answer of [null, "restarted"]) {
+    mac.answer = answer as unknown as MacSwitchResult;
+    await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toThrow(
+      `the Mac answered the switch with an unknown outcome: ${JSON.stringify(answer)}; the account was not recorded`);
+  }
   expect(leaseHistory(db, "mac", MAC.id)).toHaveLength(1);
 });
 

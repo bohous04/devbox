@@ -50,12 +50,16 @@ The Chat view of a Mac session (devd's tmux mirror), all with the token:
   `did-not-return` / `stuck-on-dialog` / `tmux-failed` / `ps-failed` / `fs-failed`, 502 `probe-failed`. Everything
   before `/exit` refuses with nothing typed. No wait starts after 120 s and every call is cut to the time left (at
   least 1 s), so the switch ends a few seconds after 120 s at most, inside devd's 150 s timeout. While it runs, a typed
-  message or an end of the session is refused (`switch-in-progress`).
+  message or an end of the session is refused (`switch-in-progress`). Every error of this route is
+  `{error, code, accountId}`: `accountId` is the account the session's `session.json` records when the error is
+  answered. A failure before the relaunch names the old account; one after it (the pane runs on the new account)
+  names the new one. devd records the session's account from it. It is absent when the listener has no record of the
+  session; when the record cannot be read, the error message says so.
 
 For `srv`, the listener dials devd's `/api/sessions/<id>/ssh-agent` for each Mac session's socket
 (`~/.devbox/sessions/<id>/ssh-agent.sock`) and relays ssh-agent bytes; no key reaches the Mac.
 
-Errors are `{error, code}`: 400 `bad-request`, 404 `no-session` / `no-profile`, 409
+Errors are `{error, code}` (plus `accountId` on `switch-account`, see above): 400 `bad-request`, 404 `no-session` / `no-profile`, 409
 `transcript-ambiguous` / `exists`, 413 `too-large`, 415 `bad-content-type`, 500 `fs-failed` /
 `session-unreadable` (the Mac's disk or the session's own files could not be read or written), 502 `probe-failed`
 (the probe failed or timed out; for a type, whether the text reached the terminal is unknown).

@@ -21,10 +21,11 @@ function parseSshApprovalAnswer(body: unknown): SshApprovalAnswer | null {
     ...(duration.grantPermanent ? { grantPermanent: true as const } : {}) };
 }
 
-/** An error answered by the listener's Mac routes: the HTTP status plus its `{error, code, files}` body.
- *  `status` makes sendWithRetry treat it like any other HTTP error (4xx is permanent). */
+/** An error answered by the listener's Mac routes: the HTTP status plus its `{error, code, files, accountId}` body.
+ *  `status` makes sendWithRetry treat it like any other HTTP error (4xx is permanent). `accountId`: a switch-account
+ *  error only, the account the session's record names when the error was answered. */
 export class ListenerError extends Error {
-  constructor(public status: number, message: string, public code?: string, public files?: string[]) { super(message); }
+  constructor(public status: number, message: string, public code?: string, public files?: string[], public accountId?: string) { super(message); }
 }
 
 export interface ClipboardResult { status: number; contentType: string | null; filename?: string; body: Uint8Array }
@@ -97,7 +98,8 @@ export function createListenerClient(url: string | undefined, token: string | un
     if (!res.ok) {
       const b = await res.json().catch(() => null) as Partial<MacListenerError> | null;
       throw new ListenerError(res.status, typeof b?.error === "string" && b.error ? b.error : `listener returned ${res.status}`,
-        typeof b?.code === "string" ? b.code : undefined, Array.isArray(b?.files) ? b.files : undefined);
+        typeof b?.code === "string" ? b.code : undefined, Array.isArray(b?.files) ? b.files : undefined,
+        typeof b?.accountId === "string" ? b.accountId : undefined);
     }
     return res.status === 204 ? undefined as T : await res.json() as T;
   };
