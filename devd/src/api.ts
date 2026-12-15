@@ -7,6 +7,7 @@ import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { OpRateLimited } from "./opRateLimit";
 import { upgradeWebSocket } from "hono/bun";
+import type { ServerWebSocket } from "bun";
 import { dashboardOrigins, originGuard, stateChangingGetGuard } from "./originGuard";
 import { shareHostFromEnv } from "./shareListener";
 import { compress } from "hono/compress";
@@ -69,6 +70,7 @@ import { ListenerError, type ListenerClient } from "./listener";
 import { MacOfflineError, MacUnavailableError, type MacHost } from "./macHost";
 import { sh } from "./git";
 import { isMacSession, MacSessionError, macRefusal, vpsOnly } from "./macGate";
+import { bearerMatches, MAX_RELAYS_PER_SESSION, relayAgent } from "./sshRelay";
 import { agentContextTokens, ExternalStartError, FirstPromptRefused, MAX_FIRST_PROMPT_BYTES, resolveAgent, RestartError, SessionBusyError, sessionGit, storedRuntime, type MacOpenRequest, type SessionManager } from "./sessions";
 import { localEnvProfiles } from "./localEnv";
 import { parseOtlpMetrics, pointsToRows } from "./metrics";
@@ -271,6 +273,9 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   /** The Mac's own addresses (network.ts `macAddresses`), from which a Mac session's requests are never
    *  approvable (`macSelfApproval` below). Absent = refused as when DEVD_LISTENER_URL is not set. */
   macAddresses?: MacAddresses;
+  /** secrets.listenerToken, late-bound: it arrives with the vault unlock. The listener presents it to open a Mac
+   *  session's ssh-agent relay, the same token devd presents to the listener. */
+  listenerToken?: () => string | undefined;
   /** Scan of unpushed commits across the whole workspace (unpushed.ts), built in the background
    *  (`backgroundSnapshot` in index.ts) — a scan can take minutes and the API must never wait for
    *  one. `?fresh=1` starts a rescan (Rescan button). Optional: route tests
@@ -1866,6 +1871,45 @@ export function createApp(d: ApiDeps): Hono {
       onClose() {
         bridge?.dispose();
         if (counted) { const n = (terminalCounts.get(id) ?? 1) - 1; if (n <= 0) terminalCounts.delete(id); else terminalCounts.set(id, n); }
+      },
+    };
+  }));
+
+  // ssh-agent relay of a Mac session: the listener carries agent-protocol bytes between the session's agent socket on the
+  // Mac and its ssh-agent here, so the private key never leaves the VPS. Only the listener opens it.
+  const relayCounts = new Map<string, number>();
+  app.get("/api/sessions/:id/ssh-agent", upgradeWebSocket((c) => {
+    const id = c.req.param("id") ?? ""; // param typing does not propagate into the upgradeWebSocket callback
+    // Read here, not in onOpen: after the upgrade getConnInfo no longer knows the address (undefined there).
+    const trusted = macTrusted(c);
+    const token = d.listenerToken?.();
+    const authed = bearerMatches(c.req.header("authorization"), token);
+    let relay: ReturnType<typeof relayAgent> | null = null;
+    let counted = false;
+    return {
+      onOpen(_evt, ws) {
+        if (!trusted) { ws.close(1008, "the ssh-agent relay opens only from the dashboard's trusted devices, not from a container"); return; }
+        if (!token) { ws.close(1011, "the listener token is unknown: unlock the vault"); return; }
+        if (!authed) { ws.close(1008, "unauthorized"); return; }
+        if (!isMacSession(getSession(d.db, id))) { ws.close(1008, `${id} is not a Mac session`); return; }
+        if (!d.sshAgents) { ws.close(1011, "ssh-agent broker is not configured"); return; }
+        const n = relayCounts.get(id) ?? 0;
+        if (n >= MAX_RELAYS_PER_SESSION) { ws.close(1013, "too many ssh-agent connections"); return; }
+        relayCounts.set(id, n + 1); counted = true;
+        console.log(`ssh-agent relay ${id}: opened`);
+        // Hono's send discards Bun's result, which is how a dropped message shows; the raw socket returns it.
+        const raw = ws.raw as ServerWebSocket;
+        relay = relayAgent(id, d.sshAgents.sockPathFor(id), { send: (b) => raw.send(b), close: (code, reason) => ws.close(code, reason) });
+      },
+      onMessage(evt, ws) {
+        if (typeof evt.data === "string") { relay?.closed(); ws.close(1003, "binary frames only"); return; }
+        relay?.message(new Uint8Array(evt.data as ArrayBuffer));
+      },
+      onClose(evt) {
+        relay?.closed();
+        if (!counted) return;
+        const n = (relayCounts.get(id) ?? 1) - 1; if (n <= 0) relayCounts.delete(id); else relayCounts.set(id, n);
+        console.log(`ssh-agent relay ${id}: closed (${evt.code}${evt.reason ? ` ${evt.reason}` : ""})`);
       },
     };
   }));

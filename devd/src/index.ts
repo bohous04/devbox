@@ -1241,6 +1241,7 @@ const apiDeps: ApiDeps = {
   },
   sshApprovalAllowExtra: approvalAllowExtra,
   macAddresses: macAddrs,
+  listenerToken: () => secrets.listenerToken,
 };
 if (dbTargets && readProdSecret && prodCatalog && mysqlProxyPort) {
   startMysqlProxy({ port: mysqlProxyPort, hostname: DB_PROXY_BIND, targets: dbTargets,
