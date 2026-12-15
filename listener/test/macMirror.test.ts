@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MacTranscriptCursor, MacTypeRequest } from "../../shared/macHost";
-import { MAC_MIRROR_LOCATE, MAC_MIRROR_SEND, MIRROR_CODEX_READ } from "../../shared/mirrorProbes";
+import { MAC_MIRROR_LOCATE, MAC_MIRROR_READY, MAC_MIRROR_SEND, MIRROR_CODEX_READ } from "../../shared/mirrorProbes";
 import { LINE_CAP } from "../../shared/transcriptChunk";
 import { loadListenerConfig, type MacConfig } from "../src/config";
 import { realRunner, type Runner } from "../src/git";
@@ -17,7 +17,7 @@ const ZERO: MacTranscriptCursor = { sid: null, offset: 0, ino: 0, headLen: 0, he
 const LOCATED = '{"pane": null, "procs": [], "claude": {}, "codex": {}}';
 
 let tmp: string, cfg: MacConfig, mirror: MacMirror;
-let calls: string[][], callOpts: (Parameters<Runner>[1])[], reply: { code: number; stdout: string; stderr: string };
+let calls: string[][], callOpts: (Parameters<Runner>[1])[], reply: { code: number; stdout: string; stderr: string }, switchingId: string | null;
 
 const SESSIONS: Record<string, MacSessionInfo> = {
   "dev-mac-notes": { repoPath: "/r/notes", worktree: "/w/notes", branch: "session/notes-1", agent: "claude", accountId: "acc1" },
@@ -29,8 +29,8 @@ const run: Runner = async (cmd, o) => { calls.push(cmd); callOpts.push(o); retur
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "mac-mirror-"));
   cfg = loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", tmp).mac;
-  calls = []; callOpts = []; reply = { code: 0, stdout: LOCATED, stderr: "" };
-  mirror = new MacMirror({ cfg, run, session: (id) => SESSIONS[id] ?? null });
+  calls = []; callOpts = []; reply = { code: 0, stdout: LOCATED, stderr: "" }; switchingId = null;
+  mirror = new MacMirror({ cfg, run, session: (id) => SESSIONS[id] ?? null, switching: (id) => id === switchingId });
 });
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -75,6 +75,28 @@ test("type passes the expected process on argv and the text on stdin, and hands 
   reply = { code: 0, stdout: '{"ok": true}', stderr: "" };
   await mirror.type("dev-mac-codex", { ...req, kind: "codex", thread: TID });
   expect(calls[2]!.slice(-2)).toEqual(["codex", TID]);
+});
+
+test("a type while the session switches its Claude account is refused before the probe runs (switch-in-progress)", async () => {
+  switchingId = "dev-mac-notes";
+  await expect(mirror.type("dev-mac-notes", OK_TYPE)).rejects.toMatchObject({ status: 409, code: "switch-in-progress" });
+  expect(calls).toEqual([]);
+  reply = { code: 0, stdout: '{"ok": true}', stderr: "" };
+  expect(await mirror.type("dev-mac-codex", { ...OK_TYPE, kind: "codex", thread: TID })).toEqual({ ok: true });
+});
+
+test("paneReady runs the ready probe with the send's argv and no text, and hands back its answer", async () => {
+  const { text: _, ...ready } = OK_TYPE;
+  reply = { code: 0, stdout: '{"ok": true}', stderr: "" };
+  expect(await mirror.paneReady("dev-mac-notes", ready)).toEqual({ ok: true });
+  expect(calls[0]).toEqual([cfg.pythonBin, "-I", "-c", MAC_MIRROR_READY, "dev-mac-notes", "20", "claude,codex", "Mon Dec 14 22:08:57 2026", "claude", ""]);
+  expect(callOpts[0]).toMatchObject({ timeoutMs: 10_000 });
+  expect(callOpts[0]!.stdin).toBeUndefined();
+  reply = { code: 0, stdout: '{"error": "terminal-has-draft"}', stderr: "" };
+  expect(await mirror.paneReady("dev-mac-notes", ready)).toEqual({ error: "terminal-has-draft" });
+  reply = { code: 0, stdout: "{}", stderr: "" };
+  await expect(mirror.paneReady("dev-mac-notes", ready)).rejects.toMatchObject({ status: 502, code: "probe-failed" });
+  await expect(mirror.paneReady("dev-gone", ready)).rejects.toMatchObject({ status: 404, code: "no-session" });
 });
 
 test("a type whose script dies or times out is 502 probe-failed: what reached the terminal is unknown", async () => {
@@ -209,7 +231,7 @@ test.skipIf(!Bun.which("python3"))("a Codex rollout is read by MIRROR_CODEX_READ
   writeFileSync(join(day, `rollout-x-${TID}.jsonl`), `${r1}\n${r2}\n`);
   mkdirSync(join(cfg.codexPoolDir, "acc2"));
   const real = (cmd: string[], o?: Parameters<Runner>[1]) => { calls.push(cmd); callOpts.push(o); return realRunner(["python3", ...cmd.slice(1)], o); };
-  const codex = new MacMirror({ cfg, run: real, session: () => null });
+  const codex = new MacMirror({ cfg, run: real, session: () => null, switching: () => false });
 
   const a = await codex.transcript({ agent: "codex", accountId: "acc1", conversationId: TID, cursor: ZERO, budget: 1_000_000, lineCap: 1000 }) as Read;
   expect(a).toMatchObject({ id: TID, lines: [r1, r2], rewritten: false });

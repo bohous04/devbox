@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MAC_MIRROR_LOCATE, MAC_MIRROR_SEND, MAC_PROBE_ENV, MIRROR_LOCATE, MIRROR_SEND, type MacProbeConfig } from "../../shared/mirrorProbes";
+import { MAC_MIRROR_LOCATE, MAC_MIRROR_READY, MAC_MIRROR_SEND, MAC_PROBE_ENV, MIRROR_LOCATE, MIRROR_SEND, type MacProbeConfig } from "../../shared/mirrorProbes";
 
 const SID = "5f0c2a8e-1b7d-4c3e-9a01-2b3c4d5e6f70";
 const TID = "01aaaaaa-0000-7000-8000-000000000001";
@@ -144,6 +144,19 @@ test.skipIf(!Bun.which("python3"))("MAC_MIRROR_SEND pastes into the devbox socke
   expect(m.tmuxLog().trim().split("\n").filter((l) => !l.includes("capture-pane")).at(-1)).toBe("-u -L devbox send-keys -t =dev-mac-notes: Enter");
   expect(m.run(MAC_MIRROR_SEND, ["dev-mac-notes", "20", "claude", START, "claude", ""], "x").out.trim()).toBe('{"error": "pane-changed"}');
   expect(fakeMac({ status: "waiting" }).run(MAC_MIRROR_SEND, ["dev-mac-notes", "20", "claude", "Mon Dec 4 09:00:00 2026", "claude", ""], "x").out.trim()).toBe('{"error": "agent-waiting-in-terminal"}');
+}, 10_000);
+
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_READY runs the send's checks and types nothing: ok on an empty prompt, the send's refusal otherwise", () => {
+  const args = ["dev-mac-notes", "20", "claude,codex", "Mon Dec 4 09:00:00 2026", "claude", ""];
+  const m = fakeMac({ status: "idle" });
+  expect(m.run(MAC_MIRROR_READY, args).out.trim()).toBe('{"ok": true}');
+  writeFileSync(join(m.dir, "screen"), `${RULE}\n❯ half a message\n${RULE}\n`);
+  expect(m.run(MAC_MIRROR_READY, args).out.trim()).toBe('{"error": "terminal-has-draft"}');
+  writeFileSync(join(m.dir, "screen"), "  1. Yes\n  2. No\nEnter to confirm · Esc to cancel\n");
+  expect(m.run(MAC_MIRROR_READY, args).out.trim()).toBe('{"error": "agent-waiting-in-terminal"}');
+  expect(m.tmuxLog()).not.toMatch(/load-buffer|paste-buffer|send-keys/);
+  expect(fakeMac({ status: "waiting" }).run(MAC_MIRROR_READY, args).out.trim()).toBe('{"error": "agent-waiting-in-terminal"}');
+  expect(fakeMac({ status: "idle" }).run(MAC_MIRROR_READY, ["dev-mac-notes", "20", "claude", START, "claude", ""]).out.trim()).toBe('{"error": "pane-changed"}');
 }, 10_000);
 
 test("the VPS scripts still call plain tmux and keep their first lines", () => {

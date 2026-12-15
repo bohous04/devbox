@@ -16,6 +16,10 @@ export interface MacStartResult { worktree: string; branch: string; base: string
 // head: the branch's commit before the end; null when the branch is gone or the listener had no session recorded.
 export interface MacEndResult { keptWorktree: string | null; head: string | null }
 export interface MacSessionsList { sessions: { id: string; tmux: string }[] }
+/** A Claude session's switch to another pool account: devd's env and Claude flags for that account, as a start sends them. */
+export interface MacSwitchRequest { accountId: string; env: Record<string, string>; claude: { mcpConfig: string; denyTools: string[] } }
+/** `conversationId`: the conversation Claude runs on, the same before and after. */
+export interface MacSwitchResult { outcome: "restarted" | "already-on-account"; conversationId: string }
 export const macTmuxName = (id: string) => id; // session ids already start with "dev-" (nextSessionId)
 
 // The Chat view of a Mac session: devd names the session, account and conversation, the listener finds the files.

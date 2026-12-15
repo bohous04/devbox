@@ -6,9 +6,10 @@ import { MacHostError, type Runner } from "./git";
 import type { MacMirror } from "./macMirror";
 import type { ptyHandlers } from "./macPty";
 import type { MacSessionHost } from "./macSessions";
+import type { MacAccountSwitch } from "./macSwitch";
 import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
-import { MAX_THREAD_IMAGE_BYTES, type MacStartRequest, type MacTranscriptRequest, type MacTypeRequest } from "../../shared/macHost";
+import { MAX_THREAD_IMAGE_BYTES, type MacStartRequest, type MacSwitchRequest, type MacTranscriptRequest, type MacTypeRequest } from "../../shared/macHost";
 
 // Allowed target for /open-url: only http(s) to a tailnet/private/loopback host
 // (the devbox tailscale IP is in CGNAT 100.64.0.0/10). Blocks file:, javascript:
@@ -50,12 +51,12 @@ export interface RequestSource { requestIP?(req: Request): { address: string } |
 
 const SESSION_CHANGES = /^\/sessions\/([A-Za-z0-9_-]+)\/changes$/;
 const SESSION_PTY = /^\/sessions\/([A-Za-z0-9_-]+)\/pty$/;
-const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel)$/;
+const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel|switch-account)$/;
 const SESSION_PANE = /^\/sessions\/([A-Za-z0-9_-]+)\/pane$/;
 const SESSION_INBOX = /^\/sessions\/([A-Za-z0-9_-]+)\/inbox\/([^/]+)$/;
 const SESSION_TYPE = /^\/sessions\/([A-Za-z0-9_-]+)\/type$/;
 
-export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers>; mirror?: MacMirror }
+export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers>; mirror?: MacMirror; switcher?: MacAccountSwitch }
 
 // Bun wants the fetch handler to return nothing once the socket is upgraded; callers see Response.
 const UPGRADED = undefined as unknown as Response;
@@ -187,8 +188,14 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
       const sessionAction = url.pathname.match(SESSION_ACTION);
       if (sessionAction) {
         if (!mac?.sessions) return notConfigured();
-        const [, id, action] = sessionAction as unknown as [string, string, "end" | "copy-mode-cancel"];
+        const [, id, action] = sessionAction as unknown as [string, string, "end" | "copy-mode-cancel" | "switch-account"];
         try {
+          if (action === "switch-account") {
+            if (!mac.switcher) return notConfigured();
+            if (!body) throw new MacHostError(400, "bad-request", "missing switch request");
+            server?.timeout?.(req, 0); // waiting for Claude to exit and come back can outlast Bun's idle timeout
+            return Response.json(await mac.switcher.switchAccount(id, body as unknown as MacSwitchRequest));
+          }
           if (action === "copy-mode-cancel") {
             if (typeof body?.name !== "string") throw new MacHostError(400, "bad-request", "missing name");
             await mac.sessions.copyModeCancel(id, body.name);

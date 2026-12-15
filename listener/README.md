@@ -39,6 +39,17 @@ The Chat view of a Mac session (devd's tmux mirror), all with the token:
 - `POST /sessions/<id>/inbox/<name>` (`application/octet-stream`): stores a composer image as
   `~/.devbox/sessions/<id>/inbox/<name>` (name `<uuid>.<png|jpg|webp|gif>`, at most 5 MB, written
   once) and answers 201 `{path}`, the absolute path on the Mac. The inbox goes with the session on end.
+- `POST /sessions/<id>/switch-account` (`{accountId, env, claude}`): moves a Claude session to another pool
+  account in its own pane. It types `/exit` only into an idle Claude with an empty prompt, reads the conversation id
+  from Claude's exit banner, relaunches the pane on the account's profile with `--resume` of that id (answering the
+  resume dialog with the full session) and answers `{outcome: "restarted" | "already-on-account", conversationId}`
+  once the new Claude reports the conversation. Errors: 409 `agent-busy` / `pane-busy` / `terminal-has-draft` /
+  `agent-waiting-in-terminal` / `no-agent` / `conversation-unknown` / `nothing-to-resume` / `profile-missing` /
+  `profile-projects` / `wrong-agent` (Codex) / `did-not-exit` / `unknown-session` / `switch-in-progress` /
+  `start-in-progress` / `end-in-progress`, 500
+  `did-not-return` / `stuck-on-dialog` / `tmux-failed`. Everything before `/exit` refuses with nothing typed; the
+  whole switch stays within 120 s. While it runs, a typed message or an end of the session is refused
+  (`switch-in-progress`).
 
 For `srv`, the listener dials devd's `/api/sessions/<id>/ssh-agent` for each Mac session's socket
 (`~/.devbox/sessions/<id>/ssh-agent.sock`) and relays ssh-agent bytes; no key reaches the Mac.

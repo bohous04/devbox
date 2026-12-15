@@ -199,7 +199,7 @@ export const MAC_MIRROR_LOCATE = `# MAC_MIRROR_LOCATE${PY_LOCATE_MAC}${PY_LOCATE
 // response in flight is dropped and the message joins that turn) while Tab queues the message as the next turn, as
 // Claude does (verified on 0.172). Codex also takes a
 // bracketed paste as one draft. Its title names the thread it is on (codexTitleThread), checked with the process.
-const PY_SEND_BODY = String.raw`
+const PY_PANE_CHECK = String.raw`
 import re, signal, time, uuid
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
@@ -301,19 +301,29 @@ def check(session, expected, agents):
         return "terminal-scrolled"
     return None
 
-# Below the docker exec timeout (15 s), so a hung tmux never leaves this running to type later.
-signal.alarm(12)
+def ready(session, expected, agents):
+    """None when check() passes and the screen shows the agent's empty prompt; else the refusal."""
+    refused = check(session, expected, agents)
+    if refused:
+        return refused
+    state = screen("=" + session + ":")
+    if state != "ready":
+        return {"dialog": "agent-waiting-in-terminal", "draft": "terminal-has-draft"}.get(state, "terminal-not-ready")
+    return None
+
 session, expected, agents, expected_start = sys.argv[1], int(sys.argv[2]), set(sys.argv[3].split(",")), sys.argv[4]
 # "claude", or "codex" with the thread its title must name.
 kind, thread = sys.argv[5], sys.argv[6]
+`;
+
+const PY_SEND_TAIL = String.raw`
+# Below the docker exec timeout (15 s), so a hung tmux never leaves this running to type later.
+signal.alarm(12)
 text = sys.stdin.buffer.read()
 target = "=" + session + ":"
-refused = check(session, expected, agents)
+refused = ready(session, expected, agents)
 if refused:
     fail(refused)
-state = screen(target)
-if state != "ready":
-    fail({"dialog": "agent-waiting-in-terminal", "draft": "terminal-has-draft"}.get(state, "terminal-not-ready"))
 buf = "devd-mirror-" + uuid.uuid4().hex
 subprocess.run(TMUX + ["load-buffer", "-b", buf, "-"], input=text, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 # The last check before the paste: the agent may have exited while the buffer loaded.
@@ -338,8 +348,19 @@ while screen(target) == "draft":
 print(json.dumps({"ok": True}))
 `;
 
-export const MIRROR_SEND = `# MIRROR_SEND${PY_LOCATE_LINUX}${PY_SEND_BODY}`;
-export const MAC_MIRROR_SEND = `# MAC_MIRROR_SEND${PY_LOCATE_MAC}${PY_SEND_BODY}`;
+export const MIRROR_SEND = `# MIRROR_SEND${PY_LOCATE_LINUX}${PY_PANE_CHECK}${PY_SEND_TAIL}`;
+export const MAC_MIRROR_SEND = `# MAC_MIRROR_SEND${PY_LOCATE_MAC}${PY_PANE_CHECK}${PY_SEND_TAIL}`;
+
+// The send's own checks without the send, for a Mac session's pane (argv as the send's, no stdin): before the
+// listener types a command into the pane itself (the account switch's /exit), so a half-written message never
+// becomes part of it. Prints {"ok": true} or {"error": <the send's refusal>}.
+const PY_READY_TAIL = String.raw`
+# Below the listener's timeout (10 s).
+signal.alarm(8)
+refused = ready(session, expected, agents)
+print(json.dumps({"error": refused} if refused else {"ok": True}))
+`;
+export const MAC_MIRROR_READY = `# MAC_MIRROR_READY${PY_LOCATE_MAC}${PY_PANE_CHECK}${PY_READY_TAIL}`;
 
 // Finds the thread's rollout and reads complete lines from the cursor (from 0 for another thread, or when the file is
 // not the one the cursor read: shorter, a changed head, or another inode in the same home; a thread moved to another

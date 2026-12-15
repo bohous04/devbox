@@ -99,7 +99,7 @@ export function setupMac(pane: MacPane, o: { finalReadMs?: number; isEnding?: (i
   const home = realpathSync(mkdtempSync(join(tmpdir(), "mac-mirror-home-")));
   cleanups.push(() => { rmSync(root, { recursive: true, force: true }); rmSync(home, { recursive: true, force: true }); });
   const cfg: MacConfig = { ...loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", home).mac, pythonBin: "python3" };
-  const listener = new MacMirror({ cfg, run: realRunner, session: (id) => (id === MAC.id ? { repoPath: "/r/notes", worktree: "/w/notes", branch: "session/notes-1", agent: "claude", accountId: ACCOUNT } : null) });
+  const listener = new MacMirror({ cfg, run: realRunner, session: (id) => (id === MAC.id ? { repoPath: "/r/notes", worktree: "/w/notes", branch: "session/notes-1", agent: "claude", accountId: ACCOUNT } : null), switching: () => false });
   const t = { pane };
   const mac = new FakeMac(listener, () => macLocate(t.pane));
   const db = openDb(":memory:");

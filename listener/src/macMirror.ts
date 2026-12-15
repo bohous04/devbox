@@ -6,7 +6,7 @@ import { join } from "node:path";
 import {
   macTmuxName, type MacTranscriptChunk, type MacTranscriptCursor, type MacTranscriptRequest, type MacTypeRequest, type MacTypeResult,
 } from "../../shared/macHost";
-import { MAC_MIRROR_LOCATE, MAC_MIRROR_SEND, MAC_PROBE_ENV, MIRROR_CODEX_READ, type MacProbeConfig } from "../../shared/mirrorProbes";
+import { MAC_MIRROR_LOCATE, MAC_MIRROR_READY, MAC_MIRROR_SEND, MAC_PROBE_ENV, MIRROR_CODEX_READ, type MacProbeConfig } from "../../shared/mirrorProbes";
 import { HEAD_BYTES, headHash, LINE_CAP, readChunk, rewritten } from "../../shared/transcriptChunk";
 import type { MacConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
@@ -77,8 +77,32 @@ function checkTranscript(r: MacTranscriptRequest): MacTranscriptRequest {
   return r;
 }
 
+// Every pool profile's `projects` resolves into claudeProjectsDir, so the conversation id is looked up in each of
+// Claude's per-folder directories there. Only real directories and a regular file count: the agent can write here
+// and must not point the read anywhere else.
+/** The transcript of Claude conversation `id` under `projectsDir`; null when there is none (yet). */
+export function findClaudeTranscript(projectsDir: string, id: string): string | null {
+  let root: string;
+  try { root = realpathSync(projectsDir); }
+  catch (e) {
+    // The first Claude start on this Mac creates it: no transcript can exist yet.
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw e;
+  }
+  const name = `${id}.jsonl`;
+  const found = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => join(root, d.name, name)).filter((p) => {
+    try { return lstatSync(p).isFile(); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw e;
+    }
+  });
+  if (found.length > 1) throw new MacHostError(409, "transcript-ambiguous", `conversation ${id} has a transcript in ${found.length} project folders`);
+  return found[0] ?? null;
+}
+
 export class MacMirror {
-  constructor(private readonly d: { cfg: MacConfig; run: Runner; session: (id: string) => MacSessionInfo | null }) {}
+  constructor(private readonly d: { cfg: MacConfig; run: Runner; session: (id: string) => MacSessionInfo | null; switching: (id: string) => boolean }) {}
 
   /** MAC_MIRROR_LOCATE's output for the session's pane. */
   pane(id: string): Promise<unknown> {
@@ -93,6 +117,8 @@ export class MacMirror {
   type(id: string, req: MacTypeRequest): Promise<MacTypeResult> {
     return guarded(async () => {
       const t = checkType(req);
+      // The switch types /exit and relaunches the pane: a message typed meanwhile would land in the shell or the old Claude.
+      if (this.d.switching(id)) throw new MacHostError(409, "switch-in-progress", `${id} is switching its Claude account; send the message once it is back`);
       const env = this.probeEnv(id);
       const r = await this.d.run([this.d.cfg.pythonBin, "-I", "-c", MAC_MIRROR_SEND, macTmuxName(id), String(t.pid), t.agents.join(","), t.start, t.kind, t.thread],
         { env, stdin: t.text, timeoutMs: SEND_MS });
@@ -103,6 +129,20 @@ export class MacMirror {
       if (isObject(out) && out.ok === true) return { ok: true };
       if (isObject(out) && typeof out.error === "string") return { error: out.error };
       throw new MacHostError(502, "probe-failed", `the send probe printed neither ok nor an error${unknown}`);
+    });
+  }
+
+  /** The send's checks without the send (MAC_MIRROR_READY): whether the pane still runs that process, shows its empty
+   *  prompt and waits for nobody; `{error}` names why not. */
+  paneReady(id: string, x: Omit<MacTypeRequest, "text">): Promise<MacTypeResult> {
+    return guarded(async () => {
+      const r = await this.d.run([this.d.cfg.pythonBin, "-I", "-c", MAC_MIRROR_READY, macTmuxName(id), String(x.pid), x.agents.join(","), x.start, x.kind, x.thread],
+        { env: this.probeEnv(id), timeoutMs: LOCATE_MS });
+      if (r.code !== 0) throw probeFailed("ready probe", r);
+      const out = parsed("ready probe", r.stdout);
+      if (isObject(out) && out.ok === true) return { ok: true };
+      if (isObject(out) && typeof out.error === "string") return { error: out.error };
+      throw new MacHostError(502, "probe-failed", "the ready probe printed neither ok nor an error");
     });
   }
 
@@ -126,29 +166,11 @@ export class MacMirror {
     return { [MAC_PROBE_ENV]: JSON.stringify(probe) };
   }
 
-  // Every pool profile's `projects` resolves into claudeProjectsDir, so the conversation id is looked up in each of
-  // Claude's per-folder directories there. Only real directories and a regular file count: the agent can write here
-  // and must not point the read anywhere else.
   private async claude(r: Extract<MacTranscriptRequest, { agent: "claude" }>): Promise<MacTranscriptChunk> {
-    let root: string;
-    try { root = realpathSync(this.d.cfg.claudeProjectsDir); }
-    catch (e) {
-      // The first Claude start on this Mac creates it: no transcript can exist yet.
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return { id: null };
-      throw e;
-    }
-    const name = `${r.conversationId}.jsonl`;
-    const found = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => join(root, d.name, name)).filter((p) => {
-      try { return lstatSync(p).isFile(); }
-      catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
-        throw e;
-      }
-    });
-    if (found.length === 0) return { id: null };
-    if (found.length > 1) throw new MacHostError(409, "transcript-ambiguous", `conversation ${r.conversationId} has a transcript in ${found.length} project folders`);
+    const found = findClaudeTranscript(this.d.cfg.claudeProjectsDir, r.conversationId);
+    if (found === null) return { id: null };
     let fd: number;
-    try { fd = openSync(found[0]!, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK); }
+    try { fd = openSync(found, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK); }
     catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return { id: null }; // removed since the listing
       throw e;

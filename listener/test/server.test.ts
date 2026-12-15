@@ -3,6 +3,7 @@ import { loadListenerConfig } from "../src/config";
 import { createListener, allowedPreviewUrl } from "../src/server";
 import { MacHostError } from "../src/git";
 import type { MacMirror } from "../src/macMirror";
+import type { MacAccountSwitch } from "../src/macSwitch";
 import type { MacSessionHost } from "../src/macSessions";
 import type { Actions } from "../src/actions";
 import type { SshApprovalAnswer, SshApprovalReq } from "../src/sshPrompt";
@@ -471,6 +472,38 @@ test("GET /sessions/:id/pane, POST /sessions/:id/type and POST /transcripts/read
   expect((await off.fetch(new Request("http://l/sessions/dev-x/pane", { headers: auth }))).status).toBe(503);
   expect((await off.fetch(new Request("http://l/sessions/dev-x/type", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
   expect((await off.fetch(new Request("http://l/transcripts/read", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+});
+
+test("POST /sessions/:id/switch-account needs the token and answers MacHostError as {error, code}", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const calls: unknown[] = []; const timeouts: number[] = [];
+  const switcher = {
+    switchAccount: async (id: string, req: unknown) => {
+      calls.push([id, req]);
+      if (id === "dev-busy") throw new MacHostError(409, "agent-busy", "Claude in dev-busy is busy; switch once it is idle");
+      return { outcome: "restarted", conversationId: "5f0c2a8e-1b7d-4c3e-9a01-2b3c4d5e6f70" };
+    },
+  } as unknown as MacAccountSwitch;
+  const sessions = {} as MacSessionHost;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); }, sessions, switcher });
+  const post = (path: string, body: unknown, headers: Record<string, string> = auth) =>
+    app.fetch(new Request(`http://l${path}`, { method: "POST", headers, body: JSON.stringify(body) }), { timeout: (_r, s) => timeouts.push(s) });
+  const body = { accountId: "acc2", env: {}, claude: { mcpConfig: "{}", denyTools: [] } };
+
+  expect((await post("/sessions/dev-x/switch-account", body, {})).status).toBe(401);
+  expect(calls).toEqual([]);
+  const ok = await post("/sessions/dev-x/switch-account", body);
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toEqual({ outcome: "restarted", conversationId: "5f0c2a8e-1b7d-4c3e-9a01-2b3c4d5e6f70" });
+  expect(calls).toEqual([["dev-x", body]]);
+  // The switch waits for Claude to exit and come back, longer than Bun's idle timeout.
+  expect(timeouts).toEqual([0]);
+  const busy = await post("/sessions/dev-busy/switch-account", body);
+  expect(busy.status).toBe(409);
+  expect(await busy.json()).toEqual({ error: "Claude in dev-busy is busy; switch once it is idle", code: "agent-busy" });
+
+  const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); }, sessions });
+  expect((await off.fetch(new Request("http://l/sessions/dev-x/switch-account", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
 });
 
 test("POST /sessions/:id/inbox/:name takes raw bytes with the token; a JSON content type is 415", async () => {

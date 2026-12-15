@@ -1,118 +1,18 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { beforeEach, describe, expect, test } from "bun:test";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { MacStartRequest } from "../../shared/macHost";
-import { loadListenerConfig, type MacConfig } from "../src/config";
 import { realRunner, type Runner } from "../src/git";
 import { MacHostError } from "../src/git";
-import { CODEX_TITLE, loginShellPath, MacSessionHost } from "../src/macSessions";
+import { CODEX_TITLE, loginShellPath } from "../src/macSessions";
+import {
+  callOpts, calls, cfg, claudeBin, claudePool, codexBin, codexPool, commandOf, envOf, fake, git, gitBin, host, launcher, makeHost, newSession, origin,
+  relay, relayCalls, repo, repoRoot, req, root, run, seed, SESSION_PATH, sessionsDir, tmp, tmuxBin, tmuxCalls, tmuxSessions, useMacHostFixture, wtRoot,
+} from "./helpers/macHostFixture";
 
-const repoRoot = resolve(import.meta.dir, "../..");
-const launcher = join(repoRoot, "listener", "bin", "mac-agent-launch.sh");
-const tmuxBin = "/fake/tmux", claudeBin = "/fake/claude", codexBin = "/fake/codex", gitBin = "git";
-const SESSION_PATH = "/opt/homebrew/bin:/usr/bin:/bin";
-const ENV = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"];
-const saved: Record<string, string | undefined> = {};
-
-let tmp: string, root: string, seed: string, origin: string, repo: string, wtRoot: string, sessionsDir: string, claudePool: string, codexPool: string;
-let cfg: MacConfig, host: MacSessionHost;
-let calls: string[][], callOpts: (Parameters<Runner>[1])[], tmuxCalls: string[][];
-let relayCalls: string[][], relayOpenError: MacHostError | null, relayAtClose: (() => void) | null;
-let tmuxSessions: Set<string>, tmuxFails: boolean, tmuxList: string | null, afterRun: ((cmd: string[]) => void) | null;
+useMacHostFixture();
 
 const tip = () => git(repo, "rev-parse", "refs/heads/session/web-2").trim();
-const git = (cwd: string, ...args: string[]) => {
-  const r = Bun.spawnSync(["git", ...args], { cwd, env: process.env });
-  if (r.exitCode !== 0) throw new Error(r.stderr.toString());
-  return r.stdout.toString();
-};
-
-function fakeTmux(cmd: string[]) {
-  const ok = { code: 0, stdout: "", stderr: "" };
-  const target = () => cmd[cmd.indexOf("-t") + 1]!.replace(/^=/, "");
-  switch (cmd[4]) {
-    case "has-session": return tmuxSessions.has(target()) ? ok : { code: 1, stdout: "", stderr: `can't find session: ${target()}\n` };
-    case "new-session":
-      if (tmuxFails) return { code: 1, stdout: "", stderr: "create window failed\n" };
-      tmuxSessions.add(cmd[cmd.indexOf("-s") + 1]!);
-      return ok;
-    case "kill-session": tmuxSessions.delete(target()); return ok;
-    case "send-keys": return ok;
-    case "list-sessions":
-      return tmuxList === null ? { code: 1, stdout: "", stderr: "no server running on /private/tmp/tmux-501/devbox\n" } : { ...ok, stdout: tmuxList };
-  }
-  throw new Error(`unexpected tmux call: ${cmd.join(" ")}`);
-}
-
-const run: Runner = async (cmd, o) => {
-  calls.push(cmd); callOpts.push(o);
-  if (cmd[0] === tmuxBin) { tmuxCalls.push(cmd); return fakeTmux(cmd); }
-  if (cmd[0] === codexBin || cmd[0] === claudeBin || cmd[0] === "/bin/zsh") throw new Error(`must not run in tests: ${cmd.join(" ")}`);
-  const r = await realRunner(cmd, o);
-  afterRun?.(cmd);
-  return r;
-};
-
-const relay = {
-  open: (id: string, devdUrl: string) => { relayCalls.push(["open", id, devdUrl]); if (relayOpenError) throw relayOpenError; },
-  close: (id: string) => { relayCalls.push(["close", id]); relayAtClose?.(); },
-  sockPath: (id: string) => join(sessionsDir, id, "ssh-agent.sock"),
-};
-
-const makeHost = (over: Partial<ConstructorParameters<typeof MacSessionHost>[0]> = {}) =>
-  new MacSessionHost({ cfg, run, repoRoot, now: () => new Date("2026-12-14T12:00:00Z"), sessionPath: async () => SESSION_PATH, relay, ...over });
-
-beforeEach(() => {
-  tmp = realpathSync(mkdtempSync(join(tmpdir(), "mac-sess-")));
-  writeFileSync(join(tmp, "gitconfig"), "[user]\n\tname = T\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n");
-  for (const k of ENV) saved[k] = process.env[k];
-  process.env.GIT_CONFIG_GLOBAL = join(tmp, "gitconfig");
-  process.env.GIT_CONFIG_NOSYSTEM = "1";
-  root = join(tmp, "root"); mkdirSync(root);
-  seed = join(tmp, "seed"); mkdirSync(seed);
-  git(seed, "init", "-q"); git(seed, "commit", "-q", "--allow-empty", "-m", "one");
-  origin = join(tmp, "origin.git");
-  git(tmp, "clone", "-q", "--bare", seed, origin);
-  repo = join(root, "web");
-  git(tmp, "clone", "-q", origin, repo);
-  wtRoot = join(root, ".devbox-worktrees");
-  sessionsDir = join(tmp, "home", ".devbox", "sessions");
-  claudePool = join(tmp, "claude-pool"); mkdirSync(join(claudePool, "acc1"), { recursive: true });
-  codexPool = join(tmp, "codex-pool"); mkdirSync(join(codexPool, "acc1"), { recursive: true });
-  writeFileSync(join(codexPool, "acc1", "auth.json"), '{"tokens":{}}');
-  cfg = loadListenerConfig({ DEVBOX_LISTENER_TOKEN: "t" }, "/nonexistent", join(tmp, "home")).mac;
-  Object.assign(cfg, { projectRoots: [root], worktreeRoot: wtRoot, sessionsDir, claudePoolDir: claudePool, codexPoolDir: codexPool,
-    tmuxBin, claudeBin, codexBin, gitBin });
-  calls = []; callOpts = []; tmuxCalls = []; relayCalls = []; relayOpenError = null; relayAtClose = null;
-  tmuxSessions = new Set(); tmuxFails = false; tmuxList = ""; afterRun = null;
-  host = makeHost();
-});
-afterEach(() => {
-  for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
-  rmSync(tmp, { recursive: true, force: true });
-});
-
-const req = (o: Partial<MacStartRequest> = {}): MacStartRequest => ({
-  id: "dev-lnrt-web-2", repoPath: repo, worktreeName: "web-2", branch: "session/web-2", agent: "claude", accountId: "acc1",
-  secret: "s".repeat(64), devdUrl: "http://100.64.0.1:4300", env: { OTEL_RESOURCE_ATTRIBUTES: "devbox.session.id=dev-lnrt-web-2,devbox.host=mac" },
-  claude: { mcpConfig: '{"mcpServers":{}}', denyTools: [] }, ...o,
-});
-
-// new-session flags are pairs except -d; the command starts at the first word that is not a flag.
-function parseNewSession(t: string[]) {
-  const env: Record<string, string> = {};
-  let i = t.indexOf("new-session") + 1;
-  while (i < t.length && t[i]!.startsWith("-")) {
-    if (t[i] === "-d") { i++; continue; }
-    if (t[i] === "-e") { const kv = t[i + 1]!; env[kv.slice(0, kv.indexOf("="))] = kv.slice(kv.indexOf("=") + 1); }
-    i += 2;
-  }
-  return { env, command: t.slice(i) };
-}
-const envOf = (t: string[]) => parseNewSession(t).env;
-const commandOf = (t: string[]) => parseNewSession(t).command;
-const newSession = () => tmuxCalls.find((c) => c.includes("new-session"));
 
 test("start cuts a new --no-track branch from fetched origin/<default> into .devbox-worktrees/<name> and starts tmux <id> with the session env", async () => {
   git(seed, "commit", "-q", "--allow-empty", "-m", "two");
@@ -311,7 +211,7 @@ test("a leftover session dir refuses (session-exists) and is left alone", async 
 });
 
 test("a tmux failure rolls back worktree, branch and session dir", async () => {
-  tmuxFails = true;
+  fake.tmuxFails = true;
   await expect(host.start(req())).rejects.toMatchObject({ status: 500, code: "tmux-failed" });
   expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
   expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("");
@@ -322,7 +222,7 @@ test("a tmux failure rolls back worktree, branch and session dir", async () => {
 test("a rollback puts a set-aside branch back under its name", async () => {
   git(repo, "branch", "session/web-2");
   const before = git(repo, "rev-parse", "session/web-2");
-  tmuxFails = true;
+  fake.tmuxFails = true;
   await expect(host.start(req())).rejects.toMatchObject({ code: "tmux-failed" });
   expect(git(repo, "rev-parse", "session/web-2")).toBe(before);
   expect(git(repo, "branch", "--list", "ended/*").trim()).toBe("");
@@ -351,7 +251,7 @@ test("loginShellPath reads PATH from a zsh login shell and refuses an empty one"
 
 test("an aborted request rolls back before the agent starts", async () => {
   const ac = new AbortController();
-  afterRun = (cmd) => { if (cmd.includes("worktree") && cmd.includes("add")) ac.abort(); };
+  fake.afterRun = (cmd) => { if (cmd.includes("worktree") && cmd.includes("add")) ac.abort(); };
   await expect(host.start(req(), ac.signal)).rejects.toMatchObject({ code: "aborted" });
   expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
   expect(git(repo, "branch", "--list", "session/web-2").trim()).toBe("");
@@ -433,10 +333,10 @@ test("a devd hook that is not executable refuses a Claude or Codex start (hooks-
 });
 
 test("list returns dev-* sessions of the devbox socket only, [] when no server runs", async () => {
-  tmuxList = "dev-mac-notes\nother\ndev-lnrt-web-2\n";
+  fake.tmuxList = "dev-mac-notes\nother\ndev-lnrt-web-2\n";
   expect(await host.list()).toEqual({ sessions: [{ id: "dev-mac-notes", tmux: "dev-mac-notes" }, { id: "dev-lnrt-web-2", tmux: "dev-lnrt-web-2" }] });
   expect(tmuxCalls.at(-1)).toEqual([tmuxBin, "-u", "-L", "devbox", "list-sessions", "-F", "#{session_name}"]);
-  tmuxList = null; // exit 1 "no server running on …"
+  fake.tmuxList = null; // exit 1 "no server running on …"
   expect(await host.list()).toEqual({ sessions: [] });
 });
 
@@ -492,7 +392,7 @@ describe("end, changes, copyModeCancel", () => {
   beforeEach(async () => {
     await host.start(req());
     wt = join(wtRoot, "web-2");
-    tmuxCalls = [];
+    tmuxCalls.length = 0;
   });
 
   test("end reports the commit the session's branch ended on", async () => {
@@ -571,7 +471,7 @@ describe("end, changes, copyModeCancel", () => {
 
   test("end is idempotent: no session dir, no tmux -> {keptWorktree:null, head:null} and no kill", async () => {
     await host.end(id, { force: true, keepWorktree: false });
-    tmuxCalls = [];
+    tmuxCalls.length = 0;
     expect(await host.end(id, { force: false, keepWorktree: false })).toEqual({ keptWorktree: null, head: null });
     expect(killed()).toEqual([]);
   });
@@ -621,7 +521,7 @@ describe("end, changes, copyModeCancel", () => {
 
   test("end waits for an in-flight start of the same id and removes what it made", async () => {
     await host.end(id, { force: true, keepWorktree: false });
-    tmuxCalls = [];
+    tmuxCalls.length = 0;
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     let reached!: () => void;
@@ -646,7 +546,7 @@ describe("end, changes, copyModeCancel", () => {
 
   test("end after an in-flight start that failed still ends cleanly", async () => {
     await host.end(id, { force: true, keepWorktree: false });
-    tmuxFails = true;
+    fake.tmuxFails = true;
     const started = host.start(req());
     const end = host.end(id, { force: false, keepWorktree: false });
     await expect(started).rejects.toMatchObject({ code: "tmux-failed" });
@@ -817,14 +717,14 @@ describe("the ssh relay follows the session", () => {
   });
 
   test("a start that fails after the relay opened closes it", async () => {
-    tmuxFails = true;
+    fake.tmuxFails = true;
     await expect(host.start(req())).rejects.toMatchObject({ code: "tmux-failed" });
     expect(relayCalls).toEqual([["open", id, "http://100.64.0.1:4300"], ["close", id]]);
     expect(existsSync(join(sessionsDir, id))).toBe(false);
   });
 
   test("a relay that cannot open refuses the start with its reason and rolls back", async () => {
-    relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
+    fake.relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
     await expect(host.start(req())).rejects.toMatchObject({ status: 409, code: "socket-path-too-long" });
     expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
     expect(existsSync(join(sessionsDir, id))).toBe(false);
@@ -834,9 +734,9 @@ describe("the ssh relay follows the session", () => {
 
   test("end closes the relay before removing the session dir", async () => {
     await host.start(req());
-    relayCalls = [];
+    relayCalls.length = 0;
     const dirThere: boolean[] = [];
-    relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, id))); };
+    fake.relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, id))); };
     await host.end(id, { force: true, keepWorktree: false });
     expect(relayCalls).toEqual([["close", id]]);
     expect(dirThere).toEqual([true]);
@@ -846,7 +746,7 @@ describe("the ssh relay follows the session", () => {
   test("end of a session with no session.json closes the relay before removing its dir", async () => {
     mkdirSync(join(sessionsDir, "dev-orphan-1"), { recursive: true });
     const dirThere: boolean[] = [];
-    relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, "dev-orphan-1"))); };
+    fake.relayAtClose = () => { dirThere.push(existsSync(join(sessionsDir, "dev-orphan-1"))); };
     await host.end("dev-orphan-1", { force: false, keepWorktree: false });
     expect(relayCalls).toEqual([["close", "dev-orphan-1"]]);
     expect(dirThere).toEqual([true]);
@@ -878,7 +778,7 @@ describe("the ssh relay follows the session", () => {
     expect(host.restoreRelays()).toEqual({ opened: [], skipped: [] });
     mkdirSync(join(sessionsDir, "dev-a"), { recursive: true });
     writeFileSync(join(sessionsDir, "dev-a", "session.json"), JSON.stringify({ devdUrl: "http://100.64.0.1:4300" }));
-    relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
+    fake.relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
     expect(host.restoreRelays()).toEqual({ opened: [], skipped: [{ id: "dev-a", reason: "the socket path is too long" }] });
   });
 });

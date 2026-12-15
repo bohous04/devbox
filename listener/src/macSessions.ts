@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_NAME, macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
 import { buildClaudeSettings } from "./claudeSettings";
@@ -42,8 +42,39 @@ export async function loginShellPath(run: Runner): Promise<string> {
   return path;
 }
 
+const bad = (m: string) => new MacHostError(400, "bad-request", m);
+
+/** devd's environment for the agent: variable names with string values, none of those the listener sets itself. */
+export function checkAgentEnv(env: unknown): asserts env is Record<string, string> {
+  if (!isObject(env)) throw bad("env must be an object");
+  for (const [k, v] of Object.entries(env)) {
+    if (!ENV_KEY.test(k) || typeof v !== "string") throw bad(`env ${k} must be a variable name with a string value`);
+    if (OWN_ENV.has(k)) throw bad(`env ${k} is set by the listener itself`);
+  }
+}
+
+export function checkClaudeLaunch(c: unknown): asserts c is NonNullable<MacStartRequest["claude"]> {
+  if (!isObject(c) || typeof c.mcpConfig !== "string") throw bad("missing claude.mcpConfig");
+  try { JSON.parse(c.mcpConfig); } catch { throw bad("claude.mcpConfig is not JSON"); }
+  if (!Array.isArray(c.denyTools) || !c.denyTools.every((t) => typeof t === "string")) throw bad("claude.denyTools must be a list of tool names");
+}
+
+/** Replaces `path` whole or not at all, 0600: written next to it, then renamed over it. */
+export function writeFileAtomic(path: string, text: string): void {
+  const next = `${path}.next`;
+  // A leftover of an interrupted write goes first: "wx" never writes through whatever sits at the name.
+  rmSync(next, { force: true });
+  writeFileSync(next, text, { mode: 0o600, flag: "wx" });
+  renameSync(next, path);
+}
+
+/** A tmux call that failed after the pane was already relaunched: the pane runs, only the session's own environment
+ *  was not updated. */
+export class SessionEnvError extends MacHostError {
+  constructor(message: string) { super(500, "tmux-failed", message); }
+}
+
 function validate(r: MacStartRequest): MacStartRequest {
-  const bad = (m: string) => new MacHostError(400, "bad-request", m);
   if (!isObject(r)) throw bad("missing start request");
   for (const k of ["id", "repoPath", "worktreeName", "branch", "accountId", "secret", "devdUrl"] as const) {
     if (typeof r[k] !== "string" || !r[k]) throw bad(`missing ${k}`);
@@ -59,16 +90,8 @@ function validate(r: MacStartRequest): MacStartRequest {
   if (!r.branch.startsWith("session/")) throw bad(`"${r.branch}" is not a session branch (session/...)`);
   if (r.agent !== "claude" && r.agent !== "codex") throw bad(`agent ${String(r.agent)} cannot run on the Mac (claude or codex)`);
   if (!isSafeName(r.accountId)) throw bad(`"${r.accountId}" is not a safe account id`);
-  if (!isObject(r.env)) throw bad("env must be an object");
-  for (const [k, v] of Object.entries(r.env)) {
-    if (!ENV_KEY.test(k) || typeof v !== "string") throw bad(`env ${k} must be a variable name with a string value`);
-    if (OWN_ENV.has(k)) throw bad(`env ${k} is set by the listener itself`);
-  }
-  if (r.agent === "claude") {
-    if (typeof r.claude?.mcpConfig !== "string") throw bad("missing claude.mcpConfig");
-    try { JSON.parse(r.claude.mcpConfig); } catch { throw bad("claude.mcpConfig is not JSON"); }
-    if (!Array.isArray(r.claude.denyTools) || !r.claude.denyTools.every((t) => typeof t === "string")) throw bad("claude.denyTools must be a list of tool names");
-  }
+  checkAgentEnv(r.env);
+  if (r.agent === "claude") checkClaudeLaunch(r.claude);
   if (r.agent === "codex" && !(Array.isArray(r.codex?.configOverrides) && r.codex.configOverrides.every((o) => typeof o === "string"))) {
     throw bad("missing codex.configOverrides");
   }
@@ -107,13 +130,45 @@ function hasDevdStopHook(file: string, quoted: string): boolean {
   return (v.hooks?.Stop ?? []).some((g) => (g.hooks ?? []).some((h) => h.command === own));
 }
 
+type Busy = "start" | "end" | "switch";
+
 export class MacSessionHost {
-  // A start that devd gave up on keeps running here; `end` of the same id must wait for it.
-  private readonly inFlight = new Map<string, Promise<MacStartResult>>();
+  // What runs on a session right now. A start or end devd gave up on keeps running here; an end waits for it. A switch
+  // types into the pane, relaunches it and rewrites the session's files, so nothing else may run on the session then.
+  private readonly busy = new Map<string, { kind: Busy; done: Promise<unknown> }>();
 
   constructor(private readonly d: { cfg: MacConfig; run: Runner; repoRoot: string; now?: () => Date; sessionPath: () => Promise<string>; relay: Pick<SshRelay, "open" | "close" | "sockPath"> }) {}
 
   private tmux(...args: string[]) { return [this.d.cfg.tmuxBin, "-u", "-L", this.d.cfg.tmuxSocket, ...args]; }
+  private get hook() { return join(this.d.repoRoot, "image", "vendor", "devd-hooks", "devd-hook.sh"); }
+  private get launcher() { return join(this.d.repoRoot, "listener", "bin", "mac-agent-launch.sh"); }
+  // The start and a relaunch run the same Claude; a relaunch adds --resume.
+  private claudeArgv(settings: string, mcpConfig: string) {
+    return [this.d.cfg.claudeBin, "--dangerously-skip-permissions", "--settings", settings, "--mcp-config", mcpConfig];
+  }
+
+  private refuseBusy(id: string): void {
+    const b = this.busy.get(id);
+    if (b) throw new MacHostError(409, `${b.kind}-in-progress`, `a ${b.kind} of ${id} is already running on the Mac`);
+  }
+
+  private hold<T>(id: string, kind: Busy, p: Promise<T>): Promise<T> {
+    const entry = { kind, done: p };
+    this.busy.set(id, entry);
+    const clear = () => { if (this.busy.get(id) === entry) this.busy.delete(id); };
+    p.then(clear, clear);
+    return p;
+  }
+
+  /** Runs `fn` as the session's account switch: refused while a start, end or switch of it runs; an end and a typed
+   *  message are refused while it runs. */
+  asSwitch<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    try { this.refuseBusy(id); } catch (e) { return Promise.reject(e); }
+    return this.hold(id, "switch", guarded(fn));
+  }
+
+  switching(id: string): boolean { return this.busy.get(id)?.kind === "switch"; }
+
   private git(repo: string, ...args: string[]) { return [this.d.cfg.gitBin, "-C", repo, ...args]; }
 
   private async mustGit(repo: string, ...args: string[]): Promise<string> {
@@ -144,16 +199,9 @@ export class MacSessionHost {
 
   start(req: MacStartRequest, signal?: AbortSignal): Promise<MacStartResult> {
     const id = isObject(req) && typeof req.id === "string" ? req.id : null;
-    if (id !== null && this.inFlight.has(id)) {
-      return Promise.reject(new MacHostError(409, "start-in-progress", `a start of ${id} is already running on the Mac`));
-    }
-    const p = guarded(() => this.doStart(req, signal));
-    if (id !== null) {
-      this.inFlight.set(id, p);
-      const done = () => { this.inFlight.delete(id); };
-      p.then(done, done);
-    }
-    return p;
+    if (id === null) return guarded(() => this.doStart(req, signal));
+    try { this.refuseBusy(id); } catch (e) { return Promise.reject(e); }
+    return this.hold(id, "start", guarded(() => this.doStart(req, signal)));
   }
 
   // The id comes from a URL and ends up in `rm -rf <sessionsDir>/<id>`, so it gets the start's id check.
@@ -244,40 +292,46 @@ export class MacSessionHost {
   end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
     return guarded(async () => {
       this.checkId(id);
-      // A start devd gave up on keeps running; ending before it finishes would orphan what it creates.
+      // A start or end devd gave up on keeps running; ending before it finishes would orphan what it creates.
       // Its own outcome (success or refusal) is not this call's concern: either way what exists is ended below.
-      await this.inFlight.get(id)?.catch(() => undefined);
-      const session = this.readSession(id);
-      const dir = join(this.d.cfg.sessionsDir, id);
-      if (!session) {
-        if (await this.has(id)) await this.killTmux(macTmuxName(id));
-        this.d.relay.close(id);
-        rmSync(dir, { recursive: true, force: true });
-        return { keptWorktree: null, head: null };
-      }
-      const wt = session.worktree;
-      const present = existsSync(wt);
-      if (present && !o.keepWorktree && !o.force) {
-        const files = await this.porcelain(wt);
-        if (files === null) throw new MacHostError(409, "status-unknown", `git could not read the status of ${wt}; end with force to discard it anyway`);
-        if (files.length > 0) throw new MacHostError(409, "uncommitted", `${wt} has uncommitted changes`, files);
-      }
-      await this.killTmux(macTmuxName(id));
-      // Read after the agent stopped, so a commit it made last is included; before the worktree goes. A failure is
-      // retryable: a second end finds no tmux and comes here again.
-      // A repo folder the owner deleted or moved has no branch to read; the end still has to clean up what is left.
-      const head = existsSync(session.repoPath) ? await this.branchHead(session.repoPath, session.branch) : null;
-      // A folder the owner deleted by hand is still registered with its branch, which would refuse every later start on
-      // this slot (branch-in-use); remove clears it. Never `worktree prune`: that drops the owner's other missing worktrees.
-      if (!o.keepWorktree && (present || (existsSync(session.repoPath) && (await this.registered(session.repoPath, wt))))) {
-        const r = await this.d.run(this.git(session.repoPath, "worktree", "remove", "--force", wt));
-        // Never fall back to rm: a worktree git still tracks must not be deleted behind its back.
-        if (r.code !== 0) throw new MacHostError(500, "worktree-remove-failed", `git worktree remove ${wt} failed: ${r.stderr.trim()}`);
-      }
+      for (let b = this.busy.get(id); b && b.kind !== "switch"; b = this.busy.get(id)) await b.done.catch(() => undefined);
+      // A switch rewrites the session's files and relaunches its pane: removing them under it would break both.
+      this.refuseBusy(id);
+      return this.hold(id, "end", this.doEnd(id, o));
+    });
+  }
+
+  private async doEnd(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
+    const session = this.readSession(id);
+    const dir = join(this.d.cfg.sessionsDir, id);
+    if (!session) {
+      if (await this.has(id)) await this.killTmux(macTmuxName(id));
       this.d.relay.close(id);
       rmSync(dir, { recursive: true, force: true });
-      return { keptWorktree: present && o.keepWorktree ? wt : null, head };
-    });
+      return { keptWorktree: null, head: null };
+    }
+    const wt = session.worktree;
+    const present = existsSync(wt);
+    if (present && !o.keepWorktree && !o.force) {
+      const files = await this.porcelain(wt);
+      if (files === null) throw new MacHostError(409, "status-unknown", `git could not read the status of ${wt}; end with force to discard it anyway`);
+      if (files.length > 0) throw new MacHostError(409, "uncommitted", `${wt} has uncommitted changes`, files);
+    }
+    await this.killTmux(macTmuxName(id));
+    // Read after the agent stopped, so a commit it made last is included; before the worktree goes. A failure is
+    // retryable: a second end finds no tmux and comes here again.
+    // A repo folder the owner deleted or moved has no branch to read; the end still has to clean up what is left.
+    const head = existsSync(session.repoPath) ? await this.branchHead(session.repoPath, session.branch) : null;
+    // A folder the owner deleted by hand is still registered with its branch, which would refuse every later start on
+    // this slot (branch-in-use); remove clears it. Never `worktree prune`: that drops the owner's other missing worktrees.
+    if (!o.keepWorktree && (present || (existsSync(session.repoPath) && (await this.registered(session.repoPath, wt))))) {
+      const r = await this.d.run(this.git(session.repoPath, "worktree", "remove", "--force", wt));
+      // Never fall back to rm: a worktree git still tracks must not be deleted behind its back.
+      if (r.code !== 0) throw new MacHostError(500, "worktree-remove-failed", `git worktree remove ${wt} failed: ${r.stderr.trim()}`);
+    }
+    this.d.relay.close(id);
+    rmSync(dir, { recursive: true, force: true });
+    return { keptWorktree: present && o.keepWorktree ? wt : null, head };
   }
 
   // After a listener restart the relay sockets are gone while their sessions live on. It never asks tmux: a session
@@ -353,6 +407,74 @@ export class MacSessionHost {
     const kind = await repoKind(this.d.cfg, this.d.run, real);
     if (kind !== "repo") throw bad(kind === "worktree" ? "is a linked worktree, not a project" : "is not the root of a git repo");
     return real;
+  }
+
+  /** The account's Claude pool profile, refused when it is missing or its `projects` is not the shared link. */
+  claudeProfile(accountId: string): string {
+    return this.checkProfile("claude", accountId);
+  }
+
+  // Sync like `session`, so fs errors are mapped here (what `guarded` does for the async methods).
+  private fsSync<T>(fn: () => T): T {
+    try { return fn(); }
+    catch (e) {
+      if (e instanceof MacHostError) throw e;
+      throw new MacHostError(500, "fs-failed", (e as Error).message);
+    }
+  }
+
+  /** Writes the session's Claude settings (the owner's base, devd's env and denied tools, the devd hooks); returns the path. */
+  writeClaudeSettings(id: string, env: Record<string, string>, denyTools: string[]): string {
+    this.checkId(id);
+    return this.fsSync(() => {
+      const path = join(this.d.cfg.sessionsDir, id, "settings.json");
+      const settings = buildClaudeSettings(readSettingsBase(this.d.cfg.claudeSettingsBase), { hook: this.hook, env, disabledPlugins: this.d.cfg.disabledPlugins, denyTools });
+      writeFileAtomic(path, JSON.stringify(settings, null, 2) + "\n");
+      return path;
+    });
+  }
+
+  /** Records the session's account in session.json. Only `accountId` changes: every other key, known or not, stays. */
+  recordAccount(id: string, accountId: string): void {
+    this.checkId(id);
+    if (!isSafeName(accountId)) throw new MacHostError(400, "bad-request", `"${accountId}" is not a safe account id`);
+    this.fsSync(() => {
+      const file = join(this.d.cfg.sessionsDir, id, "session.json");
+      let text: string;
+      try { text = readFileSync(file, "utf8"); }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new MacHostError(404, "no-session", `no session ${id} on the Mac`);
+        throw e;
+      }
+      let v: unknown;
+      try { v = JSON.parse(text); } catch (e) { throw new MacHostError(500, "session-unreadable", `${file} is unreadable: ${(e as Error).message}`); }
+      if (!isObject(v)) throw new MacHostError(500, "session-unreadable", `${file} is unreadable: not an object`);
+      writeFileAtomic(file, JSON.stringify({ ...v, accountId }, null, 2) + "\n");
+    });
+  }
+
+  /** Replaces the pane's process with Claude on `profile`, resuming conversation `resume`, then makes the session's own
+   *  environment match, so a later pane of the session starts on the same account. */
+  relaunchClaude(id: string, x: { profile: string; env: Record<string, string>; mcpConfig: string; resume: string }): Promise<void> {
+    return guarded(async () => {
+      this.checkId(id);
+      const session = this.readSession(id);
+      if (!session) throw new MacHostError(404, "no-session", `no session ${id} on the Mac`);
+      const env = { ...x.env, CLAUDE_CONFIG_DIR: x.profile };
+      const settings = join(this.d.cfg.sessionsDir, id, "settings.json");
+      // respawn-pane, not a command typed into the pane's shell: that shell is the owner's login zsh, where `claude` may
+      // be an alias, and the MCP config would land in the shell's history. -e carries what changes;
+      // everything else (the session id, its secret, PATH) the new process takes from the session's environment.
+      const r = await this.d.run(this.tmux("respawn-pane", "-k", "-t", `=${macTmuxName(id)}:`, "-c", session.worktree,
+        ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+        "/bin/sh", this.launcher, ...this.claudeArgv(settings, x.mcpConfig), "--resume", x.resume));
+      if (r.code !== 0) throw new MacHostError(500, "tmux-failed", `tmux respawn-pane failed: ${r.stderr.trim()}`);
+      // Only after the respawn: a failed one leaves the session's environment as it was.
+      for (const [k, v] of Object.entries(env)) {
+        const e = await this.d.run(this.tmux("set-environment", "-t", `=${macTmuxName(id)}`, k, v));
+        if (e.code !== 0) throw new SessionEnvError(`tmux set-environment ${k} failed: ${e.stderr.trim()}`);
+      }
+    });
   }
 
   private checkProfile(agent: MacStartRequest["agent"], accountId: string): string {
@@ -456,7 +578,7 @@ export class MacSessionHost {
     if (taken(wt)) throw new MacHostError(409, "worktree-exists", `${wt} already exists`);
     const dir = join(cfg.sessionsDir, req.id);
     if (taken(dir)) throw new MacHostError(409, "session-exists", `${dir} is left from an earlier session ${req.id}`);
-    const hook = join(this.d.repoRoot, "image", "vendor", "devd-hooks", "devd-hook.sh");
+    const hook = this.hook;
     // Both agents' hooks run it; without it the session would never report to the Inbox.
     try { accessSync(hook, constants.X_OK); }
     catch (e) { throw new MacHostError(500, "hooks-failed", `the devd hook ${hook} is not executable: ${(e as Error).message}`); }
@@ -489,13 +611,15 @@ export class MacSessionHost {
       undos.push(() => rmSync(dir, { recursive: true, force: true }));
       const write = (name: string, v: unknown) => writeFileSync(join(dir, name), JSON.stringify(v, null, 2) + "\n", { mode: 0o600, flag: "wx" });
       write("session.json", { id: req.id, repoPath: repo, worktree: wt, branch: req.branch, tmux: tmuxName, agent: req.agent, accountId: req.accountId, devdUrl: req.devdUrl });
-      const settings = join(dir, "settings.json");
+      let agent: string[];
       if (req.agent === "claude") {
-        write("settings.json", buildClaudeSettings(readSettingsBase(cfg.claudeSettingsBase), { hook, env: req.env, disabledPlugins: cfg.disabledPlugins, denyTools: req.claude!.denyTools }));
+        agent = this.claudeArgv(this.writeClaudeSettings(req.id, req.env, req.claude!.denyTools), req.claude!.mcpConfig);
       } else {
         // Not rolled back: the account profile is shared with the owner's other Codex sessions, and the seed only
         // replaces devd's own entries.
         await this.seedCodexHooks(profile, hook);
+        agent = [cfg.codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE, "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+          ...req.codex!.configOverrides.flatMap((o) => ["-c", o])];
       }
       live();
       // The dir is 0700 (mkdirSync above), so only the owner can reach the socket the relay puts in it.
@@ -522,14 +646,10 @@ export class MacSessionHost {
         // ssh it runs after a grant.
         SRV_AGENT_SOCK: this.d.relay.sockPath(req.id),
       };
-      const agent = req.agent === "claude"
-        ? [cfg.claudeBin, "--dangerously-skip-permissions", "--settings", settings, "--mcp-config", req.claude!.mcpConfig]
-        : [cfg.codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE, "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
-          ...req.codex!.configOverrides.flatMap((o) => ["-c", o])];
       live();
       const t = await run(this.tmux("new-session", "-d", "-s", tmuxName, "-c", wt, "-x", "200", "-y", "50",
         ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
-        "/bin/sh", join(this.d.repoRoot, "listener", "bin", "mac-agent-launch.sh"), ...agent, ...(req.prompt ? ["--", req.prompt] : [])));
+        "/bin/sh", this.launcher, ...agent, ...(req.prompt ? ["--", req.prompt] : [])));
       if (t.code !== 0) throw new MacHostError(500, "tmux-failed", `tmux new-session failed: ${t.stderr.trim()}`);
       undos.push(async () => {
         const k = await run(this.tmux("kill-session", "-t", `=${tmuxName}`));
