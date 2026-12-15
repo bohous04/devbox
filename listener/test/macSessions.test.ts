@@ -808,3 +808,33 @@ describe("the ssh relay follows the session", () => {
     expect(host.restoreRelays()).toEqual({ opened: [], skipped: [{ id: "dev-a", reason: "the socket path is too long" }] });
   });
 });
+
+// Claude asks "do you trust this folder?" once per profile and repo (it keys the answer by the repo's main worktree,
+// also for a linked worktree) and waits on it in the Terminal tab; the owner picked the repo, so the start answers it.
+const claudeJson = () => join(claudePool, "acc1", ".claude.json");
+
+test("a Claude start marks the repo trusted in the profile's .claude.json and keeps everything else in it", async () => {
+  writeFileSync(claudeJson(), JSON.stringify({ oauthAccount: { emailAddress: "a@example.com" }, projects: { "/other": { allowedTools: ["x"] }, [repo]: { lastCost: 1 } } }), { mode: 0o600 });
+  await host.start(req());
+  expect(JSON.parse(readFileSync(claudeJson(), "utf8"))).toEqual({ oauthAccount: { emailAddress: "a@example.com" },
+    projects: { "/other": { allowedTools: ["x"] }, [repo]: { lastCost: 1, hasTrustDialogAccepted: true } } });
+  expect(statSync(claudeJson()).mode & 0o777).toBe(0o600);
+});
+
+test("a profile without .claude.json gets one that marks the repo trusted", async () => {
+  await host.start(req());
+  expect(JSON.parse(readFileSync(claudeJson(), "utf8"))).toEqual({ projects: { [repo]: { hasTrustDialogAccepted: true } } });
+});
+
+test("an unreadable .claude.json refuses the start, is left as it is, and nothing is created", async () => {
+  writeFileSync(claudeJson(), "{not json");
+  await expect(host.start(req())).rejects.toMatchObject({ status: 500, code: "profile-unreadable" });
+  expect(readFileSync(claudeJson(), "utf8")).toBe("{not json");
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+  expect(newSession()).toBeUndefined();
+});
+
+test("a Codex start does not touch the Claude profile", async () => {
+  await host.start(req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } }));
+  expect(existsSync(claudeJson())).toBe(false);
+});

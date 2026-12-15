@@ -97,6 +97,8 @@ export class MacAccountSwitch {
     if (findClaudeTranscript(cfg.claudeProjectsDir, sid) === null) {
       throw new MacHostError(409, "nothing-to-resume", `conversation ${sid} has no transcript on this Mac yet; send it a message, then switch`);
     }
+    // Before /exit: a relaunch on a profile that never opened this repo would otherwise stop at the trust question.
+    sessions.trustClaudeRepo(profile, session.repoPath);
     // Read before /exit: once Claude exited, a relaunch that cannot run leaves the owner to resume it by hand.
     let path: string;
     try { path = await sessions.sessionPath(id, this.callMs(deadline)); }

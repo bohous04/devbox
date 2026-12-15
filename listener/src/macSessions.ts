@@ -429,6 +429,31 @@ export class MacSessionHost {
     return this.checkProfile("claude", accountId);
   }
 
+  /** Marks `repoPath` trusted in the Claude profile, so Claude does not stop at "do you trust this folder?" in the
+   *  Terminal tab: it asks once per profile and repo, keyed by the repo's main worktree (a linked worktree too), and
+   *  the owner picked the repo. A running Claude on the same profile rewrites this file from its own memory, so the
+   *  mark may be lost to it (Claude then asks once more) or, in the instant between read and rename, its change lost
+   *  to this one. An unreadable file is never replaced. */
+  trustClaudeRepo(profile: string, repoPath: string): void {
+    this.fsSync(() => {
+      const link = join(profile, ".claude.json");
+      const file = existsSync(link) ? realpathSync(link) : link;
+      const unreadable = (why: string) => new MacHostError(500, "profile-unreadable", `${file} is unreadable: ${why}; fix or remove it, then retry`);
+      let v: unknown = {};
+      if (existsSync(file)) {
+        try { v = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw unreadable((e as Error).message); }
+        if (!isObject(v)) throw unreadable("not an object");
+      }
+      const config = v as Record<string, unknown>;
+      const projects = config.projects ?? {};
+      if (!isObject(projects)) throw unreadable("its projects is not an object");
+      const entry = projects[repoPath] ?? {};
+      if (!isObject(entry)) throw unreadable(`its entry for ${repoPath} is not an object`);
+      if (entry.hasTrustDialogAccepted === true) return;
+      writeFileAtomic(file, JSON.stringify({ ...config, projects: { ...projects, [repoPath]: { ...entry, hasTrustDialogAccepted: true } } }, null, 2) + "\n");
+    });
+  }
+
   // Sync like `session`, so fs errors are mapped here (what `guarded` does for the async methods).
   private fsSync<T>(fn: () => T): T {
     try { return fn(); }
@@ -608,6 +633,7 @@ export class MacSessionHost {
     const req = validate(raw);
     const repo = await this.checkRepo(req.repoPath);
     const profile = this.checkProfile(req.agent, req.accountId);
+    if (req.agent === "claude") this.trustClaudeRepo(profile, repo);
     const tmuxName = macTmuxName(req.id);
     if (await this.has(req.id)) throw new MacHostError(409, "tmux-exists", `a tmux session ${tmuxName} already runs on the Mac`);
     // A continue runs where the ended session's work is now: its kept worktree, its branch in a worktree of its old name,
