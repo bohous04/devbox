@@ -49,6 +49,8 @@ export class FakeMac implements MacMirrorOps {
   /** Replaces the transcript read's answer (what a listener of another version might send). */
   transcriptAnswer: ((req: MacTranscriptRequest) => unknown) | null = null;
   typeResult: MacTypeResult = { ok: true };
+  /** Thrown by `type` after the request was recorded: the listener may have typed before the answer was lost. */
+  typeThrows: Error | null = null;
 
   constructor(private readonly listener: MacMirror, public locate: () => unknown) {}
 
@@ -74,8 +76,12 @@ export class FakeMac implements MacMirrorOps {
   async type(id: string, req: MacTypeRequest): Promise<MacTypeResult> {
     this.calls.push(["type", id, req]);
     if (this.fail) throw this.fail;
+    if (this.typeThrows) throw this.typeThrows;
     return this.typeResult;
   }
+
+  /** The `type` requests, as [session id, request]. */
+  get typed(): unknown[][] { return this.calls.filter((c) => c[0] === "type").map((c) => c.slice(1)); }
 }
 
 /** The answer as it arrives over HTTP. */
@@ -100,10 +106,13 @@ export function setupMac(pane: MacPane, o: { finalReadMs?: number; isEnding?: (i
   insertSession(db, MAC);
   insertSession(db, VPS);
   const logs: string[] = [];
-  const never = (what: string) => () => { throw new Error(`a Mac session must not reach ${what}`); };
+  /** What reached docker: a Mac session never does. */
+  const docker: string[] = [];
+  const never = (what: string) => () => { docker.push(what); throw new Error(`a Mac session must not reach ${what}`); };
+  let now = Date.now();
   const mirror = new TranscriptMirror({
     db, root, bus: new EventBus(), mac, exec: never("docker exec"), containerState: never("docker"),
-    isEnding: o.isEnding ?? (() => false), live: () => null, log: (m) => logs.push(m), finalReadMs: o.finalReadMs,
+    isEnding: o.isEnding ?? (() => false), live: () => null, now: () => now, log: (m) => logs.push(m), finalReadMs: o.finalReadMs,
   });
   cleanups.push(() => { mirror.release(MAC.id); mirror.release(VPS.id); });
   // Claude's folder for the worktree under the shared projects dir (every pool profile's `projects` links to it).
@@ -117,7 +126,8 @@ export function setupMac(pane: MacPane, o: { finalReadMs?: number; isEnding?: (i
     return day;
   };
   return Object.assign(t, {
-    mirror, mac, db, cfg, logs, root,
+    mirror, mac, db, cfg, logs, root, docker,
+    advance: (ms: number) => { now += ms; },
     /** Writes (appends) lines to Claude's transcript of conversation `sid`. */
     write: (sid: string, lines: string[]) => appendFileSync(transcript(sid), text(lines)),
     /** Replaces the transcript's content in place (same inode). */

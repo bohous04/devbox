@@ -295,6 +295,9 @@ export const SEND_MESSAGES: Record<MirrorSendError, string> = {
   "not-submitted": "The message was typed into the terminal but not submitted (the terminal changed, or a popup or suggestion took the Enter); it may still be in the terminal's prompt. Check the terminal.",
 };
 
+/** A send that may have typed into the pane, or may not: said so, and never retried. */
+const SEND_UNKNOWN = "devd could not confirm the message reached the terminal. Check the terminal before sending again.";
+
 /** The lock while the title names another Codex thread than the one mirrored. */
 const CODEX_MOVED = "The terminal is on another Codex conversation than this chat shows (after /new or /resume). Send its first prompt in the terminal and the chat follows, or use the terminal.";
 
@@ -1003,6 +1006,8 @@ export class TranscriptMirror {
     const r = this.session(id);
     if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
     const { s } = r;
+    // Before the pane is read: a Mac known offline (or not configured) answers why with its own 503, nothing typed.
+    if (isMacSession(s)) this.mac().requireOnline();
     if (s.status !== "running") throw new MirrorSendRefused("agent-not-running", "The session is not running.");
     if (this.sending.has(id)) throw new MirrorSendRefused("pane-changed", "Another message is being sent to this terminal.");
     this.sending.add(id);
@@ -1017,12 +1022,17 @@ export class TranscriptMirror {
         throw new MirrorSendRefused(b.code, b.message);
       }
       const thread = pane.kind === "codex" ? info.conversationId! : "";
-      const sent = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_SEND, MIRROR_PANE, String(pane.pid), AGENT_RUNTIMES.join(","), pane.start, pane.kind, thread], 15_000, text);
       let out: { ok?: unknown; error?: unknown } | null = null;
-      try { out = JSON.parse(sent.stdout); } catch { out = null; }
-      if (sent.code !== 0 || sent.timedOut || out === null) {
-        // Unknown whether anything was typed: say so, never retry.
-        throw new MirrorSendRefused("pane-changed", "devd could not confirm the message reached the terminal. Check the terminal before sending again.");
+      if (isMacSession(s)) {
+        out = await this.typeOnMac(id, { pid: pane.pid, start: pane.start, agents: AGENT_RUNTIMES, kind: pane.kind, thread, text });
+      }
+      else {
+        const sent = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_SEND, MIRROR_PANE, String(pane.pid), AGENT_RUNTIMES.join(","), pane.start, pane.kind, thread], 15_000, text);
+        try { out = JSON.parse(sent.stdout); } catch { out = null; }
+        if (sent.code !== 0 || sent.timedOut || out === null) {
+          // Unknown whether anything was typed: say so, never retry.
+          throw new MirrorSendRefused("pane-changed", SEND_UNKNOWN);
+        }
       }
       if (out.ok !== true) {
         const code = typeof out.error === "string" && out.error in SEND_MESSAGES ? out.error as MirrorSendError : "pane-changed";
@@ -1041,5 +1051,25 @@ export class TranscriptMirror {
     const set = this.timers.get(id) ?? new Set();
     set.add(timer);
     this.timers.set(id, set);
+  }
+
+  /** The listener's answer, or the refusal when it gave none. Every failure but the listener's `no-session` leaves it
+   *  unknown whether the text was typed: no answer in time, the Mac gone (MacHost does not tell a request never sent
+   *  from one whose answer was lost), the pane probe after the paste failing (a 502). That is said as such and never
+   *  retried: a retry could submit the message twice. */
+  private async typeOnMac(id: string, req: MacTypeRequest): Promise<{ ok?: unknown; error?: unknown }> {
+    let out: unknown;
+    try { out = await this.mac().type(id, req); }
+    catch (e) {
+      if (e instanceof ListenerError && e.code === "no-session") throw new MirrorSendRefused("agent-not-running", SEND_MESSAGES["agent-not-running"]);
+      this.log(`mirror ${id}: a message sent to the Mac pane has an unknown outcome: ${(e as Error).message}`);
+      throw new MirrorSendRefused("pane-changed", SEND_UNKNOWN);
+    }
+    const r = out as { ok?: unknown; error?: unknown } | null;
+    if (typeof r !== "object" || r === null || (r.ok !== true && typeof r.error !== "string")) {
+      this.log(`mirror ${id}: a message sent to the Mac pane has an unknown outcome: the listener's answer is neither ok nor a refusal`);
+      throw new MirrorSendRefused("pane-changed", SEND_UNKNOWN);
+    }
+    return r;
   }
 }

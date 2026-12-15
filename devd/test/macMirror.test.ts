@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Hono } from "hono";
+import type { MacTypeResult } from "../../shared/macHost";
 import type { MirrorResponse } from "../../shared/mirror";
 import type { ThreadItem } from "../../shared/thread";
 import { CODEX_CHUNK_BYTES, CODEX_LINE_CAP } from "../src/codexMirror";
@@ -9,7 +10,8 @@ import { EventBus } from "../src/eventBus";
 import { ListenerError } from "../src/listener";
 import { MacOfflineError } from "../src/macHost";
 import { registerMirrorRoutes } from "../src/mirrorApi";
-import { CODEX_TICK_CHUNKS, LINE_CAP, TranscriptMirror } from "../src/transcriptMirror";
+import { AGENT_RUNTIMES } from "../src/agents";
+import { CODEX_TICK_CHUNKS, LINE_CAP, SEEN_TIMEOUT_MS, SEND_MESSAGES, TranscriptMirror } from "../src/transcriptMirror";
 import { ACCOUNT, cleanupMacs, MAC, setupMac, VPS } from "./helpers/fakeMac";
 
 afterEach(cleanupMacs);
@@ -255,5 +257,122 @@ test("a VPS session's Chat view does not ask macTrusted", async () => {
   const r = await app.request(`/api/sessions/${VPS.id}/mirror`);
   expect(r.status).toBe(200);
   expect(((await r.json()) as MirrorResponse).mirror.state).toBe("no-pane");
+  expect(t.mac.calls).toEqual([]);
+});
+
+const UNKNOWN = "devd could not confirm the message reached the terminal. Check the terminal before sending again.";
+/** The composer's route for the Mac row, from a trusted device. */
+const sendTo = (mirror: TranscriptMirror, text: unknown) => {
+  const app = new Hono();
+  registerMirrorRoutes(app, mirror, { macTrusted: () => true });
+  return app.request(`/api/sessions/${MAC.id}/mirror/messages`, { method: "POST", body: JSON.stringify({ text }), headers: { "content-type": "application/json" } });
+};
+const warns = (t: T) => t.mirror.store(MAC.id).snapshot().items.filter((i) => i.tone === "warn");
+
+test("a message goes to the Mac pane with the process the last read saw, and is confirmed when the transcript shows it", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  const r = await sendTo(t.mirror, "hello");
+  expect([r.status, await r.json()]).toEqual([202, { sent: true }]);
+  expect(t.mac.typed).toEqual([[MAC.id, { pid: 20, start: "Mon Dec 14 22:08:57 2026", agents: AGENT_RUNTIMES, kind: "claude", thread: "", text: "hello" }]]);
+  expect(t.docker).toEqual([]);
+  // A second message that never shows up: the warn notice still comes for it alone.
+  expect((await sendTo(t.mirror, "lost")).status).toBe(202);
+  await t.mirror.refresh(MAC.id);
+  t.write(SID, [userLine("q1", "hello")]);
+  t.advance(SEEN_TIMEOUT_MS);
+  await t.mirror.refresh(MAC.id);
+  expect(warns(t).map((i) => i.text)).toEqual(["A sent message has not shown up in the conversation yet. Check the terminal."]);
+  expect(t.docker).toEqual([]);
+});
+
+test("the pane script's refusal becomes the composer's lock; a code devd does not know is pane-changed", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.mac.typeResult = { error: "terminal-has-draft" };
+  const r = await sendTo(t.mirror, "hello");
+  expect([r.status, await r.json()]).toEqual([409, { error: "terminal-has-draft", message: SEND_MESSAGES["terminal-has-draft"] }]);
+  t.mac.typeResult = { error: "not-submitted" };
+  expect(await (await sendTo(t.mirror, "hello")).json()).toEqual({ error: "not-submitted", message: SEND_MESSAGES["not-submitted"] });
+  t.mac.typeResult = { error: "from-a-newer-listener" };
+  expect(await (await sendTo(t.mirror, "hello")).json()).toEqual({ error: "pane-changed", message: SEND_MESSAGES["pane-changed"] });
+  expect(t.mac.typed.length).toBe(3);
+  // Refused: nothing pending, so no warn notice later.
+  t.advance(SEEN_TIMEOUT_MS);
+  await t.mirror.refresh(MAC.id);
+  expect(warns(t)).toEqual([]);
+});
+
+test("a send whose answer never came is said as unknown and never retried", async () => {
+  for (const lost of [
+    new MacOfflineError("timed out"),
+    // The pane probe after the paste failed (the pane went away mid-send), or the listener answered something unreadable.
+    new ListenerError(502, "the pane probe failed after typing: the outcome at the terminal is unknown"),
+    new ListenerError(502, "listener returned 502"),
+  ]) {
+    const t = setupMac({ sid: SID, status: "idle" });
+    t.mac.typeThrows = lost;
+    const r = await sendTo(t.mirror, "hello");
+    expect([r.status, await r.json()]).toEqual([409, { error: "pane-changed", message: UNKNOWN }]);
+    expect(t.mac.typed.length).toBe(1);
+  }
+  // An answer that is neither ok nor a refusal says nothing about the pane either.
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.mac.typeResult = {} as MacTypeResult;
+  expect(await (await sendTo(t.mirror, "hello")).json()).toEqual({ error: "pane-changed", message: UNKNOWN });
+  expect(t.logs.at(-1)).toBe(`mirror ${MAC.id}: a message sent to the Mac pane has an unknown outcome: the listener's answer is neither ok nor a refusal`);
+});
+
+test("a Mac known offline refuses the send with 503 mac-offline before the pane is read or anything typed", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.mac.fail = new MacOfflineError("asleep");
+  const r = await sendTo(t.mirror, "hello");
+  expect([r.status, await r.json()]).toEqual([503, { error: "the Mac is offline: asleep", code: "mac-offline" }]);
+  expect(t.mac.calls).toEqual([]);
+});
+
+test("a send to a Mac row while Mac sessions are not configured answers 503 mac-unavailable with the reason", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  const bare = new TranscriptMirror({ db: t.db, root: t.root, bus: new EventBus(), exec: async () => { throw new Error("no docker"); },
+    containerState: async () => { throw new Error("no docker"); }, isEnding: () => false, live: () => null });
+  const r = await sendTo(bare, "hello");
+  expect([r.status, await r.json()]).toEqual([503, { error: "Mac sessions are not configured: set DEVD_MAC_URL", code: "mac-unavailable" }]);
+  bare.release(MAC.id);
+});
+
+test("a session the Mac no longer knows locks the composer as not running", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.mac.typeThrows = new ListenerError(404, "no session dev-mac-notes on the Mac", "no-session");
+  const r = await sendTo(t.mirror, "hello");
+  expect([r.status, await r.json()]).toEqual([409, { error: "agent-not-running", message: SEND_MESSAGES["agent-not-running"] }]);
+});
+
+test("commands, control characters and an over-long text are refused before the Mac is asked", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  for (const text of ["/clear", "a\u001bb", "x".repeat(100_001)]) expect((await sendTo(t.mirror, text)).status).toBe(400);
+  expect(t.mac.calls).toEqual([]);
+});
+
+test.skipIf(!Bun.which("python3"))("a Codex pane on the Mac takes a message only while its title names the mirrored thread", async () => {
+  const t = setupMac({ title: CODEX_TITLE, codex: { home: ACCOUNT, open: [TID] } });
+  t.writeRollout(ACCOUNT, TID, [codexUser("u1", "List the files")]);
+  t.hook(TID);
+  expect((await sendTo(t.mirror, "hello")).status).toBe(202);
+  expect(t.mac.typed[0]![1]).toMatchObject({ kind: "codex", thread: TID, text: "hello" });
+
+  const untitled = setupMac({ title: "work", codex: { home: ACCOUNT, open: [TID] } });
+  untitled.writeRollout(ACCOUNT, TID, [codexUser("u1", "List the files")]);
+  untitled.hook(TID);
+  const r = await sendTo(untitled.mirror, "hello");
+  expect([r.status, await r.json()]).toEqual([409, { error: "codex-send-unsupported", message: SEND_MESSAGES["codex-send-unsupported"] }]);
+  expect(untitled.mac.typed).toEqual([]);
+});
+
+test("a send to a VPS row never asks the Mac, not even whether it is online", async () => {
+  const t = setupMac({ sid: SID });
+  t.mac.fail = new MacOfflineError("asleep");
+  const app = new Hono();
+  registerMirrorRoutes(app, t.mirror);
+  const r = await app.request(`/api/sessions/${VPS.id}/mirror/messages`, { method: "POST", body: JSON.stringify({ text: "hello" }) });
+  // The VPS row is stopped: refused as before, not with the Mac's 503.
+  expect([r.status, await r.json()]).toEqual([409, { error: "agent-not-running", message: "The session is not running." }]);
   expect(t.mac.calls).toEqual([]);
 });

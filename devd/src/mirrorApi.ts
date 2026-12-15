@@ -3,6 +3,7 @@ import type { MirrorResponse } from "../../shared/mirror";
 import type { LoggedEvent } from "../../shared/thread";
 import { SSE_PING_MS, sseFrame } from "./threadApi";
 import { isMacSession } from "./macGate";
+import { MacOfflineError, MacUnavailableError } from "./macHost";
 import type { ThreadStore } from "./threadStore";
 import { MirrorSendRefused, type TranscriptMirror } from "./transcriptMirror";
 
@@ -19,7 +20,8 @@ function nonNegInt(raw: string): number | null {
  *  - `GET /api/sessions/:id/mirror` (afterSeq, beforeSeq, limit as for `/thread`) → MirrorResponse;
  *  - `GET /api/sessions/:id/mirror/stream`: the `/api/stream?session=` contract for the mirror's store (`thread-snapshot`
  *    on Last-Event-ID/afterSeq, then `thread` and `thread-notice`), plus `mirror` events with the MirrorInfo;
- *  - `POST /api/sessions/:id/mirror/messages` {text} → 202, 400 (a command, an empty text), 409 {error, message}.
+ *  - `POST /api/sessions/:id/mirror/messages` {text} → 202, 400 (a command, an empty text), 409 {error, message};
+ *    a Mac session also 503 {error, code: "mac-offline" | "mac-unavailable"} before anything is typed.
  *  A Mac session's chat reads and types into a pane on the owner's Mac: every route answers it 403 unless
  *  `o.macTrusted` says the request comes from the owner's device, before anything asks the Mac. */
 export function registerMirrorRoutes(app: Hono, mirror: TranscriptMirror, o: { macTrusted?: (c: Context) => boolean } = {}): void {
@@ -78,6 +80,7 @@ export function registerMirrorRoutes(app: Hono, mirror: TranscriptMirror, o: { m
     }
     try { await mirror.send(id, body.text); }
     catch (e) {
+      if (e instanceof MacOfflineError || e instanceof MacUnavailableError) return c.json({ error: e.message, code: e.code }, 503);
       if (!(e instanceof MirrorSendRefused)) throw e;
       return e.status === 400 ? c.json({ error: e.message }, 400) : c.json({ error: e.code, message: e.message }, e.status);
     }
