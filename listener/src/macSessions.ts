@@ -441,21 +441,21 @@ export class MacSessionHost {
       if (existsSync(join(profile, ".config.json"))) {
         throw new MacHostError(500, "profile-unreadable", `${profile} has a legacy .config.json, which Claude reads instead of .claude.json; move it aside, then retry`);
       }
-      const isLink = lstatOrNull(link)?.isSymbolicLink() === true;
-      const unreadable = (why: string) => new MacHostError(500, "profile-unreadable", `${link} is unreadable: ${why}; fix or remove it, then retry`);
+      const st = lstatOrNull(link);
       let file = link;
-      if (isLink) {
+      const unreadable = (why: string) => new MacHostError(500, "profile-unreadable", `${file} is unreadable: ${why}; fix or remove it, then retry`);
+      if (st?.isSymbolicLink()) {
         try { file = realpathSync(link); } catch (e) { throw unreadable(`it is a link that does not resolve (${(e as Error).message})`); }
       }
       let v: unknown = {};
-      if (isLink || lstatOrNull(link) !== null) {
+      if (st !== null) {
         try { v = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw unreadable((e as Error).message); }
         if (!isObject(v)) throw unreadable("not an object");
       }
       const config = v as Record<string, unknown>;
-      const projects = "projects" in config ? config.projects : {};
+      const projects = Object.hasOwn(config, "projects") ? config.projects : {};
       if (!isObject(projects)) throw unreadable("its projects is not an object");
-      const entry = repoPath in projects ? projects[repoPath] : {};
+      const entry = Object.hasOwn(projects, repoPath) ? projects[repoPath] : {};
       if (!isObject(entry)) throw unreadable(`its entry for ${repoPath} is not an object`);
       if (entry.hasTrustDialogAccepted === true) return;
       writeFileAtomic(file, JSON.stringify({ ...config, projects: { ...projects, [repoPath]: { ...entry, hasTrustDialogAccepted: true } } }, null, 2) + "\n");

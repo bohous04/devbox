@@ -274,7 +274,9 @@ on an account that has no profile here is refused with the account named.
 
   Each Claude start, and each account switch onto a profile, marks the repo trusted in that profile's
   `.claude.json` (`projects.<repo>.hasTrustDialogAccepted`), so Claude does not wait at "do you trust this folder?"
-  in the Terminal tab. An unreadable `.claude.json` refuses with `profile-unreadable` and is left as it is.
+  in the Terminal tab. A `.claude.json` that is unreadable, holds a `null` there, or is a link that does not resolve,
+  and a profile with a legacy `.config.json` (which Claude reads instead), refuse with `profile-unreadable`; nothing
+  is replaced.
 
   The first Claude start on a profile links its `projects` to `claudeProjectsDir` (creating
   that folder), so a conversation stays readable after an account switch. A profile that already
