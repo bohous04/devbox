@@ -343,3 +343,20 @@ test("a VPS session's srv request and activation need no secret", async () => {
   const act = await raw(`/api/ssh-approvals/${id}/activate`, {}, { "x-devbox-session": VPS.id });
   expect([act.status, ((await act.json()) as { agentSock: string }).agentSock]).toEqual([200, "/run/devd/ssh-agent.sock"]);
 });
+
+test("a pending request of a Mac session that has ended is not approvable from the Mac; a VPS one still is", async () => {
+  const { db, MAC, VPS, at, request, approve } = setup();
+  const macReq = await request(MAC);
+  const vpsReq = await request(VPS);
+  for (const [r, host] of [[MAC, "mac"], [VPS, "vps"]] as const) {
+    deleteSession(db, r.id);
+    db.query(`INSERT INTO ended_sessions (id,session_id,folder,project,repo,agent,runtime,title,ended_at,archive_dir,store_file,transcript,host)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(`${r.id}-e`, r.id, "f", "p", "r", "claude", "tmux", "t", Date.now(), "", "", "missing", host);
+  }
+  at(MAC_ADDR);
+  const refused = await approve(macReq);
+  expect([refused.status, await refused.json()]).toEqual([403, SELF]);
+  expect(getApproval(db, macReq)!.status).toBe("pending");
+  at("127.0.0.1");
+  expect((await approve(vpsReq)).status).toBe(200);
+});

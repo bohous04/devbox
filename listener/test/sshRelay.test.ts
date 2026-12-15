@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RELAY_SOCK, SshRelay, relayUrl } from "../src/sshRelay";
@@ -162,4 +162,34 @@ test("relayUrl maps http to ws and https to wss and keeps a base path", () => {
   expect(relayUrl("http://100.64.0.1:4300", "dev-mac-notes")).toBe("ws://100.64.0.1:4300/api/sessions/dev-mac-notes/ssh-agent");
   expect(relayUrl("https://devd.example/", "dev-mac-notes")).toBe("wss://devd.example/api/sessions/dev-mac-notes/ssh-agent");
   expect(relayUrl("https://devd.example/base/", "dev-mac-notes")).toBe("wss://devd.example/base/api/sessions/dev-mac-notes/ssh-agent");
+});
+
+test("a session dir that is not mode 0700 is refused and nothing is created in it", () => {
+  chmodSync(join(root, ID), 0o755);
+  expect(() => relay.open(ID, devd.url)).toThrow(expect.objectContaining({ status: 500, code: "fs-failed", message: expect.stringContaining("not 700") }));
+  expect(existsSync(relay.sockPath(ID))).toBe(false);
+});
+
+test("a session dir owned by someone else is refused", () => {
+  const uid = process.getuid!;
+  process.getuid = () => uid.call(process) + 1;
+  try {
+    expect(() => relay.open(ID, devd.url)).toThrow(expect.objectContaining({ status: 500, code: "fs-failed", message: expect.stringContaining("not owned by this user") }));
+  } finally { process.getuid = uid; }
+  expect(existsSync(relay.sockPath(ID))).toBe(false);
+});
+
+test("a text frame from devd is logged with the session id before the connection ends", async () => {
+  devd.stop();
+  const textServer = Bun.serve({
+    port: 0,
+    fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+    websocket: { open(ws) { ws.send("hello"); }, message() {} },
+  });
+  try {
+    relay.open(ID, `http://127.0.0.1:${textServer.port}`);
+    const c = await client(relay.sockPath(ID));
+    await waitFor(() => c.state.closed);
+    expect(logs.some((l) => l.startsWith(`ssh relay of ${ID}: devd sent a text frame`))).toBe(true);
+  } finally { textServer.stop(true); }
 });

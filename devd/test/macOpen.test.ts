@@ -440,3 +440,15 @@ test("a control dir devd cannot make is a plain local error: no row, lease relea
   expect(unreleased(db, "dev-lnrt-web")).toEqual([]);
   chmodSync(controlRoot, 0o600);
 });
+
+test("a database write that throws after the lease and control dir release both, delete the row and rethrow the original error", async () => {
+  const { db, ops, mgr, controlRoot } = setup();
+  // The secret write is the second one of the block: the row is already inserted when it fails.
+  db.run(`CREATE TRIGGER fail_secret BEFORE INSERT ON mac_session_secrets BEGIN SELECT RAISE(ABORT, 'secret write failed'); END`);
+  await expect(mgr.openMac(req)).rejects.toThrow(/secret write failed/);
+  expect(ops.started).toEqual([]);
+  expect(ops.ended).toEqual([]);
+  expect(getSession(db, "dev-lnrt-web")).toBeNull();
+  expect(unreleased(db, "dev-lnrt-web")).toEqual([]);
+  expect(existsSync(join(controlRoot, "dev-lnrt-web"))).toBe(false);
+});

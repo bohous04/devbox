@@ -171,6 +171,11 @@ export function endedAlready(db: Database, s: SessionRow): boolean {
   return db.query(`SELECT 1 FROM ended_sessions WHERE session_id=? AND ended_at >= ?`).get(s.id, s.created_at) !== null;
 }
 
+/** The host of the latest ended session that had this id (ids are reused), null when none ended. */
+export function endedHost(db: Database, sessionId: string): string | null {
+  return (db.query(`SELECT host FROM ended_sessions WHERE session_id=? ORDER BY ended_at DESC LIMIT 1`).get(sessionId) as { host: string } | null)?.host ?? null;
+}
+
 /** Visible transcripts, newest first. */
 export function listEnded(db: Database): EndedSession[] {
   return (db.query(`SELECT * FROM ended_sessions WHERE hidden_at IS NULL ORDER BY ended_at DESC, id`).all() as EndedRow[]).map(toEnded);

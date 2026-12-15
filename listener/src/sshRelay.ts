@@ -39,14 +39,18 @@ export class SshRelay {
     if (this.open_.has(id)) return;
     const path = this.sockPath(id);
     if (Buffer.byteLength(path) > MAX_SOCK_PATH) {
-      throw new MacHostError(409, "socket-path-too-long", `${path} is longer than macOS allows for a socket (${MAX_SOCK_PATH} bytes): set a shorter sessionsDir`);
+      throw new MacHostError(409, "socket-path-too-long", `${path} is longer than macOS allows for a socket (${MAX_SOCK_PATH} bytes): use a shorter project or repository name (or set a shorter sessionsDir)`);
     }
     const url = relayUrl(devdUrl, id);
     const dir = join(this.d.sessionsDir, id);
     try {
-      if (!lstatSync(dir).isDirectory()) throw new Error("not a directory");
+      const st = lstatSync(dir);
+      if (!st.isDirectory()) throw new Error("not a directory");
+      // The socket is created under the process umask and only then chmod'ed: a dir only the owner can enter keeps that window closed.
+      if ((st.mode & 0o777) !== 0o700) throw new Error(`mode is ${(st.mode & 0o777).toString(8)}, not 700`);
+      if (st.uid !== process.getuid!()) throw new Error("it is not owned by this user");
     } catch (e) {
-      throw new MacHostError(500, "fs-failed", `the session dir ${dir} is missing or not a real directory: ${(e as Error).message}`);
+      throw new MacHostError(500, "fs-failed", `the session dir ${dir} is missing, not a real directory or not private to this user: ${(e as Error).message}`);
     }
     let existing: ReturnType<typeof lstatSync> | null = null;
     try { existing = lstatSync(path); } catch (e) {
@@ -70,7 +74,7 @@ export class SshRelay {
           error: (s, e) => { this.log(`ssh relay of ${id}: the local socket failed: ${e.message}`); this.finish(s.data); },
         },
       });
-      chmodSync(path, 0o600);
+      try { chmodSync(path, 0o600); } catch (e) { server.stop(true); throw e; }
     } catch (e) {
       throw new MacHostError(500, "fs-failed", `cannot listen on ${path}: ${(e as Error).message}`);
     }
@@ -104,7 +108,7 @@ export class SshRelay {
     });
     ws.addEventListener("message", (ev) => {
       if (conn.done) return;
-      if (typeof ev.data === "string") { this.finish(conn); return; }
+      if (typeof ev.data === "string") { this.log(`ssh relay of ${id}: devd sent a text frame, which the agent protocol never uses; closing the connection`); this.finish(conn); return; }
       if (!conn.writer.write(new Uint8Array(ev.data as ArrayBuffer))) {
         this.log(`ssh relay of ${id}: the ssh client is not reading; closing the connection`);
         this.finish(conn);

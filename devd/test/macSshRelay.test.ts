@@ -82,7 +82,7 @@ function serve(extra: Parameters<typeof fakeDeps>[0] = {}) {
     server.stop(true);
     for (const d of [dir, deps.root, deps.dashboardDir!]) rmSync(d, { recursive: true, force: true });
   });
-  return { sock, sockPaths, url: (id: string) => `ws://127.0.0.1:${server.port}/api/sessions/${id}/ssh-agent` };
+  return { sock, sockPaths, db: deps.db, url: (id: string) => `ws://127.0.0.1:${server.port}/api/sessions/${id}/ssh-agent` };
 }
 
 /** A client WebSocket (Bun's constructor takes headers, as the listener's will) that collects binary frames. */
@@ -279,4 +279,28 @@ test("bearerMatches needs both sides and the exact Bearer form", () => {
   expect(bearerMatches("Bearer ", "")).toBe(false);
   expect(bearerMatches("bearer t", "t")).toBe(false);
   expect(bearerMatches("Bearer tt", "t")).toBe(false);
+});
+
+test("a Mac row that is not running is refused 1008 and the agent socket is never dialled", async () => {
+  const s = serve();
+  const agent = fakeAgent(s.sock);
+  s.db.run(`UPDATE sessions SET status='stopped' WHERE id=?`, [MAC.id]);
+  expect(await closeOf(s.url(MAC.id), AUTH)).toMatchObject({ code: 1008, reason: "dev-mac-notes is not running" });
+  expect(agent.connections).toBe(0);
+});
+
+test("a synchronous throw while setting up the relay closes 1011 with the message and frees the slot", async () => {
+  let boom = true;
+  const s = serve({
+    sshAgents: { sockPathFor: () => { if (boom) throw new Error("no path for you"); return s.sock; }, activate: async () => { throw new Error("unused"); }, kill: async () => {} },
+  });
+  const agent = fakeAgent(s.sock);
+  for (let i = 0; i < MAX_RELAYS_PER_SESSION + 1; i++) {
+    expect(await closeOf(s.url(MAC.id), AUTH)).toMatchObject({ code: 1011, reason: "no path for you" });
+  }
+  boom = false;
+  const ok = client(s.url(MAC.id), AUTH);
+  await ok.opened;
+  await waitFor(() => agent.connections === 1);
+  expect(ok.closed()).toBeNull();
 });

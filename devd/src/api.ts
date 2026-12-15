@@ -58,7 +58,7 @@ import { readUpload, UploadError } from "./uploads";
 import { InboxNameError, stageFile, stageShared } from "./inbox";
 import { registerThreadRoutes, type ThreadApiDeps } from "./threadApi";
 import { registerEndedRoutes } from "./endedApi";
-import { continueMode, continuePlan, getEnded, handoffPrompt, handoffTranscript, TranscriptGone } from "./endedSessions";
+import { continueMode, continuePlan, endedHost, getEnded, handoffPrompt, handoffTranscript, TranscriptGone } from "./endedSessions";
 import type { ContinueResult } from "../../shared/ended";
 import { stageThreadImage, ThreadImageError, unstageThreadImage } from "./threadImages";
 import type { SshKeyRef } from "./op";
@@ -820,7 +820,10 @@ export function createApp(d: ApiDeps): Hono {
    *  after `approvalGate`/`vaultGate`, with the session of a row found by a pure lookup: a refused call must
    *  change nothing. Not knowing the Mac's address refuses every address (fail closed). */
   const macSelfApproval = (c: Context, sessionId: string | null | undefined): Response | null => {
-    if (!sessionId || !isMacSession(getSession(d.db, sessionId))) return null;
+    if (!sessionId) return null;
+    // A request can outlive its session: the id then belongs to whatever host the session that ended was on.
+    const row = getSession(d.db, sessionId);
+    if (!(row ? isMacSession(row) : endedHost(d.db, sessionId) === "mac")) return null;
     if (!macAddrs.ok) return c.json({ error: macAddrs.reason, code: "mac-address-unknown" }, 403);
     const addr = d.remoteAddr?.(c);
     if (!isMacAddress(addr, macAddrs.addrs)) return null;
@@ -1891,7 +1894,9 @@ export function createApp(d: ApiDeps): Hono {
         if (!trusted) { ws.close(1008, "the ssh-agent relay opens only from the dashboard's trusted devices, not from a container"); return; }
         if (!token) { ws.close(1011, "the listener token is unknown: unlock the vault"); return; }
         if (!authed) { ws.close(1008, "unauthorized"); return; }
-        if (!isMacSession(getSession(d.db, id))) { ws.close(1008, `${id} is not a Mac session`); return; }
+        const row = getSession(d.db, id);
+        if (!row || !isMacSession(row)) { ws.close(1008, `${id} is not a Mac session`); return; }
+        if (row.status !== "running") { ws.close(1008, `${id} is not running`); return; }
         if (!d.sshAgents) { ws.close(1011, "ssh-agent broker is not configured"); return; }
         const n = relayCounts.get(id) ?? 0;
         if (n >= MAX_RELAYS_PER_SESSION) { ws.close(1013, "too many ssh-agent connections"); return; }
@@ -1899,7 +1904,13 @@ export function createApp(d: ApiDeps): Hono {
         console.log(`ssh-agent relay ${id}: opened`);
         // Hono's send discards Bun's result, which is how a dropped message shows; the raw socket returns it.
         const raw = ws.raw as ServerWebSocket;
-        relay = relayAgent(id, d.sshAgents.sockPathFor(id), { send: (b) => raw.send(b), close: (code, reason) => ws.close(code, reason) });
+        try {
+          relay = relayAgent(id, d.sshAgents.sockPathFor(id), { send: (b) => raw.send(b), close: (code, reason) => ws.close(code, reason) });
+        } catch (e) {
+          // Undo the count here: onClose still runs, but a dead relay must not hold a slot until then.
+          relayCounts.set(id, n); if (n === 0) relayCounts.delete(id); counted = false;
+          ws.close(1011, (e as Error).message);
+        }
       },
       onMessage(evt, ws) {
         if (typeof evt.data === "string") { relay?.closed(); ws.close(1003, "binary frames only"); return; }

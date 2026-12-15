@@ -212,11 +212,14 @@ the dashboard. The Mac app's Approve button, and any approve call from the Mac's
 opened on the Mac over the tailnet counts as the Mac; over the Cloudflare tunnel it does not.
 Scope grants do not cover Mac sessions: every Mac `srv` without its own live grant asks.
 
-Deploy requirement: `DEVD_LISTENER_URL` must carry an IP, or `DEVD_MAC_ADDRS` (comma-separated
-addresses of the Mac) must be set. When devd cannot tell the Mac's address (a hostname URL without
-`DEVD_MAC_ADDRS`), it fails closed: a Mac session's requests are refused from every address, the
-iPhone and the dashboard included, and can only be approved in the Mac dialog. devd logs a warning
-at startup in that case.
+Deploy requirement: `DEVD_LISTENER_URL` must carry an IP, or `DEVD_MAC_ADDRS` must be set. It
+takes single IP addresses, comma-separated; a CIDR range is not accepted. devd cannot tell the
+Mac's address in two cases: `DEVD_LISTENER_URL` holds a hostname and `DEVD_MAC_ADDRS` is unset, or
+a `DEVD_MAC_ADDRS` entry is not a valid IP address (any invalid entry spoils the whole list). It
+then fails closed: a Mac session's requests are refused from every address, the iPhone and the
+dashboard included. SSH requests can still be approved in the Mac dialog; operations and
+production SQL have no Mac dialog, so they cannot be approved at all until the address is
+configured. devd logs a warning at startup in that case.
 
 The guard stops accidental self-approval, not a determined agent: the Mac is trusted and treated
 as single-owner. For example, `srv` passes the session secret to curl as a header on its command
@@ -281,6 +284,8 @@ on an account that has no profile here is refused with the account named.
   Then link `AGENTS.md`, `skills` and `plugins` from `~/.codex`, but not `config.toml`. The
   default Codex account id is `default`. A profile without a non-empty `auth.json` is refused.
   Each start writes the devd hooks into the profile's `hooks.json`.
+
+**Session id length.** The session's ssh-agent socket path (`<sessionsDir>/<id>/ssh-agent.sock`) must fit macOS's 103-byte limit, so a very long project or repository name (an id over about 55 bytes with the default `sessionsDir`) refuses the start with `socket-path-too-long`: use a shorter name.
 
 **tmux.** Sessions run on their own tmux socket, apart from your own tmux:
 `tmux -L devbox ls` lists them, `tmux -L devbox attach -t <id>` attaches. When the agent exits,

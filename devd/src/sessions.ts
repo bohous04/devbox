@@ -1234,12 +1234,20 @@ export class SessionManager {
     }
     // One synchronous block: the row, its secret and the remembered agent appear together.
     const now = this.now();
-    insertSession(this.d.db, {
-      id, folder, project, repo, container: "", port_base: macPortBase(this.d.db), status: "running", solo: 0,
-      created_at: now, last_active_at: now, important: 0, agent: t.agent, branch, host: "mac", runtime: "tmux", local_path: repoPath,
-    });
-    setMacSessionSecret(this.d.db, id, secret);
-    setRepoAgent(this.d.db, folder, project, repo, t.agent, now);
+    try {
+      insertSession(this.d.db, {
+        id, folder, project, repo, container: "", port_base: macPortBase(this.d.db), status: "running", solo: 0,
+        created_at: now, last_active_at: now, important: 0, agent: t.agent, branch, host: "mac", runtime: "tmux", local_path: repoPath,
+      });
+      setMacSessionSecret(this.d.db, id, secret);
+      setRepoAgent(this.d.db, folder, project, repo, t.agent, now);
+    } catch (e) {
+      // Same undo as a failed start request, plus the row when it was inserted before a later write threw.
+      releaseLeasesForSession(this.d.db, id, this.now());
+      deleteSession(this.d.db, id);
+      rmSync(this.controlDir(id), { recursive: true, force: true });
+      throw e;
+    }
     progress("worktree");
     let started: MacStartResult;
     try { started = await mac.start(req); }

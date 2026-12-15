@@ -79,7 +79,7 @@ Template: [`infra/devd.env.example`](../infra/devd.env.example).
 |---|---|---|
 | `DEVD_SSH_APPROVAL` | `on` | `off` disables the SSH approval gate (break-glass; the UI shows a banner) |
 | `DEVD_APPROVAL_ALLOW` | — | extra comma-separated addresses/CIDRs allowed to approve, besides loopback and the tailnet |
-| `DEVD_MAC_ADDRS` | — | the Mac's own tailnet addresses besides the IP in `DEVD_LISTENER_URL` (e.g. its IPv6); a Mac session's requests are never approvable from them |
+| `DEVD_MAC_ADDRS` | — | the Mac's own tailnet addresses besides the IP in `DEVD_LISTENER_URL` (e.g. its IPv6): single IPs, comma-separated, no CIDR; a Mac session's requests are never approvable from them. Required when `DEVD_LISTENER_URL` holds a hostname. A hostname without it, or any invalid entry here, makes the guard refuse every approval of a Mac session's requests (SSH ones stay approvable in the Mac dialog; operations and production SQL cannot be approved) |
 | `DEVD_DASHBOARD_ORIGINS` | — | extra browser origins allowed to change data through the API (CSRF guard). `localhost:4300`, the origin of `DEVD_DASHBOARD_URL` and `http://<DEVD_BIND_IP>:<DEVD_PORT>` are always allowed |
 
 ### Production databases
