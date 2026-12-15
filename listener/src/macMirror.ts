@@ -18,7 +18,7 @@ import { guarded, isSafeName } from "./projects";
 const LOCATE_MS = 10_000;
 const SEND_MS = 15_000;
 const CODEX_READ_MS = 10_000;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // The send probe gets the agent names joined by "," on argv.
 const AGENT_NAME = /^[A-Za-z0-9._-]+$/;
 // devd's own limit (MAX_MESSAGE_CHARS in devd/src/transcriptMirror.ts); the listener holds it too, since the text goes

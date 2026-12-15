@@ -13,8 +13,25 @@ export interface MacStartRequest {
   claude?: { mcpConfig: string; denyTools: string[] }; // JSON for --mcp-config (argv, no disk); tools denied in settings
   codex?: { configOverrides: string[] };       // each passed as `-c <value>`
   prompt?: string;
+  continue?: MacStartContinue;
 }
-export interface MacStartResult { worktree: string; branch: string; base: string; archivedBranch: string | null; tmux: string }
+/** In a handoff prompt: the listener puts the path of the ended transcript it wrote there. */
+export const HANDOFF_PATH_TOKEN = "{{ended-transcript}}";
+/** A start that continues an ended session on its branch, at the commit it ended on. */
+export interface MacStartContinue {
+  branch: string;         // the ended session's branch (session/<name>)
+  head: string;           // the 40-hex commit it ended on (MacEndResult.head)
+  adoptWorktree: boolean; // the ended session kept its worktree <worktreeRoot>/<name>: take it over in place
+  resume?: string;        // conversation id: claude --resume <id> / codex resume <id>
+  handoff?: string;       // the ended transcript as Markdown (at most 16 MiB); written to <sessionDir>/ended-transcript.md
+}
+/** `base`: on a continue, the commit continued on. `continued`: a continue only, what it continued in: the kept worktree
+ *  in place, the ended branch in a new worktree of its old name, or a set-aside copy at that commit on the request's
+ *  own branch and worktree. */
+export interface MacStartResult {
+  worktree: string; branch: string; base: string; archivedBranch: string | null; tmux: string;
+  continued?: "kept-worktree" | "branch" | "set-aside-copy";
+}
 // head: the branch's commit before the end; null when the branch is gone or the listener had no session recorded.
 export interface MacEndResult { keptWorktree: string | null; head: string | null }
 export interface MacSessionsList { sessions: { id: string; tmux: string }[] }
@@ -22,6 +39,9 @@ export interface MacSessionsList { sessions: { id: string; tmux: string }[] }
 export interface MacSwitchRequest { accountId: string; env: Record<string, string>; claude: { mcpConfig: string; denyTools: string[] } }
 /** `conversationId`: the conversation Claude runs on, the same before and after. */
 export interface MacSwitchResult { outcome: "restarted" | "already-on-account"; conversationId: string }
+/** Whether the Mac still has a conversation to resume; Codex's is looked up in the named account's home only. */
+export type MacConversationCheck = { agent: "claude"; conversationId: string } | { agent: "codex"; accountId: string; conversationId: string };
+export type MacConversationFound = { found: true } | { found: false; reason: string };
 export const macTmuxName = (id: string) => id; // session ids already start with "dev-" (nextSessionId)
 
 // The Chat view of a Mac session: devd names the session, account and conversation, the listener finds the files.

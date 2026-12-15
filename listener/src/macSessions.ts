@@ -1,9 +1,14 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_NAME, macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacSessionsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
+import {
+  HANDOFF_PATH_TOKEN, MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_NAME, macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacSessionsList,
+  type MacStartRequest, type MacStartResult,
+} from "../../shared/macHost";
 import { buildClaudeSettings } from "./claudeSettings";
 import type { MacConfig } from "./config";
-import { MacHostError, type Runner } from "./git";
+import { branchHead, MacHostError, mustGit, registered, type Runner } from "./git";
+import { resolveContinue } from "./macContinue";
+import { UUID } from "./macMirror";
 import { guarded, isSafeName, repoKind } from "./projects";
 import type { SshRelay } from "./sshRelay";
 
@@ -19,6 +24,8 @@ const OWN_ENV = new Set(["PATH", "LANG", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEV
 // (Permission denied, …) is a broken tmux that must not read as every session gone.
 const NO_SERVER = /no server running|error connecting to .*\((No such file or directory|Connection refused)\)/;
 const GROUPED_NAME = /^web-[A-Za-z0-9._-]+$/;
+const COMMIT = /^[0-9a-f]{40}$/;
+const MAX_HANDOFF_BYTES = 16 * 1024 * 1024;
 
 type Undo = () => unknown;
 
@@ -74,6 +81,8 @@ export class SessionEnvError extends MacHostError {
   constructor(message: string) { super(500, "tmux-failed", message); }
 }
 
+const safeBranch = (b: unknown): b is string => typeof b === "string" && BRANCH.test(b) && !b.includes("..") && !b.startsWith("-");
+
 function validate(r: MacStartRequest): MacStartRequest {
   if (!isObject(r)) throw bad("missing start request");
   for (const k of ["id", "repoPath", "worktreeName", "branch", "accountId", "secret", "devdUrl"] as const) {
@@ -85,7 +94,7 @@ function validate(r: MacStartRequest): MacStartRequest {
     throw bad(`"${r.id}" is not a usable session id: dev- followed by letters, digits, _ and - only`);
   }
   if (!isSafeName(r.worktreeName)) throw bad(`"${r.worktreeName}" is not a safe worktree name (letters, digits, . _ -, no leading dot)`);
-  if (!BRANCH.test(r.branch) || r.branch.includes("..") || r.branch.startsWith("-")) throw bad(`"${r.branch}" is not a safe branch name`);
+  if (!safeBranch(r.branch)) throw bad(`"${r.branch}" is not a safe branch name`);
   // The start renames a leftover branch of the same name (setAsideBranch), so it must never be the owner's own.
   if (!r.branch.startsWith("session/")) throw bad(`"${r.branch}" is not a session branch (session/...)`);
   if (r.agent !== "claude" && r.agent !== "codex") throw bad(`agent ${String(r.agent)} cannot run on the Mac (claude or codex)`);
@@ -96,7 +105,30 @@ function validate(r: MacStartRequest): MacStartRequest {
     throw bad("missing codex.configOverrides");
   }
   if (r.prompt !== undefined && typeof r.prompt !== "string") throw bad("prompt must be a string");
+  if (r.continue !== undefined) checkContinue(r);
   return r;
+}
+
+function checkContinue(r: MacStartRequest): void {
+  const c = r.continue;
+  if (!isObject(c)) throw bad("continue must be an object");
+  if (!safeBranch(c.branch) || !c.branch.startsWith("session/")) throw bad(`continue.branch ${String(c.branch)} is not a safe session branch (session/...)`);
+  // Its worktree is <worktreeRoot>/<name>: a name of more than one path segment would put it where no end can find it.
+  if (!isSafeName(c.branch.slice("session/".length))) throw bad(`continue.branch ${c.branch} is not session/ followed by a safe worktree name`);
+  if (typeof c.head !== "string" || !COMMIT.test(c.head)) throw bad("continue.head must be a 40-hex commit");
+  if (typeof c.adoptWorktree !== "boolean") throw bad("continue.adoptWorktree must be a boolean");
+  if ((c.resume === undefined) === (c.handoff === undefined)) throw bad("a continue either resumes a conversation or hands off a transcript, not both or neither");
+  if (c.resume !== undefined) {
+    if (typeof c.resume !== "string" || !UUID.test(c.resume)) throw bad("continue.resume must be a conversation id (a UUID)");
+    if (r.prompt !== undefined) throw bad("a resumed conversation takes no prompt");
+    return;
+  }
+  if (typeof c.handoff !== "string") throw bad("continue.handoff must be a string");
+  const bytes = Buffer.byteLength(c.handoff, "utf8");
+  if (bytes > MAX_HANDOFF_BYTES) throw new MacHostError(413, "too-large", `the handoff transcript is ${bytes} bytes; at most ${MAX_HANDOFF_BYTES} are taken`);
+  if (typeof r.prompt !== "string" || r.prompt.split(HANDOFF_PATH_TOKEN).length !== 2) {
+    throw bad(`a handoff prompt names the transcript with ${HANDOFF_PATH_TOKEN} exactly once`);
+  }
 }
 
 // A missing base file is an owner without settings; anything else unreadable refuses, so a session
@@ -171,11 +203,7 @@ export class MacSessionHost {
 
   private git(repo: string, ...args: string[]) { return [this.d.cfg.gitBin, "-C", repo, ...args]; }
 
-  private async mustGit(repo: string, ...args: string[]): Promise<string> {
-    const r = await this.d.run(this.git(repo, ...args));
-    if (r.code !== 0) throw new MacHostError(500, "git-failed", `git ${args.join(" ")} failed: ${r.stderr.trim()}`);
-    return r.stdout;
-  }
+  private mustGit(repo: string, ...args: string[]): Promise<string> { return mustGit(this.d, repo, ...args); }
 
   has(id: string): Promise<boolean> {
     return guarded(async () => {
@@ -281,14 +309,6 @@ export class MacSessionHost {
     }
   }
 
-  // null: the branch no longer exists (git exits 1 for an unknown ref; anything else is a failure).
-  private async branchHead(repo: string, branch: string): Promise<string | null> {
-    const r = await this.d.run(this.git(repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`));
-    if (r.code === 0) return r.stdout.trim();
-    if (r.code === 1) return null;
-    throw new MacHostError(500, "git-failed", `git rev-parse of ${branch} failed: ${r.stderr.trim()}`);
-  }
-
   end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
     return guarded(async () => {
       this.checkId(id);
@@ -321,10 +341,10 @@ export class MacSessionHost {
     // Read after the agent stopped, so a commit it made last is included; before the worktree goes. A failure is
     // retryable: a second end finds no tmux and comes here again.
     // A repo folder the owner deleted or moved has no branch to read; the end still has to clean up what is left.
-    const head = existsSync(session.repoPath) ? await this.branchHead(session.repoPath, session.branch) : null;
+    const head = existsSync(session.repoPath) ? await branchHead(this.d, session.repoPath, session.branch) : null;
     // A folder the owner deleted by hand is still registered with its branch, which would refuse every later start on
     // this slot (branch-in-use); remove clears it. Never `worktree prune`: that drops the owner's other missing worktrees.
-    if (!o.keepWorktree && (present || (existsSync(session.repoPath) && (await this.registered(session.repoPath, wt))))) {
+    if (!o.keepWorktree && (present || (existsSync(session.repoPath) && (await registered(this.d, session.repoPath, wt))))) {
       const r = await this.d.run(this.git(session.repoPath, "worktree", "remove", "--force", wt));
       // Never fall back to rm: a worktree git still tracks must not be deleted behind its back.
       if (r.code !== 0) throw new MacHostError(500, "worktree-remove-failed", `git worktree remove ${wt} failed: ${r.stderr.trim()}`);
@@ -370,12 +390,6 @@ export class MacSessionHost {
     if (v.devdUrl === undefined) return null;
     if (typeof v.devdUrl !== "string" || !v.devdUrl) throw unreadable("devdUrl is not a string");
     return v.devdUrl;
-  }
-
-  // git records the canonical path, so a worktree root reached through a symlink is resolved first.
-  private async registered(repo: string, wt: string): Promise<boolean> {
-    const canonical = existsSync(dirname(wt)) ? join(realpathSync(dirname(wt)), basename(wt)) : wt;
-    return (await this.mustGit(repo, "worktree", "list", "--porcelain")).split("\n").includes(`worktree ${canonical}`);
   }
 
   changes(id: string): Promise<string[] | null> {
@@ -554,6 +568,15 @@ export class MacSessionHost {
     return target;
   }
 
+  // --no-track: a plain `git push` from the session must not target the default branch.
+  private async cutBranch(repo: string, branch: string, wt: string, from: string, undos: Undo[]): Promise<void> {
+    await this.mustGit(repo, "worktree", "add", "--no-track", "-b", branch, wt, from);
+    undos.push(async () => {
+      await this.mustGit(repo, "worktree", "remove", "--force", wt);
+      await this.mustGit(repo, "branch", "-D", branch);
+    });
+  }
+
   private async seedCodexHooks(profile: string, hook: string): Promise<void> {
     const r = await this.d.run(["/bin/bash", join(this.d.repoRoot, "image", "seed-codex-hooks.sh")],
       { env: { CODEX_HOME: profile, DEVD_HOOK: hook, WARP_HOOK: "/nonexistent" } });
@@ -574,9 +597,14 @@ export class MacSessionHost {
     const profile = this.checkProfile(req.agent, req.accountId);
     const tmuxName = macTmuxName(req.id);
     if (await this.has(req.id)) throw new MacHostError(409, "tmux-exists", `a tmux session ${tmuxName} already runs on the Mac`);
-    const wt = join(cfg.worktreeRoot, req.worktreeName);
+    // A continue runs where the ended session's work is now: its kept worktree, its branch in a worktree of its old name,
+    // or a set-aside copy of it on the request's own branch and worktree.
+    const source = req.continue ? await resolveContinue(this.d, repo, req.continue) : null;
+    const own = source === null || source.kind === "set-aside-copy";
+    const wt = own ? join(cfg.worktreeRoot, req.worktreeName) : source.worktree;
+    const branch = own ? req.branch : source.branch;
     const taken = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
-    if (taken(wt)) throw new MacHostError(409, "worktree-exists", `${wt} already exists`);
+    if (source?.kind !== "kept-worktree" && taken(wt)) throw new MacHostError(409, "worktree-exists", `${wt} already exists`);
     const dir = join(cfg.sessionsDir, req.id);
     if (taken(dir)) throw new MacHostError(409, "session-exists", `${dir} is left from an earlier session ${req.id}`);
     const hook = this.hook;
@@ -592,35 +620,56 @@ export class MacSessionHost {
     const undos: Undo[] = [];
     try {
       live();
-      const base = await this.base(repo);
-      if (req.branch === base || `origin/${req.branch}` === base) {
-        throw new MacHostError(409, "default-branch", `${req.branch} is the base branch of ${repo}; a session never works on it`);
+      let base: string;
+      let archivedBranch: string | null = null;
+      if (source === null) {
+        base = await this.base(repo);
+        if (req.branch === base || `origin/${req.branch}` === base) {
+          throw new MacHostError(409, "default-branch", `${req.branch} is the base branch of ${repo}; a session never works on it`);
+        }
+        live();
+        archivedBranch = await this.setAsideBranch(repo, req.branch, undos);
+        live();
+        await this.cutBranch(repo, req.branch, wt, base, undos);
+      } else {
+        // No fetch: the ended work is on this Mac, and the commit it ended on is what the session continues from.
+        base = req.continue!.head;
+        if (source.kind === "set-aside-copy") {
+          archivedBranch = await this.setAsideBranch(repo, req.branch, undos);
+          live();
+          await this.cutBranch(repo, req.branch, wt, source.ref, undos);
+        } else if (source.kind === "branch") {
+          await this.mustGit(repo, "worktree", "add", wt, source.branch);
+          // The branch is the ended session's work: a rollback removes only the worktree made here.
+          undos.push(() => this.mustGit(repo, "worktree", "remove", "--force", wt));
+        }
+        // A kept worktree holds the ended session's uncommitted files: nothing is made there and a rollback never removes it.
       }
-      live();
-      const archivedBranch = await this.setAsideBranch(repo, req.branch, undos);
-      live();
-      // --no-track: a plain `git push` from the session must not target the default branch.
-      await this.mustGit(repo, "worktree", "add", "--no-track", "-b", req.branch, wt, base);
-      undos.push(async () => {
-        await this.mustGit(repo, "worktree", "remove", "--force", wt);
-        await this.mustGit(repo, "branch", "-D", req.branch);
-      });
       live();
 
       mkdirSync(cfg.sessionsDir, { recursive: true, mode: 0o700 });
       mkdirSync(dir, { mode: 0o700 });
       undos.push(() => rmSync(dir, { recursive: true, force: true }));
       const write = (name: string, v: unknown) => writeFileSync(join(dir, name), JSON.stringify(v, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-      write("session.json", { id: req.id, repoPath: repo, worktree: wt, branch: req.branch, tmux: tmuxName, agent: req.agent, accountId: req.accountId, devdUrl: req.devdUrl });
+      write("session.json", { id: req.id, repoPath: repo, worktree: wt, branch, tmux: tmuxName, agent: req.agent, accountId: req.accountId, devdUrl: req.devdUrl });
+      let prompt = req.prompt;
+      if (req.continue?.handoff !== undefined) {
+        const transcript = join(dir, "ended-transcript.md");
+        writeFileSync(transcript, req.continue.handoff, { mode: 0o600, flag: "wx" });
+        prompt = req.prompt!.split(HANDOFF_PATH_TOKEN).join(transcript);
+      }
+      const resume = req.continue?.resume;
       let agent: string[];
       if (req.agent === "claude") {
-        agent = this.claudeArgv(this.writeClaudeSettings(req.id, req.env, req.claude!.denyTools), req.claude!.mcpConfig);
+        agent = [...this.claudeArgv(this.writeClaudeSettings(req.id, req.env, req.claude!.denyTools), req.claude!.mcpConfig), ...(resume ? ["--resume", resume] : [])];
       } else {
         // Not rolled back: the account profile is shared with the owner's other Codex sessions, and the seed only
         // replaces devd's own entries.
         await this.seedCodexHooks(profile, hook);
-        agent = [cfg.codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE, "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
+        const flags = ["-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE, "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
           ...req.codex!.configOverrides.flatMap((o) => ["-c", o])];
+        // --cd: a thread resumed in another folder than it ran in would otherwise ask which one to use.
+        agent = resume ? [cfg.codexBin, "resume", resume, "--cd", wt, ...flags] : [cfg.codexBin, ...flags];
       }
       live();
       // The dir is 0700 (mkdirSync above), so only the owner can reach the socket the relay puts in it.
@@ -650,14 +699,14 @@ export class MacSessionHost {
       live();
       const t = await run(this.tmux("new-session", "-d", "-s", tmuxName, "-c", wt, "-x", "200", "-y", "50",
         ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
-        "/bin/sh", this.launcher, ...agent, ...(req.prompt ? ["--", req.prompt] : [])));
+        "/bin/sh", this.launcher, ...agent, ...(prompt ? ["--", prompt] : [])));
       if (t.code !== 0) throw new MacHostError(500, "tmux-failed", `tmux new-session failed: ${t.stderr.trim()}`);
       undos.push(async () => {
         const k = await run(this.tmux("kill-session", "-t", `=${tmuxName}`));
         if (k.code !== 0 && !NO_SERVER.test(k.stderr) && !k.stderr.includes("can't find session")) throw new Error(`tmux kill-session failed: ${k.stderr.trim()}`);
       });
       if (!(await this.has(req.id))) throw new MacHostError(500, "tmux-failed", `the tmux session ${tmuxName} was gone right after its start`);
-      return { worktree: wt, branch: req.branch, base, archivedBranch, tmux: tmuxName };
+      return { worktree: wt, branch, base, archivedBranch, tmux: tmuxName, ...(source ? { continued: source.kind } : {}) };
     } catch (e) {
       const failed: string[] = [];
       for (const undo of undos.reverse()) {

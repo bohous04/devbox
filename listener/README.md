@@ -27,6 +27,31 @@ Log: `/tmp/devbox-listener.log` · Health: `curl http://<host>:7777/health`
 A failed start undoes every step. `GET /sessions` lists the running `dev-*` tmux sessions. Both need
 the token. Setup (config keys, one login per pool account): [docs/mac.md](../docs/mac.md#8-mac-sessions).
 
+A start with `continue: {branch, head, adoptWorktree, resume | handoff}` continues an ended session on its branch,
+at the commit it ended on (`head`), with no fetch; `base` in the answer is that commit and `continued` says where it
+runs (the first that applies):
+
+- `kept-worktree` (`adoptWorktree`): the ended session's kept worktree `<worktreeRoot>/<name>` (`name` is the branch
+  without `session/`), taken over in place with its uncommitted files. One that is gone, no longer a worktree of the
+  repo, or on another branch is refused 409 `kept-worktree-changed`.
+- `branch`: the branch is still at `head`, checked out nowhere, and `<worktreeRoot>/<name>` is free: a new worktree of
+  that name on it.
+- `set-aside-copy`: a later session of the same number took the branch name and set the ended branch aside as
+  `ended/<branch>-<stamp>`; a copy at `head` is continued on the request's own branch and worktree (a branch of that
+  name is set aside first, as in any start, and reported as `archivedBranch`).
+
+Otherwise 409 `branch-gone`, or `branch-in-use` / `worktree-exists` when the branch is at `head` but cannot be taken.
+`resume` (a conversation id) starts `claude … --resume <id>` or `codex resume <id> --cd <worktree> …`, with no prompt.
+`handoff` (the ended transcript, at most 16 MiB, else 413 `too-large`) is written to
+`~/.devbox/sessions/<id>/ended-transcript.md`, and the prompt's `{{ended-transcript}}` (exactly once) becomes its
+path. A failed continue never deletes the ended branch or an `ended/` copy and never removes a kept worktree: it
+removes only what it made.
+
+`POST /conversations/check` (`{agent: "claude", conversationId}` or `{agent: "codex", accountId, conversationId}`)
+answers `{found: true}` or `{found: false, reason}`: whether a resume on this Mac finds the conversation. Claude's is
+looked up under `claudeProjectsDir` (one transcript in one project folder), Codex's only in that account's home under
+`codexPoolDir` (`sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`, a regular file in real folders, exactly one).
+
 The Chat view of a Mac session (devd's tmux mirror), all with the token:
 
 - `GET /sessions/<id>/pane`: the pane probe's output (which agent process runs in the pane, its

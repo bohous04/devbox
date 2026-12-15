@@ -3,13 +3,14 @@ import type { DbRequestReq } from "./dbPrompt";
 import { mapPath, type Actions, type NotifySession } from "./actions";
 import type { ListenerConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
+import { checkConversation } from "./macContinue";
 import type { MacMirror } from "./macMirror";
 import type { ptyHandlers } from "./macPty";
 import type { MacSessionHost } from "./macSessions";
 import type { MacAccountSwitch } from "./macSwitch";
 import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
-import { MAX_THREAD_IMAGE_BYTES, type MacStartRequest, type MacSwitchRequest, type MacTranscriptRequest, type MacTypeRequest } from "../../shared/macHost";
+import { MAX_THREAD_IMAGE_BYTES, type MacConversationCheck, type MacStartRequest, type MacSwitchRequest, type MacTranscriptRequest, type MacTypeRequest } from "../../shared/macHost";
 
 // Allowed target for /open-url: only http(s) to a tailnet/private/loopback host
 // (the devbox tailscale IP is in CGNAT 100.64.0.0/10). Blocks file:, javascript:
@@ -176,6 +177,10 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
           // req.signal fires when devd stops waiting; the start then rolls back instead of leaving an agent nobody recorded.
           return Response.json(await mac.sessions.start(body as unknown as MacStartRequest, req.signal), { status: 201 });
         } catch (e) { return macError(e); }
+      }
+      if (url.pathname === "/conversations/check") {
+        if (!mac) return notConfigured();
+        try { return Response.json(checkConversation(cfg.mac, body as unknown as MacConversationCheck)); } catch (e) { return macError(e); }
       }
       const typeInto = url.pathname.match(SESSION_TYPE);
       if (typeInto || url.pathname === "/transcripts/read") {

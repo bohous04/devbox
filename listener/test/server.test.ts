@@ -551,3 +551,23 @@ test("POST /sessions/:id/inbox/:name takes raw bytes with the token; a JSON cont
   const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); } });
   expect((await off.fetch(new Request(`http://l/sessions/dev-x/inbox/${NAME}`, { method: "POST", headers: octet, body: new Uint8Array([1]) }))).status).toBe(503);
 });
+
+test("POST /conversations/check needs the token and refuses a malformed body", async () => {
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); } });
+  const post = (body: string, headers: Record<string, string> = { authorization: "Bearer secret" }) =>
+    app.fetch(new Request("http://l/conversations/check", { method: "POST", headers, body }));
+  const sid = "11111111-2222-4333-8444-555555555555";
+  expect((await post(JSON.stringify({ agent: "claude", conversationId: sid }), {})).status).toBe(401);
+  for (const body of ["not json", "{}", JSON.stringify({ agent: "grok", conversationId: sid }), JSON.stringify({ agent: "codex", conversationId: sid })]) {
+    const r = await post(body);
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { code: string }).code).toBe("bad-request");
+  }
+  // The test config's home does not exist, so the Mac has no Claude conversation at all.
+  const r = await post(JSON.stringify({ agent: "claude", conversationId: sid }));
+  expect(r.status).toBe(200);
+  expect(await r.json()).toEqual({ found: false, reason: `the Claude conversation ${sid} is not on the Mac` });
+
+  const off = createListener(cfg, {} as Actions);
+  expect((await off.fetch(new Request("http://l/conversations/check", { method: "POST", headers: { authorization: "Bearer secret" }, body: "{}" }))).status).toBe(503);
+});
