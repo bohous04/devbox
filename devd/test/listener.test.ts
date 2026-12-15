@@ -335,6 +335,24 @@ test("macPane and macTranscript return the JSON body as is", async () => {
   expect(f.seen[1].body).toEqual(req);
 });
 
+test("macConversationCheck posts the check and returns the answer as is", async () => {
+  const answers = [{ found: true }, { found: false, reason: "the Claude conversation c1 is not on the Mac" }];
+  const f = macFake(() => Response.json(answers.shift()));
+  const c = createListenerClient(f.url, "t");
+  const claude = { agent: "claude" as const, conversationId: "c1" };
+  const codex = { agent: "codex" as const, accountId: "acc1", conversationId: "c2" };
+  expect(await c.macConversationCheck(claude)).toEqual({ found: true });
+  expect(await c.macConversationCheck(codex)).toEqual({ found: false, reason: "the Claude conversation c1 is not on the Mac" });
+  f.srv.stop(true);
+  expect(f.seen).toEqual([
+    { method: "POST", path: "/conversations/check", auth: "Bearer t", body: claude },
+    { method: "POST", path: "/conversations/check", auth: "Bearer t", body: codex },
+  ]);
+  const refusing = macFake(() => Response.json({ error: "conversationId must be a UUID", code: "bad-request" }, { status: 400 }));
+  await expect(createListenerClient(refusing.url, "t").macConversationCheck(claude)).rejects.toMatchObject({ status: 400, code: "bad-request" });
+  refusing.srv.stop(true);
+});
+
 test("an unconfigured client refuses the four mirror and image calls with a permanent error", async () => {
   const c = createListenerClient(undefined, undefined);
   const calls = [

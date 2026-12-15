@@ -27,8 +27,9 @@ export interface EndedSession {
   continueMode: ContinueMode;
   transcript: TranscriptState;
   /** Where the session's worktree stayed on disk because it held uncommitted changes (or could not be read) when the
-   *  session ended; null when it was removed. Continue does not reuse it (a new session gets its own worktree), so
-   *  the transcript view says where that work is. Optional: older devd does not send it. */
+   *  session ended; null when it was removed. Continuing a VPS session does not reuse it (a new session gets its own
+   *  worktree), so the transcript view says where that work is; continuing a Mac session takes it over in place, and
+   *  the row then lists none. Optional: older devd does not send it. */
   keptWorktree?: string | null;
   /** The kept worktree is no longer on disk (someone removed it since): the view says it was kept, not where it is.
    *  Optional: older devd does not send it. */
@@ -67,4 +68,10 @@ export interface ContinueResult {
   /** The agent the new session runs. A client that asked for another agent checks it: a devd that predates
    *  ContinueRequest ignores the body and sends none. */
   agent: string;
+  /** A Mac continue only: where it runs (the Mac listener's MacStartResult.continued): the ended session's kept
+   *  worktree, its branch in a new worktree, or a set-aside copy of it on the new session's own branch. */
+  source?: "kept-worktree" | "branch" | "set-aside-copy";
+  /** A Mac continue only: the branch the new session works on, which is not the ended session's own when `source` is
+   *  `set-aside-copy` (a later session took that name). */
+  branch?: string;
 }

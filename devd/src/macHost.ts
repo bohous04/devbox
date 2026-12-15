@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacProject, type MacProjectsList, type MacStartRequest, type MacStartResult, type MacSwitchRequest, type MacSwitchResult, type MacTranscriptRequest, type MacTypeRequest, type MacTypeResult } from "../../shared/macHost";
+import { macTmuxName, type MacAgent, type MacConversationCheck, type MacConversationFound, type MacEndResult, type MacInboxResult, type MacProject, type MacProjectsList, type MacStartContinue, type MacStartRequest, type MacStartResult, type MacSwitchRequest, type MacSwitchResult, type MacTranscriptRequest, type MacTypeRequest, type MacTypeResult } from "../../shared/macHost";
 import { listSessions, updateSession, type SessionRow } from "./db";
 import { isPlaneServer, macClaudeMcpConfig, macCodexMcpOverrides, macMcpServers, PLANE_DELETE_TOOLS } from "./claudeSetup";
 import { ListenerError, type ListenerClient } from "./listener";
@@ -31,10 +31,12 @@ export interface MacOps {
   requireOnline(): void;
   ensureRepo(repo: string, cloneUrl: string): Promise<{ path: string; cloned: boolean }>;
   lease(agent: MacAgent, sessionId: string, label: string, project: string, repo: string): { accountId: string; label: string };
-  startRequest(x: { id: string; project: string; repo: string; repoPath: string; worktreeName: string; branch: string; agent: MacAgent; accountId: string; accountLabel: string; secret: string; prompt?: string }): MacStartRequest;
+  startRequest(x: { id: string; project: string; repo: string; repoPath: string; worktreeName: string; branch: string; agent: MacAgent; accountId: string; accountLabel: string; secret: string; prompt?: string; continue?: MacStartContinue }): MacStartRequest;
   start(req: MacStartRequest): Promise<MacStartResult>;
   end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult>;
   changes(id: string): Promise<string[] | null>;
+  /** Before a continue resumes: whether the Mac still has the ended session's conversation. */
+  conversation(req: MacConversationCheck): Promise<MacConversationFound>;
 }
 
 export interface MacHostDeps {
@@ -157,6 +159,7 @@ export class MacHost implements MacOps {
       id: x.id, repoPath: x.repoPath, worktreeName: x.worktreeName, branch: x.branch, agent: x.agent,
       accountId: x.accountId, secret: x.secret, devdUrl, env, ...agentConfig,
       ...(x.prompt !== undefined ? { prompt: x.prompt } : {}),
+      ...(x.continue !== undefined ? { continue: x.continue } : {}),
     };
   }
 
@@ -198,6 +201,8 @@ export class MacHost implements MacOps {
   end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> { return this.call(() => this.d.listener.macEnd(id, o)); }
 
   changes(id: string): Promise<string[] | null> { return this.call(() => this.d.listener.macChanges(id)); }
+
+  conversation(req: MacConversationCheck): Promise<MacConversationFound> { return this.call(() => this.d.listener.macConversationCheck(req)); }
 
   /** The chat mirror's and the composer's calls: refused with the reason while the Mac is known offline, before any request. */
   async pane(id: string): Promise<unknown> { this.requireOnline(); return this.call(() => this.d.listener.macPane(id)); }

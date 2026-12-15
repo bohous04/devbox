@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
-import type { MacEndResult, MacStartRequest, MacStartResult } from "../../shared/macHost";
+import type { MacConversationFound, MacEndResult, MacStartRequest, MacStartResult } from "../../shared/macHost";
 import { createApp } from "../src/api";
 import { DEFAULT_CONFIG } from "../src/config";
 import { activeLeases, getMacSessionSecret, getSession, insertLease, insertSession, listEvents, openDb, setMacSessionSecret, type SessionRow } from "../src/db";
@@ -51,6 +51,7 @@ class FakeOps implements MacOps {
   changed: string[] | null = [];
   changesAsked = 0;
   async changes() { this.changesAsked++; return this.changed; }
+  conversation(): Promise<MacConversationFound> { throw new Error("not used"); }
 }
 
 // Fake `docker` in PATH that logs its argv, so the tests never touch the host's real docker. It answers like a

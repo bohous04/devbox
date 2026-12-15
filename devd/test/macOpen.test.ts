@@ -2,57 +2,19 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { MacAgent, MacEndResult, MacStartRequest, MacStartResult } from "../../shared/macHost";
 import { leaseAccount } from "../src/accountLease";
 import { PLANE_DELETE_TOOLS } from "../src/claudeSetup";
 import { ACCOUNT_POOL_DEFAULTS, DEFAULT_CONFIG } from "../src/config";
-import { activeLeases, getMacSessionSecret, getRepoAgent, getSession, insertAccount, insertLease, insertSession, listEvents, openDb, upsertAccountUsage, type SessionRow } from "../src/db";
+import { activeLeases, getMacSessionSecret, getRepoAgent, getSession, insertAccount, insertSession, listEvents, openDb, upsertAccountUsage, type SessionRow } from "../src/db";
 import type { Database } from "bun:sqlite";
 import { ListenerError, type ListenerClient } from "../src/listener";
-import { MacHost, MacOfflineError, MacUnavailableError, type MacHostDeps, type MacOps } from "../src/macHost";
+import { MacHost, MacOfflineError, MacUnavailableError, type MacHostDeps } from "../src/macHost";
 import { SessionManager, type MacOpenRequest } from "../src/sessions";
 import { macListenerStub } from "./helpers/apiHarness";
+import { FakeOps } from "./helpers/macOps";
 
 const tmpDirs: string[] = [];
 afterEach(() => { while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true }); });
-
-/** A MacOps that records every call and leases like the real one (a lease row keyed by the session id). */
-class FakeOps implements MacOps {
-  leased: unknown[][] = []; ensured: [string, string][] = []; started: MacStartRequest[] = [];
-  ended: [string, { force: boolean; keepWorktree: boolean }][] = [];
-  notReady?: Error; startError?: unknown; endError?: unknown;
-  /** Held until released, to read the open's progress in the middle of a step. */
-  ensureGate?: Promise<void>; startGate?: Promise<void>;
-  constructor(private db: Database) {}
-  requireReady() { if (this.notReady) throw this.notReady; }
-  requireOnline() {}
-  async ensureRepo(repo: string, cloneUrl: string) {
-    this.ensured.push([repo, cloneUrl]);
-    await this.ensureGate;
-    return { path: `/Users/o/My-Repositories/${repo}`, cloned: true };
-  }
-  lease(agent: MacAgent, sessionId: string, label: string, project: string, repo: string) {
-    this.leased.push([agent, sessionId, label, project, repo]);
-    insertLease(this.db, { account_id: "acc1", client: "mac", session_id: sessionId, label, created_at: 1, released_at: null });
-    return { accountId: "acc1", label: "a@x.cz" };
-  }
-  startRequest(x: Parameters<MacOps["startRequest"]>[0]): MacStartRequest {
-    return { id: x.id, repoPath: x.repoPath, worktreeName: x.worktreeName, branch: x.branch, agent: x.agent, accountId: x.accountId,
-      secret: x.secret, devdUrl: "http://100.64.0.1:4300", env: {}, ...(x.prompt !== undefined ? { prompt: x.prompt } : {}) };
-  }
-  async start(req: MacStartRequest): Promise<MacStartResult> {
-    this.started.push(req);
-    await this.startGate;
-    if (this.startError) throw this.startError;
-    return { worktree: `/Users/o/My-Repositories/.devbox-worktrees/${req.worktreeName}`, branch: req.branch, base: "origin/main", archivedBranch: null, tmux: req.id };
-  }
-  async end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
-    this.ended.push([id, o]);
-    if (this.endError) throw this.endError;
-    return { keptWorktree: null, head: null };
-  }
-  async changes() { return []; }
-}
 
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "devd-mac-open-"));
@@ -383,6 +345,18 @@ test("a listener call that never got an answer is mac-offline; a listener refusa
   const unconfigured = Object.assign(new Error("listener is not configured (DEVD_LISTENER_URL / secrets.listenerToken)"), { status: 400 });
   const bare = new MacHost(hostDeps({ listener: { ...hostDeps().listener, macProjects: async () => { throw unconfigured; } } }));
   await expect(bare.projects()).rejects.toThrow(new MacUnavailableError("listener is not configured (DEVD_LISTENER_URL / secrets.listenerToken)"));
+});
+
+test("a continue's start request carries the continue as given; the conversation check asks the listener", async () => {
+  const cont = { branch: "session/notes-1", head: "a".repeat(40), adoptWorktree: false, resume: "0b1c2d3e-0000-4000-8000-0000000000aa" };
+  expect(new MacHost(hostDeps()).startRequest({ ...startArgs, agent: "claude", continue: cont }).continue).toEqual(cont);
+  expect(new MacHost(hostDeps()).startRequest({ ...startArgs, agent: "claude" }).continue).toBeUndefined();
+  const asked: unknown[] = [];
+  const host = new MacHost(hostDeps({ listener: { ...hostDeps().listener, macConversationCheck: async (r) => { asked.push(r); return { found: true }; } } }));
+  expect(await host.conversation({ agent: "claude", conversationId: "c1" })).toEqual({ found: true });
+  expect(asked).toEqual([{ agent: "claude", conversationId: "c1" }]);
+  const offline = new MacHost(hostDeps({ listener: { ...hostDeps().listener, macConversationCheck: async () => { throw new TypeError("fetch failed"); } } }));
+  await expect(offline.conversation({ agent: "claude", conversationId: "c1" })).rejects.toThrow(new MacOfflineError("fetch failed"));
 });
 
 test("ensureRepo, start, end and changes call the listener with the arguments as given", async () => {

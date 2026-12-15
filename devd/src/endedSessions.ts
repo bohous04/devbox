@@ -7,6 +7,7 @@ import { constants as C, existsSync, lstatSync, rmSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import type { ContinueMode, EndedSession, TranscriptState } from "../../shared/ended";
+import { HANDOFF_PATH_TOKEN } from "../../shared/macHost";
 import type { ThreadItem } from "../../shared/thread";
 import { threadTitle } from "../../shared/threadTitle";
 import { AGENTS, chatHarness, isAgentName } from "./agents";
@@ -52,6 +53,8 @@ export type ResumeSeed = { harness: "claude"; thread: string; jsonl: Buffer } | 
 export type ContinuePlan = { mode: "resume"; seed: ResumeSeed } | { mode: "handoff"; reason: string | null };
 
 const NO_CODEX_ACCOUNT = "the ended session did not record which Codex account held its conversation";
+/** A pool account id on the Mac: the name of its folder there (the listener's isSafeName). */
+const MAC_ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** Claude resumes because its jsonl sits in the session's own `_claude-projects/<id>`, which archiveChats moves into
  *  the archive: resume depends on that. A chat session's Codex thread lives in the `codex-v2-shared` volume
@@ -64,10 +67,18 @@ const NO_CODEX_ACCOUNT = "the ended session did not record which Codex account h
  *  from there into the account the new session gets (api.ts, codexResumeCopy.ts), where co forks it (agent-launch.sh),
  *  or hands off saying why it could not. */
 /** Why this transcript cannot resume, without reading the conversation: null when it can (as far as the archive
- *  shows); `wired: false` when resume does not exist for its agent at all. */
-function resumeBlock(row: EndedRow): { wired: boolean; reason: string } | null {
+ *  shows); `wired: false` when resume does not exist for its agent at all. A Mac session's conversation stays on the
+ *  Mac, which the archive cannot show: a continue asks the Mac for it (macContinue.ts), in the Codex account named here. */
+export function resumeBlock(row: EndedRow): { wired: boolean; reason: string } | null {
   if (row.thread_note !== null && row.native_thread === null && row.agent === "claude") return { wired: true, reason: row.thread_note };
   if (row.native_thread === null || !THREAD_ID.test(row.native_thread)) return { wired: false, reason: "" };
+  if (row.host === "mac") {
+    if (row.native_harness === "claude" && row.agent === "claude") return null;
+    if (row.native_harness === "codex" && row.agent === "codex") {
+      return row.native_account !== null && MAC_ACCOUNT_ID.test(row.native_account) ? null : { wired: true, reason: NO_CODEX_ACCOUNT };
+    }
+    return { wired: false, reason: "" };
+  }
   if (row.native_harness === "codex" && row.runtime === "chat" && isAgentName(row.agent) && chatHarness(row.agent) === "codex") return null;
   if (row.native_harness === "codex" && row.runtime === "tmux" && row.agent === "codex") {
     return row.native_account !== null && CODEX_ACCOUNT_ID.test(row.native_account) ? null : { wired: true, reason: NO_CODEX_ACCOUNT };
@@ -187,6 +198,11 @@ export function getEnded(db: Database, id: string): EndedRow | null {
   return (db.query(`SELECT * FROM ended_sessions WHERE id=?`).get(id) as EndedRow | null) ?? null;
 }
 
+/** A continue took over the kept worktree of `id` (macContinue.ts): it is the new session's now, so the row lists none. */
+export function clearEndedKeptWorktree(db: Database, id: string): void {
+  db.query(`UPDATE ended_sessions SET kept_worktree=NULL WHERE id=?`).run(id);
+}
+
 /** Hides a transcript from the inbox (it is still purged on schedule). Returns whether there was one to hide. */
 export function hideEnded(db: Database, id: string, now: number): boolean {
   return db.query(`UPDATE ended_sessions SET hidden_at=? WHERE id=? AND hidden_at IS NULL`).run(now, id).changes > 0;
@@ -263,11 +279,15 @@ export function handoffTranscript(row: EndedRow): string {
 /** The new session's first message: what the ended session was about, its last message and where the rest is. */
 /** `notResumed`: why the ended Claude conversation itself could not be resumed (continuePlan), said first. `agent`:
  *  the agent the new session runs; another one is told whose the transcript's assistant messages are, so it does not
- *  take them for its own. */
-export function handoffPrompt(row: EndedRow, notResumed: string | null = null, agent: string = row.agent): string {
+ *  take them for its own. `transcriptPath`: where the new session reads the transcript; a Mac session's is
+ *  HANDOFF_PATH_TOKEN, which the listener replaces with the path it wrote. */
+export function handoffPrompt(row: EndedRow, notResumed: string | null = null, agent: string = row.agent, transcriptPath: string = HANDOFF_TRANSCRIPT): string {
   // What reaches the agent is devd's own text; the quoted parts came from the agent and may carry control characters.
+  // The listener refuses a prompt that names the token more than once, and quoted text must not steer where it puts
+  // the path: the token is broken up there.
   // eslint-disable-next-line no-control-regex -- the point of the replace
-  const plain = (t: string) => t.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
+  const clean = (t: string) => t.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ");
+  const plain = transcriptPath === HANDOFF_PATH_TOKEN ? (t: string) => clean(t).split(HANDOFF_PATH_TOKEN).join("{ {ended-transcript} }") : clean;
   const where = `${row.project}/${row.repo}${row.branch ? `, branch ${row.branch}` : ""}`;
   const ranOn = isAgentName(row.agent) ? AGENTS[row.agent].label : plain(row.agent);
   return [
@@ -276,6 +296,6 @@ export function handoffPrompt(row: EndedRow, notResumed: string | null = null, a
     ...(agent !== row.agent ? [`It ran on ${ranOn}, not on you: its assistant messages are ${ranOn}'s.`] : []),
     ...(row.topic ? [`It started with: ${plain(row.topic)}`] : []),
     ...(row.last_text ? [`Its last message was: ${plain(row.last_text)}`] : []),
-    `The whole earlier conversation is in ${HANDOFF_TRANSCRIPT}. Read it, then say in a few sentences where it left off and wait for what I want next.`,
+    `The whole earlier conversation is in ${transcriptPath}. Read it, then say in a few sentences where it left off and wait for what I want next.`,
   ].join("\n\n");
 }

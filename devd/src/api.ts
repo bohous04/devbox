@@ -59,6 +59,7 @@ import { InboxNameError, stageFile, stageShared } from "./inbox";
 import { registerThreadRoutes, type ThreadApiDeps } from "./threadApi";
 import { registerEndedRoutes } from "./endedApi";
 import { continueMode, continuePlan, endedHost, getEnded, handoffPrompt, handoffTranscript, TranscriptGone } from "./endedSessions";
+import { ContinueRefused } from "./macContinue";
 import type { ContinueResult } from "../../shared/ended";
 import { stageThreadImage, ThreadImageError, unstageThreadImage } from "./threadImages";
 import type { SshKeyRef } from "./op";
@@ -1302,14 +1303,14 @@ export function createApp(d: ApiDeps): Hono {
   /** Continues an ended session's work in a new session of the same repo and runtime (endedSessions.ts
    *  continuePlan), on the ended session's agent or the one the body names (`{ agent }`, shared/ended.ts
    *  ContinueRequest). The response says how: `resume` (the agent starts on the ended conversation) or `handoff` (the
-   *  new session's first message points at the whole transcript), and `reason` why a resume became a handoff. */
+   *  new session's first message points at the whole transcript), and `reason` why a resume became a handoff. An ended
+   *  Mac session continues on the Mac (SessionManager.openMac, macContinue.ts), and the response also says where. */
   /** Ended sessions a continue is starting a session for. */
   const continuing = new Set<string>();
   app.post("/api/ended/:id/continue", async (c) => {
     noIdleTimeout(c);
     const row = getEnded(d.db, c.req.param("id"));
     if (!row) return c.json({ error: "unknown ended session" }, 404);
-    const mac = macOnly(c, row, "Continuing"); if (mac) return mac;
     // The new session starts with instructions, so the same rule as a first prompt (POST /api/sessions).
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return c.json({ error: "an ended session can only be continued from the dashboard or a trusted device, not from a container" }, 403);
     // Clients from before `agent` send no body; anything else must be a JSON object, so a mangled request for another
@@ -1324,6 +1325,24 @@ export function createApp(d: ApiDeps): Hono {
     if (requested !== undefined && !isAgentName(requested)) return c.json({ error: `unknown agent ${String(requested)} (${AGENT_IDS.join("|")})` }, 400);
     const agent = requested ?? row.agent;
     if (!isAgentName(agent)) return c.json({ error: `the ended session's agent ${row.agent} is no longer known` }, 409);
+    // An ended Mac session continues on the Mac, on its branch (macContinue.ts), never on the VPS.
+    if (row.host === "mac") {
+      if (agent !== "claude" && agent !== "codex") return c.json({ error: "Mac sessions run Claude or Codex" }, 409);
+      if (continuing.has(row.id)) return c.json({ error: "this ended session is already being continued" }, 409);
+      continuing.add(row.id);
+      try {
+        const r = await d.mgr.openMac({ source: { kind: "ended", row }, agent });
+        d.inbox?.changedSafe(r.session.id);
+        const how = r.continued!; // an ended source always answers it, or throws
+        const out: ContinueResult = { mode: how.mode, sessionId: r.session.id, runtime: "tmux", reason: how.reason, agent, source: how.source, branch: r.session.branch! };
+        return c.json(out, 201);
+      } catch (e) {
+        if (e instanceof ContinueRefused) return c.json({ error: e.message }, 409);
+        return macFailure(c, e);
+      } finally {
+        continuing.delete(row.id);
+      }
+    }
     if (row.runtime === "chat") {
       const blocked = chatRuntimeBlock(agent);
       if (blocked) return c.json({ error: blocked }, 409);

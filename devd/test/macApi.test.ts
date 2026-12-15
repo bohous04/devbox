@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { MacAgent, MacEndResult, MacStartRequest, MacStartResult } from "../../shared/macHost";
+import type { MacAgent, MacConversationFound, MacEndResult, MacStartRequest, MacStartResult } from "../../shared/macHost";
 import { createApp } from "../src/api";
 import { DEFAULT_CONFIG } from "../src/config";
 import { getSession, setRepoAgent } from "../src/db";
@@ -34,6 +34,7 @@ class FakeOps implements MacOps {
   }
   async end(): Promise<MacEndResult> { if (this.endError) throw this.endError; return { keptWorktree: null, head: null }; }
   async changes() { return []; }
+  conversation(): Promise<MacConversationFound> { throw new Error("not used"); }
 }
 
 function setup(o: { remoteAddr?: string; listener?: Partial<ListenerClient>; mac?: boolean } = {}) {
