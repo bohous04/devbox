@@ -64,6 +64,18 @@ final class TerminalScreenModelTests: XCTestCase {
         ])
     }
 
+    func testSendImagePasteKeySendsCtrlVOnlyAfterControlIsTaken() {
+        let transport = FakeTerminalTransport()
+        let model = TerminalScreenModel(session: transport)
+
+        XCTAssertFalse(model.sendImagePasteKey())
+        XCTAssertTrue(transport.sent.isEmpty)
+
+        model.takeControl()
+        XCTAssertTrue(model.sendImagePasteKey())
+        XCTAssertEqual(transport.sent.last, TerminalProto.encodeInput("\u{16}"))
+    }
+
     // MARK: - History scroll (tmux) + "↓ Jump to end"
 
     func testScrollWorksReadOnlyAndUpShowsBottomButton() {

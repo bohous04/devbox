@@ -265,3 +265,17 @@ extension View {
         #endif
     }
 }
+
+#if os(macOS)
+/// ⌘V in a Mac session's terminal. The agent runs on this Mac and reads the pasteboard itself when it gets Ctrl+V
+/// (Claude Code binds image paste to it), but SwiftTerm's own paste sends text only, so an image-only pasteboard is
+/// sent as Ctrl+V instead. VPS sessions are left alone: their agent cannot see this Mac's pasteboard.
+enum TerminalPaste {
+    static let ctrlV = "\u{16}"
+
+    /// The input to send in place of the paste; nil = the terminal pastes as usual.
+    static func input(isPasteKey: Bool, agentReadsPasteboard: Bool, granted: Bool, images: Int) -> String? {
+        isPasteKey && agentReadsPasteboard && granted && images > 0 ? ctrlV : nil
+    }
+}
+#endif

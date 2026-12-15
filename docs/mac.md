@@ -270,6 +270,18 @@ on an account that has no profile here is refused with the account named.
 `tmux -L devbox ls` lists them, `tmux -L devbox attach -t <id>` attaches. When the agent exits,
 the pane stays open as a login shell.
 
+### Chat, images and paste
+
+- The Chat tab works for Mac sessions on every client (the Mac app, the iPhone, the dashboard).
+- Images attached in the composer are stored under `~/.devbox/sessions/<id>/inbox/` on the Mac and
+  removed when the session ends; the agent is sent that path.
+- In the Mac app's Terminal tab, after "Take control", Ctrl+V pastes a screenshot into the agent
+  (Claude Code reads the pasteboard itself). The app also sends Cmd+V as Ctrl+V when the pasteboard
+  holds only an image. This works when the app runs on the same Mac as the session, because the
+  agent reads that Mac's pasteboard; text still pastes as usual, and VPS sessions are unchanged.
+- Codex: not verified that Codex attaches an image on Ctrl+V; check it before relying on it.
+- The dashboard terminal's file upload stays unavailable for Mac sessions.
+
 ## Where things live on the Mac
 
 | Thing | In the repo | On the Mac |

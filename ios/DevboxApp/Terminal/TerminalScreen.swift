@@ -138,6 +138,16 @@ final class TerminalScreenModel: ObservableObject {
         terminalView?.focus()
     }
 
+    /// The agent runs on this Mac (a Mac session) and reads the pasteboard itself on Ctrl+V; see `TerminalPaste`.
+    var agentReadsPasteboard = false
+
+    /// Sends Ctrl+V when control is taken; returns whether it was sent.
+    func sendImagePasteKey() -> Bool {
+        guard granted else { return false }
+        sendInput("\u{16}")
+        return true
+    }
+
     /// Scrolling tmux history — even in read-only (devd allows it, it writes nothing to the shell).
     func scroll(_ direction: TerminalProto.ScrollDirection, steps: Int) {
         guard steps > 0 else { return }
@@ -336,6 +346,7 @@ private struct TerminalHostView: NSViewRepresentable {
         view.nativeBackgroundColor = terminalBackgroundNativeColor
         view.allowMouseReporting = false
         context.coordinator.installWheel(on: view)
+        context.coordinator.installPaste(on: view)
         model.attach(view)
         return view
     }
@@ -348,12 +359,14 @@ private struct TerminalHostView: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: DevboxTerminalView, coordinator: Coordinator) {
         coordinator.removeWheel()
+        coordinator.removePaste()
     }
 
     @MainActor
     final class Coordinator: NSObject, TerminalViewDelegate {
         let model: TerminalScreenModel
         private var monitor: Any?
+        private var pasteMonitor: Any?
         private var stepper = ScrollStepper(lineHeight: 16)
 
         init(model: TerminalScreenModel) {
@@ -379,6 +392,24 @@ private struct TerminalHostView: NSViewRepresentable {
         func removeWheel() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
+        }
+
+        /// ⌘V with only an image on the pasteboard goes to the agent as Ctrl+V (`TerminalPaste`); every other key, and
+        /// any paste with text, reaches SwiftTerm untouched.
+        func installPaste(on view: TerminalView) {
+            pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak view] event in
+                guard let self, let view, event.window === view.window, view.window?.firstResponder === view else { return event }
+                let isPaste = ComposerPaste.isPasteKey(flags: event.modifierFlags, key: event.charactersIgnoringModifiers ?? "")
+                let images = isPaste ? ComposerPaste.images(in: ImagePasteboard.pasteboard).count : 0
+                guard TerminalPaste.input(isPasteKey: isPaste, agentReadsPasteboard: model.agentReadsPasteboard,
+                                          granted: model.granted, images: images) != nil else { return event }
+                return model.sendImagePasteKey() ? nil : event
+            }
+        }
+
+        func removePaste() {
+            if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+            pasteMonitor = nil
         }
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
@@ -418,11 +449,14 @@ struct TerminalScreen: View {
     /// Why the terminal opened instead of Chat (MirrorView.chatUnavailable), shown under the header.
     private let notice: String?
 
-    init(sessionId: String, title: String, client: DevdClient, closable: Bool = true, notice: String? = nil) {
+    init(sessionId: String, title: String, client: DevdClient, closable: Bool = true, notice: String? = nil,
+         agentReadsPasteboard: Bool = false) {
         self.title = title
         self.closable = closable
         self.notice = notice
-        _model = StateObject(wrappedValue: TerminalScreenModel(sessionId: sessionId, client: client))
+        let model = TerminalScreenModel(sessionId: sessionId, client: client)
+        model.agentReadsPasteboard = agentReadsPasteboard
+        _model = StateObject(wrappedValue: model)
     }
 
     var body: some View {

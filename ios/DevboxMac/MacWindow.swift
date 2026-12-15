@@ -1124,7 +1124,7 @@ struct MacThreadDetail: View {
                     }
             case .terminal:
                 TerminalScreen(sessionId: threadId, title: item?.title ?? threadId, client: client, closable: false,
-                               notice: chatUnavailable)
+                               notice: chatUnavailable, agentReadsPasteboard: item?.host == .mac)
             }
         }
         // The window names its thread, as the inbox row does, and where it runs.
