@@ -11,7 +11,6 @@ const ID = "dev-mac-notes";
 let root: string;
 let relay: SshRelay;
 let logs: string[];
-let infos: string[];
 let devd: ReturnType<typeof fakeDevd>;
 
 // `onOpen`: runs with the socket once it is open.
@@ -59,9 +58,8 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "relay-"));
   mkdirSync(join(root, ID), { mode: 0o700 });
   logs = [];
-  infos = [];
   devd = fakeDevd();
-  relay = new SshRelay({ sessionsDir: root, token: "t", log: (m) => logs.push(m), info: (m) => infos.push(m) });
+  relay = new SshRelay({ sessionsDir: root, token: "t", log: (m) => logs.push(m) });
 });
 afterEach(() => {
   for (const id of relay.ids()) relay.close(id);
@@ -207,14 +205,15 @@ test("a text frame from devd is logged with the session id before the connection
   } finally { textServer.stop(true); }
 });
 
-test("devd's normal close (1000) is logged as info, not as a warning", async () => {
+// devd closes 1000 only when the session's ssh-agent closed the connection under a client still using it (the agent
+// stopped or was replaced, or it dropped a bad message): the client finishing first ends the relay before that close.
+test("devd's 1000 close is a warning with its reason: the ssh run lost its agent", async () => {
   devd.stop();
   devd = fakeDevd({ closeWith: [1000, "the ssh-agent closed the connection"] });
   relay.open(ID, devd.url);
   const c = await client(relay.sockPath(ID));
   await waitFor(() => c.state.closed);
-  expect(infos).toEqual([`ssh relay of ${ID} closed by devd: 1000 the ssh-agent closed the connection`]);
-  expect(logs).toEqual([]);
+  expect(logs).toEqual([`ssh relay of ${ID} closed by devd: 1000 the ssh-agent closed the connection`]);
 });
 
 test("the ssh client closing its socket closes the WebSocket to devd", async () => {
@@ -268,7 +267,7 @@ test("devd that stops reading ends the relay once more than the pending cap wait
     await waitFor(() => c.state.closed);
     expect(HeldWS.last!.closed).toBe(true);
     expect(HeldWS.last!.bufferedAmount).toBeLessThanOrEqual(MAX_PENDING);
-    expect(logs).toEqual([`ssh relay of ${ID}: devd is not reading; closing the connection`]);
+    expect(logs).toEqual([`ssh relay of ${ID}: devd is not reading, and more than ${MAX_PENDING} bytes wait for it; closing the connection`]);
   } finally { held.close(ID); HeldWS.last = null; }
 });
 
@@ -280,6 +279,6 @@ test("bytes waiting for the WebSocket to open are capped too", async () => {
     await writeOver(c, MAX_PENDING);
     await waitFor(() => c.state.closed);
     expect(HeldWS.last!.closed).toBe(true);
-    expect(logs).toEqual([`ssh relay of ${ID}: devd is not reading; closing the connection`]);
+    expect(logs).toEqual([`ssh relay of ${ID}: the connection to devd is still opening, and more than ${MAX_PENDING} bytes wait for it; closing the connection`]);
   } finally { held.close(ID); HeldWS.last = null; }
 });

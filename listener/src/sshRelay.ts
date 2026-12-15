@@ -31,8 +31,7 @@ interface Open { server: { stop(close?: boolean): void }; conns: Set<Conn>; path
 
 export class SshRelay {
   private open_ = new Map<string, Open>();
-  // `log` warns; `info` reports what is normal.
-  constructor(private d: { sessionsDir: string; token: string; WS?: typeof WebSocket; log?: (m: string) => void; info?: (m: string) => void }) {}
+  constructor(private d: { sessionsDir: string; token: string; WS?: typeof WebSocket; log?: (m: string) => void }) {}
 
   sockPath(id: string): string { return join(this.d.sessionsDir, id, RELAY_SOCK); }
   ids(): string[] { return [...this.open_.keys()]; }
@@ -95,7 +94,6 @@ export class SshRelay {
   }
 
   private log(m: string): void { (this.d.log ?? ((x) => console.warn(x)))(m); }
-  private info(m: string): void { (this.d.info ?? ((x) => console.log(x)))(m); }
 
   private connect(id: string, url: string, s: { write(d: Uint8Array): number; end(): void }, conns: Set<Conn>): Conn {
     const conn: Conn = { sock: s, ws: null, writer: socketWriter(s), early: [], earlyBytes: 0, done: false, conns };
@@ -121,9 +119,10 @@ export class SshRelay {
     ws.addEventListener("error", () => { this.log(`ssh relay of ${id}: the connection to devd failed`); });
     ws.addEventListener("close", (ev) => {
       if (conn.done) return;
-      // 1000: devd's side ended normally (the agent closed the connection), as every ssh run ends.
-      const m = `ssh relay of ${id} closed by devd: ${ev.code} ${ev.reason}`;
-      if (ev.code === 1000) this.info(m); else this.log(m);
+      // Only a close while the ssh client still uses the relay gets here (its own close finishes the relay first), so
+      // even devd's 1000 is news: the session's ssh-agent closed the connection under it (stopped, replaced, or it
+      // dropped a bad message).
+      this.log(`ssh relay of ${id} closed by devd: ${ev.code} ${ev.reason}`);
       this.finish(conn);
     });
     return conn;
@@ -135,7 +134,7 @@ export class SshRelay {
     if (c.done) return;
     const open = c.ws !== null && c.ws.readyState === 1;
     if ((open ? c.ws!.bufferedAmount : c.earlyBytes) + d.length > MAX_PENDING) {
-      this.log(`ssh relay of ${id}: devd is not reading; closing the connection`);
+      this.log(`ssh relay of ${id}: ${open ? "devd is not reading" : "the connection to devd is still opening"}, and more than ${MAX_PENDING} bytes wait for it; closing the connection`);
       this.finish(c);
       return;
     }
