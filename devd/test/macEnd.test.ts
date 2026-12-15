@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
@@ -7,12 +7,14 @@ import type { MacEndResult, MacStartRequest, MacStartResult } from "../../shared
 import { createApp } from "../src/api";
 import { DEFAULT_CONFIG } from "../src/config";
 import { activeLeases, getMacSessionSecret, getSession, insertLease, insertSession, listEvents, openDb, setMacSessionSecret, type SessionRow } from "../src/db";
-import { listEnded } from "../src/endedSessions";
+import { endedImagesDir, getEnded, listEnded } from "../src/endedSessions";
 import { endsInFlight } from "../src/endsInFlight";
 import { ListenerError, type ListenerClient } from "../src/listener";
 import { MacHost, MacOfflineError, type MacOps } from "../src/macHost";
 import { SessionManager } from "../src/sessions";
 import { fakeDeps } from "./helpers/apiHarness";
+import { cleanupMacs, MAC, setupMac, type MacPane } from "./helpers/fakeMac";
+import { png } from "./helpers/images";
 
 const MAC_ROW: SessionRow = {
   id: "dev-mac-notes", folder: "mac", project: "mac", repo: "notes", container: "", port_base: -1, status: "running", solo: 0,
@@ -28,6 +30,10 @@ const VPS_ROW: SessionRow = {
 class FakeOps implements MacOps {
   ended: [string, { force: boolean; keepWorktree: boolean }][] = [];
   endError: unknown = null; offline: Error | null = null; keptWorktree: string | null = null;
+  /** Runs when the Mac is asked to end, before it answers (the agent may still write until the kill). */
+  onEnd: (() => void) | null = null;
+  /** `log`: every end is also recorded here as ["end", id], next to the mirror's own Mac calls. */
+  constructor(private readonly log: unknown[][] = []) {}
   requireReady() { throw new Error("requireReady is for a start only"); }
   requireOnline() { if (this.offline) throw this.offline; }
   ensureRepo(): Promise<{ path: string; cloned: boolean }> { throw new Error("not used"); }
@@ -36,6 +42,8 @@ class FakeOps implements MacOps {
   start(): Promise<MacStartResult> { throw new Error("not used"); }
   async end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> {
     this.ended.push([id, o]);
+    this.log.push(["end", id]);
+    this.onEnd?.();
     if (this.endError) throw this.endError;
     return { keptWorktree: this.keptWorktree };
   }
@@ -47,6 +55,7 @@ class FakeOps implements MacOps {
 const savedPath = process.env.PATH;
 const tmpDirs: string[] = [];
 afterEach(() => {
+  cleanupMacs();
   process.env.PATH = savedPath;
   while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
 });
@@ -274,4 +283,146 @@ test("POST /api/sessions/:id/end with force on a VPS row from a container is unc
   expect(r.status).toBe(204);
   expect(dockerCalls()).toContain(`rm -f ${VPS_ROW.id}`);
   expect(getSession(base.db, VPS_ROW.id)).toBeNull();
+});
+
+// End keeps a Mac session's transcript: a SessionManager whose finalize steps call a real TranscriptMirror over a
+// FakeMac (the listener's own MacMirror over tmp directories), as index.ts wires them for every tmux row.
+const FIXTURE = join(import.meta.dir, "../../shared/fixtures/mirror/claude-transcript.jsonl");
+const fixtureLines = () => readFileSync(FIXTURE, "utf8").split("\n").filter((l) => l.trim() !== "");
+const SID = "11111111-2222-4333-8444-555555555555";
+const SID2 = "22222222-3333-4444-8555-666666666666";
+const assistantLine = (uuid: string, text: string) => JSON.stringify({ type: "assistant", uuid, message: { content: [{ type: "text", text }] } });
+/** What the Mac pane probe says when the agent exited and the pane's shell runs alone. */
+const NO_AGENT = { pane: { pid: 10, inMode: false, title: "" }, procs: [[10, 1, "zsh", "Mon Dec 14 22:00:00 2026"]], claude: {}, codex: {} };
+
+function endSetup(pane: MacPane) {
+  fakeDocker();
+  let mgr: SessionManager | null = null;
+  const t = setupMac(pane, { isEnding: (id) => mgr!.isEnding(id) });
+  const ops = new FakeOps(t.mac.calls);
+  mgr = new SessionManager({ db: t.db, cfg: structuredClone(DEFAULT_CONFIG), root: t.root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"],
+    controlRoot: join(t.root, "ctl"), mac: ops,
+    finalizeTranscript: (s) => t.mirror.finalRefresh(s.id), finalizeTail: (s) => t.mirror.finalTail(s.id), releaseThread: (id) => t.mirror.release(id) });
+  /** The Mac calls in order: pane, transcript (the mirror's reads) and end. */
+  const order = () => t.mac.calls.map((c) => c[0]);
+  return Object.assign(t, { mgr, ops, order });
+}
+
+test("ending a running Mac session reads its transcript to the end and lists it complete", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ sessionId: MAC.id, host: "mac", transcript: "complete", topic: "List the files in the repository", threadNote: null });
+  const order = t.order();
+  // live read (pane, then transcript), end on the Mac, tail read
+  expect(order.indexOf("pane")).toBeLessThan(order.indexOf("transcript"));
+  expect(order.indexOf("transcript")).toBeLessThan(order.indexOf("end"));
+  expect(order.lastIndexOf("transcript")).toBeGreaterThan(order.indexOf("end"));
+  expect(getSession(t.db, MAC.id)).toBeNull();
+  expect(t.docker).toEqual([]);
+});
+
+test("lines written between the live read and the kill are in the kept transcript", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  t.ops.onEnd = () => t.write(SID, [assistantLine("z1", "Last words.")]);
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "complete", lastText: "Last words." });
+});
+
+test("a refused end archives nothing and the Chat view keeps working", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  t.ops.endError = new ListenerError(409, "uncommitted changes", "uncommitted", ["?? a.txt"]);
+  await expect(t.mgr.end(MAC.id)).rejects.toMatchObject({ code: "uncommitted" });
+  expect(listEnded(t.db)).toEqual([]);
+  expect(getSession(t.db, MAC.id)!.status).toBe("running");
+  expect(existsSync(join(t.root, "_mirrors", `${MAC.id}.sqlite`))).toBe(true);
+  t.write(SID, [assistantLine("z2", "Still here.")]);
+  await t.mirror.refresh(MAC.id);
+  expect(t.mirror.info(MAC.id).state).toBe("live");
+  expect(t.mirror.store(MAC.id).lastMessageText()).toBe("Still here.");
+});
+
+test("a session whose agent exited and whose Chat was never opened keeps the conversation its hooks named", async () => {
+  const t = endSetup({});
+  t.mac.locate = () => NO_AGENT;
+  t.hook(SID);
+  t.write(SID, fixtureLines());
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "complete", topic: "List the files in the repository", threadNote: null });
+});
+
+test("a stopped Mac row ends with the conversation its last read pinned, read to its end", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  await t.mirror.refresh(MAC.id);
+  t.db.query(`UPDATE sessions SET status='stopped' WHERE id=?`).run(MAC.id);
+  t.write(SID, [assistantLine("z3", "Written after the last read.")]);
+  const panes = t.order().filter((c) => c === "pane").length;
+  await t.mgr.end(MAC.id);
+  // A stopped row's pane is not asked; the conversation is the one the cursor holds.
+  expect(t.order().filter((c) => c === "pane").length).toBe(panes);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "complete", topic: "List the files in the repository", lastText: "Written after the last read." });
+});
+
+test("with no read and no hook the session is listed without a transcript and says why", async () => {
+  const t = endSetup({});
+  t.mac.locate = () => NO_AGENT;
+  // A conversation in Claude's folder for the worktree: worktree names are reused, so it may be an earlier session's.
+  t.write(SID, fixtureLines());
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "missing", threadNote: "No read of the session's terminal and no hook named its conversation, so none was picked." });
+  expect(t.mac.calls.filter((c) => c[0] === "transcript")).toEqual([]); // the project folder is never listed for candidates
+});
+
+test("a hook-named conversation with no transcript on the Mac is said, and the transcript is not complete", async () => {
+  const t = endSetup({});
+  t.mac.locate = () => NO_AGENT;
+  t.hook(SID);
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "truncated", threadNote: `No transcript of the conversation the session's hooks named (${SID}) was found on the Mac.` });
+});
+
+test("a newer prompt in another conversation than the pinned one cuts the transcript short and says so", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  await t.mirror.refresh(MAC.id);
+  // A /clear nobody watched, then the agent exited: the last read's pin is no longer where the session ended.
+  t.write(SID2, fixtureLines().slice(0, 3));
+  t.hook(SID2);
+  t.mac.locate = () => NO_AGENT;
+  t.write(SID, [assistantLine("z4", "Tail of the pinned one.")]);
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "truncated", lastText: "Tail of the pinned one.",
+    threadNote: `The session's newest prompt was in Claude conversation (${SID2}), not the one the last read of its terminal named (${SID}); the transcript is that one.` });
+});
+
+test("a hook naming the pinned conversation keeps the transcript complete", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  t.hook(SID);
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "complete", threadNote: null });
+});
+
+test("a final read that cannot reach the Mac's pane lists the transcript cut short", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  await t.mirror.refresh(MAC.id);
+  t.mac.locate = () => { throw new Error("probe timed out"); };
+  await t.mgr.end(MAC.id);
+  expect(listEnded(t.db)[0]).toMatchObject({ transcript: "truncated", topic: "List the files in the repository" });
+});
+
+test("composer images go next to the archived transcript", async () => {
+  const t = endSetup({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  const name = "0b1c2d3e-0000-4000-8000-000000000009.png";
+  mkdirSync(join(t.root, "_inbox", MAC.id), { recursive: true });
+  writeFileSync(join(t.root, "_inbox", MAC.id, name), png(1, 1));
+  await t.mgr.end(MAC.id);
+  const row = getEnded(t.db, listEnded(t.db)[0]!.id)!;
+  expect(existsSync(join(endedImagesDir(row), name))).toBe(true);
+  expect(existsSync(join(t.root, "_inbox", MAC.id))).toBe(false);
 });

@@ -376,3 +376,22 @@ test("a send to a VPS row never asks the Mac, not even whether it is online", as
   expect([r.status, await r.json()]).toEqual([409, { error: "agent-not-running", message: "The session is not running." }]);
   expect(t.mac.calls).toEqual([]);
 });
+
+test("the read after a Mac end leaves a Codex session to its live read, as on the VPS", async () => {
+  const t = setupMac({ title: CODEX_TITLE, codex: { home: ACCOUNT, open: [TID] } });
+  t.db.query(`UPDATE sessions SET agent='codex' WHERE id=?`).run(MAC.id);
+  t.hook(TID);
+  expect(await t.mirror.finalTail(MAC.id)).toBeNull();
+  expect(t.mac.calls).toEqual([]);
+});
+
+test("the read after a Mac end that the Mac does not answer is cut short, never a throw", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.write(SID, [userLine("u1", "Work")]);
+  await t.mirror.refresh(MAC.id);
+  t.mac.fail = new MacOfflineError("connect timed out");
+  expect(await t.mirror.finalTail(MAC.id)).toEqual({ truncated: true });
+  expect(t.logs.at(-1)).toBe(`mirror ${MAC.id}: the read after the stop failed, the transcript ends where the last read got to: the Mac is offline: connect timed out`);
+  // The tail read asked for the pinned conversation only.
+  expect(transcriptCalls(t).at(-1)).toMatchObject(["transcript", { agent: "claude", conversationId: SID }]);
+});

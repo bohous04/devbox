@@ -148,12 +148,13 @@ export interface SessionDeps {
   /** Offsite backup of the session before its container is deleted (storageGuard.ts). It can take
    *  tens of minutes — End must wait for it, otherwise the storage guard refuses `docker rm`. */
   preserveForEnd?: (container: string) => Promise<void>;
-  /** The last read of a tmux session's transcript mirror while its container still runs (TranscriptMirror.finalRefresh):
-   *  end() archives the mirror as the ended session's transcript. `truncated`: the read stopped short. Never throws. */
+  /** The last read of a tmux session's transcript mirror while its container still runs (TranscriptMirror.finalRefresh;
+   *  a Mac session: before the Mac ends it): end() archives the mirror as the ended session's transcript. `truncated`:
+   *  the read stopped short. Never throws. */
   finalizeTranscript?: (s: SessionRow) => Promise<{ truncated: boolean }>;
   /** The read after the backup stopped the container (TranscriptMirror.finalTail): the pinned conversation to its end,
-   *  from the host. null: nothing to add to the live read. `threadNote`: why the conversation the session ended on is
-   *  not known (several, none pinned). Never throws. */
+   *  from the host (a Mac session: after the Mac ended it, through the listener). null: nothing to add to the live
+   *  read. `threadNote`: why the conversation the session ended on is not known (several, none pinned). Never throws. */
   finalizeTail?: (s: SessionRow) => Promise<{ truncated: boolean; threadNote?: string } | null>;
   /** An ended session's transcript was kept (endedSessions.ts): the inbox lists it (SSE `inbox-ended`). */
   onEnded?: (e: EndedSession) => void;
@@ -1925,8 +1926,8 @@ export class SessionManager {
   }
 
   /** A Mac session ends on the Mac: the listener stops its tmux session and removes the worktree (unless kept), and
-   *  refuses uncommitted changes unless forced. Only then does devd let go of its side: the transcript record, the
-   *  lease, the row and its hook secret. There is no container, Borg backup, dind or own bare clone to handle. A
+   *  refuses uncommitted changes unless forced. Only then does devd let go of its side: the transcript (the mirror's
+   *  store, read to its end), the lease, the row and its hook secret. There is no container, Borg backup, dind or own bare clone to handle. A
    *  refusal (or the Mac not answering) leaves everything as it was, so the owner can commit, force or retry. */
   private async endMacLocked(s: SessionRow, opts: { keepWorktree?: boolean; force?: boolean }) {
     const id = s.id;
@@ -1934,11 +1935,15 @@ export class SessionManager {
     if (!mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
     mac.requireOnline();
     const force = opts.force ?? false;
+    // As on the VPS: a live read while the pane is there pins the conversation the agent is on; the read after the
+    // Mac stopped the session takes it to its end. A refused end archives nothing: the mirror keeps its store.
+    const live = await this.d.finalizeTranscript?.(s);
     const r = await mac.end(id, { force, keepWorktree: opts.keepWorktree ?? false });
+    const final: { truncated: boolean; threadNote?: string } | undefined = (await this.d.finalizeTail?.(s)) ?? live;
     this.revokeShares(id);
     await this.killSshAgent(id);
     this.d.releaseThread?.(id, true);
-    this.keepTranscript(s, this.keepChats(id), false, r.keptWorktree);
+    this.keepTranscript(s, this.keepChats(id), final?.truncated ?? false, r.keptWorktree, final?.threadNote);
     deleteGitStat(this.d.db, id);
     // As on the VPS: the Mac side is already gone, so a failed release must not leave an orphaned row.
     try { releaseLeasesForSession(this.d.db, id, this.now()); }

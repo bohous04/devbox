@@ -486,7 +486,8 @@ export class TranscriptMirror {
    *  before a restart: the cursor is in the store). Without one, the session's own projects dir decides, but only
    *  when it holds exactly one conversation; with several none is picked and `threadNote` says so. `truncated`: the
    *  read failed, or the final live read could not reach the pane, so the agent may have moved to another
-   *  conversation since the cursor's. null for an agent other than Claude: its live read was the last. Never throws. */
+   *  conversation since the cursor's. null for an agent other than Claude: its live read was the last. Never throws.
+   *  A Mac session: the read after the Mac ended it (macTail). */
   async finalTail(id: string): Promise<{ truncated: boolean; threadNote?: string } | null> {
     const s = getSession(this.d.db, id);
     if (!s || (s.agent ?? "claude") !== "claude") { this.finalLocateFailed.delete(id); return null; }
@@ -497,6 +498,7 @@ export class TranscriptMirror {
     let threadNote: string | undefined;
     let nothingToAdd = false;
     const run = (async () => {
+      if (isMacSession(s)) { threadNote = await this.macTail(id, unsure); return; }
       // A pinned conversation whose file is not in the projects dir (a Codex thread in a Claude session's pane):
       // nothing to add here, the live read's result stands.
       const pinned = this.pinned(id);
@@ -552,6 +554,41 @@ export class TranscriptMirror {
     if (all.length === 0) return undefined;
     if (all.length === 1) { await this.read(id, all[0]!.sid, true, current); return undefined; }
     return `The session holds ${all.length} Claude conversations and no read of its terminal named the one it ended on, so none was picked.`;
+  }
+
+  /** finalTail of a Mac session: the cursor's conversation, or without one the conversation the session's newest prompt
+   *  hook named, read to its end through the listener. Hooks decide only here, with no pane left to ask: a hook names a
+   *  conversation, not what the pane runs now (a /clear or /resume before the next prompt). Claude's folder for the
+   *  worktree is never listed for candidates: worktree names are reused, so it can hold an earlier session's
+   *  conversations. Returns the thread note. */
+  private async macTail(id: string, unsure: boolean): Promise<string | undefined> {
+    const gen = this.gen(id);
+    const current = () => gen === this.gen(id) && !this.ending(id);
+    const pinned = this.pinned(id);
+    const hook = this.hookConversation(id);
+    const sid = pinned ?? hook;
+    if (unsure) this.cutShort.add(id);
+    if (sid === null) return "No read of the session's terminal and no hook named its conversation, so none was picked.";
+    const missing = await this.readRemote(id, sid, true, current) === "no-file";
+    if (pinned === null) {
+      if (!missing) return undefined;
+      this.cutShort.add(id);
+      return `No transcript of the conversation the session's hooks named (${sid}) was found on the Mac.`;
+    }
+    // A prompt in another conversation than the pinned one (a /clear or /resume nobody watched): the session may have
+    // ended there. A pinned conversation with no file yet adds nothing, as on the VPS.
+    if (hook !== null && hook !== pinned) {
+      this.cutShort.add(id);
+      return `The session's newest prompt was in Claude conversation (${hook}), not the one the last read of its terminal named (${pinned}); the transcript is that one.`;
+    }
+    return undefined;
+  }
+
+  /** The conversation the session's newest prompt hook named (notify_log keeps 14 days); null when none did. */
+  private hookConversation(id: string): string | null {
+    const rows = this.d.db.query(`SELECT agent_session_id AS sid FROM notify_log
+      WHERE session_id = ? AND event = 'user_prompt_submit' AND agent_session_id IS NOT NULL ORDER BY id DESC`).all(id) as { sid: string }[];
+    return rows.find((r) => UUID.test(r.sid))?.sid ?? null;
   }
 
   /** Session stopped or ended: closes the store. An ended session's store stays on disk for end() to archive. */
@@ -842,8 +879,8 @@ export class TranscriptMirror {
 
   /** A Mac session's `<sid>.jsonl` through the listener, from where the cursor stopped: the same events as read(),
    *  at most CODEX_TICK_CHUNKS chunks per refresh (each one a request to the Mac), and to the end on the last read
-   *  before an end, within finalReadMs. A chunk that cannot be read throws. */
-  private async readRemote(id: string, sid: string, idle: boolean, current: () => boolean): Promise<void> {
+   *  before an end, within finalReadMs. A chunk that cannot be read throws. "no-file": the Mac has no `<sid>.jsonl`. */
+  private async readRemote(id: string, sid: string, idle: boolean, current: () => boolean): Promise<"no-file" | undefined> {
     const mac = this.mac();
     const store = this.store(id);
     let { cur, pre } = this.claudeCursor(store, sid);
@@ -856,7 +893,7 @@ export class TranscriptMirror {
       const out = codexReadFrom(answer);
       if (out === null) throw new Error("the listener's answer is not a transcript chunk");
       // Claude writes the file with the first prompt: a new conversation has none yet.
-      if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); return; }
+      if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); return "no-file"; }
       if (out.id !== sid) throw new Error(`the listener answered conversation ${out.id} for ${sid}`);
       if (out.rewritten) cur = restartClaude(cur, pre);
       if (out.skipped > 0) this.log(`mirror ${id}: skipped ${out.skipped} transcript line(s) over ${LINE_CAP} bytes`);

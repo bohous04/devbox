@@ -439,7 +439,7 @@ export function createApp(d: ApiDeps): Hono {
   });
   app.route("/api/live-activities", liveActivitiesRoutes(d.db, d.liveActivities));
   if (d.mirror) registerMirrorRoutes(app, d.mirror, { macTrusted });
-  if (d.bus) registerEndedRoutes(app, { db: d.db, bus: d.bus });
+  if (d.bus) registerEndedRoutes(app, { db: d.db, bus: d.bus, macTrusted });
   registerThreadRoutes(app, d.links && d.threads && d.bus && d.inbox && d.bridgeVersion
     ? { db: d.db, root: d.root, mgr: d.mgr, links: d.links, threads: d.threads, bus: d.bus, inbox: d.inbox, bridgeVersion: d.bridgeVersion, switcher: d.switcher, untilReset: d.untilReset, worktree: d.worktree } : null);
 
