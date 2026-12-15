@@ -7,7 +7,8 @@ import type { MacConversationFound, MacEndResult, MacStartRequest, MacStartResul
 import { createApp } from "../src/api";
 import { DEFAULT_CONFIG } from "../src/config";
 import { activeLeases, getMacSessionSecret, getSession, insertLease, insertSession, listEvents, openDb, setMacSessionSecret, type SessionRow } from "../src/db";
-import { endedImagesDir, getEnded, listEnded } from "../src/endedSessions";
+import { endedImagesDir, getEnded, listEnded, recordEnded } from "../src/endedSessions";
+import type { EndedSession } from "../../shared/ended";
 import { endsInFlight } from "../src/endsInFlight";
 import { ListenerError, type ListenerClient } from "../src/listener";
 import { MacHost, MacOfflineError, type MacOps } from "../src/macHost";
@@ -115,6 +116,31 @@ test("a Mac end that keeps its worktree records where it stayed", async () => {
   await mgr.end(MAC_ROW.id, "keep", { keepWorktree: true });
   expect(ops.ended).toEqual([[MAC_ROW.id, { force: false, keepWorktree: true }]]);
   expect(listEnded(db)[0]).toMatchObject({ sessionId: MAC_ROW.id, keptWorktree: MAC_ROW.local_worktree });
+});
+
+test("a kept worktree that another ended row lists is listed by the new row and cleared from the old in one step", async () => {
+  fakeDocker();
+  const ops = new FakeOps();
+  ops.keptWorktree = MAC_ROW.local_worktree!;
+  const listed: EndedSession[] = [];
+  const notes: string[] = [];
+  const { db, mgr } = setup(ops, { onEnded: (e) => listed.push(e), notify: (_t, m) => notes.push(m) });
+  recordEnded(db, { ...MAC_ROW, id: "dev-mac-notes-old" }, null, 1, { id: "dev-mac-notes-old-e1", keptWorktree: MAC_ROW.local_worktree! });
+  // The clearing write fails: the new row must not stay listed next to the old one on the same worktree.
+  db.run(`CREATE TRIGGER fail_clear BEFORE UPDATE OF kept_worktree ON ended_sessions BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try { await mgr.end(MAC_ROW.id, "keep", { keepWorktree: true }); }
+  finally { logged.mockRestore(); }
+  expect(db.query(`SELECT id FROM ended_sessions WHERE kept_worktree=?`).all(MAC_ROW.local_worktree!)).toEqual([{ id: "dev-mac-notes-old-e1" }]);
+  expect(db.query(`SELECT id FROM ended_sessions WHERE session_id=?`).all(MAC_ROW.id)).toEqual([]);
+  expect(listed).toEqual([]);
+  expect(notes).toEqual([`${MAC_ROW.id} ended, but its transcript could not be listed in the inbox (disk I/O error)`]);
+  // Without the failure both writes land, and both rows are announced.
+  db.run(`DROP TRIGGER fail_clear`);
+  insertSession(db, MAC_ROW);
+  await mgr.end(MAC_ROW.id, "keep", { keepWorktree: true });
+  expect(db.query(`SELECT session_id FROM ended_sessions WHERE kept_worktree=?`).all(MAC_ROW.local_worktree!)).toEqual([{ session_id: MAC_ROW.id }]);
+  expect(listed.map((e) => [e.sessionId, e.keptWorktree])).toEqual([[MAC_ROW.id, MAC_ROW.local_worktree], ["dev-mac-notes-old", null]]);
 });
 
 test("uncommitted changes refuse the end and keep everything; force ends it", async () => {
