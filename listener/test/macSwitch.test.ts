@@ -128,6 +128,8 @@ test("switch exits Claude, relaunches it on the target profile with --resume of 
   expect(sessionEnv.SRV_AGENT_SOCK).toBe(join(sessionsDir, ID, "ssh-agent.sock"));
   expect(callOpts[calls.indexOf(respawn)]!.env).toEqual({ PATH: `${join(repoRoot, "listener", "session-bin")}:${SESSION_PATH}` });
   expect(respawn.some((a) => a.startsWith("PATH=") || a.startsWith("SRV_AGENT_SOCK="))).toBe(false);
+  // The PATH is read before anything is typed.
+  expect(tmuxCalls.findIndex((c) => c.includes("show-environment"))).toBeLessThan(tmuxCalls.findIndex((c) => c.includes("send-keys")));
   expect(host.session(ID)!.accountId).toBe("acc2");
   expect(sessionJson()).toEqual({ ...before, accountId: "acc2" });
   const settings = JSON.parse(settingsText());
@@ -315,11 +317,16 @@ test("a failed respawn restores session.json and settings.json and says nothing 
   expect(tmuxCalls.some((c) => c.includes("set-environment"))).toBe(false);
 });
 
-test("a session PATH tmux cannot answer fails the switch before the respawn, nothing relaunched", async () => {
+test("a session PATH tmux cannot answer, or an unset one, refuses the switch before /exit with nothing typed", async () => {
   tmux.showEnvFails = true;
   const failed = sw.switchAccount(ID, REQ_ACC2);
   await expect(failed).rejects.toMatchObject({ status: 500, code: "tmux-failed", accountId: "acc1" });
-  await expect(failed).rejects.toThrow(/PATH could not be read from tmux: no server.*nothing was relaunched/);
+  await expect(failed).rejects.toThrow(`the PATH of ${ID} could not be read from tmux: no server; nothing was typed`);
+  tmux.showEnvFails = false;
+  delete sessionEnv.PATH;
+  await expect(sw.switchAccount(ID, REQ_ACC2)).rejects.toMatchObject({ status: 500, code: "tmux-failed", accountId: "acc1",
+    message: `the PATH of ${ID} could not be read from tmux: unknown variable: PATH; nothing was typed` });
+  expect(tmux.sent).toEqual([]);
   expect(respawned()).toBe(false);
   expect(sessionJson().accountId).toBe("acc1");
 });

@@ -94,6 +94,10 @@ export class MacAccountSwitch {
     if (findClaudeTranscript(cfg.claudeProjectsDir, sid) === null) {
       throw new MacHostError(409, "nothing-to-resume", `conversation ${sid} has no transcript on this Mac yet; send it a message, then switch`);
     }
+    // Read before /exit: once Claude exited, a relaunch that cannot run leaves the owner to resume it by hand.
+    let path: string;
+    try { path = await sessions.sessionPath(id, this.callMs(deadline)); }
+    catch (e) { throw e instanceof MacHostError ? new MacHostError(e.status, e.code, `${e.message}; nothing was typed`) : e; }
     const settingsPath = join(cfg.sessionsDir, id, "settings.json");
     const oldSettings = readFileSync(settingsPath, "utf8");
     const before = await this.capture(id, true, deadline);
@@ -111,7 +115,7 @@ export class MacAccountSwitch {
         `Claude exited, but its exit banner did not name conversation ${sid}; nothing was relaunched. Resume it in the Terminal tab.`);
     }
 
-    await this.relaunch(id, sid, req, profile, { settingsPath, settings: oldSettings, accountId: session.accountId }, deadline);
+    await this.relaunch(id, sid, req, profile, path, { settingsPath, settings: oldSettings, accountId: session.accountId }, deadline);
     return this.waitForReturn(id, pane.pid, sid, req.accountId, deadline);
   }
 
@@ -143,13 +147,13 @@ export class MacAccountSwitch {
 
   // Both files are written before the respawn, so the new Claude reads the new account's settings and the pane probe
   // reads the new profile; a respawn that fails puts them back.
-  private async relaunch(id: string, sid: string, req: MacSwitchRequest, profile: string,
+  private async relaunch(id: string, sid: string, req: MacSwitchRequest, profile: string, path: string,
     old: { settingsPath: string; settings: string; accountId: string }, deadline: number): Promise<void> {
     const { sessions } = this.d;
     try {
       sessions.writeClaudeSettings(id, req.env, req.claude.denyTools);
       sessions.recordAccount(id, req.accountId);
-      await sessions.relaunchClaude(id, { profile, env: req.env, mcpConfig: req.claude.mcpConfig, resume: sid, timeoutMs: this.callMs(deadline) });
+      await sessions.relaunchClaude(id, { profile, env: req.env, mcpConfig: req.claude.mcpConfig, resume: sid, path, timeoutMs: this.callMs(deadline) });
     } catch (e) {
       if (e instanceof SessionEnvError) {
         throw new MacHostError(500, "tmux-failed", `Claude runs on account ${req.accountId} now, but new panes of ${id} would start on the old account: ${e.message}`);

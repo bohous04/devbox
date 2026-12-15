@@ -467,10 +467,21 @@ export class MacSessionHost {
     });
   }
 
+  /** The PATH the session's tmux environment holds (the start's), which a relaunch runs with. */
+  sessionPath(id: string, timeoutMs: number): Promise<string> {
+    return guarded(async () => {
+      this.checkId(id);
+      const p = await this.d.run(this.tmux("show-environment", "-t", `=${macTmuxName(id)}`, "PATH"), { timeoutMs });
+      const path = p.code === 0 && p.stdout.startsWith("PATH=") ? p.stdout.slice("PATH=".length).replace(/\n$/, "") : "";
+      if (!path) throw new MacHostError(500, "tmux-failed", `the PATH of ${id} could not be read from tmux: ${(p.stderr || p.stdout).trim() || "it is empty"}`);
+      return path;
+    });
+  }
+
   /** Replaces the pane's process with Claude on `profile`, resuming conversation `resume`, then makes the session's own
-   *  environment match, so a later pane of the session starts on the same account. `timeoutMs`: per tmux call, so a
-   *  hung tmux cannot hold the session's switch (and its busy entry) open. */
-  relaunchClaude(id: string, x: { profile: string; env: Record<string, string>; mcpConfig: string; resume: string; timeoutMs: number }): Promise<void> {
+   *  environment match, so a later pane of the session starts on the same account. `path`: the session's PATH
+   *  (`sessionPath`). `timeoutMs`: per tmux call, so a hung tmux cannot hold the session's switch (and its busy entry) open. */
+  relaunchClaude(id: string, x: { profile: string; env: Record<string, string>; mcpConfig: string; resume: string; path: string; timeoutMs: number }): Promise<void> {
     return guarded(async () => {
       this.checkId(id);
       const session = this.readSession(id);
@@ -478,15 +489,12 @@ export class MacSessionHost {
       const env = { ...x.env, CLAUDE_CONFIG_DIR: x.profile };
       const settings = join(this.d.cfg.sessionsDir, id, "settings.json");
       // respawn-pane, not a command typed into the pane's shell: that shell is the owner's login zsh, where `claude` may
-      // be an alias, and the MCP config would land in the shell's history. -e carries what changes;
-      // everything else (the session id, its secret, SRV_AGENT_SOCK) the new process takes from the session's environment.
-      // PATH too, but tmux takes it from its client (see start), so the respawn runs with the session's.
-      const p = await this.d.run(this.tmux("show-environment", "-t", `=${macTmuxName(id)}`, "PATH"), { timeoutMs: x.timeoutMs });
-      const path = p.code === 0 && p.stdout.startsWith("PATH=") ? p.stdout.slice("PATH=".length).replace(/\n$/, "") : "";
-      if (!path) throw new MacHostError(500, "tmux-failed", `the session's PATH could not be read from tmux: ${(p.stderr || p.stdout).trim()}`);
+      // be an alias, and the MCP config would land in the shell's history. -e carries what changes; everything else (the
+      // session id, its secret, SRV_AGENT_SOCK) the new process takes from the session's environment. PATH is the
+      // exception: tmux gives the new process the calling client's PATH, so the listener runs the client with the session's.
       const r = await this.d.run(this.tmux("respawn-pane", "-k", "-t", `=${macTmuxName(id)}:`, "-c", session.worktree,
         ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
-        "/bin/sh", this.launcher, ...this.claudeArgv(settings, x.mcpConfig), "--resume", x.resume), { timeoutMs: x.timeoutMs, env: { PATH: path } });
+        "/bin/sh", this.launcher, ...this.claudeArgv(settings, x.mcpConfig), "--resume", x.resume), { timeoutMs: x.timeoutMs, env: { PATH: x.path } });
       if (r.code !== 0) throw new MacHostError(500, "tmux-failed", `tmux respawn-pane failed: ${r.stderr.trim()}`);
       // Only after the respawn: a failed one leaves the session's environment as it was.
       for (const [k, v] of Object.entries(env)) {
