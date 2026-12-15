@@ -209,6 +209,25 @@ describe("a kept worktree", () => {
     expect(readFileSync(join(wt, "a.txt"), "utf8")).toBe("draft");
   });
 
+  test("one whose recorded commit the repo does not have, SHA-1 or SHA-256 long, is refused kept-worktree-changed as one it does not follow", async () => {
+    const wt = join(wtRoot, "web-2");
+    for (const unknown of ["a".repeat(40), "a".repeat(64)]) {
+      await expect(host.start(next({ continue: cont({ adoptWorktree: true, head: unknown }) }))).rejects.toMatchObject({ status: 409, code: "kept-worktree-changed",
+        message: `the kept worktree ${wt} is at ${head.slice(0, 7)}, which does not follow ${unknown.slice(0, 7)}, the commit the session ended on` });
+    }
+    expect(newSession()).toBeUndefined();
+  });
+
+  test("git failing on the recorded commit is git-failed, never read as a commit the worktree does not follow", async () => {
+    git(join(wtRoot, "web-2"), "commit", "-q", "--allow-empty", "-m", "by hand");
+    for (const sub of ["rev-parse", "merge-base"]) {
+      fake.intercept = (cmd) => (cmd.includes(sub) && cmd.some((a) => a.startsWith(head)) ? { code: 128, stdout: "", stderr: "fatal: unable to read the object store" } : undefined);
+      await expect(host.start(next({ continue: cont({ adoptWorktree: true }) }))).rejects.toMatchObject({ status: 500, code: "git-failed",
+        message: expect.stringContaining("unable to read the object store") });
+    }
+    expect(newSession()).toBeUndefined();
+  });
+
   test("one no longer on the branch, gone, or no longer a worktree of the repo is refused kept-worktree-changed", async () => {
     const wt = join(wtRoot, "web-2");
     git(wt, "checkout", "-q", "-b", "other");
