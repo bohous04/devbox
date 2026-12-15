@@ -484,3 +484,18 @@ test("composer images go next to the archived transcript", async () => {
   expect(existsSync(join(endedImagesDir(row), name))).toBe(true);
   expect(existsSync(join(t.root, "_inbox", MAC.id))).toBe(false);
 });
+
+test("ending a Mac session kills its ssh-agent and removes the control dir", async () => {
+  fakeDocker();
+  const killed: string[] = [];
+  const { mgr, root } = setup(new FakeOps(), { killSshAgent: async (id: string) => {
+    killed.push(id);
+    // The dir is still there when the agent is killed: its socket lives in it.
+    expect(existsSync(join(root, "ctl", id))).toBe(true);
+  } });
+  mkdirSync(join(root, "ctl", MAC_ROW.id), { recursive: true });
+  writeFileSync(join(root, "ctl", MAC_ROW.id, "ssh-agent.sock"), "");
+  await mgr.end(MAC_ROW.id);
+  expect(killed).toEqual([MAC_ROW.id]);
+  expect(existsSync(join(root, "ctl", MAC_ROW.id))).toBe(false);
+});

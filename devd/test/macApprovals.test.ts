@@ -8,7 +8,7 @@ import { SESSION_SECRET_HEADER } from "../src/macSecret";
 import type { MacAddresses } from "../src/network";
 import { getOperation, proposeOperation } from "../src/operationStore";
 import { createProposal, getProposal } from "../src/prodWrites";
-import { createApproval, decideApproval, getApproval } from "../src/sshApprovals";
+import { createApproval, decideApproval, getApproval, listApprovals } from "../src/sshApprovals";
 import { createScopeGrant } from "../src/sshScopeGrants";
 import { fakeDeps } from "./helpers/apiHarness";
 
@@ -30,6 +30,7 @@ type Row = Pick<SessionRow, "id">;
 function setup(o: { macAddresses?: MacAddresses | null } = {}) {
   warn = spyOn(console, "warn").mockImplementation(() => {});
   let addr = PHONE;
+  let listed = 0;
   const dialogs: Array<{ id: string; decide: (a: SshApprovalAnswer) => void }> = [];
   const killed: string[] = [];
   const base = fakeDeps();
@@ -44,7 +45,7 @@ function setup(o: { macAddresses?: MacAddresses | null } = {}) {
       kill: async (session: string, title?: string) => { killed.push(`${session}|${title}`); },
       sockPathFor: () => "/ctl/x",
     },
-    sshKeyLister: async () => [{ title: "shop", vault: "Private" }],
+    sshKeyLister: async () => { listed++; return [{ title: "shop", vault: "Private" }]; },
     ...(o.macAddresses === null ? {} : { macAddresses: o.macAddresses ?? { ok: true, addrs: [MAC_ADDR] } }),
   };
   tmpDirs.push(base.root, base.dashboardDir!);
@@ -76,8 +77,10 @@ function setup(o: { macAddresses?: MacAddresses | null } = {}) {
     return ((await r.json()) as { id: string }).id;
   };
   const activate = (s: Row, id: string) => srv(s, `/api/ssh-approvals/${id}/activate`, {});
+  // A bare srv call: the caller chooses the address and the headers.
+  const raw = (path: string, body: unknown, headers: Record<string, string>) => call("POST", path, body, headers);
   return {
-    db: base.db, MAC, VPS, dialogs, killed, call, post, request, requestRaw, activate,
+    raw, db: base.db, MAC, VPS, dialogs, listed: () => listed, killed, call, post, request, requestRaw, activate,
     at: (a: string) => { addr = a; },
     approve: (id: string, body: unknown = { by: "ios" }) => post(`/api/ssh-approvals/${id}/approve`, body),
   };
@@ -280,4 +283,63 @@ test("production database access is refused for a Mac session and still served t
   // Nothing was recorded for the Mac session.
   expect(db.query("SELECT COUNT(*) c FROM db_requests WHERE session_id=?").get(MAC.id)).toEqual({ c: 0 });
   expect(db.query("SELECT COUNT(*) c FROM prod_writes WHERE session_id=?").get(MAC.id)).toEqual({ c: 0 });
+});
+
+const NOT_FROM_MAC = { error: "a Mac session's srv requests come only from the Mac" };
+
+test("a Mac session's srv request needs its secret; nothing is created and 1Password is not asked", async () => {
+  const { db, MAC, at, raw, listed } = setup();
+  at(MAC_ADDR);
+  const wrong = [[undefined, "missing session secret"], ["0".repeat(64), "invalid session secret"]] as const;
+  for (const [hdr, error] of wrong) {
+    const headers = { "x-devbox-session": MAC.id, ...(hdr ? { [SESSION_SECRET_HEADER]: hdr } : {}) };
+    const r = await raw("/api/ssh-approvals", { title: "shop", why: "deploy" }, headers);
+    expect([r.status, await r.json()]).toEqual([403, { error }]);
+    // The session named in the body instead of the header is bound the same way.
+    const b = await raw("/api/ssh-approvals", { title: "shop", why: "deploy", session: MAC.id }, hdr ? { [SESSION_SECRET_HEADER]: hdr } : {});
+    expect([b.status, await b.json()]).toEqual([403, { error }]);
+  }
+  expect(listApprovals(db, {})).toEqual([]);
+  expect(listed()).toBe(0);
+});
+
+test("a container naming a Mac session is refused even with the right secret, and nothing is created", async () => {
+  const { db, MAC, at, raw, listed } = setup();
+  at(CONTAINER);
+  const r = await raw("/api/ssh-approvals", { title: "shop", why: "deploy" }, { "x-devbox-session": MAC.id, [SESSION_SECRET_HEADER]: SECRET });
+  expect([r.status, await r.json()]).toEqual([403, NOT_FROM_MAC]);
+  expect(listApprovals(db, {})).toEqual([]);
+  expect(listed()).toBe(0);
+});
+
+test("activation of a Mac session's approval needs its secret and the Mac's side of the network", async () => {
+  const { MAC, at, request, approve, raw, activate } = setup();
+  const id = await request(MAC);
+  at(PHONE);
+  expect((await approve(id, { by: "ios", grantMinutes: 60 })).status).toBe(200);
+  const path = `/api/ssh-approvals/${id}/activate`;
+  at(MAC_ADDR);
+  const none = await raw(path, {}, { "x-devbox-session": MAC.id });
+  expect([none.status, await none.json()]).toEqual([403, { error: "missing session secret" }]);
+  const wrong = await raw(path, {}, { "x-devbox-session": MAC.id, [SESSION_SECRET_HEADER]: "0".repeat(64) });
+  expect([wrong.status, await wrong.json()]).toEqual([403, { error: "invalid session secret" }]);
+  at(CONTAINER);
+  const box = await raw(path, {}, { "x-devbox-session": MAC.id, [SESSION_SECRET_HEADER]: SECRET });
+  expect([box.status, await box.json()]).toEqual([403, NOT_FROM_MAC]);
+  // Nothing above spent the approval.
+  const ok = await activate(MAC, id);
+  expect([ok.status, ((await ok.json()) as { agentSock: string }).agentSock]).toEqual([200, "/run/devd/ssh-agent.sock"]);
+});
+
+test("a VPS session's srv request and activation need no secret", async () => {
+  const { VPS, at, raw, approve } = setup();
+  at(CONTAINER);
+  const r = await raw("/api/ssh-approvals", { title: "shop", why: "deploy" }, { "x-devbox-session": VPS.id });
+  expect(r.status).toBe(202);
+  const { id } = (await r.json()) as { id: string };
+  at(PHONE);
+  expect((await approve(id, { by: "ios", grantMinutes: 60 })).status).toBe(200);
+  at(CONTAINER);
+  const act = await raw(`/api/ssh-approvals/${id}/activate`, {}, { "x-devbox-session": VPS.id });
+  expect([act.status, ((await act.json()) as { agentSock: string }).agentSock]).toEqual([200, "/run/devd/ssh-agent.sock"]);
 });

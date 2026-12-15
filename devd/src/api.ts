@@ -422,6 +422,15 @@ export function createApp(d: ApiDeps): Hono {
   /** The owner's devices (dashboard, phone, Mac app), never a container: the one trust boundary of everything that acts on
    *  the owner's Mac (start, projects, terminal, forced end), since a Mac session runs with the owner's accounts and disk. */
   const macTrusted = (c: Context) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []);
+  /** `srv` of a Mac session runs on the Mac and calls devd for the session's credentials: only from the owner's devices,
+   *  and only with the session's own secret, which is what binds the request to that session (the header alone is claimed
+   *  by whoever sends it). VPS rows and unknown ids pass: their containers have no secret. */
+  const macSrvRefusal = (c: Context, row: SessionRow | null): Response | null => {
+    if (!row || !isMacSession(row)) return null;
+    if (!macTrusted(c)) return c.json({ error: "a Mac session's srv requests come only from the Mac" }, 403);
+    const refusal = macHookRefusal(d.db, row, c.req.header(SESSION_SECRET_HEADER));
+    return refusal ? c.json({ error: refusal }, 403) : null;
+  };
   /** Shared or tainted (shareTaint.ts) session — same restrictions. */
   const restricted = (sessionId: string) => sharedSessions.current().has(sessionId);
   /** Approval prompts (SSH key, prod-db, production SQL) from a shared/tainted session
@@ -2260,6 +2269,7 @@ export function createApp(d: ApiDeps): Hono {
     const session = c.req.header("x-devbox-session") || body.session || "";
     if (!session) return c.json({ error: "session required" }, 400);
     const row = getSession(d.db, session);
+    const refused = macSrvRefusal(c, row); if (refused) return refused;
     const since = grantsSince(row);
     // `target`/`server` are optional, but when present they must be strings —
     // otherwise typeof below would silently drop them and the request would pass as "no target".
@@ -2409,7 +2419,9 @@ export function createApp(d: ApiDeps): Hono {
     const session = c.req.header("x-devbox-session") || "";
     const row = getApproval(d.db, id);
     if (!row) return c.json({ error: "unknown request" }, 404);
-    if (!activateApproval(d.db, id, session, Date.now(), grantsSince(getSession(d.db, session)))) return c.json({ error: "cannot activate" }, 403);
+    const sessionRow = getSession(d.db, session);
+    const refused = macSrvRefusal(c, sessionRow); if (refused) return refused;
+    if (!activateApproval(d.db, id, session, Date.now(), grantsSince(sessionRow))) return c.json({ error: "cannot activate" }, 403);
     try {
       const { agentSock } = await d.sshAgents.activate(session, row.title);
       const current = getApproval(d.db, id);

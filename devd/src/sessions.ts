@@ -1221,10 +1221,15 @@ export class SessionManager {
     const secret = randomBytes(32).toString("hex");
     let req;
     try {
+      // The ssh-agent of this session puts its socket here and runs as uid 1000 (sshAgent.ts resolveWrap), like the
+      // container user of a VPS session (syncPromptFile). Made before the row exists, so a local disk error is a plain
+      // error: the listener was never asked to start anything, and the Mac is not blamed.
+      chmodSync(this.ensureControlDir(id), 0o777);
       req = mac.startRequest({ id, project, repo, repoPath, worktreeName, branch, agent: t.agent, accountId: account.accountId,
         accountLabel: account.label, secret, ...(t.prompt !== undefined ? { prompt: t.prompt } : {}) });
     } catch (e) {
       releaseLeasesForSession(this.d.db, id, this.now());
+      rmSync(this.controlDir(id), { recursive: true, force: true });
       throw e;
     }
     // One synchronous block: the row, its secret and the remembered agent appear together.
@@ -1249,7 +1254,11 @@ export class SessionManager {
    *  means it rolled back its own side. Anything else (no answer, a timeout) leaves the Mac side unknown, so it is
    *  ended there first; when that fails too the row stays, stopped, so the owner can end it once the Mac is back. */
   private async rollbackMac(mac: MacOps, id: string, cause: unknown): Promise<unknown> {
-    const forget = () => { releaseLeasesForSession(this.d.db, id, this.now()); deleteSession(this.d.db, id); };
+    const forget = () => {
+      releaseLeasesForSession(this.d.db, id, this.now());
+      deleteSession(this.d.db, id);
+      rmSync(this.controlDir(id), { recursive: true, force: true });
+    };
     if (cause instanceof ListenerError) { forget(); return cause; }
     try { await mac.end(id, { force: true, keepWorktree: false }); }
     catch (e) {
@@ -1953,6 +1962,7 @@ export class SessionManager {
     const final: { truncated: boolean; threadNote?: string } | undefined = (await this.d.finalizeTail?.(s)) ?? live;
     this.revokeShares(id);
     await this.killSshAgent(id);
+    rmSync(this.controlDir(id), { recursive: true, force: true });
     this.d.releaseThread?.(id, true);
     this.keepTranscript(s, this.keepChats(id), final?.truncated ?? false, r.keptWorktree, final?.threadNote);
     deleteGitStat(this.d.db, id);

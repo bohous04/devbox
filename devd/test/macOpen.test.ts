@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MacAgent, MacEndResult, MacStartRequest, MacStartResult } from "../../shared/macHost";
@@ -60,7 +60,7 @@ function setup() {
   const db = openDb(":memory:");
   const ops = new FakeOps(db);
   const mgr = new SessionManager({ db, cfg: structuredClone(DEFAULT_CONFIG), root, image: "alpine:3", controlRoot: join(root, "ctl"), mac: ops });
-  return { db, ops, mgr };
+  return { db, ops, mgr, controlRoot: join(root, "ctl") };
 }
 
 const req: MacOpenRequest = { source: { kind: "devbox", folder: "lnrt", project: "lnrt", repo: "web", cloneUrl: "https://g/web.git" }, agent: "claude" };
@@ -403,4 +403,40 @@ test("ensureRepo, start, end and changes call the listener with the arguments as
   expect(await host.createProject("notes")).toEqual({ name: "notes", path: "/r/notes", origin: null });
   expect(seen).toEqual([["clone", "web", "https://g/web.git"], ["start", "dev-mac-notes"], ["end", "dev-mac-notes", { force: true, keepWorktree: false }],
     ["changes", "dev-mac-notes"], ["projects"], ["create", "notes"]]);
+});
+
+test("a Mac open makes the session's control dir for its ssh-agent, writable by the agent's uid", async () => {
+  const { mgr, controlRoot } = setup();
+  await mgr.openMac(req);
+  expect(statSync(join(controlRoot, "dev-lnrt-web")).mode & 0o777).toBe(0o777);
+});
+
+test("a Mac start the listener refused leaves no control dir", async () => {
+  const { ops, mgr, controlRoot } = setup();
+  ops.startError = new ListenerError(409, "account acc9 is not logged in on this Mac: run claude login", "profile-missing");
+  await expect(mgr.openMac(req)).rejects.toBe(ops.startError);
+  expect(existsSync(join(controlRoot, "dev-lnrt-web"))).toBe(false);
+});
+
+test("a start whose outcome is unknown removes the control dir once the Mac is cleaned up, and keeps it with the kept row", async () => {
+  const { ops, mgr, controlRoot } = setup();
+  ops.startError = new DOMException("timed out", "TimeoutError");
+  await expect(mgr.openMac(req)).rejects.toThrow(/timed out/);
+  expect(existsSync(join(controlRoot, "dev-lnrt-web"))).toBe(false);
+  ops.endError = new Error("unreachable");
+  await expect(mgr.openMac(req)).rejects.toThrow(/is kept/);
+  expect(existsSync(join(controlRoot, "dev-lnrt-web"))).toBe(true);
+});
+
+test("a control dir devd cannot make is a plain local error: no row, lease released, the Mac is never asked", async () => {
+  const { db, ops, mgr, controlRoot } = setup();
+  // A file where the control root should be: mkdir of the session's dir fails.
+  writeFileSync(controlRoot, "");
+  const err = (await mgr.openMac(req).then(() => null, (e: unknown) => e)) as Error;
+  expect(err.message).not.toMatch(/Mac/);
+  expect(ops.started).toEqual([]);
+  expect(ops.ended).toEqual([]);
+  expect(getSession(db, "dev-lnrt-web")).toBeNull();
+  expect(unreleased(db, "dev-lnrt-web")).toEqual([]);
+  chmodSync(controlRoot, 0o600);
 });
