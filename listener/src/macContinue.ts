@@ -20,7 +20,7 @@ type Deps = { cfg: MacConfig; run: Runner };
 const conflict = (code: string, m: string) => new MacHostError(409, code, m);
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // lstat: a link is never the folder it points to. Only a missing path reads as absent; anything else is a failure.
-function lstatOrNull(p: string) {
+export function lstatOrNull(p: string) {
   try { return lstatSync(p); }
   catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT" || (e as NodeJS.ErrnoException).code === "ENOTDIR") return null;

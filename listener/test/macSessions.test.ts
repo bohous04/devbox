@@ -834,6 +834,48 @@ test("an unreadable .claude.json refuses the start, is left as it is, and nothin
   expect(newSession()).toBeUndefined();
 });
 
+test("Claude's own entry with the trust question still open is answered", async () => {
+  writeFileSync(claudeJson(), JSON.stringify({ projects: { [repo]: { hasTrustDialogAccepted: false, allowedTools: [] } } }));
+  await host.start(req());
+  expect(JSON.parse(readFileSync(claudeJson(), "utf8")).projects[repo]).toEqual({ hasTrustDialogAccepted: true, allowedTools: [] });
+});
+
+test("a repo already trusted leaves the file as it is", async () => {
+  const text = JSON.stringify({ projects: { [repo]: { hasTrustDialogAccepted: true } } });
+  writeFileSync(claudeJson(), text);
+  await host.start(req());
+  expect(readFileSync(claudeJson(), "utf8")).toBe(text);
+});
+
+test("a linked .claude.json is written through the link, which stays a link", async () => {
+  const shared = join(tmp, "shared-claude.json");
+  writeFileSync(shared, JSON.stringify({ oauthAccount: {} }));
+  symlinkSync(shared, claudeJson());
+  await host.start(req());
+  expect(lstatSync(claudeJson()).isSymbolicLink()).toBe(true);
+  expect(JSON.parse(readFileSync(shared, "utf8"))).toEqual({ oauthAccount: {}, projects: { [repo]: { hasTrustDialogAccepted: true } } });
+});
+
+test("a .claude.json link that does not resolve, a null in it or a legacy .config.json refuses and replaces nothing", async () => {
+  symlinkSync(join(tmp, "gone.json"), claudeJson());
+  await expect(host.start(req())).rejects.toMatchObject({ status: 500, code: "profile-unreadable" });
+  expect(lstatSync(claudeJson()).isSymbolicLink()).toBe(true);
+  expect(existsSync(join(tmp, "gone.json"))).toBe(false);
+  rmSync(claudeJson());
+
+  for (const text of [JSON.stringify({ projects: null }), JSON.stringify({ projects: { [repo]: null } })]) {
+    writeFileSync(claudeJson(), text);
+    await expect(host.start(req())).rejects.toMatchObject({ status: 500, code: "profile-unreadable" });
+    expect(readFileSync(claudeJson(), "utf8")).toBe(text);
+  }
+  rmSync(claudeJson());
+
+  writeFileSync(join(claudePool, "acc1", ".config.json"), "{}");
+  await expect(host.start(req())).rejects.toMatchObject({ status: 500, code: "profile-unreadable" });
+  expect(existsSync(claudeJson())).toBe(false);
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+});
+
 test("a Codex start does not touch the Claude profile", async () => {
   await host.start(req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } }));
   expect(existsSync(claudeJson())).toBe(false);

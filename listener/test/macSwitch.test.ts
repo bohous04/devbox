@@ -180,6 +180,7 @@ test("a missing or unlinked target profile, a Codex session, an unknown session 
 
   writeFileSync(join(claudePool, "acc2", ".claude.json"), "{not json");
   await refused(ID, REQ_ACC2, 500, "profile-unreadable");
+  expect(readFileSync(join(claudePool, "acc2", ".claude.json"), "utf8")).toBe("{not json");
   rmSync(join(claudePool, "acc2", ".claude.json"));
 
   const codexDir = join(sessionsDir, "dev-mac-codex");
