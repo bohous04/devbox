@@ -286,3 +286,60 @@ test("macPty builds ws:// from http:// with the token header", () => {
     .toEqual({ url: "ws://100.64.0.2:7777/sessions/dev-mac-notes/pty?name=web-dev-mac-notes-1&cols=80&rows=24", headers: { authorization: "Bearer t" } });
   expect(createListenerClient("https://mac.example/", "t").macPty("dev-mac-notes", "n", 1, 2)!.url).toStartWith("wss://mac.example/sessions/");
 });
+
+const TYPE_REQ = { pid: 42, start: "Mon Dec 14 10:00:00 2026", agents: ["claude"], kind: "claude" as const, thread: "c1", text: "hello" };
+
+test("macType posts once with the bearer token and returns the listener's answer; a 502 becomes ListenerError probe-failed", async () => {
+  let n = 0;
+  const f = macFake(() => ++n === 1 ? Response.json({ error: "terminal-has-draft" }) : Response.json({ error: "probe failed", code: "probe-failed" }, { status: 502 }));
+  const c = createListenerClient(f.url, "t");
+  expect(await c.macType("dev-mac-notes", TYPE_REQ)).toEqual({ error: "terminal-has-draft" });
+  await expect(c.macType("dev-mac-notes", TYPE_REQ)).rejects.toMatchObject({ status: 502, code: "probe-failed" });
+  f.srv.stop(true);
+  expect(f.seen.map((s) => [s.method, s.path, s.auth])).toEqual([
+    ["POST", "/sessions/dev-mac-notes/type", "Bearer t"], ["POST", "/sessions/dev-mac-notes/type", "Bearer t"]]);
+  expect(f.seen[0].body).toEqual(TYPE_REQ);
+});
+
+test("macInboxImage sends the bytes as octet-stream to the session's inbox; a refusal is a ListenerError", async () => {
+  const NAME = "img-1.png";
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 255, 10]);
+  let got: { path: string; type: string | null; bytes: Uint8Array } | undefined;
+  const srv = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      const path = new URL(req.url).pathname;
+      got = { path, type: req.headers.get("content-type"), bytes: new Uint8Array(await req.arrayBuffer()) };
+      return path.endsWith("/bad.png") ? Response.json({ error: "too large", code: "too-large" }, { status: 413 })
+        : Response.json({ path: "/mac/sessions/dev-mac-notes/inbox/" + NAME }, { status: 201 });
+    },
+  });
+  const c = createListenerClient(`http://127.0.0.1:${srv.port}`, "t");
+  expect(await c.macInboxImage("dev-mac-notes", NAME, PNG)).toEqual({ path: "/mac/sessions/dev-mac-notes/inbox/" + NAME });
+  expect(got).toEqual({ path: `/sessions/dev-mac-notes/inbox/${NAME}`, type: "application/octet-stream", bytes: PNG });
+  await expect(c.macInboxImage("dev-mac-notes", "bad.png", PNG)).rejects.toMatchObject({ status: 413, code: "too-large", message: "too large" });
+  srv.stop(true);
+});
+
+test("macPane and macTranscript return the JSON body as is", async () => {
+  const pane = { pid: 7, start: "s", agents: ["claude"] };
+  const chunk = { id: null };
+  const f = macFake((_r, path) => Response.json(path.endsWith("/pane") ? pane : chunk));
+  const c = createListenerClient(f.url, "t");
+  const req = { agent: "claude" as const, conversationId: "c1", cursor: { sid: null, offset: 0, ino: 0, headLen: 0, headHash: "" }, budget: 100, lineCap: 10 };
+  expect(await c.macPane("dev-mac-notes")).toEqual(pane);
+  expect(await c.macTranscript(req)).toEqual(chunk);
+  f.srv.stop(true);
+  expect(f.seen.map((s) => [s.method, s.path, s.auth])).toEqual([
+    ["GET", "/sessions/dev-mac-notes/pane", "Bearer t"], ["POST", "/transcripts/read", "Bearer t"]]);
+  expect(f.seen[1].body).toEqual(req);
+});
+
+test("an unconfigured client refuses the four mirror and image calls with a permanent error", async () => {
+  const c = createListenerClient(undefined, undefined);
+  const calls = [
+    c.macPane("dev-mac-notes"), c.macTranscript({} as never), c.macType("dev-mac-notes", TYPE_REQ),
+    c.macInboxImage("dev-mac-notes", "a.png", new Uint8Array(1)),
+  ];
+  for (const p of calls) await expect(p).rejects.toMatchObject({ message: expect.stringContaining("not configured"), status: 400 });
+});

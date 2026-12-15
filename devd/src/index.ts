@@ -167,6 +167,10 @@ const listener: ListenerClient = {
   macEnd: (id, o) => listenerInner.macEnd(id, o),
   macChanges: (id) => listenerInner.macChanges(id),
   macCopyModeCancel: (id, n) => listenerInner.macCopyModeCancel(id, n),
+  macPane: (id) => listenerInner.macPane(id),
+  macTranscript: (r) => listenerInner.macTranscript(r),
+  macType: (id, r) => listenerInner.macType(id, r),
+  macInboxImage: (id, n, b) => listenerInner.macInboxImage(id, n, b),
   macPty: (id, n, c, r) => listenerInner.macPty(id, n, c, r),
 };
 let pushoverInner = createPushover(secrets.pushover?.token, secrets.pushover?.user);

@@ -1,5 +1,5 @@
 import type { NotifyExtra } from "./agentEvents";
-import type { MacEndResult, MacListenerError, MacProject, MacProjectsList, MacSessionsList, MacStartRequest, MacStartResult } from "../../shared/macHost";
+import type { MacEndResult, MacInboxResult, MacListenerError, MacProject, MacProjectsList, MacSessionsList, MacStartRequest, MacStartResult, MacTranscriptRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
 import { httpError, permanentError, sendWithRetry } from "./sendRetry";
 import { parseGrantDuration, type SshApprovalRow } from "./sshApprovals";
 
@@ -53,6 +53,12 @@ export interface ListenerClient {
   macEnd(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult>;
   macChanges(id: string): Promise<string[] | null>;
   macCopyModeCancel(id: string, name: string): Promise<void>;
+  /** The pane probe's answer as the listener gives it; the mirror validates the shape. */
+  macPane(id: string): Promise<unknown>;
+  /** One chunk of a conversation's transcript, as the listener gives it; the mirror validates the shape. */
+  macTranscript(req: MacTranscriptRequest): Promise<unknown>;
+  macType(id: string, req: MacTypeRequest): Promise<MacTypeResult>;
+  macInboxImage(id: string, name: string, bytes: Uint8Array): Promise<MacInboxResult>;
   /** WebSocket target for the session's tmux pane; null when the listener is not configured. */
   macPty(id: string, name: string, cols: number, rows: number): { url: string; headers: Record<string, string> } | null;
 }
@@ -82,8 +88,8 @@ export function createListenerClient(url: string | undefined, token: string | un
     if (!base || !token) throw permanentError("listener is not configured (DEVD_LISTENER_URL / secrets.listenerToken)");
     const res = await fetch(`${base}${path}`, {
       method,
-      headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": body instanceof Uint8Array ? "application/octet-stream" : "application/json" }) },
+      ...(body === undefined ? {} : { body: body instanceof Uint8Array ? new Blob([new Uint8Array(body)]) : JSON.stringify(body) }),
       signal: AbortSignal.timeout(tmo),
     });
     if (!res.ok) {
@@ -102,6 +108,10 @@ export function createListenerClient(url: string | undefined, token: string | un
     macEnd: (id, o) => call("POST", `/sessions/${encodeURIComponent(id)}/end`, o, 60_000),
     macChanges: async (id) => (await call<{ files: string[] | null }>("GET", `/sessions/${encodeURIComponent(id)}/changes`, undefined, 15_000)).files,
     macCopyModeCancel: (id, name) => call("POST", `/sessions/${encodeURIComponent(id)}/copy-mode-cancel`, { name }, timeoutMs),
+    macPane: (id) => call("GET", `/sessions/${encodeURIComponent(id)}/pane`, undefined, 12_000),
+    macTranscript: (req) => call("POST", "/transcripts/read", req, 15_000),
+    macType: (id, req) => call("POST", `/sessions/${encodeURIComponent(id)}/type`, req, 17_000),
+    macInboxImage: (id, name, bytes) => call("POST", `/sessions/${encodeURIComponent(id)}/inbox/${encodeURIComponent(name)}`, bytes, 30_000),
     macPty(id, name, cols, rows) {
       if (!base || !token) return null;
       const q = new URLSearchParams({ name, cols: String(cols), rows: String(rows) });

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { macTmuxName, type MacAgent, type MacEndResult, type MacProject, type MacProjectsList, type MacStartRequest, type MacStartResult } from "../../shared/macHost";
+import { macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacProject, type MacProjectsList, type MacStartRequest, type MacStartResult, type MacTranscriptRequest, type MacTypeRequest, type MacTypeResult } from "../../shared/macHost";
 import { listSessions, updateSession } from "./db";
 import { isPlaneServer, macClaudeMcpConfig, macCodexMcpOverrides, macMcpServers, PLANE_DELETE_TOOLS } from "./claudeSetup";
 import { ListenerError, type ListenerClient } from "./listener";
@@ -183,6 +183,18 @@ export class MacHost implements MacOps {
   end(id: string, o: { force: boolean; keepWorktree: boolean }): Promise<MacEndResult> { return this.call(() => this.d.listener.macEnd(id, o)); }
 
   changes(id: string): Promise<string[] | null> { return this.call(() => this.d.listener.macChanges(id)); }
+
+  /** The chat mirror's and the composer's calls: refused with the reason while the Mac is known offline, before any request. */
+  async pane(id: string): Promise<unknown> { this.requireOnline(); return this.call(() => this.d.listener.macPane(id)); }
+
+  async transcript(req: MacTranscriptRequest): Promise<unknown> { this.requireOnline(); return this.call(() => this.d.listener.macTranscript(req)); }
+
+  async type(id: string, req: MacTypeRequest): Promise<MacTypeResult> { this.requireOnline(); return this.call(() => this.d.listener.macType(id, req)); }
+
+  async inboxImage(id: string, name: string, bytes: Uint8Array): Promise<MacInboxResult> {
+    this.requireOnline();
+    return this.call(() => this.d.listener.macInboxImage(id, name, bytes));
+  }
 
   projects(): Promise<MacProjectsList> { return this.call(() => this.d.listener.macProjects()); }
 
