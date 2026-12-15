@@ -71,7 +71,7 @@ test("a Mac Claude session switches through the listener and moves its mac lease
 
 test("a listener refusal leaves the lease as it was and reaches the caller", async () => {
   const { db, mac, deps } = setup();
-  mac.error = new ListenerError(409, "Claude is busy; switch when it is idle", "agent-busy");
+  mac.error = new ListenerError(409, "Claude is busy; switch when it is idle", "agent-busy", undefined, "acc1");
   await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toMatchObject({ code: "agent-busy", status: 409 });
   expect(leaseHistory(db, "mac", MAC.id)).toHaveLength(1);
   expect(leaseHistory(db, "mac", MAC.id)[0]).toMatchObject({ account_id: "acc1", released_at: null });
@@ -277,7 +277,7 @@ test("MacHost.switchAccount: a network failure is MacOfflineError, a listener re
   const listener = (host as unknown as { d: { listener: Record<string, unknown> } }).d.listener;
   listener.macSwitchAccount = async () => { throw new Error("The operation timed out."); };
   await expect(host.switchAccount(MAC, "acc2", "Second")).rejects.toMatchObject({ code: "mac-offline", message: "the Mac is offline: The operation timed out." });
-  const refusal = new ListenerError(409, "busy", "agent-busy");
+  const refusal = new ListenerError(409, "busy", "agent-busy", undefined, "acc1");
   listener.macSwitchAccount = async () => { throw refusal; };
   await expect(host.switchAccount(MAC, "acc2", "Second")).rejects.toBe(refusal);
 });
