@@ -11,13 +11,12 @@
 // The mapped events go into a ThreadStore of its own (`_mirrors/<id>.sqlite`), so the snapshot, paging and SSE replay
 // work exactly like a chat thread's. Polling runs only while a client watches (SSE) and on the session's hook events.
 // Transcript content never goes to logs.
-import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, read as readFd, readdirSync, readSync } from "node:fs";
-import { promisify } from "node:util";
-import { createHash } from "node:crypto";
+import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { MirrorInfo, MirrorSendError } from "../../shared/mirror";
 import { MIRROR_LOCATE, MIRROR_SEND } from "../../shared/mirrorProbes";
 import type { BridgeEvent, LoggedEvent } from "../../shared/thread";
+import { CHUNK_BYTES, HEAD_BYTES, headHash, LINE_CAP, readChunk, rewritten, type Chunk } from "../../shared/transcriptChunk";
 import { AGENT_RUNTIMES, AGENTS } from "./agents";
 import { CODEX_PROFILE_ROOT } from "./codexAccountProfiles";
 import { CODEX_CHUNK_BYTES, CODEX_LINE_CAP, mapCodexLines, MIRROR_CODEX_READ, newCodexMapState, parseCodexRead, type CodexMapState } from "./codexMirror";
@@ -35,17 +34,14 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const POLL_MS = 2_000;
 /** A sent message that has not shown up in the transcript by then gets a warn notice. */
 export const SEEN_TIMEOUT_MS = 15_000;
-/** Bytes read per chunk; a backlog is read chunk by chunk within one poll. */
-export const CHUNK_BYTES = 8 * 1024 * 1024;
-/** A transcript line longer than this is skipped unparsed (a huge tool result); its tool then stays open. */
-export const LINE_CAP = 16 * 1024 * 1024;
 const OUTPUT_CHARS = 16 * 1024;
 const INPUT_STRING_CHARS = 4_000;
-const HEAD_BYTES = 256;
 export const MAX_MESSAGE_CHARS = 100_000;
 
 // The in-container probes live in shared/ with the Mac ones the listener runs.
 export { MIRROR_LOCATE, MIRROR_SEND };
+// The chunk read lives in shared/, where the listener reads a Mac session's transcript with it too.
+export { CHUNK_BYTES, LINE_CAP, readChunk, type Chunk };
 
 /** What the pane runs, from MIRROR_LOCATE's output. */
 export type PaneAgent =
@@ -115,46 +111,6 @@ export function codexHomeAllowed(home: string): boolean {
 }
 
 const runtimeLabel = (runtime: string): string => Object.values(AGENTS).find((a) => a.runtime === runtime)?.label ?? runtime;
-
-// ── Reading the transcript ───────────────────────────────────────────────────────────
-
-const readFdAsync = promisify(readFd);
-
-export interface Chunk { lines: string[]; next: number; skipped: number }
-
-/** Complete lines from `offset` (at most `budget` bytes, or one line up to `lineCap`); an unfinished last line is left
- *  for the next read. A line longer than `lineCap` is skipped unparsed (`skipped` counts them). */
-export async function readChunk(fd: number, offset: number, size: number, budget = CHUNK_BYTES, lineCap = LINE_CAP): Promise<Chunk> {
-  // Async (the thread pool reads it): a transcript never mirrored before is read whole before an end.
-  const read = async (at: number, n: number): Promise<Buffer> => {
-    const b = Buffer.alloc(n);
-    const { bytesRead } = await readFdAsync(fd, b, 0, n, at);
-    return b.subarray(0, bytesRead);
-  };
-  if (offset >= size) return { lines: [], next: offset, skipped: 0 };
-  let buf = await read(offset, Math.min(size - offset, budget));
-  let nl = buf.lastIndexOf(0x0a);
-  if (nl === -1) {
-    // One line longer than the budget: read it whole while it fits the cap.
-    if (size - offset <= budget) return { lines: [], next: offset, skipped: 0 }; // still being written
-    buf = await read(offset, Math.min(size - offset, lineCap + 1));
-    nl = buf.indexOf(0x0a);
-    if (nl === -1) {
-      if (buf.length <= lineCap) return { lines: [], next: offset, skipped: 0 }; // still being written
-      // Over the cap: find its end without keeping it.
-      let at = offset + buf.length;
-      while (at < size) {
-        const part = await read(at, Math.min(size - at, 1024 * 1024));
-        const i = part.indexOf(0x0a);
-        if (i !== -1) return { lines: [], next: at + i + 1, skipped: 1 };
-        at += part.length;
-      }
-      return { lines: [], next: offset, skipped: 0 }; // its end is not written yet
-    }
-  }
-  const lines = buf.subarray(0, nl).toString("utf8").split("\n").filter((l) => l.trim() !== "");
-  return { lines, next: offset + nl + 1, skipped: 0 };
-}
 
 // ── Mapping Claude's transcript onto thread events ───────────────────────────────────
 
@@ -805,12 +761,7 @@ export class TranscriptMirror {
     try {
       const st = fstatSync(fd);
       if (!st.isFile()) throw new Error("the transcript is not a regular file");
-      const head = (n: number) => {
-        const b = Buffer.alloc(n);
-        readSync(fd, b, 0, n, 0);
-        return createHash("sha256").update(b).digest("hex");
-      };
-      if (cur.offset > 0 && (st.ino !== cur.ino || st.size < cur.offset || head(cur.headLen) !== cur.headHash)) {
+      if (rewritten(st, cur, fd)) {
         closeOpenRun();
         pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
         cur = { ...cur, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
@@ -818,7 +769,7 @@ export class TranscriptMirror {
       cur.ino = st.ino;
       if (cur.headLen < HEAD_BYTES && st.size > cur.headLen) {
         cur.headLen = Math.min(HEAD_BYTES, st.size);
-        cur.headHash = head(cur.headLen);
+        cur.headHash = headHash(fd, cur.headLen);
       }
       for (;;) {
         const chunk = await readChunk(fd, cur.offset, st.size);

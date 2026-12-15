@@ -19,6 +19,7 @@
 // with a `UserMessage` item (older versions: `event_msg user_message`), a second one inside a running turn is a steer.
 // `response_item` carries the model's side: `message` (role assistant; the user/developer ones are model input with
 // injected context), `function_call`/`custom_tool_call` and their `*_output`, `reasoning` (dropped).
+import type { MacTranscriptChunk } from "../../shared/macHost";
 import type { BridgeEvent } from "../../shared/thread";
 import { clipInput, clipOutput, type MapState, type Mapped } from "./transcriptMirror";
 
@@ -30,9 +31,8 @@ export const CODEX_LINE_CAP = 4 * 1024 * 1024;
 // The rollout read lives in shared/, where the listener runs it on the Mac too.
 export { MIRROR_CODEX_READ } from "../../shared/mirrorProbes";
 
-export type CodexRead =
-  | { id: null }
-  | { id: string; ino: number; size: number; headLen: number; headHash: string; next: number; skipped: number; rewritten: boolean; lines: string[] };
+// The listener answers a Mac session's read with the same object, so the type has one home.
+export type CodexRead = MacTranscriptChunk;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 

@@ -1,10 +1,10 @@
-export type Runner = (cmd: string[], o?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
+export type Runner = (cmd: string[], o?: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; stdin?: string }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 export const realRunner: Runner = async (cmd, o) => {
   const p = Bun.spawn(cmd, {
     cwd: o?.cwd,
     env: { ...process.env, ...o?.env },
-    stdin: "ignore",
+    stdin: o?.stdin === undefined ? "ignore" : Buffer.from(o.stdin),
     stdout: "pipe",
     stderr: "pipe",
     timeout: o?.timeoutMs,

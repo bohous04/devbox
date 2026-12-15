@@ -27,6 +27,20 @@ Log: `/tmp/devbox-listener.log` · Health: `curl http://<host>:7777/health`
 A failed start undoes every step. `GET /sessions` lists the running `dev-*` tmux sessions. Both need
 the token. Setup (config keys, one login per pool account): [docs/mac.md](../docs/mac.md#8-mac-sessions).
 
+The Chat view of a Mac session (devd's tmux mirror), all with the token:
+
+- `GET /sessions/<id>/pane`: the pane probe's output (which agent process runs in the pane, its
+  conversation).
+- `POST /sessions/<id>/type`: types a message into the pane when it still runs the process devd
+  expects; answers `{ok: true}` or `{error}` with the reason nothing was typed.
+- `POST /transcripts/read`: complete lines of a conversation's transcript from devd's cursor. Claude's
+  is looked up by conversation id under `claudeProjectsDir`, Codex's in the account's home under
+  `codexPoolDir`.
+
+Errors are `{error, code}`: 400 `bad-request`, 404 `no-session` / `no-profile`, 409
+`transcript-ambiguous`, 502 `probe-failed` (the probe failed or timed out; for a type, whether the
+text reached the terminal is unknown).
+
 ## SMB automount
 
 `install.ts` also installs the LaunchAgent `cz.devbox.smbmount` (`install/mount-devbox.sh`).

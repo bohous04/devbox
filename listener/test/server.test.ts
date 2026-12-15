@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { loadListenerConfig } from "../src/config";
 import { createListener, allowedPreviewUrl } from "../src/server";
 import { MacHostError } from "../src/git";
+import type { MacMirror } from "../src/macMirror";
 import type { MacSessionHost } from "../src/macSessions";
 import type { Actions } from "../src/actions";
 import type { SshApprovalAnswer, SshApprovalReq } from "../src/sshPrompt";
@@ -412,4 +413,62 @@ test("end, changes and copy-mode-cancel routes", async () => {
 
   const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); } });
   expect((await off.fetch(new Request("http://l/sessions/dev-x/end", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+});
+
+test("GET /sessions/:id/pane, POST /sessions/:id/type and POST /transcripts/read need the token and answer MacHostError as {error, code}", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const calls: unknown[] = [];
+  const mirror = {
+    pane: async (id: string) => {
+      calls.push(["pane", id]);
+      if (id === "dev-gone") throw new MacHostError(404, "no-session", "dev-gone is not a Mac session on this Mac");
+      return { pane: null, procs: [], claude: {}, codex: {} };
+    },
+    type: async (id: string, req: unknown) => {
+      calls.push(["type", id, req]);
+      if (id === "dev-gone") throw new MacHostError(404, "no-session", "dev-gone is not a Mac session on this Mac");
+      return { error: "terminal-has-draft" };
+    },
+    transcript: async (req: unknown) => {
+      calls.push(["transcript", req]);
+      if ((req as { agent?: string } | null)?.agent === "codex") throw new MacHostError(404, "no-profile", "acc9 has no Codex profile on this Mac");
+      return { id: null };
+    },
+  } as unknown as MacMirror;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); }, mirror });
+  const get = (path: string, headers: Record<string, string> = auth) => app.fetch(new Request(`http://l${path}`, { headers }));
+  const post = (path: string, body: unknown, headers: Record<string, string> = auth) =>
+    app.fetch(new Request(`http://l${path}`, { method: "POST", headers, body: JSON.stringify(body) }));
+
+  expect((await get("/sessions/dev-x/pane", {})).status).toBe(401);
+  expect((await post("/sessions/dev-x/type", { text: "hi" }, {})).status).toBe(401);
+  expect((await post("/transcripts/read", { agent: "claude" }, {})).status).toBe(401);
+  expect(calls).toEqual([]);
+
+  const pane = await get("/sessions/dev-x/pane");
+  expect(pane.status).toBe(200);
+  expect(await pane.json()).toEqual({ pane: null, procs: [], claude: {}, codex: {} });
+  const gone = await get("/sessions/dev-gone/pane");
+  expect(gone.status).toBe(404);
+  expect(await gone.json()).toEqual({ error: "dev-gone is not a Mac session on this Mac", code: "no-session" });
+
+  const typed = await post("/sessions/dev-x/type", { text: "hi" });
+  expect(typed.status).toBe(200);
+  expect(await typed.json()).toEqual({ error: "terminal-has-draft" });
+  expect(calls.at(-1)).toEqual(["type", "dev-x", { text: "hi" }]);
+  expect((await post("/sessions/dev-gone/type", { text: "hi" })).status).toBe(404);
+
+  const read = await post("/transcripts/read", { agent: "claude" });
+  expect(read.status).toBe(200);
+  expect(await read.json()).toEqual({ id: null });
+  expect(calls.at(-1)).toEqual(["transcript", { agent: "claude" }]);
+  const noProfile = await post("/transcripts/read", { agent: "codex" });
+  expect(noProfile.status).toBe(404);
+  expect(await noProfile.json()).toEqual({ error: "acc9 has no Codex profile on this Mac", code: "no-profile" });
+
+  // Without the mirror, the routes say the listener is not configured for Mac sessions.
+  const off = createListener(cfg, {} as Actions, { run: async () => { throw new Error("nothing must run"); } });
+  expect((await off.fetch(new Request("http://l/sessions/dev-x/pane", { headers: auth }))).status).toBe(503);
+  expect((await off.fetch(new Request("http://l/sessions/dev-x/type", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
+  expect((await off.fetch(new Request("http://l/transcripts/read", { method: "POST", headers: auth, body: "{}" }))).status).toBe(503);
 });

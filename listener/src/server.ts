@@ -3,11 +3,12 @@ import type { DbRequestReq } from "./dbPrompt";
 import { mapPath, type Actions, type NotifySession } from "./actions";
 import type { ListenerConfig } from "./config";
 import { MacHostError, type Runner } from "./git";
+import type { MacMirror } from "./macMirror";
 import type { ptyHandlers } from "./macPty";
 import type { MacSessionHost } from "./macSessions";
 import { createProject, ensureClone, listProjects } from "./projects";
 import type { SshApprovalReq } from "./sshPrompt";
-import type { MacStartRequest } from "../../shared/macHost";
+import type { MacStartRequest, MacTranscriptRequest, MacTypeRequest } from "../../shared/macHost";
 
 // Allowed target for /open-url: only http(s) to a tailnet/private/loopback host
 // (the devbox tailscale IP is in CGNAT 100.64.0.0/10). Blocks file:, javascript:
@@ -50,8 +51,10 @@ export interface RequestSource { requestIP?(req: Request): { address: string } |
 const SESSION_CHANGES = /^\/sessions\/([A-Za-z0-9_-]+)\/changes$/;
 const SESSION_PTY = /^\/sessions\/([A-Za-z0-9_-]+)\/pty$/;
 const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel)$/;
+const SESSION_PANE = /^\/sessions\/([A-Za-z0-9_-]+)\/pane$/;
+const SESSION_TYPE = /^\/sessions\/([A-Za-z0-9_-]+)\/type$/;
 
-export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers> }
+export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers>; mirror?: MacMirror }
 
 // Bun wants the fetch handler to return nothing once the socket is upgraded; callers see Response.
 const UPGRADED = undefined as unknown as Response;
@@ -117,6 +120,11 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
           if (!server?.upgrade) return Response.json({ error: "websocket upgrade is not available", code: "upgrade-failed" }, { status: 426 });
           try { return (await mac.pty.upgrade(req, { upgrade: (r, o) => server.upgrade!(r, o) }, pty[1]!)) ?? UPGRADED; } catch (e) { return macError(e); }
         }
+        const pane = url.pathname.match(SESSION_PANE);
+        if (pane) {
+          if (!mac?.mirror) return notConfigured();
+          try { return Response.json(await mac.mirror.pane(pane[1]!)); } catch (e) { return macError(e); }
+        }
         if (!mac?.sessions) return notConfigured();
         const changes = url.pathname.match(SESSION_CHANGES);
         try {
@@ -151,6 +159,14 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
           server?.timeout?.(req, 0); // the fetch and worktree checkout can outlast Bun's idle timeout
           // req.signal fires when devd stops waiting; the start then rolls back instead of leaving an agent nobody recorded.
           return Response.json(await mac.sessions.start(body as unknown as MacStartRequest, req.signal), { status: 201 });
+        } catch (e) { return macError(e); }
+      }
+      const typeInto = url.pathname.match(SESSION_TYPE);
+      if (typeInto || url.pathname === "/transcripts/read") {
+        if (!mac?.mirror) return notConfigured();
+        try {
+          if (typeInto) return Response.json(await mac.mirror.type(typeInto[1]!, body as unknown as MacTypeRequest));
+          return Response.json(await mac.mirror.transcript(body as unknown as MacTranscriptRequest));
         } catch (e) { return macError(e); }
       }
       const sessionAction = url.pathname.match(SESSION_ACTION);
