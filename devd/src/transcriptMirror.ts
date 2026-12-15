@@ -8,22 +8,29 @@
 // its own status (idle/busy/waiting); `procStart` rules out a file of another process with the same pid (the
 // directory is shared by all containers). One `docker exec` per poll reads that, plus the pane's process tree.
 //
+// A Mac session (host "mac") runs in a tmux pane on the owner's Mac: the listener runs the pane probe and reads the
+// transcript there (MacMirrorOps), devd names only the session, account and conversation.
+//
 // The mapped events go into a ThreadStore of its own (`_mirrors/<id>.sqlite`), so the snapshot, paging and SSE replay
 // work exactly like a chat thread's. Polling runs only while a client watches (SSE) and on the session's hook events.
 // Transcript content never goes to logs.
 import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import type { MacTranscriptRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
 import type { MirrorInfo, MirrorSendError } from "../../shared/mirror";
 import { MIRROR_LOCATE, MIRROR_SEND } from "../../shared/mirrorProbes";
 import type { BridgeEvent, LoggedEvent } from "../../shared/thread";
 import { CHUNK_BYTES, HEAD_BYTES, headHash, LINE_CAP, readChunk, rewritten, type Chunk } from "../../shared/transcriptChunk";
 import { AGENT_RUNTIMES, AGENTS } from "./agents";
 import { CODEX_PROFILE_ROOT } from "./codexAccountProfiles";
-import { CODEX_CHUNK_BYTES, CODEX_LINE_CAP, mapCodexLines, MIRROR_CODEX_READ, newCodexMapState, parseCodexRead, type CodexMapState } from "./codexMirror";
+import { CODEX_CHUNK_BYTES, CODEX_LINE_CAP, codexReadFrom, mapCodexLines, MIRROR_CODEX_READ, newCodexMapState, parseCodexRead, type CodexMapState, type CodexRead } from "./codexMirror";
 import type { AgentLiveSnapshot } from "./agentEvents";
 import { agentProcsUnder, type ExecResult, type Proc } from "./ccUpkeep";
 import { getSession, type SessionRow } from "./db";
 import type { EventBus } from "./eventBus";
+import { ListenerError } from "./listener";
+import { isMacSession } from "./macGate";
+import { MacUnavailableError } from "./macHost";
 import { withDir } from "./noFollowFs";
 import { storedRuntime } from "./sessions";
 import { ThreadStore } from "./threadStore";
@@ -69,6 +76,15 @@ export function codexTitleThread(title: string): string | null {
 export function parseLocate(stdout: string): PaneAgent | null {
   let raw: unknown;
   try { raw = JSON.parse(stdout); } catch { return null; }
+  return locateFrom(raw, codexHomeAllowed);
+}
+
+/** On the Mac a Codex pane's `home` is its account id (the listener's probe names the session's account). */
+const MAC_ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** null when `raw` is not what MIRROR_LOCATE (or MAC_MIRROR_LOCATE) prints. A Codex `home` that `homeOk` refuses is
+ *  never read (null). */
+export function locateFrom(raw: unknown, homeOk: (home: string) => boolean): PaneAgent | null {
   if (typeof raw !== "object" || raw === null) return null;
   const o = raw as { pane?: unknown; procs?: unknown; claude?: unknown; codex?: unknown };
   if (o.pane === null) return { kind: "no-pane" };
@@ -86,7 +102,7 @@ export function parseLocate(stdout: string): PaneAgent | null {
   if (!nearest) return { kind: "no-agent", inMode: pane.inMode };
   if (nearest.comm === "codex") {
     const info = (o.codex as Record<string, { home?: unknown; open?: unknown }>)[String(nearest.pid)];
-    const home = typeof info?.home === "string" && codexHomeAllowed(info.home) ? info.home : null;
+    const home = typeof info?.home === "string" && homeOk(info.home) ? info.home : null;
     const open = Array.isArray(info?.open) ? info.open.filter((t): t is string => typeof t === "string" && UUID.test(t)) : [];
     const titleThread = typeof pane.title === "string" ? codexTitleThread(pane.title) : null;
     return { kind: "codex", pid: nearest.pid, start: starts.get(nearest.pid)!, inMode: pane.inMode, home, open, titleThread };
@@ -282,6 +298,17 @@ export const SEND_MESSAGES: Record<MirrorSendError, string> = {
 /** The lock while the title names another Codex thread than the one mirrored. */
 const CODEX_MOVED = "The terminal is on another Codex conversation than this chat shows (after /new or /resume). Send its first prompt in the terminal and the chat follows, or use the terminal.";
 
+/** What the mirror asks of the owner's Mac for a Mac session (MacHost): each call refuses with its reason. */
+export interface MacMirrorOps {
+  /** Throws MacOfflineError / MacUnavailableError. */
+  requireOnline(): void;
+  /** MAC_MIRROR_LOCATE's output for the session's pane. */
+  pane(id: string): Promise<unknown>;
+  /** A MacTranscriptChunk, unchecked. */
+  transcript(req: MacTranscriptRequest): Promise<unknown>;
+  type(id: string, req: MacTypeRequest): Promise<MacTypeResult>;
+}
+
 export interface MirrorDeps {
   db: Parameters<typeof getSession>[0];
   root: string;
@@ -297,6 +324,8 @@ export interface MirrorDeps {
   log?: (msg: string) => void;
   /** How long the last read before an end may take (FINAL_READ_MS); tests shorten it. */
   finalReadMs?: number;
+  /** Mac sessions' pane and transcript; unset while Mac sessions are not configured. */
+  mac?: MacMirrorOps;
 }
 
 /** The last read before an end reads a Codex backlog to its end, not CODEX_TICK_CHUNKS of it, but for at most this
@@ -337,8 +366,16 @@ export class TranscriptMirror {
   private cutShort = new Set<string>();
   /** Sessions whose final live read could not reach the pane (finalRefresh), for the read after the stop (finalTail). */
   private finalLocateFailed = new Set<string>();
+  /** Mac sessions whose pane the last refresh could not read: why (the Mac offline, a refused probe), which the
+   *  composer's lock shows. */
+  private macPaneFailed = new Map<string, string>();
 
   constructor(private d: MirrorDeps) {}
+
+  private mac(): MacMirrorOps {
+    if (!this.d.mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
+    return this.d.mac;
+  }
 
   private ending(id: string): boolean { return this.d.isEnding(id) && !this.finalizing.has(id); }
 
@@ -515,13 +552,28 @@ export class TranscriptMirror {
     this.infos.delete(id);
     this.panes.delete(id);
     this.codexWatch.delete(id);
+    this.macPaneFailed.delete(id);
     this.pending.delete(id);
   }
 
   private async locate(s: SessionRow): Promise<PaneAgent | null> {
+    if (isMacSession(s)) return this.locateMac(s.id);
     const r = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_LOCATE, MIRROR_PANE], 10_000);
     if (r.code !== 0 || r.timedOut) return null;
     return parseLocate(r.stdout);
+  }
+
+  /** null when the Mac's pane could not be read; the reason is kept for the info. */
+  private async locateMac(id: string): Promise<PaneAgent | null> {
+    let pane: PaneAgent | null;
+    try { pane = locateFrom(await this.mac().pane(id), (home) => MAC_ACCOUNT_ID.test(home)); }
+    catch (e) {
+      this.macPaneFailed.set(id, (e as Error).message);
+      return null;
+    }
+    if (pane === null) this.macPaneFailed.set(id, "the Mac's pane probe gave an unreadable answer");
+    else this.macPaneFailed.delete(id);
+    return pane;
   }
 
   private setInfo(id: string, info: MirrorInfo) {
@@ -534,7 +586,10 @@ export class TranscriptMirror {
   private infoFor(id: string, pane: PaneAgent | null, codex: CodexState | null = null): MirrorInfo {
     const base = { conversationId: null, activity: null, terminalPrompt: null } as const;
     const block = (code: MirrorSendError, message = SEND_MESSAGES[code]) => ({ code, message });
-    if (pane === null || pane.kind === "no-pane") return { ...base, state: "no-pane", agent: null, sendBlock: block("agent-not-running", "The terminal is not running.") };
+    if (pane === null || pane.kind === "no-pane") {
+      const failed = pane === null ? this.macPaneFailed.get(id) : undefined;
+      return { ...base, state: "no-pane", agent: null, sendBlock: block("agent-not-running", failed ?? "The terminal is not running.") };
+    }
     if (pane.kind === "no-agent") return { ...base, state: "agent-exited", agent: null, sendBlock: block("agent-not-running") };
     if (pane.kind === "other") {
       const label = runtimeLabel(pane.runtime);
@@ -585,13 +640,15 @@ export class TranscriptMirror {
     const gen = this.gen(id);
     const current = () => gen === this.gen(id) && !this.ending(id);
     const reachable = s.status === "running";
+    // A stopped Mac row is not asked: a reason from before does not describe it.
+    if (!reachable) this.macPaneFailed.delete(id);
     const pane = reachable ? await this.locate(s) : null;
     if (!current()) return;
     // A final read that could not ask the pane (a failed or timed-out exec) is no proof the pane is gone: what it shows
     // is unknown, so the transcript is not complete and the read after the stop does not trust the cursor either.
     // A container docker reports exited (the backup stopped it; the row says running until the end is done) certainly
-    // has no pane: nothing is unknown there.
-    if (reachable && pane === null && this.finalizing.has(id) && await this.d.containerState(s.container) !== "exited") {
+    // has no pane: nothing is unknown there. A Mac session has no container: a Mac that did not answer is unknown.
+    if (reachable && pane === null && this.finalizing.has(id) && (isMacSession(s) || await this.d.containerState(s.container) !== "exited")) {
       this.cutShort.add(id);
       this.finalLocateFailed.add(id);
       this.log(`mirror ${id}: the final read could not reach the pane`);
@@ -606,7 +663,10 @@ export class TranscriptMirror {
       this.panes.set(id, pane);
     } else {
       this.setInfo(id, this.infoFor(id, pane));
-      if (pane?.kind === "claude" && pane.sid !== null) await this.read(id, pane.sid, pane.status === "idle", current);
+      if (pane?.kind === "claude" && pane.sid !== null) {
+        if (isMacSession(s)) await this.readRemote(id, pane.sid, pane.status === "idle", current);
+        else await this.read(id, pane.sid, pane.status === "idle", current);
+      }
       if (!current()) return;
       this.panes.set(id, pane);
     }
@@ -658,7 +718,8 @@ export class TranscriptMirror {
   }
 
   /** Reads the pane's Codex rollout from where the cursor stopped, inside the container (the account volume is not
-   *  devd's to read), at most CODEX_TICK_CHUNKS chunks per refresh. null when it could not be read. */
+   *  devd's to read) or through the listener for a Mac session, at most CODEX_TICK_CHUNKS chunks per refresh. null when
+   *  it could not be read. On the Mac `pane.home` is the account id. */
   private async readCodex(id: string, s: SessionRow, pane: Extract<PaneAgent, { kind: "codex" }>, current: () => boolean): Promise<CodexState | null> {
     const store = this.store(id);
     const saved = store.mirrorCursor();
@@ -672,17 +733,29 @@ export class TranscriptMirror {
     if (pane.home === null || thread === null) return { thread: null, busy: false };
     const proc = `${pane.pid}:${pane.start}`;
     const final = this.finalizing.has(id);
+    const mac = isMacSession(s);
     const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
     for (let chunk = 1; ; chunk++) {
-      const r = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_CODEX_READ, pane.home, thread,
-        JSON.stringify({ sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash, home: cur.home }),
-        String(CODEX_CHUNK_BYTES), String(CODEX_LINE_CAP)], 10_000);
-      if (!current()) return null;
-      const out = r.code === 0 && !r.timedOut ? parseCodexRead(r.stdout) : null;
-      if (out === null) {
-        this.log(`mirror ${id}: the Codex rollout could not be read`);
-        if (final) this.cutShort.add(id);
-        return null;
+      let out: CodexRead | null;
+      if (mac) {
+        const got = await this.macCodexChunk(id, store, pane.home, thread, cur);
+        if (!current()) return null;
+        ({ out, cur } = got);
+        if (out === null) {
+          if (final) this.cutShort.add(id);
+          return null;
+        }
+      } else {
+        const r = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_CODEX_READ, pane.home, thread,
+          JSON.stringify({ sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash, home: cur.home }),
+          String(CODEX_CHUNK_BYTES), String(CODEX_LINE_CAP)], 10_000);
+        if (!current()) return null;
+        out = r.code === 0 && !r.timedOut ? parseCodexRead(r.stdout) : null;
+        if (out === null) {
+          this.log(`mirror ${id}: the Codex rollout could not be read`);
+          if (final) this.cutShort.add(id);
+          return null;
+        }
       }
       if (out.id === null) return { thread: null, busy: false };
       const pre: BridgeEvent[] = [];
@@ -690,7 +763,7 @@ export class TranscriptMirror {
         if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
       };
       const from = cur.sid === out.id && !out.rewritten ? cur.offset : 0;
-      const account = codexAccountOf(pane.home);
+      const account = mac ? pane.home : codexAccountOf(pane.home);
       if (cur.sid !== out.id) {
         if (cur.sid !== null) { closeOpenRun(); pre.push({ type: "bridge.notice", text: "New conversation" }); }
         pre.push({ type: "thread.native", harness: "codex", nativeThreadId: out.id, account, model: null });
@@ -732,6 +805,92 @@ export class TranscriptMirror {
         return { thread: out.id, busy: map.turn !== null };
       }
       if (!current()) return null;
+    }
+  }
+
+  /** One chunk of a Mac session's Codex rollout through the listener; `out` null: it could not be read (logged with
+   *  why). The listener refuses a cursor whose home is an account no longer on the Mac (removed from the pool): the
+   *  cursor then forgets that home, which reads on as from another home (an account switch), once. */
+  private async macCodexChunk(id: string, store: ThreadStore, account: string, thread: string, cur: Cursor): Promise<{ out: CodexRead | null; cur: Cursor }> {
+    for (;;) {
+      const cursor = { sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash, ...(cur.home === undefined ? {} : { home: cur.home }) };
+      let answer: unknown;
+      try {
+        answer = await this.mac().transcript({ agent: "codex", accountId: account, conversationId: thread, cursor, budget: CODEX_CHUNK_BYTES, lineCap: CODEX_LINE_CAP });
+      } catch (e) {
+        if (e instanceof ListenerError && e.code === "no-profile" && cur.home !== undefined && cur.home !== account) {
+          this.log(`mirror ${id}: ${e.message}; the rollout is read on from account ${account}`);
+          const { home: _gone, ...rest } = cur;
+          cur = rest;
+          store.applyBatch([], JSON.stringify(cur));
+          continue;
+        }
+        this.log(`mirror ${id}: the Codex rollout could not be read: ${(e as Error).message}`);
+        return { out: null, cur };
+      }
+      const out = codexReadFrom(answer);
+      if (out === null) this.log(`mirror ${id}: the Codex rollout could not be read: the listener's answer is not a rollout chunk`);
+      return { out, cur };
+    }
+  }
+
+  /** A Mac session's `<sid>.jsonl` through the listener, from where the cursor stopped: the same events as read(),
+   *  at most CODEX_TICK_CHUNKS chunks per refresh (each one a request to the Mac), and to the end on the last read
+   *  before an end, within finalReadMs. A chunk that cannot be read throws. */
+  private async readRemote(id: string, sid: string, idle: boolean, current: () => boolean): Promise<void> {
+    const mac = this.mac();
+    const store = this.store(id);
+    const saved = store.mirrorCursor();
+    let cur: Cursor = saved ? JSON.parse(saved) as Cursor : { sid: null, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+    const pre: BridgeEvent[] = [];
+    const closeOpenRun = () => {
+      if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
+    };
+    if (cur.sid !== sid) {
+      if (cur.sid !== null) { closeOpenRun(); pre.push({ type: "bridge.notice", text: "New conversation" }); }
+      pre.push({ type: "thread.native", harness: "claude", nativeThreadId: sid, account: null, model: null });
+      cur = { sid, ino: 0, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+    }
+    const final = this.finalizing.has(id);
+    const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
+    for (let chunk = 1; ; chunk++) {
+      const answer = await mac.transcript({ agent: "claude", conversationId: sid,
+        cursor: { sid: cur.sid, offset: cur.offset, ino: cur.ino, headLen: cur.headLen, headHash: cur.headHash }, budget: CODEX_CHUNK_BYTES, lineCap: LINE_CAP });
+      // Released or ended while it read: the store is closed.
+      if (!current()) return;
+      const out = codexReadFrom(answer);
+      if (out === null) throw new Error("the listener's answer is not a transcript chunk");
+      // Claude writes the file with the first prompt: a new conversation has none yet.
+      if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); return; }
+      if (out.id !== sid) throw new Error(`the listener answered conversation ${out.id} for ${sid}`);
+      if (out.rewritten) {
+        closeOpenRun();
+        pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
+        cur = { ...cur, offset: 0, map: { openRun: null, lastRun: null } };
+      }
+      if (out.skipped > 0) this.log(`mirror ${id}: skipped ${out.skipped} transcript line(s) over ${LINE_CAP} bytes`);
+      const mapped = mapClaudeLines(out.lines, cur.map, this.now());
+      const advanced = out.next !== cur.offset;
+      cur = { ...cur, ino: out.ino, offset: out.next, headLen: out.headLen, headHash: out.headHash };
+      if (advanced || pre.length) this.commit(id, store, pre.splice(0), mapped.events, cur);
+      this.markSeen(id, mapped.seen);
+      const atEnd = out.next >= out.size;
+      if (!advanced || atEnd) {
+        // Claude says it is idle and everything written is read: a turn whose end entry never came is over.
+        if (idle && atEnd && cur.map.openRun !== null) {
+          pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: sid, usage: null, costUsd: null });
+          cur.map.openRun = null;
+          this.commit(id, store, pre.splice(0), [], cur);
+        }
+        return;
+      }
+      // A long backlog continues on the next refresh, so one refresh stays a bounded read; the last one has no next.
+      if (!final && chunk >= CODEX_TICK_CHUNKS) return;
+      if (final && Date.now() >= deadline) {
+        this.cutShort.add(id);
+        this.log(`mirror ${id}: the last read stopped after ${chunk} chunks (${out.next} of ${out.size} bytes): the transcript is cut short`);
+        return;
+      }
     }
   }
 

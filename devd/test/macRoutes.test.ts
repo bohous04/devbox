@@ -2,11 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Hono } from "hono";
 import { createApp } from "../src/api";
 import { insertSession, type SessionRow } from "../src/db";
 import { recordEnded } from "../src/endedSessions";
-import { registerMirrorRoutes } from "../src/mirrorApi";
 import { fakeDeps } from "./helpers/apiHarness";
 
 const VPS_ROW: SessionRow = {
@@ -160,19 +158,21 @@ test("GET /api/sessions gives a Mac row no ports, skips it in the tmux probe and
   expect(probed).toEqual([[VPS_ROW.container]]);
 });
 
-test("GET /api/sessions/:id/mirror refuses a Mac session as Chat view; a VPS session is served", async () => {
+test("the Chat view of a Mac session opens only for a trusted device; a VPS session's opens from any address", async () => {
   const rows: Record<string, SessionRow> = { [MAC_ROW.id]: MAC_ROW, [VPS_ROW.id]: VPS_ROW };
   const mirror = {
     session: (id: string) => (rows[id] ? { s: rows[id] } : { error: "unknown-session" }),
     refresh: async () => {}, hasRead: () => true, info: () => ({}),
     store: () => ({ snapshotWithTopic: () => ({}) }),
   };
-  const app = new Hono();
-  registerMirrorRoutes(app, mirror as never);
+  let addr = "172.18.0.5";
+  const app = createApp(fakeDeps({ mirror: mirror as never, remoteAddr: () => addr }));
   for (const suffix of ["/mirror", "/mirror/stream", "/mirror/messages"]) {
-    const init = suffix === "/mirror/messages" ? { method: "POST", body: JSON.stringify({ text: "hi" }) } : {};
+    const init = suffix === "/mirror/messages" ? { method: "POST", body: JSON.stringify({ text: "hi" }), headers: { "content-type": "application/json" } } : {};
     const r = await app.request(`/api/sessions/${MAC_ROW.id}${suffix}`, init);
-    expect([r.status, await r.json()]).toEqual([409, { error: "Chat view is not available for Mac sessions", code: "mac-session" }]);
+    expect([r.status, await r.json()]).toEqual([403, { error: "a Mac session's chat opens only from the dashboard or a trusted device" }]);
   }
   expect((await app.request(`/api/sessions/${VPS_ROW.id}/mirror`)).status).toBe(200);
+  addr = "127.0.0.1";
+  expect((await app.request(`/api/sessions/${MAC_ROW.id}/mirror`)).status).toBe(200);
 });

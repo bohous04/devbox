@@ -38,9 +38,16 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** null when the output is not what MIRROR_CODEX_READ prints (or it refused the file). */
 export function parseCodexRead(stdout: string): CodexRead | null {
-  let o: Record<string, unknown>;
+  let o: unknown;
   try { o = JSON.parse(stdout); } catch { return null; }
-  if (typeof o !== "object" || o === null) return null;
+  return codexReadFrom(o);
+}
+
+/** null when `raw` is not what MIRROR_CODEX_READ prints: the listener's answer for a Mac session goes through it too,
+ *  since the listener checks no more than its `id`. */
+export function codexReadFrom(raw: unknown): CodexRead | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const o = raw as Record<string, unknown>;
   if (o.id === null) return { id: null };
   const num = (k: string) => typeof o[k] === "number" && Number.isSafeInteger(o[k]) && (o[k] as number) >= 0;
   if (typeof o.id !== "string" || !UUID.test(o.id) || !["ino", "size", "headLen", "next", "skipped"].every(num)
