@@ -170,5 +170,7 @@ if [ ! -S "$SSH_AUTH_SOCK" ]; then
 fi
 echo "✓ key '$title' is available via the ssh-agent on the host (the key material is not in the container)."
 
-if [ "${#exec_args[@]}" -gt 0 ]; then exec ssh "${exec_args[@]}"; fi
-echo "Now connect: SSH_AUTH_SOCK=$SOCK ssh user@host"
+# IdentityAgent beats SSH_AUTH_SOCK, so an owner's ~/.ssh/config (e.g. `Host *` with a 1Password agent, common on a
+# Mac) would offer its own keys instead of the granted one and hit MaxAuthTries. On the command line it wins over the config.
+if [ "${#exec_args[@]}" -gt 0 ]; then exec ssh -o IdentityAgent=SSH_AUTH_SOCK "${exec_args[@]}"; fi
+echo "Now connect: SSH_AUTH_SOCK=$SOCK ssh -o IdentityAgent=SSH_AUTH_SOCK user@host"

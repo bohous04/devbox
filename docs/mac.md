@@ -308,7 +308,8 @@ the pane stays open as a login shell.
 `srv` works in Mac sessions. The key stays on the VPS; only ssh-agent protocol bytes cross the
 tailnet, relayed by the listener. The session's socket is `$SRV_AGENT_SOCK`
 (`~/.devbox/sessions/<id>/ssh-agent.sock`). `SSH_AUTH_SOCK` stays yours, so git over SSH is
-unchanged. For plain `ssh` after a grant: `SSH_AUTH_SOCK=$SRV_AGENT_SOCK ssh ...`.
+unchanged. For plain `ssh` after a grant: `SSH_AUTH_SOCK=$SRV_AGENT_SOCK ssh -o IdentityAgent=SSH_AUTH_SOCK ...`
+(the `-o` matters when `~/.ssh/config` sets `IdentityAgent`, e.g. to 1Password: that setting beats `SSH_AUTH_SOCK`).
 
 The session's `srv` comes from the listener's `session-bin` on the session's PATH. A `srv` alias
 or function in your shell config would shadow it; check with `type srv`. Sessions started before
