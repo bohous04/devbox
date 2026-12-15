@@ -81,7 +81,7 @@ export function registerEndedRoutes(app: Hono, d: EndedApiDeps): void {
 
   /** Out of the inbox for good (an ended transcript is never unsettled); it is still purged on schedule. */
   app.post("/api/ended/:id/hide", (c) => {
-    const r = row(c);
+    const r = readable(c);
     if (r instanceof Response) return r;
     if (hideEnded(d.db, r.id, d.now?.() ?? Date.now())) {
       const removed: EndedRemoved = { id: r.id, removed: true };

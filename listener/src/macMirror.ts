@@ -35,9 +35,9 @@ function probeFailed(what: string, r: { code: number; stderr: string }, more = "
   return new MacHostError(502, "probe-failed", `the ${what} exited ${r.code}${why ? `: ${why}` : ""}${more}`);
 }
 
-function parsed(what: string, stdout: string): unknown {
+function parsed(what: string, stdout: string, more = ""): unknown {
   try { return JSON.parse(stdout); }
-  catch { throw new MacHostError(502, "probe-failed", `the ${what} printed no JSON`); }
+  catch { throw new MacHostError(502, "probe-failed", `the ${what} printed no JSON${more}`); }
 }
 
 function checkType(r: MacTypeRequest): MacTypeRequest {
@@ -99,7 +99,7 @@ export class MacMirror {
       // The script may have died after the paste: whether the text reached the terminal is unknown.
       const unknown = "; whether the text reached the terminal is unknown";
       if (r.code !== 0) throw probeFailed("send probe", r, unknown);
-      const out = parsed("send probe", r.stdout);
+      const out = parsed("send probe", r.stdout, unknown);
       if (isObject(out) && out.ok === true) return { ok: true };
       if (isObject(out) && typeof out.error === "string") return { error: out.error };
       throw new MacHostError(502, "probe-failed", `the send probe printed neither ok nor an error${unknown}`);

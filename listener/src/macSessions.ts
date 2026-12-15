@@ -329,7 +329,13 @@ export class MacSessionHost {
       return;
     }
     // A link elsewhere that dangles has no realpath: it is a link to another place all the same.
-    const target = st.isSymbolicLink() ? (() => { try { return realpathSync(link); } catch { return null; } })() : null;
+    const target = st.isSymbolicLink() ? (() => {
+      try { return realpathSync(link); }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw new MacHostError(500, "fs-failed", `${link} could not be resolved: ${(e as Error).message}`);
+      }
+    })() : null;
     if (target !== null && target === realpathSync(shared)) return;
     throw new MacHostError(409, "profile-projects",
       `${link} must be a link to ${shared}, so a conversation survives an account switch: move what it holds there, then ln -s ${shared} ${link} (docs/mac.md, section 8)`);

@@ -1935,6 +1935,14 @@ export class SessionManager {
     if (!mac) throw new MacUnavailableError("Mac sessions are not configured: set DEVD_MAC_URL");
     mac.requireOnline();
     const force = opts.force ?? false;
+    // Asked before the final transcript read, which can take a minute on a long session: the end route answers 202
+    // after 20 s, and the files list of this refusal must reach the client while it still waits. Same conditions
+    // and refusals as the listener's own end, which stays the authority.
+    if (!force && !(opts.keepWorktree ?? false)) {
+      const files = await mac.changes(id);
+      if (files === null) throw new ListenerError(409, `${id}: git could not read the worktree status; end with force to discard it anyway`, "status-unknown");
+      if (files.length > 0) throw new ListenerError(409, `${id} has uncommitted changes`, "uncommitted", files);
+    }
     // As on the VPS: a live read while the pane is there pins the conversation the agent is on; the read after the
     // Mac stopped the session takes it to its end. A refused end archives nothing: the mirror keeps its store.
     const live = await this.d.finalizeTranscript?.(s);

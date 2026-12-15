@@ -1867,8 +1867,7 @@ export function createApp(d: ApiDeps): Hono {
         if (e instanceof ListenerError) {
           return c.json({ error: e.message, ...(e.code ? { code: e.code } : {}) }, (e.status < 500 ? e.status : 502) as ContentfulStatusCode);
         }
-        if (e instanceof MacOfflineError || e instanceof MacUnavailableError) return macFailure(c, e);
-        return c.json({ error: "Could not save the image" }, 400);
+        return macFailure(c, e);
       }
     }
     if (forThread) {

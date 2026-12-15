@@ -344,6 +344,26 @@ test("a Mac known offline refuses the send with 503 mac-offline before the pane 
   expect(t.mac.calls).toEqual([]);
 });
 
+test("a stopped Mac row answers agent-not-running even when the Mac is offline, with no Mac call", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.db.query(`UPDATE sessions SET status='stopped' WHERE id=?`).run(MAC.id);
+  t.mac.fail = new MacOfflineError("asleep");
+  const r = await sendTo(t.mirror, "hello");
+  expect([r.status, await r.json()]).toEqual([409, { error: "agent-not-running", message: "The session is not running." }]);
+  expect(t.mac.calls).toEqual([]);
+});
+
+test("a Mac that goes offline after the pane was read is a 503 with nothing typed, not an unknown outcome", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  t.write(SID, fixtureLines());
+  // The fresh read in send() is the last Mac call before the type request; the Mac sleeps right after it.
+  const read = t.mac.transcript.bind(t.mac);
+  t.mac.transcript = async (req) => { const v = await read(req); t.mac.fail = new MacOfflineError("asleep"); return v; };
+  const r = await sendTo(t.mirror, "hello");
+  expect([r.status, await r.json()]).toEqual([503, { error: "the Mac is offline: asleep", code: "mac-offline" }]);
+  expect(t.mac.typed).toEqual([]);
+});
+
 test("a send to a Mac row while Mac sessions are not configured answers 503 mac-unavailable with the reason", async () => {
   const t = setupMac({ sid: SID, status: "idle" });
   const bare = new TranscriptMirror({ db: t.db, root: t.root, bus: new EventBus(), exec: async () => { throw new Error("no docker"); },

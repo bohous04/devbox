@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "../src/api";
 import { insertSession, type SessionRow } from "../src/db";
@@ -72,6 +72,21 @@ test("when the Mac is offline or refuses, devd's copy is removed and the reason 
   mac.pushError = new ListenerError(500, "disk full", "write-failed");
   expect((await upload(`/api/sessions/${MAC.id}/inbox?for=thread`, PNG)).status).toBe(502);
   expect(stagedFiles()).toEqual([]);
+});
+
+test("devd failing to keep its own copy answers the reason with 500, not a bad-upload 400; a VPS image keeps its 400", async () => {
+  const { deps, pushed, upload } = setup();
+  mkdirSync(join(deps.root, "_inbox"), { recursive: true });
+  writeFileSync(join(deps.root, "_inbox", MAC.id), "a file where the session's inbox directory belongs");
+  const r = await upload(`/api/sessions/${MAC.id}/inbox?for=thread`, PNG);
+  const body = (await r.json()) as { error: string };
+  expect(r.status).toBe(500);
+  expect(body.error).not.toBe("Could not save the image");
+  expect(body.error.length).toBeGreaterThan(0);
+  expect(pushed).toEqual([]);
+  writeFileSync(join(deps.root, "_inbox", VPS.id), "same on a VPS row");
+  const v = await upload(`/api/sessions/${VPS.id}/inbox?for=thread`, PNG);
+  expect([v.status, await v.json()]).toEqual([400, { error: "Could not save the image" }]);
 });
 
 test("a path from the Mac that is not absolute or does not end in /inbox/<name> is refused as 502 and devd's copy removed", async () => {

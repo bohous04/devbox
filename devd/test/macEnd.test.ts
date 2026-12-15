@@ -47,7 +47,10 @@ class FakeOps implements MacOps {
     if (this.endError) throw this.endError;
     return { keptWorktree: this.keptWorktree };
   }
-  async changes() { return []; }
+  /** What the pre-end status check finds (null: git could not read it). */
+  changed: string[] | null = [];
+  changesAsked = 0;
+  async changes() { this.changesAsked++; return this.changed; }
 }
 
 // Fake `docker` in PATH that logs its argv, so the tests never touch the host's real docker. It answers like a
@@ -70,7 +73,7 @@ function fakeDocker(): () => string[] {
   return () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
 }
 
-function setup(mac: MacOps = new FakeOps()) {
+function setup(mac: MacOps = new FakeOps(), extra: Partial<ConstructorParameters<typeof SessionManager>[0]> = {}) {
   const root = mkdtempSync(join(tmpdir(), "devd-mac-end-"));
   tmpDirs.push(root);
   const db = openDb(":memory:");
@@ -78,7 +81,7 @@ function setup(mac: MacOps = new FakeOps()) {
   setMacSessionSecret(db, MAC_ROW.id, "a".repeat(64));
   insertLease(db, { account_id: "acc1", client: "mac", session_id: MAC_ROW.id, label: "mac/notes", created_at: Date.now(), released_at: null });
   const mgr = new SessionManager({ db, cfg: structuredClone(DEFAULT_CONFIG), root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"],
-    controlRoot: join(root, "ctl"), mac });
+    controlRoot: join(root, "ctl"), mac, ...extra });
   return { db, mgr, root };
 }
 
@@ -132,6 +135,26 @@ test("uncommitted changes refuse the end and keep everything; force ends it", as
   expect(dockerCalls()).toEqual([]);
 });
 
+test("a dirty worktree refuses a non-forced end with its files before any transcript is read; clean, forced and kept ends go on", async () => {
+  fakeDocker();
+  const ops = new FakeOps();
+  ops.changed = ["?? a.txt"];
+  const reads: string[] = [];
+  const { db, mgr } = setup(ops, { finalizeTranscript: async (s) => { reads.push(s.id); return { truncated: false }; } });
+  await expect(mgr.end(MAC_ROW.id)).rejects.toMatchObject({ status: 409, code: "uncommitted", files: ["?? a.txt"] });
+  expect(reads).toEqual([]);
+  expect(ops.ended).toEqual([]);
+  expect(getSession(db, MAC_ROW.id)!.status).toBe("running");
+  ops.changed = null;
+  await expect(mgr.end(MAC_ROW.id)).rejects.toMatchObject({ status: 409, code: "status-unknown" });
+  expect(reads).toEqual([]);
+  ops.changed = ["?? a.txt"];
+  await mgr.end(MAC_ROW.id, "keep", { force: true, keepWorktree: false });
+  expect(ops.changesAsked).toBe(2);
+  expect(reads).toEqual([MAC_ROW.id]);
+  expect(ops.ended).toHaveLength(1);
+});
+
 test("ending while the Mac is offline is refused with the reason and the row stays", async () => {
   const dockerCalls = fakeDocker();
   const ops = new FakeOps();
@@ -155,7 +178,7 @@ test("ending a Mac session with the vault locked succeeds (a devd restart locks 
   fakeDocker();
   const calls: unknown[] = [];
   const db0 = openDb(":memory:");
-  const host = macHostWith(db0, { macEnd: async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; } }, false);
+  const host = macHostWith(db0, { macChanges: async () => [], macEnd: async (id, o) => { calls.push([id, o]); return { keptWorktree: null }; } }, false);
   const { db, mgr } = setup(host);
   await mgr.end(MAC_ROW.id);
   expect(calls).toEqual([[MAC_ROW.id, { force: false, keepWorktree: false }]]);
@@ -164,7 +187,7 @@ test("ending a Mac session with the vault locked succeeds (a devd restart locks 
 
 test("a listener that does not answer is the Mac offline: the end is refused and the row stays", async () => {
   fakeDocker();
-  const host = macHostWith(openDb(":memory:"), { macEnd: async () => { throw new TypeError("fetch failed"); } }, true);
+  const host = macHostWith(openDb(":memory:"), { macChanges: async () => [], macEnd: async () => { throw new TypeError("fetch failed"); } }, true);
   const { db, mgr } = setup(host);
   await expect(mgr.end(MAC_ROW.id)).rejects.toBeInstanceOf(MacOfflineError);
   expect(getSession(db, MAC_ROW.id)!.status).toBe("running");

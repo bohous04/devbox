@@ -145,6 +145,15 @@ test("a trusted device reads an ended Mac session's transcript, images and excer
   expect(await excerpts(t)).toEqual([shown, shown]);
 });
 
+test("hiding an ended Mac session is refused to a container and works for a trusted device; a VPS row hides from a container", async () => {
+  const t = setup({ runtime: "tmux", host: "mac", remote: CONTAINER });
+  const r = await t.a.fetch(post(`/api/ended/${ID}/hide`));
+  expect([r.status, await r.json()]).toEqual([403, MAC_UNTRUSTED]);
+  expect(t.events).toEqual([]);
+  expect((await setup({ runtime: "tmux", host: "mac", remote: "100.64.1.2" }).a.fetch(post(`/api/ended/${ID}/hide`))).status).toBe(204);
+  expect((await setup({ runtime: "tmux", remote: CONTAINER }).a.fetch(post(`/api/ended/${ID}/hide`))).status).toBe(204);
+});
+
 test("an ended VPS session's transcript, images and excerpts are served to a container as before", async () => {
   const t = setup({ runtime: "tmux", remote: CONTAINER });
   expect(((await (await get(t, `/api/ended/${ID}/transcript`)).json()) as ThreadSnapshot).items.map((i) => i.kind)).toEqual(["user", "assistant"]);

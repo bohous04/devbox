@@ -667,6 +667,14 @@ test("a profile with its own projects directory, or a link elsewhere, refuses th
   expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
 });
 
+test("a projects link that cannot be resolved for another reason than a dangling target refuses with fs-failed naming the link", async () => {
+  const link = join(claudePool, "acc1", "projects");
+  mkdirSync(cfg.claudeProjectsDir, { recursive: true });
+  symlinkSync(link, link); // a loop: realpath fails with ELOOP
+  await expect(host.start(req({ agent: "claude", accountId: "acc1" }))).rejects.toMatchObject({ status: 500, code: "fs-failed", message: expect.stringContaining(`${link} could not be resolved`) });
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+});
+
 test("codex starts with its thread id in the terminal title", async () => {
   await host.start(req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } }));
   expect(commandOf(newSession()!).slice(0, 7)).toEqual(["/bin/sh", launcher, codexBin, "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE]);

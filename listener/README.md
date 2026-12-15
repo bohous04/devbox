@@ -41,9 +41,9 @@ The Chat view of a Mac session (devd's tmux mirror), all with the token:
   once) and answers 201 `{path}`, the absolute path on the Mac. The inbox goes with the session on end.
 
 Errors are `{error, code}`: 400 `bad-request`, 404 `no-session` / `no-profile`, 409
-`transcript-ambiguous` / `exists`, 413 `too-large`, 415 `bad-content-type`, 502 `probe-failed` (the probe
-failed or timed out; for a type, whether the
-text reached the terminal is unknown).
+`transcript-ambiguous` / `exists`, 413 `too-large`, 415 `bad-content-type`, 500 `fs-failed` /
+`session-unreadable` (the Mac's disk or the session's own files could not be read or written), 502 `probe-failed`
+(the probe failed or timed out; for a type, whether the text reached the terminal is unknown).
 
 ## SMB automount
 

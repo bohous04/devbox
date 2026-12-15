@@ -2,8 +2,8 @@
 // -I -c`), in a VPS session's container by devd (transcriptMirror.ts, codexMirror.ts) and on the Mac by the listener.
 // Stdlib only and Python 3.9 (macOS's /usr/bin/python3).
 
-// ── In-container probes ──────────────────────────────────────────────────────────────
-// Only metadata leaves the container: the pane's pid, the process table (pid, ppid, comm), for each claude process
+// ── Pane probes ──────────────────────────────────────────────────────────────
+// Only metadata leaves the pane's host: the pane's pid, the process table (pid, ppid, comm), for each claude process
 // whose session file verifies its session id and status, and each codex process's CODEX_HOME and the thread ids of the
 // rollouts it has open.
 const PY_ROLLOUT = String.raw`
@@ -127,6 +127,8 @@ def locate(session):
     for line in ps.stdout.splitlines():
         # ucomm last: it may hold spaces, and ps pads it to its column width.
         f = line.split(None, 7)
+        if len(f) < 8:
+            continue  # a process with no name is no agent
         pid, ppid, start, comm = int(f[0]), int(f[1]), " ".join(f[2:7]), f[7].rstrip()
         out["procs"].append([pid, ppid, comm, start])
         if comm == "codex":
@@ -164,7 +166,7 @@ def locate(session):
 
 export const MAC_MIRROR_LOCATE = `# MAC_MIRROR_LOCATE${PY_LOCATE_MAC}${PY_LOCATE_TAIL}`;
 
-// Checks right before typing, inside the container so the window to the paste is as short as it gets: the same claude
+// Checks right before typing, where the pane is (container or Mac) so the window to the paste is as short as it gets: the same claude
 // process is still the pane's nearest agent, it is not waiting for an answer, the pane is not scrolled back, and the
 // screen shows Claude's empty prompt (no dialog, nothing typed). The text goes in through a tmux buffer from stdin
 // (never through a shell) as a bracketed paste, so its newlines do not submit; Enter (Codex: Tab, below) submits it

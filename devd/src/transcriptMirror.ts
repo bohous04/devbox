@@ -1049,9 +1049,10 @@ export class TranscriptMirror {
     const r = this.session(id);
     if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
     const { s } = r;
+    // A stopped row answers agent-not-running even when the Mac sleeps: waking it would not help.
+    if (s.status !== "running") throw new MirrorSendRefused("agent-not-running", "The session is not running.");
     // Before the pane is read: a Mac known offline (or not configured) answers why with its own 503, nothing typed.
     if (isMacSession(s)) this.mac().requireOnline();
-    if (s.status !== "running") throw new MirrorSendRefused("agent-not-running", "The session is not running.");
     if (this.sending.has(id)) throw new MirrorSendRefused("pane-changed", "Another message is being sent to this terminal.");
     this.sending.add(id);
     try {
@@ -1102,6 +1103,10 @@ export class TranscriptMirror {
    *  retried: a retry could submit the message twice. */
   private async typeOnMac(id: string, req: MacTypeRequest): Promise<{ ok?: unknown; error?: unknown }> {
     let out: unknown;
+    // Checked here, outside the try and right before the request: a Mac that went offline since send() looked, or is
+    // not configured, refuses with its own 503 because nothing was sent. MacHost.type() checks again synchronously, so
+    // an offline/unavailable error from the call below can only be one raised after the request went out: unknown.
+    this.mac().requireOnline();
     try { out = await this.mac().type(id, req); }
     catch (e) {
       if (e instanceof ListenerError && e.code === "no-session") throw new MirrorSendRefused("agent-not-running", SEND_MESSAGES["agent-not-running"]);

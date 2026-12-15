@@ -17,8 +17,8 @@ afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, f
 interface OpenFile { path: string; meta: unknown }
 
 // The Mac probes run against sh stubs for tmux, ps and lsof, named in the probe config the way the listener passes
-// it. `psPad`: pad ucomm to 16 columns as macOS ps does. `noSession`: display-message fails (no such tmux session).
-function fakeMac(opts: { status: string; agent?: string; procStart?: string; noSession?: boolean; claudeConfig?: boolean; codexHome?: string; open?: OpenFile[]; psPad?: boolean }) {
+// it. `psNameless`: one more process whose ucomm prints empty. `psPad`: pad ucomm to 16 columns as macOS ps does. `noSession`: display-message fails (no such tmux session).
+function fakeMac(opts: { status: string; agent?: string; procStart?: string; noSession?: boolean; claudeConfig?: boolean; codexHome?: string; open?: OpenFile[]; psPad?: boolean; psNameless?: boolean }) {
   const dir = mkdtempSync(join(tmpdir(), "mac-probe-"));
   dirs.push(dir);
   const bin = join(dir, "bin");
@@ -28,7 +28,7 @@ function fakeMac(opts: { status: string; agent?: string; procStart?: string; noS
   writeFileSync(join(claudeConfig, "sessions", "20.json"),
     JSON.stringify({ pid: 20, procStart: opts.procStart ?? "Mon Dec  4 09:00:00 2026", sessionId: SID, status: opts.status }));
   const pad = (c: string) => (opts.psPad ? c.padEnd(16) : c);
-  writeFileSync(join(dir, "ps-table"), `10 1 ${START} ${pad("sh")}\n20 10 Mon Dec  4 09:00:00 2026 ${pad(opts.agent ?? "claude")}\n30 20 ${START} ${pad("node")}\n`);
+  writeFileSync(join(dir, "ps-table"), `10 1 ${START} ${pad("sh")}\n20 10 Mon Dec  4 09:00:00 2026 ${pad(opts.agent ?? "claude")}\n30 20 ${START} ${pad("node")}\n` + (opts.psNameless ? `40 20 ${START} \n` : ""));
   writeFileSync(join(bin, "ps"), `#!/bin/sh\nprintf '%s\\n' "$TZ" "$LC_ALL" > '${join(dir, "ps-env")}'\necho "$@" > '${join(dir, "ps-args")}'\ncat '${join(dir, "ps-table")}'\n`, { mode: 0o755 });
   for (const f of opts.open ?? []) {
     mkdirSync(join(f.path, ".."), { recursive: true });
@@ -91,6 +91,12 @@ test.skipIf(!Bun.which("python3"))("no tmux session is pane null; no claudeConfi
   // The process table is still reported; only the claude process's session goes unverified.
   expect(out.procs).toContainEqual([20, 10, "claude", "Mon Dec 4 09:00:00 2026"]);
   expect(out.claude).toEqual({});
+});
+
+test.skipIf(!Bun.which("python3"))("a process whose ucomm prints empty is skipped, not a probe failure", () => {
+  const r = fakeMac({ status: "idle", psNameless: true }).run(MAC_MIRROR_LOCATE, ["dev-mac-notes"]);
+  expect(r.code).toBe(0);
+  expect(JSON.parse(r.out).procs.map((p: unknown[]) => p[0])).toEqual([10, 20, 30]);
 });
 
 test.skipIf(!Bun.which("python3"))("ucomm's column padding is not part of the command name", () => {
