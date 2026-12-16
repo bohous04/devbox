@@ -53,7 +53,7 @@ enum MacSessionMenu {
     /// What the live session list knows of the session.
     struct Facts: Equatable {
         let accountId: String?
-        /// Running (ShareView.canShare).
+        /// Running and not a Mac session (ShareView.canShare).
         var canShare = false
         /// ShareView.notifications: nil when devd does not report the mute.
         var notifications: ShareView.Notifications? = nil

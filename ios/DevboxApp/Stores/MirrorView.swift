@@ -64,8 +64,8 @@ enum MirrorView {
 
     /// devd's 503 mac-offline (devd/src/mirrorApi.ts, the thread image upload): a Mac session's Mac does not answer
     /// (asleep, off the tailnet). The session is fine and nothing was typed, so it locks the composer with devd's reason
-    /// ("the Mac is offline: <reason>") rather than failing the send. Other 503s (mac-unavailable: the vault is locked,
-    /// Mac sessions not configured) stay the composer's error.
+    /// ("the Mac is offline: <reason>") rather than failing the send. Other 503s (mac-unavailable: Mac sessions not
+    /// configured) stay the composer's error.
     static func macOffline(_ error: Error) -> MirrorLock? {
         guard let e = lastAttempt(error) as? DevdHTTPError, e.statusCode == 503, e.serverCode == "mac-offline",
               let message = e.serverMessage else { return nil }

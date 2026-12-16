@@ -226,10 +226,6 @@ enum MacSource: Equatable {
     case local(path: String)
 }
 
-/// An agent swap returns failure as HTTP 200 too (same as switch-account) — the caller reports
-/// errors only via `throw`, so the response is translated into a sentence. `nil` = full success, nothing
-/// to throw. A partial success (some panes stayed on the old profile) is reported too — silence
-/// would look like "everything switched". 1:1 port of `dashboard/src/sessionsView.ts` `agentSwitchError`.
 extension SessionActions {
     /// The session detail's Agent section: a running session, and not a Mac session (devd refuses the switch there with
     /// 409 mac-session; the Mac sidebar leaves out Change Agent for the same reason).
@@ -238,7 +234,13 @@ extension SessionActions {
     /// The session detail's critic toggle: devd refuses turning the critic on for a Mac session (409 mac-session, the
     /// review needs a container); turning it off stays allowed.
     static func offersCritic(_ session: SessionLive) -> Bool { session.host != .mac || session.critic == 1 }
+}
 
+/// An agent swap returns failure as HTTP 200 too (same as switch-account) — the caller reports
+/// errors only via `throw`, so the response is translated into a sentence. `nil` = full success, nothing
+/// to throw. A partial success (some panes stayed on the old profile) is reported too — silence
+/// would look like "everything switched". 1:1 port of `dashboard/src/sessionsView.ts` `agentSwitchError`.
+extension SessionActions {
     static func agentSwitchError(_ r: SwitchAgentResponse, label: String) -> String? {
         let stragglers = r.panes.filter { $0.outcome != .restarted }
         let detail = stragglers.map { "\($0.target) (\($0.outcome.rawValue))" }.joined(separator: ", ")

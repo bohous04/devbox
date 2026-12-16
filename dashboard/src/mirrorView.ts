@@ -11,8 +11,8 @@ const SESSION_REFUSALS: Record<SessionRefusal, string> = {
   "not-a-tmux-session": "This is no longer a terminal session; reload the page.",
 };
 
-/** The lock a refused send (404/409) puts on the composer; null for any other failure, which the composer shows as
- *  its error. */
+/** The lock a refused send (404/409, a Mac session's 503 mac-offline) puts on the composer; null for any other failure,
+ *  which the composer shows as its error. */
 export function mirrorSendLock(e: unknown): MirrorLock | null {
   const offline = mirrorMacOffline(e);
   if (offline) return offline;

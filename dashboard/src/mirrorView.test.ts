@@ -22,7 +22,7 @@ test("an offline Mac (503 mac-offline) locks the composer with devd's reason; an
   const offline = new ApiError("the Mac is offline: asleep", 503, { error: "the Mac is offline: asleep", code: "mac-offline" });
   expect(mirrorSendLock(offline)).toEqual({ code: "mac-offline", message: "the Mac is offline: asleep" });
   expect(mirrorMacOffline(offline)).toEqual({ code: "mac-offline", message: "the Mac is offline: asleep" });
-  const locked = new ApiError("the vault is locked: unlock it first", 503, { error: "the vault is locked: unlock it first", code: "mac-unavailable" });
+  const locked = new ApiError("Mac sessions are not configured: set DEVD_MAC_URL", 503, { error: "Mac sessions are not configured: set DEVD_MAC_URL", code: "mac-unavailable" });
   expect(mirrorSendLock(locked)).toBeNull();
   expect(mirrorMacOffline(new ApiError("terminal-has-draft", 409, { error: "terminal-has-draft", message: "Text is already typed." }))).toBeNull();
   expect(mirrorMacOffline(new Error("network"))).toBeNull();

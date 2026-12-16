@@ -50,7 +50,7 @@ final class MirrorViewTests: XCTestCase {
         XCTAssertEqual(MirrorView.macOffline(offline), MirrorLock(code: "mac-offline", message: "the Mac is offline: asleep"))
         let viaFallback = DevdClientError(description: "both", underlying: [URLError(.cannotConnectToHost), offline])
         XCTAssertEqual(MirrorView.sendLock(viaFallback)?.code, "mac-offline")
-        XCTAssertNil(MirrorView.sendLock(DevdHTTPError(statusCode: 503, serverMessage: "the vault is locked: unlock it first", serverCode: "mac-unavailable")))
+        XCTAssertNil(MirrorView.sendLock(DevdHTTPError(statusCode: 503, serverMessage: "Mac sessions are not configured: set DEVD_MAC_URL", serverCode: "mac-unavailable")))
         XCTAssertNil(MirrorView.sendLock(DevdHTTPError(statusCode: 503, serverMessage: "the Mac is offline: asleep")), "no code: not devd's answer")
         XCTAssertNil(MirrorView.macOffline(DevdHTTPError(statusCode: 409, serverMessage: "terminal-has-draft", serverDetail: "Text is already typed.")))
     }
