@@ -38,6 +38,14 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
+      # devd tests run containers from alpine:3. Anonymous Docker Hub pulls from shared runner IPs hit
+      # 429 Too Many Requests often enough to fail whole runs, so the image comes from Google's Docker Hub
+      # mirror and is tagged under the name the tests use; docker run then never contacts Docker Hub.
+      - name: alpine:3 from the Docker Hub mirror
+        run: |
+          docker pull mirror.gcr.io/library/alpine:3
+          docker tag mirror.gcr.io/library/alpine:3 alpine:3
+
       - name: Typecheck
         run: bun run typecheck
 
