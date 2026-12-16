@@ -174,8 +174,8 @@ struct SessionDetailView: View {
 
             // Live agent (harness) swap — devd restarts the panes onto the new profile in place
             // (without recreating the container): claude→claude* keeps the conversation via --resume, switching to
-            // a different CLI loses it. Only for a running session (same as on the web).
-            if running {
+            // a different CLI loses it. Only for a running session (same as on the web), and not a Mac session.
+            if SessionActions.switchesAgent(session) {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionHeader("Agent")
                     Card {

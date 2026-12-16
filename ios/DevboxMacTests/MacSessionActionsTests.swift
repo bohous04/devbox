@@ -371,6 +371,14 @@ final class MacSessionActionsTests: XCTestCase {
         XCTAssertEqual(M.menu(sessionId: "dev-mac-notes", runtime: .tmux, agent: "claude", host: .mac, facts: nil, claude: .loaded([]), codex: .loading).account?.pool, .claude)
         XCTAssertEqual(M.menu(sessionId: "dev-acme-web", runtime: .tmux, agent: "codex", host: .vps, facts: nil, claude: .loaded([]), codex: .loading).account?.pool, .codex)
     }
+
+    /// devd refuses an agent switch on a Mac session (409 mac-session), so its menu has no Change Agent.
+    func testAMacSessionHasNoChangeAgentMenu() {
+        for agent in ["claude", "codex"] {
+            XCTAssertEqual(M.menu(sessionId: "dev-mac-notes", runtime: .tmux, agent: agent, host: .mac, facts: nil, claude: .loaded([]), codex: .loading).agents, [], agent)
+        }
+        XCTAssertFalse(M.menu(sessionId: "dev-acme-web", runtime: .tmux, agent: "claude", host: .vps, facts: nil, claude: .loaded([]), codex: .loading).agents.isEmpty)
+    }
 }
 
 /// A count the mock's handler bumps from URLSession's threads.
