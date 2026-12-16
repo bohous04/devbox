@@ -307,6 +307,8 @@ local time), and `devbox-update` runs the same thing on demand. It:
   (it notifies instead), so the server never runs something that is not on main;
 - rebuilds only what changed (dependencies, dashboard, session image — the previous image is
   kept as `devbox:previous`) and restarts devd only when devd itself changed;
+- keeps the Bun that runs devd (`/usr/local/bin/bun`) at the version in `.bun-version`, the
+  same file CI installs Bun from (see [Bun version](#bun-version));
 - after a restart requires `/api/health` to report the new commit, otherwise rolls back to
   the previous commit and restarts again;
 - reports changes under `infra/` (units, setup.sh) instead of applying them, and records the
@@ -314,6 +316,27 @@ local time), and `devbox-update` runs the same thing on demand. It:
 
 A restart locks the vault; the update notifies through Pushover (`/etc/devd/watch.env`) so
 you know to unlock it.
+
+### Bun version
+
+`.bun-version` is the only place the Bun version is set: to upgrade, change it and merge.
+
+- When a deploy finds a different Bun at `/usr/local/bin/bun`, it downloads that release's
+  `bun-linux-x64.zip` (`bun-linux-aarch64.zip` on arm64; other hosts fail the deploy) and
+  refuses it unless its sha256 matches the release's `SHASUMS256.txt`. It keeps the old binary
+  as `/usr/local/bin/bun-<old version>.bak`, installs the new one and restarts devd.
+- A failed Bun install reverts the deploy like a failed build, with the old Bun in place, and a
+  rollback puts the previous Bun back too.
+- With nothing new on main, a mismatch is only reported: the next deploy fixes it, or install
+  the pinned Bun by hand and restart devd.
+- The `.bak` files are never removed; delete old ones by hand.
+- The x64 build needs a CPU with AVX2. Without it, the new binary fails its version check and
+  the install is refused.
+- This covers only the Bun that runs devd; the session image (`image/Dockerfile`) installs the
+  latest Bun and is not pinned.
+- The update that introduced this runs on the previous `devbox-update`, so the check first
+  runs on the deploy after it. Reverting that change needs a manual deploy: the updater then
+  refuses any commit without `.bun-version`.
 
 Without `auto-update`, deploy by hand:
 

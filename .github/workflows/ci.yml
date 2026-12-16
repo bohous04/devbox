@@ -19,9 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # .bun-version is the one Bun pin: devbox-update installs the same version for devd in production.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.2
+          bun-version-file: .bun-version
+
+      # setup-bun only warns about a missing or empty version file and then installs the latest Bun.
+      - name: Bun is the pinned version
+        run: test "$(bun --version)" = "$(cat .bun-version)"
 
       - name: System tools used by tests
         run: |
