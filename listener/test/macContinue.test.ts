@@ -134,6 +134,8 @@ describe("a continue of an ended session", () => {
     expect(commandOf(newSession()!)).toEqual(["/bin/sh", launcher, codexBin, "resume", TID, "--cd", join(wtRoot, "web-2"),
       "-c", "check_for_update_on_startup=false", "-c", CODEX_TITLE, "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
       "-c", 'mcp_servers.plane={command="uvx"}']);
+    // The session runs in a linked worktree; Codex keys its trust question by the main repo root.
+    expect(readFileSync(join(codexPool, "acc1", "config.toml"), "utf8")).toBe(`[projects."${repo}"]\ntrust_level = "trusted"\n`);
   });
 
   test("a handoff writes the transcript 0600 into the session dir and the prompt names it", async () => {
@@ -152,6 +154,7 @@ describe("a continue of an ended session", () => {
     const command = commandOf(newSession()!);
     expect(command.slice(0, 4)).toEqual(["/bin/sh", launcher, codexBin, "-c"]);
     expect(command.slice(-2)).toEqual(["--", `Read ${join(sessionsDir, "dev-lnrt-web-3", "ended-transcript.md")}.`]);
+    expect(readFileSync(join(codexPool, "acc1", "config.toml"), "utf8")).toBe(`[projects."${repo}"]\ntrust_level = "trusted"\n`);
   });
 
   test("a malformed continue is 400 and nothing runs; a handoff over 16 MiB is 413", async () => {

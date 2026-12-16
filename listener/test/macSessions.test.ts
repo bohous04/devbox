@@ -880,3 +880,85 @@ test("a Codex start does not touch the Claude profile", async () => {
   await host.start(req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } }));
   expect(existsSync(claudeJson())).toBe(false);
 });
+
+// Codex asks "do you trust the contents of this directory?" once per CODEX_HOME and repo, keyed by the repo's main
+// worktree (also for a linked one), and waits on it in the Terminal tab; the owner picked the repo, so the start answers it.
+const codexToml = () => join(codexPool, "acc1", "config.toml");
+const codexReq = () => req({ agent: "codex", claude: undefined, codex: { configOverrides: [] } });
+const trustedTable = (p: string) => `[projects."${p}"]\ntrust_level = "trusted"\n`;
+
+test("a Codex start in a profile without config.toml creates one that marks the repo trusted", async () => {
+  await host.start(codexReq());
+  expect(readFileSync(codexToml(), "utf8")).toBe(trustedTable(repo));
+  expect(statSync(codexToml()).mode & 0o777).toBe(0o600);
+});
+
+test("a Codex start keeps the rest of config.toml byte for byte and appends the repo's table", async () => {
+  const text = 'model = "gpt-5" # mine\n\n[projects."/other"]\ntrust_level = "untrusted"\n\n[mcp_servers.plane]\ncommand = "uvx"';
+  writeFileSync(codexToml(), text, { mode: 0o600 });
+  await host.start(codexReq());
+  expect(readFileSync(codexToml(), "utf8")).toBe(`${text}\n${trustedTable(repo)}`);
+  expect(Bun.TOML.parse(readFileSync(codexToml(), "utf8"))).toEqual({ model: "gpt-5",
+    projects: { "/other": { trust_level: "untrusted" }, [repo]: { trust_level: "trusted" } }, mcp_servers: { plane: { command: "uvx" } } });
+});
+
+test("a repo already trusted in config.toml leaves the file as it is", async () => {
+  const text = `model = "gpt-5"\n${trustedTable(repo)}`;
+  writeFileSync(codexToml(), text);
+  await host.start(codexReq());
+  expect(readFileSync(codexToml(), "utf8")).toBe(text);
+});
+
+test("a repo table without trust_level gets it in that table", async () => {
+  writeFileSync(codexToml(), `[projects."${repo}"]\nnote = "x"\n\n[tui]\nx = 1\n`);
+  await host.start(codexReq());
+  expect(readFileSync(codexToml(), "utf8")).toBe(`[projects."${repo}"]\ntrust_level = "trusted"\nnote = "x"\n\n[tui]\nx = 1\n`);
+});
+
+test("a config.toml that is unreadable, or that a table cannot be added to safely, refuses the start and is left as it is", async () => {
+  for (const text of [
+    "model = = 1",                                                    // not TOML
+    'projects = "x"',                                                 // projects is not a table
+    'projects = { "/other" = { trust_level = "trusted" } }\n',        // an inline table: a [projects."…"] header after it is invalid
+    `[projects]\n"${repo}" = { note = "x" }\n`,                       // the repo's entry has no trust_level and no table of its own
+    `[projects]\n"${repo}" = "x"\n`,                                  // the repo's entry is not a table
+  ]) {
+    writeFileSync(codexToml(), text);
+    await expect(host.start(codexReq())).rejects.toMatchObject({ status: 500, code: "profile-unreadable" });
+    expect(readFileSync(codexToml(), "utf8")).toBe(text);
+  }
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+  expect(newSession()).toBeUndefined();
+});
+
+test("a repo the owner marked untrusted in config.toml refuses the start and stays untrusted", async () => {
+  const text = `[projects."${repo}"]\ntrust_level = "untrusted"\n`;
+  writeFileSync(codexToml(), text);
+  await expect(host.start(codexReq())).rejects.toMatchObject({ status: 409, code: "repo-untrusted",
+    message: `${repo} is marked trust_level = "untrusted" in ${codexToml()}, so Codex would stop at its trust question; set it to "trusted" there, or remove that entry, then retry` });
+  expect(readFileSync(codexToml(), "utf8")).toBe(text);
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+  expect(newSession()).toBeUndefined();
+});
+
+test("a linked config.toml is written through the link, which stays a link", async () => {
+  const shared = join(tmp, "shared-config.toml");
+  writeFileSync(shared, 'model = "gpt-5"\n');
+  symlinkSync(shared, codexToml());
+  await host.start(codexReq());
+  expect(lstatSync(codexToml()).isSymbolicLink()).toBe(true);
+  expect(readFileSync(shared, "utf8")).toBe(`model = "gpt-5"\n${trustedTable(repo)}`);
+});
+
+test("a config.toml link that does not resolve refuses and replaces nothing", async () => {
+  symlinkSync(join(tmp, "gone.toml"), codexToml());
+  await expect(host.start(codexReq())).rejects.toMatchObject({ status: 500, code: "profile-unreadable" });
+  expect(lstatSync(codexToml()).isSymbolicLink()).toBe(true);
+  expect(existsSync(join(tmp, "gone.toml"))).toBe(false);
+  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
+});
+
+test("a Claude start does not touch the Codex profile", async () => {
+  await host.start(req());
+  expect(existsSync(codexToml())).toBe(false);
+});

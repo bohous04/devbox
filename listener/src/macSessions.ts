@@ -76,6 +76,9 @@ export function writeFileAtomic(path: string, text: string): void {
   renameSync(next, path);
 }
 
+// JSON's string escapes are TOML's too, but TOML also wants DEL escaped in a basic string.
+const tomlString = (s: string) => JSON.stringify(s).replace(/\x7f/g, "\\u007F");
+
 /** A tmux call that failed after the pane was already relaunched: the pane runs, only the session's own environment
  *  was not updated. */
 export class SessionEnvError extends MacHostError {
@@ -462,6 +465,62 @@ export class MacSessionHost {
     });
   }
 
+  /** Marks `repoPath` trusted in the Codex profile's config.toml, so Codex does not stop at "do you trust the contents of
+   *  this directory?" in the Terminal tab: it asks once per CODEX_HOME and repo, keyed by the repo's main worktree (a
+   *  linked worktree too), and the owner picked the repo. There is no TOML writer here, so the owner's text is only
+   *  appended to, or the mark inserted right under the repo's own table header; the result must parse back to the same
+   *  config plus the mark. A repo the owner marked otherwise is refused, never overridden. As with Claude, a save of a
+   *  running Codex that lands between this read and rename is lost. */
+  trustCodexRepo(profile: string, repoPath: string): void {
+    this.fsSync(() => {
+      const link = join(profile, "config.toml");
+      const st = lstatOrNull(link);
+      let file = link;
+      const unreadable = (why: string) => new MacHostError(500, "profile-unreadable", `${file} is unreadable: ${why}; fix or remove it, then retry`);
+      if (st?.isSymbolicLink()) {
+        try { file = realpathSync(link); } catch (e) { throw unreadable(`it is a link that does not resolve (${(e as Error).message})`); }
+      }
+      let text = "";
+      let config: Record<string, unknown> = {};
+      if (st !== null) {
+        try { text = readFileSync(file, "utf8"); config = Bun.TOML.parse(text) as Record<string, unknown>; }
+        catch (e) { throw unreadable((e as Error).message); }
+      }
+      const projects = Object.hasOwn(config, "projects") ? config.projects : {};
+      if (!isObject(projects)) throw unreadable("its projects is not a table");
+      const header = `[projects.${tomlString(repoPath)}]`;
+      const mark = 'trust_level = "trusted"';
+      const unsafe = (why: string) => new MacHostError(500, "profile-unreadable",
+        `${file} cannot be marked safely: ${why}; give the entry for ${repoPath} ${mark} there yourself, then retry`);
+      let entry: Record<string, unknown> = {};
+      let next: string;
+      if (!Object.hasOwn(projects, repoPath)) {
+        next = `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}${header}\n${mark}\n`;
+      } else {
+        const v = projects[repoPath];
+        if (!isObject(v)) throw unreadable(`its entry for ${repoPath} is not a table`);
+        entry = v;
+        if (entry.trust_level === "trusted") return;
+        if (Object.hasOwn(entry, "trust_level")) {
+          throw new MacHostError(409, "repo-untrusted", `${repoPath} is marked trust_level = ${JSON.stringify(entry.trust_level)} in ${file}, so Codex would stop at its trust question; set it to "trusted" there, or remove that entry, then retry`);
+        }
+        const lines = text.split("\n");
+        const at = lines.flatMap((l, i) => (l.trim() === header ? [i] : []));
+        if (at.length !== 1) throw unsafe(`its entry for ${repoPath} has no trust_level and is not a table of its own`);
+        lines.splice(at[0]! + 1, 0, mark);
+        next = lines.join("\n");
+      }
+      // Catches what text edits cannot see, e.g. an inline `projects = {…}` that a table header may not extend.
+      let after: unknown;
+      try { after = Bun.TOML.parse(next); }
+      catch (e) { throw unsafe(`the mark would make it invalid (${(e as Error).message})`); }
+      if (!Bun.deepEquals(after, { ...config, projects: { ...projects, [repoPath]: { ...entry, trust_level: "trusted" } } }, true)) {
+        throw unsafe("the mark would change more than the repo's entry");
+      }
+      writeFileAtomic(file, next);
+    });
+  }
+
   // Sync like `session`, so fs errors are mapped here (what `guarded` does for the async methods).
   private fsSync<T>(fn: () => T): T {
     try { return fn(); }
@@ -642,6 +701,7 @@ export class MacSessionHost {
     const repo = await this.checkRepo(req.repoPath);
     const profile = this.checkProfile(req.agent, req.accountId);
     if (req.agent === "claude") this.trustClaudeRepo(profile, repo);
+    else this.trustCodexRepo(profile, repo);
     const tmuxName = macTmuxName(req.id);
     if (await this.has(req.id)) throw new MacHostError(409, "tmux-exists", `a tmux session ${tmuxName} already runs on the Mac`);
     // A continue runs where the ended session's work is now: its kept worktree, its branch in a worktree of its old name,
