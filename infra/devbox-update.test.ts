@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ciVerdict, planFor, update, type CiState, type DeployState, type Deps, type Proc } from "./devbox-update";
@@ -255,6 +255,26 @@ test("a Bun that differs from .bun-version is replaced by the pinned release and
   expect(t.calls.indexOf(`mv -f ${BUN}.new ${BUN}`)).toBeLessThan(t.calls.indexOf("bun run build:dashboard"));
   expect(t.calls.at(-1)).toBe("systemctl restart devd");
   expect(t.states.at(-1)).toMatchObject({ commit: target, restarted: true });
+});
+
+test("temp dirs a killed Bun install left behind are removed and logged; unrelated entries stay", async () => {
+  const binDir = dirname(BUN);
+  const stale = join(binDir, ".devbox-bun-old"), otherDir = join(binDir, "other-dir"), otherFile = join(binDir, ".devbox-bun-file");
+  mkdirSync(join(stale, "bun-linux-x64"), { recursive: true });
+  mkdirSync(otherDir);
+  writeFileSync(otherFile, "x");
+  try {
+    const f = fixture(); f.push({ "dashboard/src/x.ts": "x" });
+    const log: string[] = [];
+    const t = deps({ bunVersion: "1.3.14", release: release(), healthyCommit: () => f.head(), log: (l) => log.push(l) });
+    expect(await update(t.d, cfg(f.server))).toMatchObject({ kind: "deployed" });
+    expect(existsSync(stale)).toBe(false);
+    expect(log.filter((l) => l.includes(stale))).toHaveLength(1);
+    expect(existsSync(otherDir)).toBe(true);
+    expect(existsSync(otherFile)).toBe(true);
+  } finally {
+    rmSync(otherDir, { recursive: true, force: true }); rmSync(otherFile, { force: true });
+  }
 });
 
 test("a Bun release whose zip does not match SHASUMS256.txt is refused: old Bun and old commit stay, nothing restarts", async () => {
