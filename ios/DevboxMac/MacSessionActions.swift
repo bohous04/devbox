@@ -53,7 +53,7 @@ enum MacSessionMenu {
     /// What the live session list knows of the session.
     struct Facts: Equatable {
         let accountId: String?
-        /// Running (ShareView.canShare).
+        /// Running and not a Mac session (ShareView.canShare).
         var canShare = false
         /// ShareView.notifications: nil when devd does not report the mute.
         var notifications: ShareView.Notifications? = nil
@@ -67,7 +67,8 @@ enum MacSessionMenu {
         // does not know is treated the same: devd may refuse it too.
         let switches = runtime == .tmux
         let current = AgentProfiles.normalize(AgentName(rawValue: agent))
-        let agents = switches ? AgentProfiles.ids.map {
+        // devd refuses an agent switch on a Mac session (409 mac-session): the agent is picked when it starts.
+        let agents = switches && host != .mac ? AgentProfiles.ids.map {
             Choice(id: $0.rawValue, label: AgentProfiles.profile(for: $0).label, current: $0 == current)
         } : []
         // devd refuses a Codex account switch on a Mac session (the Mac Codex login is not pooled); Claude's works.

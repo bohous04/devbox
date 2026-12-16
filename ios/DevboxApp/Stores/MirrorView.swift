@@ -56,9 +56,20 @@ enum MirrorView {
     /// A refusal devd answered, also on the fallback path after the first path failed (it is the attempt that
     /// reached devd), as the composer's lock; nil for any other failure.
     static func sendLock(_ error: Error) -> MirrorLock? {
+        if let lock = macOffline(error) { return lock }
         guard let e = lastAttempt(error) as? DevdHTTPError, e.statusCode == 409 || e.statusCode == 404, let code = e.serverMessage else { return nil }
         if let message = e.serverDetail { return MirrorLock(code: code, message: message) }
         return sessionRefusals[code].map { MirrorLock(code: code, message: $0) }
+    }
+
+    /// devd's 503 mac-offline (devd/src/mirrorApi.ts, the thread image upload): a Mac session's Mac does not answer
+    /// (asleep, off the tailnet). The session is fine and nothing was typed, so it locks the composer with devd's reason
+    /// ("the Mac is offline: <reason>") rather than failing the send. Other 503s (mac-unavailable: Mac sessions not
+    /// configured) stay the composer's error.
+    static func macOffline(_ error: Error) -> MirrorLock? {
+        guard let e = lastAttempt(error) as? DevdHTTPError, e.statusCode == 503, e.serverCode == "mac-offline",
+              let message = e.serverMessage else { return nil }
+        return MirrorLock(code: "mac-offline", message: message)
     }
 
     struct Notice: Equatable {

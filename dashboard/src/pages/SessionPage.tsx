@@ -19,7 +19,7 @@ import { FOCUS_LOOK_GAP_MS } from "../inboxSettle";
 import { useEventStream } from "../useEventStream";
 import { useTmuxSeen } from "../useSettler";
 import { autoOpen, browserStorage, tabKey, type TabState, type TmuxTab, UNSETTLED, userChoose } from "../tmuxTab";
-import { mirrorComposerProps, mirrorMessageText, mirrorNotice, mirrorUnsupported, sendToMirror, type MirrorLock } from "../mirrorView";
+import { mirrorComposerProps, mirrorMacOffline, mirrorMessageText, mirrorNotice, mirrorUnsupported, sendToMirror, type MirrorLock } from "../mirrorView";
 
 // Same lazy import as TerminalPage: xterm stays in its own chunk.
 const Terminal = lazy(() => import("../components/Terminal").then((m) => ({ default: m.Terminal })));
@@ -331,8 +331,16 @@ function ChatPage({ id }: { id: string }) {
                   running={false} onStop={async () => {}}
                   onSend={async (text, images) => {
                     // Uploaded first: a failed upload typed nothing, so it is the composer's error, not "may have arrived".
+                    // Only an offline Mac locks here: the image is fine, it can go once the Mac answers.
                     const paths: string[] = [];
-                    for (const image of images) paths.push((await api.uploadThreadImage(id, image)).path);
+                    try {
+                      for (const image of images) paths.push((await api.uploadThreadImage(id, image)).path);
+                    } catch (e) {
+                      const offline = mirrorMacOffline(e);
+                      if (!offline) throw e;
+                      setSendLock(offline);
+                      return false;
+                    }
                     return sendToMirror(() => api.sendMirrorMessage(id, mirrorMessageText(text, paths)), setSendLock);
                   }}
                   {...mirrorComposerProps(mirror)}

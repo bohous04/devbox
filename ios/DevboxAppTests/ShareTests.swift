@@ -391,6 +391,7 @@ final class ShareTests: XCTestCase {
     func testCanShareOnlyRunningSessions() throws {
         XCTAssertTrue(ShareView.canShare(try session("")))
         XCTAssertTrue(ShareView.canShare(try session(#","host":"vps""#)))
+        XCTAssertFalse(ShareView.canShare(try session(#","host":"mac""#)), "devd refuses sharing a Mac session (409 mac-session)")
         let stopped = try JSONDecoder().decode(SessionLive.self, from: """
         {"id":"dev-x","folder":"f","project":"p","repo":"r","container":"c","port_base":4100,
          "status":"stopped","solo":0,"created_at":1,"last_active_at":1,"ports":[],

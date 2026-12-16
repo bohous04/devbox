@@ -232,6 +232,35 @@ final class SessionActionsTests: XCTestCase {
         )
     }
 
+    /// The session detail's Agent section: only a running session, and never a Mac session (devd refuses the switch
+    /// there with 409 mac-session, as the Mac sidebar knows).
+    func testAgentSwitchIsOfferedForARunningSessionThatIsNotOnTheMac() throws {
+        func session(_ extra: String) throws -> SessionLive {
+            try JSONDecoder().decode(SessionLive.self, from: Data("""
+            {"id":"dev-x","folder":"f","project":"p","repo":"r","container":"c","port_base":4100,"solo":0,"created_at":1,
+             "last_active_at":1,"ports":[],"claudeState":"idle","workspace":"w","important":0\(extra)}
+            """.utf8))
+        }
+        XCTAssertTrue(SessionActions.switchesAgent(try session(#","status":"running","host":"vps""#)))
+        XCTAssertTrue(SessionActions.switchesAgent(try session(#","status":"running""#)), "an older devd sends no host: a VPS session")
+        XCTAssertFalse(SessionActions.switchesAgent(try session(#","status":"running","host":"mac""#)))
+        XCTAssertFalse(SessionActions.switchesAgent(try session(#","status":"stopped","host":"vps""#)))
+    }
+
+    /// devd refuses turning the critic on for a Mac session (409 mac-session); turning it off stays allowed.
+    func testCriticIsOfferedOnAMacSessionOnlyToTurnItOff() throws {
+        func session(_ extra: String) throws -> SessionLive {
+            try JSONDecoder().decode(SessionLive.self, from: Data("""
+            {"id":"dev-x","folder":"f","project":"p","repo":"r","container":"c","port_base":4100,"status":"running","solo":0,
+             "created_at":1,"last_active_at":1,"ports":[],"claudeState":"idle","workspace":"w","important":0\(extra)}
+            """.utf8))
+        }
+        XCTAssertTrue(SessionActions.offersCritic(try session(#","critic":0,"host":"vps""#)))
+        XCTAssertTrue(SessionActions.offersCritic(try session("")), "an older devd sends no host: a VPS session")
+        XCTAssertFalse(SessionActions.offersCritic(try session(#","critic":0,"host":"mac""#)))
+        XCTAssertTrue(SessionActions.offersCritic(try session(#","critic":1,"host":"mac""#)))
+    }
+
     // MARK: - New session: tree / openSession / openSolo
 
     func testTreeGetsTreePathAndDecodesArray() async throws {

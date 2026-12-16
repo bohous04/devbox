@@ -2,7 +2,7 @@ import type { MirrorInfo, MirrorSendError } from "../../shared/mirror";
 import { ApiError } from "./api";
 
 export type SessionRefusal = "session-ending" | "unknown-session" | "not-a-tmux-session";
-export interface MirrorLock { code: MirrorSendError | SessionRefusal; message: string }
+export interface MirrorLock { code: MirrorSendError | SessionRefusal | "mac-offline"; message: string }
 
 /** devd's session-level refusals (devd/src/mirrorApi.ts) come as bare codes: what they mean for the user. */
 const SESSION_REFUSALS: Record<SessionRefusal, string> = {
@@ -11,14 +11,25 @@ const SESSION_REFUSALS: Record<SessionRefusal, string> = {
   "not-a-tmux-session": "This is no longer a terminal session; reload the page.",
 };
 
-/** The lock a refused send (404/409) puts on the composer; null for any other failure, which the composer shows as
- *  its error. */
+/** The lock a refused send (404/409, a Mac session's 503 mac-offline) puts on the composer; null for any other failure,
+ *  which the composer shows as its error. */
 export function mirrorSendLock(e: unknown): MirrorLock | null {
+  const offline = mirrorMacOffline(e);
+  if (offline) return offline;
   if (!(e instanceof ApiError) || (e.status !== 409 && e.status !== 404)) return null;
   const b = (typeof e.body === "object" && e.body !== null ? e.body : {}) as { error?: unknown; message?: unknown };
   if (typeof b.error !== "string") return null;
   if (typeof b.message === "string") return { code: b.error as MirrorSendError, message: b.message };
   return Object.hasOwn(SESSION_REFUSALS, b.error) ? { code: b.error as SessionRefusal, message: SESSION_REFUSALS[b.error as SessionRefusal] } : null;
+}
+
+/** devd's 503 mac-offline (devd/src/mirrorApi.ts, the thread image upload): a Mac session's Mac does not answer (asleep,
+ *  off the tailnet). The session is fine and nothing was typed, so it locks the composer with devd's reason ("the Mac is
+ *  offline: <reason>") rather than failing the send. Other 503s (mac-unavailable) stay the composer's error. */
+export function mirrorMacOffline(e: unknown): MirrorLock | null {
+  if (!(e instanceof ApiError) || e.status !== 503) return null;
+  const b = (typeof e.body === "object" && e.body !== null ? e.body : {}) as { error?: unknown; code?: unknown };
+  return b.code === "mac-offline" && typeof b.error === "string" ? { code: "mac-offline", message: b.error } : null;
 }
 
 /** The mirror composer's fixed props. What is typed goes into the pane: no `/` commands (devd refuses them, they
