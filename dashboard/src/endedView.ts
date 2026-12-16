@@ -1,5 +1,6 @@
 import type { ContinueMode, ContinueResult, EndedRemoved, EndedSession } from "../../shared/ended";
 import type { InboxItem } from "../../shared/thread";
+import type { AgentName } from "./api";
 import { sessionTitle } from "./inboxView";
 import { AGENT_IDS, AGENT_PROFILES, chatRuntimeBlock, macAgentBlock, profileFor, tmuxRuntimeBlock } from "./newSession";
 import type { SwitchOption } from "./switchView";
@@ -66,8 +67,15 @@ export function continueAgentOptions(e: Pick<EndedSession, "agent" | "runtime" |
   if (e.transcript === "missing") return [];
   return AGENT_IDS.filter((id) => id !== e.agent).map((id) => ({
     value: id, label: AGENT_PROFILES[id].label, detail: null, current: false, warning: null,
-    disabled: e.host === "mac" ? macAgentBlock(id) ?? tmuxRuntimeBlock(id) : e.runtime === "chat" ? chatRuntimeBlock(id) : tmuxRuntimeBlock(id),
+    disabled: continueAgentBlock(e, id),
   }));
+}
+
+/** Why the ended session's host and runtime cannot run `agent`; null when they can. A Mac session runs in tmux. */
+function continueAgentBlock(e: Pick<EndedSession, "runtime" | "host">, agent: AgentName): string | null {
+  if (e.host === "mac") return macAgentBlock(agent) ?? tmuxRuntimeBlock(agent);
+  if (e.runtime === "chat") return chatRuntimeBlock(agent);
+  return tmuxRuntimeBlock(agent);
 }
 
 const continuing = new Map<string, Promise<ContinueResult>>();

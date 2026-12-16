@@ -786,12 +786,15 @@ export class SessionManager {
         console.error(`${id}: its ended transcript is listed already (an end resumed after a restart), not listed again`);
         return;
       }
-      const ended = recordEnded(this.d.db, s, dest, this.now(), { id: `${id}-${archiveStamp(new Date(this.now()))}`, truncated, keptWorktree, threadNote, branchHead });
+      // One transaction: a new row listing the kept worktree never stays next to an older row that lists it too.
+      const { ended, cleared } = this.d.db.transaction(() => {
+        const ended = recordEnded(this.d.db, s, dest, this.now(), { id: `${id}-${archiveStamp(new Date(this.now()))}`, truncated, keptWorktree, threadNote, branchHead });
+        const cleared = ended && keptWorktree !== null && isMacSession(s) ? clearOtherEndedKeptWorktree(this.d.db, keptWorktree, ended.id) : [];
+        return { ended, cleared };
+      })();
       if (ended?.transcript === "truncated") console.error(`the ended transcript of ${id} is cut short: the last read did not reach the end`);
       if (ended) this.d.onEnded?.(ended);
-      if (ended && keptWorktree !== null && isMacSession(s)) {
-        for (const row of clearOtherEndedKeptWorktree(this.d.db, keptWorktree, ended.id)) this.d.onEnded?.(toEnded(row));
-      }
+      for (const row of cleared) this.d.onEnded?.(toEnded(row));
     } catch (e) {
       console.error(`listing the ended transcript of ${id} (${dest}) failed:`, e);
       this.d.notify?.("devbox", `${id} ended, but its transcript could not be listed in the inbox (${(e as Error).message})${dest ? `; it is archived in ${dest}` : ""}`);

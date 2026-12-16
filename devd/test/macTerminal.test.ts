@@ -26,9 +26,12 @@ const waitFor = async (cond: () => boolean, ms = 3000) => {
 const got: string[] = [];
 let upgradeAuth: string | null = null, upgradeUrl = "";
 let listener: ReturnType<typeof Bun.serve>;
+// Every server here binds 127.0.0.1, the address its clients dial. Bun's default bind is the IPv6 wildcard, next to
+// which another process (a parallel test run) may still bind 127.0.0.1 on the same port and take the connections:
+// the client then gets that server's HTTP answer and closes 1002 "Expected 101 status code".
 beforeAll(() => {
   listener = Bun.serve({
-    port: 0,
+    hostname: "127.0.0.1", port: 0,
     fetch(req, server) {
       upgradeAuth = req.headers.get("authorization"); upgradeUrl = req.url;
       return server.upgrade(req, { data: {} }) ? undefined : new Response("no", { status: 426 });
@@ -67,7 +70,7 @@ function serve(extra: Parameters<typeof fakeDeps>[0] = {}) {
   const deps = fakeDeps(extra);
   insertSession(deps.db, MAC_ROW); insertSession(deps.db, VPS_ROW);
   const app = createApp(deps);
-  const server = Bun.serve({ port: 0, fetch: app.fetch, websocket });
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch, websocket });
   return { deps, server, stop() { server.stop(true); rmSync(deps.root, { recursive: true, force: true }); rmSync(deps.dashboardDir!, { recursive: true, force: true }); } };
 }
 const closeOf = (url: string) => new Promise<{ code: number; reason: string; msgs: string[] }>((resolve) => {

@@ -673,10 +673,26 @@ export class TranscriptMirror {
       this.setInfo(id, this.infoFor(id, pane, codex));
       this.panes.set(id, pane);
     } else {
-      this.setInfo(id, this.infoFor(id, pane));
-      if (pane?.kind === "claude" && pane.sid !== null) {
-        if (isMacSession(s)) await this.readRemote(id, pane.sid, pane.status === "idle", current);
-        else await this.read(id, pane.sid, pane.status === "idle", current);
+      const info = this.infoFor(id, pane);
+      const conv = pane?.kind === "claude" && pane.sid !== null ? { sid: pane.sid, idle: pane.status === "idle" } : null;
+      if (isMacSession(s)) {
+        // The info follows the Mac's read, so a transcript the Mac keeps failing to give never shows as live, not
+        // even between refreshes.
+        if (conv) {
+          await this.readRemote(id, conv.sid, conv.idle, current).catch((e) => {
+            if (current()) {
+              // The pane's activity and a prompt waiting in it are still known; only the conversation is not.
+              this.setInfo(id, { ...info, state: "unresolved", conversationId: null,
+                sendBlock: { code: "conversation-unknown", message: `devd could not read the conversation from the Mac: ${(e as Error).message}. Use the terminal.` } });
+            }
+            throw e;
+          });
+        }
+        if (!current()) return;
+        this.setInfo(id, info);
+      } else {
+        this.setInfo(id, info);
+        if (conv) await this.read(id, conv.sid, conv.idle, current);
       }
       if (!current()) return;
       this.panes.set(id, pane);

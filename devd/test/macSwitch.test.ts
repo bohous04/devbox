@@ -71,7 +71,7 @@ test("a Mac Claude session switches through the listener and moves its mac lease
 
 test("a listener refusal leaves the lease as it was and reaches the caller", async () => {
   const { db, mac, deps } = setup();
-  mac.error = new ListenerError(409, "Claude is busy; switch when it is idle", "agent-busy");
+  mac.error = new ListenerError(409, "Claude is busy; switch when it is idle", "agent-busy", undefined, "acc1");
   await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toMatchObject({ code: "agent-busy", status: 409 });
   expect(leaseHistory(db, "mac", MAC.id)).toHaveLength(1);
   expect(leaseHistory(db, "mac", MAC.id)[0]).toMatchObject({ account_id: "acc1", released_at: null });
@@ -112,6 +112,24 @@ test("an account the pool does not know is logged and leaves the lease; the list
     await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
     expect(logged.mock.calls.map((c) => String(c[0]))).toEqual([
       `mac switch of ${MAC.id}: the listener says the session runs on account "acc9", which is no pool account; the lease stays on acc1`]);
+  } finally { logged.mockRestore(); }
+  expect(leases(db)).toEqual([["acc1", null]]);
+});
+
+test("a listener error that names no account is logged with its code, unless the listener leaves it out on purpose", async () => {
+  const { db, mac, deps } = setup();
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    // Another start, end or switch owns the session's record, or the Mac has no session: no account by design.
+    for (const code of ["start-in-progress", "end-in-progress", "switch-in-progress", "no-session"]) {
+      mac.error = new ListenerError(409, "refused", code);
+      await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
+    }
+    expect(logged.mock.calls).toEqual([]);
+    mac.error = new ListenerError(500, "the session's recorded account could not be read", "tmux-failed");
+    await expect(switchAccount(deps, MAC.id, "acc2")).rejects.toBe(mac.error);
+    expect(logged.mock.calls.map((c) => String(c[0]))).toEqual([
+      `mac switch of ${MAC.id}: the listener's tmux-failed names no account the session runs on; the lease stays on acc1`]);
   } finally { logged.mockRestore(); }
   expect(leases(db)).toEqual([["acc1", null]]);
 });
@@ -259,7 +277,7 @@ test("MacHost.switchAccount: a network failure is MacOfflineError, a listener re
   const listener = (host as unknown as { d: { listener: Record<string, unknown> } }).d.listener;
   listener.macSwitchAccount = async () => { throw new Error("The operation timed out."); };
   await expect(host.switchAccount(MAC, "acc2", "Second")).rejects.toMatchObject({ code: "mac-offline", message: "the Mac is offline: The operation timed out." });
-  const refusal = new ListenerError(409, "busy", "agent-busy");
+  const refusal = new ListenerError(409, "busy", "agent-busy", undefined, "acc1");
   listener.macSwitchAccount = async () => { throw refusal; };
   await expect(host.switchAccount(MAC, "acc2", "Second")).rejects.toBe(refusal);
 });

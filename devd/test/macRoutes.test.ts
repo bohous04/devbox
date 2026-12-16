@@ -7,7 +7,7 @@ import { MacSwitchUnknownError, type SwitchAccountResult } from "../src/accountS
 import type { BridgeEvent } from "../../shared/thread";
 import { DEFAULT_CONFIG } from "../src/config";
 import { getSession, insertSession, openDb, type SessionRow } from "../src/db";
-import { recordEnded } from "../src/endedSessions";
+import { getEnded, recordEnded, type EndedRow } from "../src/endedSessions";
 import { ListenerError } from "../src/listener";
 import { MacOfflineError } from "../src/macHost";
 import { SessionManager } from "../src/sessions";
@@ -178,7 +178,7 @@ function continueSetup() {
   const app = createApp(deps);
   const post = (id: string, body?: unknown) => app.request(`/api/ended/${id}/continue`,
     { method: "POST", ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) });
-  return { ops, post, db, from: (a: string) => { addr = a; } };
+  return { ops, post, db, root, app, from: (a: string) => { addr = a; } };
 }
 
 test("continuing an ended Mac session starts a Mac session and never the VPS", async () => {
@@ -188,6 +188,27 @@ test("continuing an ended Mac session starts a Mac session and never the VPS", a
     source: "branch", branch: "session/notes-mac-1" }]);
   expect(t.ops.started.map((s) => [s.id, s.continue])).toEqual([["dev-mac-notes-2", { branch: "session/notes-mac-1", head: HEAD, adoptWorktree: false, resume: SID }]]);
   expect(getSession(t.db, "dev-mac-notes-2")).toMatchObject({ host: "mac", branch: "session/notes-mac-1" });
+});
+
+test("a session started as a continue ends on the Mac and is listed as its own ended row on the continued branch", async () => {
+  const t = continueSetup();
+  expect((await t.post("dev-mac-notes-e1")).status).toBe(201);
+  const before = getEnded(t.db, "dev-mac-notes-e1");
+  const SID2 = "0b1c2d3e-0000-4000-8000-0000000000cc";
+  archivedStore(join(t.root, "_mirrors"), "dev-mac-notes-2.sqlite", [
+    { type: "thread.native", harness: "claude", nativeThreadId: SID2, account: null, model: null },
+    { type: "message.final", runId: "r2", itemId: "u2", role: "user", text: "Now the conflict view" },
+  ]);
+  t.ops.endAnswer = () => ({ keptWorktree: null, head: "b".repeat(40) });
+  const end = await t.app.request("/api/sessions/dev-mac-notes-2/end", { method: "POST" });
+  expect(end.status).toBe(204);
+  expect(t.ops.ended).toEqual([["dev-mac-notes-2", { force: false, keepWorktree: false }]]);
+  expect(getSession(t.db, "dev-mac-notes-2")).toBeNull();
+  const rows = t.db.query(`SELECT * FROM ended_sessions WHERE session_id='dev-mac-notes-2'`).all() as EndedRow[];
+  expect(rows).toEqual([expect.objectContaining({ host: "mac", local_path: MAC_ROW.local_path, branch: "session/notes-mac-1", branch_head: "b".repeat(40),
+    native_thread: SID2, transcript: "complete", kept_worktree: null })]);
+  // The ended session it continued is listed as it was.
+  expect(getEnded(t.db, "dev-mac-notes-e1")).toEqual(before);
 });
 
 test("continuing an ended Mac session from a container address is refused 403 and the Mac is never asked", async () => {

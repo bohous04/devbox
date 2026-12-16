@@ -96,6 +96,8 @@ test("Continue in… on a Mac transcript offers Codex and disables the agents th
   const opts = continueAgentOptions(ended("e", 1, { runtime: "tmux", host: "mac" }));
   expect(opts.find((o) => o.value === "codex")!.disabled).toBeNull();
   expect(opts.filter((o) => o.value !== "codex").every((o) => o.disabled === "Mac sessions run Claude or Codex")).toBe(true);
+  // The Mac decides before the runtime does.
+  expect(continueAgentOptions(ended("e", 1, { runtime: "chat", host: "mac" }))).toEqual(opts);
   // A Mac Codex transcript offers Claude.
   expect(continueAgentOptions(ended("e", 1, { runtime: "tmux", host: "mac", agent: "codex" })).find((o) => o.value === "claude")!.disabled).toBeNull();
 });

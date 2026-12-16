@@ -12,7 +12,8 @@ export type MirrorSendError =
  *  - `agent-exited`: the pane is there, but no agent runs in it (a shell);
  *  - `no-pane`: no `main` pane (stopped container, killed tmux session);
  *  - `unresolved`: Claude or Codex runs, but devd could not tell which conversation it is on (Codex: until a hook
- *    event of it names one);
+ *    event of it names one), or could not read it (a Mac session's transcript the listener did not give; the lock
+ *    says why);
  *  - `unsupported`: another agent (Grok, Antigravity, …): no mirror yet. */
 export interface MirrorInfo {
   state: "live" | "agent-exited" | "no-pane" | "unresolved" | "unsupported";
