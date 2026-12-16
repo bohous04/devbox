@@ -23,7 +23,7 @@
 // (/etc/devd/watch.env, like devd-watch) after it, because a restart locks the vault.
 
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export interface Proc { code: number; stdout: string; stderr: string }
@@ -255,7 +255,15 @@ async function installBun(d: Deps, cfg: Config, bun: { from: string; to: string 
 
   // Next to the installed binary rather than in /tmp: same filesystem as the final rename, and /tmp may be noexec
   // or small.
-  const dir = mkdtempSync(join(dirname(cfg.bunPath), ".devbox-bun-"));
+  const binDir = dirname(cfg.bunPath);
+  // A killed updater (systemd timeout, OOM) skips the cleanup below. Only one updater runs at a time (oneshot unit),
+  // so a leftover is never in use.
+  for (const e of readdirSync(binDir, { withFileTypes: true })) {
+    if (!e.isDirectory() || !e.name.startsWith(".devbox-bun-")) continue;
+    rmSync(join(binDir, e.name), { recursive: true, force: true });
+    d.log(`removed ${join(binDir, e.name)}, left behind by an interrupted Bun install`);
+  }
+  const dir = mkdtempSync(join(binDir, ".devbox-bun-"));
   try {
     writeFileSync(join(dir, `${build}.zip`), zip);
     await must(["unzip", "-q", join(dir, `${build}.zip`), "-d", dir]);
