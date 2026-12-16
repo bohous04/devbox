@@ -765,6 +765,24 @@ final class ThreadStoreLiveTests: XCTestCase {
         XCTAssertNil(store.sendLock)
     }
 
+    /// A Mac session whose Mac is offline: devd refuses the image upload or the send with 503 mac-offline before
+    /// anything is typed. Both lock the composer with devd's reason and keep the text, as a refused send does.
+    func testSendToPaneLocksWhileTheMacIsOffline() async throws {
+        let offline = #"{"error":"the Mac is offline: asleep","code":"mac-offline"}"#
+        MockURLProtocol.handler = { _ in .init(statusCode: 503, data: Data(offline.utf8)) }
+        let store = ThreadStore(sessionId: "s1", client: client(), connect: { _, _ in AsyncThrowingStream { _ in } })
+        let sent = try await store.sendToPane(text: "hi")
+        XCTAssertFalse(sent)
+        XCTAssertEqual(store.sendLock, MirrorLock(code: "mac-offline", message: "the Mac is offline: asleep"))
+
+        store.sendLock = nil
+        MockURLProtocol.capturedRequests = []
+        let withImage = try await store.sendToPane(text: "look", images: [Data([1])])
+        XCTAssertFalse(withImage)
+        XCTAssertEqual(store.sendLock, MirrorLock(code: "mac-offline", message: "the Mac is offline: asleep"))
+        XCTAssertEqual(requests, ["POST /api/sessions/s1/inbox?for=thread"], "nothing is typed after a refused upload")
+    }
+
     /// A send devd never answered (a timeout, a dropped connection) may have reached the pane: the composer says so,
     /// and no lock stands in for it.
     func testSendToPaneWithoutAnAnswerSaysItMayHaveArrived() async throws {

@@ -42,6 +42,19 @@ final class MirrorViewTests: XCTestCase {
                      "the attempt made last decides, as for mayHaveArrived")
     }
 
+    /// A Mac session whose Mac does not answer: devd refuses the send with 503 mac-offline. The session is fine, so the
+    /// composer locks with devd's reason (and keeps the text) instead of failing; another 503 stays the composer's error.
+    func testAnOfflineMacLocksTheComposer() {
+        let offline = DevdHTTPError(statusCode: 503, serverMessage: "the Mac is offline: asleep", serverCode: "mac-offline")
+        XCTAssertEqual(MirrorView.sendLock(offline), MirrorLock(code: "mac-offline", message: "the Mac is offline: asleep"))
+        XCTAssertEqual(MirrorView.macOffline(offline), MirrorLock(code: "mac-offline", message: "the Mac is offline: asleep"))
+        let viaFallback = DevdClientError(description: "both", underlying: [URLError(.cannotConnectToHost), offline])
+        XCTAssertEqual(MirrorView.sendLock(viaFallback)?.code, "mac-offline")
+        XCTAssertNil(MirrorView.sendLock(DevdHTTPError(statusCode: 503, serverMessage: "the vault is locked: unlock it first", serverCode: "mac-unavailable")))
+        XCTAssertNil(MirrorView.sendLock(DevdHTTPError(statusCode: 503, serverMessage: "the Mac is offline: asleep")), "no code: not devd's answer")
+        XCTAssertNil(MirrorView.macOffline(DevdHTTPError(statusCode: 409, serverMessage: "terminal-has-draft", serverDetail: "Text is already typed.")))
+    }
+
     /// Only a request cut off on the way may have been typed; an error raised before anything went out, or a connect
     /// that never reached devd, is said as it is.
     func testOnlyACutOffSendMayHaveArrived() {

@@ -876,11 +876,17 @@ final class ThreadStore: ObservableObject {
     }
 
     /// A tmux session: types the text into its pane's agent, the images uploaded first and typed as their paths
-    /// (MirrorView.messageText). A refusal devd explains (409, 404) becomes `sendLock` and returns false, so the composer
-    /// keeps the text; other failures throw.
+    /// (MirrorView.messageText). A refusal devd explains (409, 404, a Mac session's 503 mac-offline) becomes `sendLock`
+    /// and returns false, so the composer keeps the text; other failures throw.
     func sendToPane(text: String, images: [Data] = []) async throws -> Bool {
-        // Outside the catch below: a failed upload typed nothing, so it is its own error, not "may have arrived".
-        let paths = try await upload(images)
+        // Outside the catch below: a failed upload typed nothing, so it is its own error, not "may have arrived". Only
+        // an offline Mac locks here: the image is fine, it can go once the Mac answers.
+        let paths: [String]
+        do { paths = try await upload(images) } catch {
+            guard let lock = MirrorView.macOffline(error) else { throw error }
+            sendLock = lock
+            return false
+        }
         do {
             let _: Sent = try await client.post("\(base)/mirror/messages", body: MirrorMessage(text: MirrorView.messageText(text, imagePaths: paths)))
             sendLock = nil
