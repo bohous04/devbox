@@ -235,6 +235,10 @@ extension SessionActions {
     /// 409 mac-session; the Mac sidebar leaves out Change Agent for the same reason).
     static func switchesAgent(_ session: SessionLive) -> Bool { session.status == .running && session.host != .mac }
 
+    /// The session detail's critic toggle: devd refuses turning the critic on for a Mac session (409 mac-session, the
+    /// review needs a container); turning it off stays allowed.
+    static func offersCritic(_ session: SessionLive) -> Bool { session.host != .mac || session.critic == 1 }
+
     static func agentSwitchError(_ r: SwitchAgentResponse, label: String) -> String? {
         let stragglers = r.panes.filter { $0.outcome != .restarted }
         let detail = stragglers.map { "\($0.target) (\($0.outcome.rawValue))" }.joined(separator: ", ")

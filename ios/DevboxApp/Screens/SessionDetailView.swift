@@ -129,7 +129,7 @@ struct SessionDetailView: View {
                             .disabled(appModel.client == nil)
                     }
 
-                    if running {
+                    if ShareView.canShare(session) {
                         actionButton("Share", systemImage: "square.and.arrow.up", variant: .outline) { showShareSheet = true }
                             .disabled(busy || appModel.client == nil)
                     }
@@ -139,10 +139,12 @@ struct SessionDetailView: View {
                     }
                     .disabled(busy)
 
-                    actionButton((session.critic ?? 0) == 1 ? "Critic ✓" : "Enable critic", systemImage: "checkmark.shield", variant: .outline) {
-                        run { try await actions.setCritic(session.id, (session.critic ?? 0) != 1) }
+                    if SessionActions.offersCritic(session) {
+                        actionButton((session.critic ?? 0) == 1 ? "Critic ✓" : "Enable critic", systemImage: "checkmark.shield", variant: .outline) {
+                            run { try await actions.setCritic(session.id, (session.critic ?? 0) != 1) }
+                        }
+                        .disabled(busy)
                     }
-                    .disabled(busy)
 
                     if running {
                         actionButton("Stop", systemImage: "stop", variant: .outline) { run { try await actions.stop(session.id) } }
@@ -715,9 +717,9 @@ enum ShareView {
         return sessions.filter { $0.tainted == true && !live.contains($0.id) }
     }
 
-    /// devd refuses to share a session that is not running.
+    /// devd refuses to share a session that is not running, and a Mac session (409 mac-session: no container).
     static func canShare(_ session: SessionLive) -> Bool {
-        session.status == .running
+        session.status == .running && session.host != .mac
     }
 
     /// Extending keeps the link; devd caps the new end at 24 h from now — 1:1 `EXTEND_PRESETS`.
