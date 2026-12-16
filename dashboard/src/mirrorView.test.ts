@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { MirrorInfo } from "../../shared/mirror";
 import { ApiError } from "./api";
 import { activeTrigger, offeredTrigger } from "./composerTrigger";
-import { MIRROR_SEND_UNCONFIRMED, mirrorComposerProps, mirrorFieldOff, mirrorMessageText, mirrorNotice, mirrorSendLock, mirrorUnsupported, sendToMirror, type MirrorLock } from "./mirrorView";
+import { MIRROR_SEND_UNCONFIRMED, mirrorComposerProps, mirrorFieldOff, mirrorMacOffline, mirrorMessageText, mirrorNotice, mirrorSendLock, mirrorUnsupported, sendToMirror, type MirrorLock } from "./mirrorView";
 import { streamUrl } from "./useEventStream";
 
 const live: MirrorInfo = { state: "live", agent: "Claude Code", conversationId: "c", activity: "idle", terminalPrompt: null, sendBlock: null };
@@ -16,6 +16,16 @@ test("a refused send becomes the composer's lock; other failures stay errors", (
   expect(mirrorSendLock(new ApiError("not-a-tmux-session", 409, { error: "not-a-tmux-session" }))).toEqual({ code: "not-a-tmux-session", message: "This is no longer a terminal session; reload the page." });
   expect(mirrorSendLock(new ApiError("something-new", 409, { error: "something-new" }))).toBeNull();
   expect(mirrorSendLock(new Error("network"))).toBeNull();
+});
+
+test("an offline Mac (503 mac-offline) locks the composer with devd's reason; another 503 stays an error", () => {
+  const offline = new ApiError("the Mac is offline: asleep", 503, { error: "the Mac is offline: asleep", code: "mac-offline" });
+  expect(mirrorSendLock(offline)).toEqual({ code: "mac-offline", message: "the Mac is offline: asleep" });
+  expect(mirrorMacOffline(offline)).toEqual({ code: "mac-offline", message: "the Mac is offline: asleep" });
+  const locked = new ApiError("the vault is locked: unlock it first", 503, { error: "the vault is locked: unlock it first", code: "mac-unavailable" });
+  expect(mirrorSendLock(locked)).toBeNull();
+  expect(mirrorMacOffline(new ApiError("terminal-has-draft", 409, { error: "terminal-has-draft", message: "Text is already typed." }))).toBeNull();
+  expect(mirrorMacOffline(new Error("network"))).toBeNull();
 });
 
 test("the line above the composer: the terminal's question first, then the refused send, then devd's reason", () => {
