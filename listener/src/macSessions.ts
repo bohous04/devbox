@@ -469,7 +469,7 @@ export class MacSessionHost {
    *  this directory?" in the Terminal tab: it asks once per CODEX_HOME and repo, keyed by the repo's main worktree (a
    *  linked worktree too), and the owner picked the repo. There is no TOML writer here, so the owner's text is only
    *  appended to, or the mark inserted right under the repo's own table header; the result must parse back to the same
-   *  config plus the mark. A repo the owner marked otherwise is refused, never overridden. As with Claude, a save of a
+   *  config plus the mark. A trust_level already there is the owner's and stays as it is. As with Claude, a save of a
    *  running Codex that lands between this read and rename is lost. */
   trustCodexRepo(profile: string, repoPath: string): void {
     this.fsSync(() => {
@@ -492,22 +492,24 @@ export class MacSessionHost {
       const mark = 'trust_level = "trusted"';
       const unsafe = (why: string) => new MacHostError(500, "profile-unreadable",
         `${file} cannot be marked safely: ${why}; give the entry for ${repoPath} ${mark} there yourself, then retry`);
+      const eol = text.includes("\r\n") ? "\r\n" : "\n";
       let entry: Record<string, unknown> = {};
       let next: string;
       if (!Object.hasOwn(projects, repoPath)) {
-        next = `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}${header}\n${mark}\n`;
+        next = `${text}${text === "" || text.endsWith("\n") ? "" : eol}${header}${eol}${mark}${eol}`;
       } else {
         const v = projects[repoPath];
         if (!isObject(v)) throw unreadable(`its entry for ${repoPath} is not a table`);
         entry = v;
-        if (entry.trust_level === "trusted") return;
-        if (Object.hasOwn(entry, "trust_level")) {
-          throw new MacHostError(409, "repo-untrusted", `${repoPath} is marked trust_level = ${JSON.stringify(entry.trust_level)} in ${file}, so Codex would stop at its trust question; set it to "trusted" there, or remove that entry, then retry`);
-        }
+        // Codex asks only when there is no trust_level; "untrusted" starts without the question too.
+        if (Object.hasOwn(entry, "trust_level")) return;
         const lines = text.split("\n");
-        const at = lines.flatMap((l, i) => (l.trim() === header ? [i] : []));
-        if (at.length !== 1) throw unsafe(`its entry for ${repoPath} has no trust_level and is not a table of its own`);
-        lines.splice(at[0]! + 1, 0, mark);
+        const at = lines.flatMap((l, i) => {
+          const t = l.trimStart();
+          return t.startsWith(header) && /^\s*(#.*)?\r?$/.test(t.slice(header.length)) ? [i] : [];
+        });
+        if (at.length !== 1) throw unsafe(`the header of its entry for ${repoPath} is not in the form [projects."<path>"] that the listener can edit safely`);
+        lines.splice(at[0]! + 1, 0, mark + eol.slice(0, -1));
         next = lines.join("\n");
       }
       // Catches what text edits cannot see, e.g. an inline `projects = {…}` that a table header may not extend.

@@ -295,11 +295,12 @@ on an account that has no profile here is refused with the account named.
   (`[projects."<repo>"]` with `trust_level = "trusted"`, keyed by the main repo root also when the session runs in a
   linked worktree), so Codex does not wait at "do you trust the contents of this directory?" in the Terminal tab. The
   listener has no TOML writer: it appends the table, or adds the line right under an existing `[projects."<repo>"]`
-  header, and keeps the rest of the file byte for byte. A repo you marked with another `trust_level` (e.g.
-  `"untrusted"`) refuses the start with `repo-untrusted`; set it to `"trusted"` or remove the entry. A `config.toml`
-  that does not parse, whose `projects` is not a table, that is a link that does not resolve, or that the mark cannot
-  be added to safely (an inline `projects = {…}`, or an entry for the repo without a table header of its own) refuses
-  with `profile-unreadable`; nothing is replaced. A linked `config.toml` is written through the link.
+  header (a trailing `# comment` is fine), and keeps the rest of the file byte for byte, CRLF line ends included. An
+  entry that already has a `trust_level`, `"untrusted"` too, is left as it is: Codex asks only when there is none. A
+  `config.toml` that does not parse, whose `projects` is not a table, that is a link that does not resolve, or that
+  the mark cannot be added to safely (an inline `projects = {…}`, or an entry for the repo whose header is not written
+  `[projects."<path>"]`) refuses with `profile-unreadable`; nothing is replaced. A linked `config.toml` is written
+  through the link.
 
 **Session id length.** The session's ssh-agent socket path (`<sessionsDir>/<id>/ssh-agent.sock`) must fit macOS's 103-byte limit, so a very long project or repository name (an id over about 55 bytes with the default `sessionsDir`) refuses the start with `socket-path-too-long`: use a shorter name.
 

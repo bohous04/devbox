@@ -902,41 +902,62 @@ test("a Codex start keeps the rest of config.toml byte for byte and appends the 
     projects: { "/other": { trust_level: "untrusted" }, [repo]: { trust_level: "trusted" } }, mcp_servers: { plane: { command: "uvx" } } });
 });
 
-test("a repo already trusted in config.toml leaves the file as it is", async () => {
-  const text = `model = "gpt-5"\n${trustedTable(repo)}`;
-  writeFileSync(codexToml(), text);
-  await host.start(codexReq());
-  expect(readFileSync(codexToml(), "utf8")).toBe(text);
+test("a repo with any trust_level in config.toml leaves the file as it is: the owner's choice stays", async () => {
+  // Codex 0.154 starts without its question on "untrusted" too; it only asks when the entry is missing.
+  for (const level of ["trusted", "untrusted"]) {
+    const text = `model = "gpt-5"\n[projects."${repo}"]\ntrust_level = "${level}"\n`;
+    writeFileSync(codexToml(), text);
+    await host.start(codexReq());
+    expect(readFileSync(codexToml(), "utf8")).toBe(text);
+    await host.end("dev-lnrt-web-2", { force: true, keepWorktree: false });
+  }
 });
 
-test("a repo table without trust_level gets it in that table", async () => {
+test("a repo table without trust_level gets it in that table, also under a header with a trailing comment", async () => {
   writeFileSync(codexToml(), `[projects."${repo}"]\nnote = "x"\n\n[tui]\nx = 1\n`);
   await host.start(codexReq());
   expect(readFileSync(codexToml(), "utf8")).toBe(`[projects."${repo}"]\ntrust_level = "trusted"\nnote = "x"\n\n[tui]\nx = 1\n`);
+  await host.end("dev-lnrt-web-2", { force: true, keepWorktree: false });
+
+  writeFileSync(codexToml(), `[projects."${repo}"]  # mine\nnote = "x"\n`);
+  await host.start(codexReq());
+  expect(readFileSync(codexToml(), "utf8")).toBe(`[projects."${repo}"]  # mine\ntrust_level = "trusted"\nnote = "x"\n`);
 });
 
-test("a config.toml that is unreadable, or that a table cannot be added to safely, refuses the start and is left as it is", async () => {
-  for (const text of [
-    "model = = 1",                                                    // not TOML
-    'projects = "x"',                                                 // projects is not a table
-    'projects = { "/other" = { trust_level = "trusted" } }\n',        // an inline table: a [projects."…"] header after it is invalid
-    `[projects]\n"${repo}" = { note = "x" }\n`,                       // the repo's entry has no trust_level and no table of its own
-    `[projects]\n"${repo}" = "x"\n`,                                  // the repo's entry is not a table
-  ]) {
+test("a CRLF config.toml gets the mark with CRLF line ends", async () => {
+  writeFileSync(codexToml(), 'model = "gpt-5"\r\n');
+  await host.start(codexReq());
+  expect(readFileSync(codexToml(), "utf8")).toBe(`model = "gpt-5"\r\n[projects."${repo}"]\r\ntrust_level = "trusted"\r\n`);
+  await host.end("dev-lnrt-web-2", { force: true, keepWorktree: false });
+
+  writeFileSync(codexToml(), `[projects."${repo}"]\r\nnote = "x"\r\n`);
+  await host.start(codexReq());
+  expect(readFileSync(codexToml(), "utf8")).toBe(`[projects."${repo}"]\r\ntrust_level = "trusted"\r\nnote = "x"\r\n`);
+});
+
+test("a config.toml ending in a comment without a newline gets the table on a line of its own", async () => {
+  writeFileSync(codexToml(), 'model = "gpt-5" # mine');
+  await host.start(codexReq());
+  expect(readFileSync(codexToml(), "utf8")).toBe(`model = "gpt-5" # mine\n${trustedTable(repo)}`);
+});
+
+test("a config.toml that is unreadable, or that the mark cannot be added to safely, refuses the start and is left as it is", async () => {
+  const cases: [string, RegExp][] = [
+    ["model = = 1", /is unreadable: TOML Parse error/],
+    ['projects = "x"', /is unreadable: its projects is not a table/],
+    // An inline table: a [projects."…"] header after it is invalid.
+    ['projects = { "/other" = { trust_level = "trusted" } }\n', /cannot be marked safely: the mark would make it invalid/],
+    [`[projects]\n"${repo}" = { note = "x" }\n`, /cannot be marked safely: the header of its entry for .* is not in the form \[projects\."<path>"\]/],
+    [`[ projects."${repo}" ]\nnote = "x"\n`, /cannot be marked safely: the header of its entry for .* is not in the form \[projects\."<path>"\]/],
+    // The only line that looks like the repo's header is inside a string: the mark would land in that string.
+    [`x = """\n[projects."${repo}"]\n"""\nprojects."${repo}".note = "y"\n`, /cannot be marked safely: the mark would change more than the repo's entry/],
+    [`[projects]\n"${repo}" = "x"\n`, /is unreadable: its entry for .* is not a table/],
+  ];
+  for (const [text, message] of cases) {
     writeFileSync(codexToml(), text);
-    await expect(host.start(codexReq())).rejects.toMatchObject({ status: 500, code: "profile-unreadable" });
+    await expect(host.start(codexReq())).rejects.toMatchObject({ status: 500, code: "profile-unreadable", message: expect.stringMatching(message) });
     expect(readFileSync(codexToml(), "utf8")).toBe(text);
   }
-  expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
-  expect(newSession()).toBeUndefined();
-});
-
-test("a repo the owner marked untrusted in config.toml refuses the start and stays untrusted", async () => {
-  const text = `[projects."${repo}"]\ntrust_level = "untrusted"\n`;
-  writeFileSync(codexToml(), text);
-  await expect(host.start(codexReq())).rejects.toMatchObject({ status: 409, code: "repo-untrusted",
-    message: `${repo} is marked trust_level = "untrusted" in ${codexToml()}, so Codex would stop at its trust question; set it to "trusted" there, or remove that entry, then retry` });
-  expect(readFileSync(codexToml(), "utf8")).toBe(text);
   expect(existsSync(join(wtRoot, "web-2"))).toBe(false);
   expect(newSession()).toBeUndefined();
 });
