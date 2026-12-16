@@ -147,7 +147,7 @@ export class MacHost implements MacOps {
   startRequest(x: Parameters<MacOps["startRequest"]>[0]): MacStartRequest {
     const devdUrl = this.devdUrl();
     const env = this.agentEnv(devdUrl, x.id, x.project, x.repo, x.accountLabel);
-    const servers = this.d.mcpServers();
+    const servers = this.macServers(x.id);
     let agentConfig: Pick<MacStartRequest, "claude" | "codex">;
     if (x.agent === "claude") agentConfig = { claude: this.claudeConfig(servers) };
     else {
@@ -174,10 +174,17 @@ export class MacHost implements MacOps {
     };
   }
 
+  /** The vault's servers a Mac session can start; the container-only ones are logged on the session, not dropped silently. */
+  private macServers(id: string): Record<string, unknown> {
+    const { servers, containerOnly } = macMcpServers(this.d.mcpServers());
+    if (containerOnly.length) this.d.log?.(id, "mac-mcp-container-only", { names: containerOnly });
+    return servers;
+  }
+
   private claudeConfig(servers: Record<string, unknown>): { mcpConfig: string; denyTools: string[] } {
     const mcpConfig = macClaudeMcpConfig(servers);
     // The VPS blocks these with deny rules in the shared Claude settings, which a Mac session does not read.
-    const denyTools = Object.entries(macMcpServers(servers))
+    const denyTools = Object.entries(servers)
       .filter(([, def]) => isPlaneServer((def as { args?: unknown }).args))
       .flatMap(([name]) => PLANE_DELETE_TOOLS.map((t) => `mcp__${name}__${t}`));
     return { mcpConfig, denyTools };
@@ -187,7 +194,7 @@ export class MacHost implements MacOps {
   async switchAccount(s: SessionRow, accountId: string, accountLabel: string): Promise<MacSwitchResult> {
     this.requireReady();
     const req: MacSwitchRequest = {
-      accountId, env: this.agentEnv(this.devdUrl(), s.id, s.project, s.repo, accountLabel), claude: this.claudeConfig(this.d.mcpServers()),
+      accountId, env: this.agentEnv(this.devdUrl(), s.id, s.project, s.repo, accountLabel), claude: this.claudeConfig(this.macServers(s.id)),
     };
     return this.call(() => this.d.listener.macSwitchAccount(s.id, req));
   }

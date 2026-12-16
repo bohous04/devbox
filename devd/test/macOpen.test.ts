@@ -327,6 +327,21 @@ test("a Codex start request carries -c overrides and logs the servers Codex cann
   expect(d.calls).toEqual([["log", "dev-mac-notes", "mac-mcp-skipped", { names: ["bad"] }]]);
 });
 
+test("a Claude and a Codex start leave out vault servers that run from a container path and log them", () => {
+  const servers = () => ({
+    "team-docs": { command: "node", args: ["/opt/devbox-tools/docs-mcp/server.mjs"] },
+    xcode: { command: "/opt/mac-mcp-bridge/bridge.py", args: ["/opt/mac-mcp/xcode/registration.json"] },
+    ctx: { url: "https://c7" },
+  });
+  const log = ["log", "dev-mac-notes", "mac-mcp-container-only", { names: ["team-docs", "xcode"] }];
+  const claude = hostDeps({ mcpServers: servers });
+  expect(new MacHost(claude).startRequest({ ...startArgs, agent: "claude" }).claude!.mcpConfig).toBe(JSON.stringify({ mcpServers: { ctx: { url: "https://c7" } } }));
+  expect(claude.calls).toEqual([log]);
+  const codex = hostDeps({ mcpServers: () => ({ ...servers(), bad: 5 }) });
+  expect(new MacHost(codex).startRequest({ ...startArgs, agent: "codex" }).codex).toEqual({ configOverrides: ['mcp_servers.ctx={url="https://c7"}'] });
+  expect(codex.calls).toEqual([log, ["log", "dev-mac-notes", "mac-mcp-skipped", { names: ["bad"] }]]);
+});
+
 test("a listener call that never got an answer is mac-offline; a listener refusal passes through as itself", async () => {
   const req = new MacHost(hostDeps()).startRequest({ ...startArgs, agent: "claude" });
   const timeout = new DOMException("The operation timed out.", "TimeoutError");

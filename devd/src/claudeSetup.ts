@@ -320,19 +320,34 @@ export function codexMcpCommands(name: string, def: unknown): string[][] | null 
 // A Mac session gets its MCP servers on the agent's command line (nothing is synced into a
 // shared home): `claude --mcp-config <json>` and one `codex -c mcp_servers.<name>={…}` each.
 
+// The vault's servers are written for the session containers: these are the image's tools and devd's mounts
+// there (/opt/devbox-tools, /opt/mac-mcp, …), which do not exist on the Mac. A Linux-written vault never names
+// a Mac path such as /opt/homebrew, so a command or argument under one of them cannot start on the Mac.
+const CONTAINER_ROOTS = ["/opt", "/home/dev", "/workspace"];
+const isContainerPath = (v: unknown) => typeof v === "string" && CONTAINER_ROOTS.some((r) => v === r || v.startsWith(`${r}/`));
+
 /** The vault's servers only. Not BUILTIN_MCP (its Playwright wrapper is a container binary) and not
- *  withCoolifyCompatibility (its shim and binary sit under /opt in the image, not on the Mac). */
-export function macMcpServers(vault: Record<string, unknown>): Record<string, unknown> {
-  return { ...vault };
+ *  withCoolifyCompatibility (its shim and binary sit under /opt in the image, not on the Mac). A vault server
+ *  whose command or an argument is a container path is left out too; `containerOnly` names those, sorted. */
+export function macMcpServers(vault: Record<string, unknown>): { servers: Record<string, unknown>; containerOnly: string[] } {
+  const servers: Record<string, unknown> = {};
+  const containerOnly: string[] = [];
+  for (const [name, def] of Object.entries(vault)) {
+    const d = (def && typeof def === "object" ? def : {}) as { command?: unknown; args?: unknown };
+    if (isContainerPath(d.command) || (Array.isArray(d.args) && d.args.some(isContainerPath))) containerOnly.push(name);
+    else servers[name] = def;
+  }
+  return { servers, containerOnly: containerOnly.sort((a, b) => a.localeCompare(b)) };
 }
 
 // Allow-list, not the Codex-field deny-list of the VPS path: `claude --mcp-config` is validated
 // strictly on the Mac, so anything it does not know (startup_timeout_sec, tool_timeout_sec, …) must not reach it.
 const CLAUDE_MCP_FIELDS = ["command", "args", "env", "url", "headers", "type"];
 
-export function macClaudeMcpConfig(vault: Record<string, unknown>): string {
+/** `servers` = macMcpServers(vault).servers. */
+export function macClaudeMcpConfig(servers: Record<string, unknown>): string {
   const mcpServers: Record<string, unknown> = {};
-  for (const [name, def] of Object.entries(macMcpServers(vault)).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [name, def] of Object.entries(servers).sort(([a], [b]) => a.localeCompare(b))) {
     if (!def || typeof def !== "object" || Array.isArray(def)) throw new Error(`MCP server ${name} is not an object, so Claude cannot start with it`);
     mcpServers[name] = Object.fromEntries(Object.entries(def).filter(([k]) => CLAUDE_MCP_FIELDS.includes(k)));
   }
@@ -366,11 +381,11 @@ function codexMcpOverride(name: string, def: unknown): string | null {
   return `mcp_servers.${tomlTableName(name)}={${fields.join(",")}}`;
 }
 
-/** Sorted by server name so the argv is deterministic. `skipped` = servers Codex cannot express. */
-export function macCodexMcpOverrides(vault: Record<string, unknown>): { overrides: string[]; skipped: string[] } {
+/** `servers` = macMcpServers(vault).servers. Sorted by server name so the argv is deterministic. `skipped` = servers Codex cannot express. */
+export function macCodexMcpOverrides(servers: Record<string, unknown>): { overrides: string[]; skipped: string[] } {
   const overrides: string[] = [];
   const skipped: string[] = [];
-  for (const [name, def] of Object.entries(macMcpServers(vault)).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [name, def] of Object.entries(servers).sort(([a], [b]) => a.localeCompare(b))) {
     const o = codexMcpOverride(name, def);
     if (o) overrides.push(o); else skipped.push(name);
   }

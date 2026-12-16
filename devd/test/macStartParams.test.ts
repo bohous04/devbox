@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { leaseAccount } from "../src/accountLease";
-import { macClaudeMcpConfig, macCodexMcpOverrides } from "../src/claudeSetup";
+import { macClaudeMcpConfig, macCodexMcpOverrides, macMcpServers } from "../src/claudeSetup";
 import { ACCOUNT_POOL_DEFAULTS } from "../src/config";
 import { insertAccount, leaseHistory, openDb, upsertAccountUsage } from "../src/db";
 import { macOtelResourceAttributes, macSessionBranch, macWorktreeName } from "../src/sessions";
@@ -37,6 +37,25 @@ test("Mac MCP is the vault's servers only, without the container Playwright wrap
     "lnrt-coolify": { command: "npx", args: ["-y", "@masonator/coolify-mcp@2.12.0"], env: { COOLIFY_BASE_URL: "https://c" } } } });
   expect(macClaudeMcpConfig({})).toBe('{"mcpServers":{}}');
   expect(() => macClaudeMcpConfig({ bad: 5 })).toThrow("MCP server bad");
+});
+
+// The vault is written for the session containers; these definitions are the ones that failed on the Mac (DEVBOX-363).
+test("Mac MCP leaves out vault servers that run from a container path and names them; Mac-runnable servers pass through", () => {
+  const plane = { command: "uvx", args: ["--with", "fakeredis<2.33", "plane-mcp-server@0.2.9", "stdio"] };
+  const ctx = { url: "https://c7" };
+  const r = macMcpServers({
+    "team-docs": { command: "node", args: ["/opt/devbox-tools/docs-mcp/server.mjs"] },
+    xcode: { command: "/opt/mac-mcp-bridge/bridge.py", args: ["/opt/mac-mcp/xcode/registration.json"] },
+    plane, ctx,
+    coolify: { command: "node", args: ["--x", "/opt/coolify-mcp/2.12.0/bin/coolify-mcp"] },
+    home: { command: "python3", args: ["/home/dev/tools/mcp.py"] },
+    ws: { command: "bun", args: ["run", "/workspace/mcp/server.ts"] },
+    root: { command: "/opt" },
+    optish: { command: "node", args: ["/optional/server.mjs", "opt/x", "/home/developer/x"] },
+  });
+  expect(r.servers).toEqual({ plane, ctx, optish: { command: "node", args: ["/optional/server.mjs", "opt/x", "/home/developer/x"] } });
+  expect(r.containerOnly).toEqual(["coolify", "home", "root", "team-docs", "ws", "xcode"]);
+  expect(macMcpServers({})).toEqual({ servers: {}, containerOnly: [] });
 });
 
 test("Codex overrides are TOML inline tables, Plane deletes disabled, untranslatable servers reported", () => {
