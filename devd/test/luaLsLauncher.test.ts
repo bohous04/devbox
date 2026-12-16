@@ -25,40 +25,62 @@ async function launch(luarc?: string): Promise<{ code: number; args: string[]; c
   return { code, args, config: path ? JSON.parse(readFileSync(path, "utf8")) : null };
 }
 
-t("lua-language-server: adds .worktrees to the repo's prefixed ignoreDir and keeps the rest", async () => {
+// What LuaLS gets through --configpath: only the two settings the devbox forces. Everything else
+// it reads from the workspace's .luarc.json itself.
+const forced = (ignoreDir: string[]) => ({ "Lua.workspace.ignoreDir": ignoreDir, "Lua.diagnostics.workspaceDelay": -1 });
+
+t("lua-language-server: adds .worktrees to the repo's ignoreDir and turns workspace-wide diagnostics off", async () => {
   const r = await launch(JSON.stringify({ "Lua.runtime.version": "Lua 5.4", "Lua.workspace.ignoreDir": ["rawData", "**/dist"] }));
   expect(r.code).toBe(0);
-  expect(r.config).toEqual({ "Lua.runtime.version": "Lua 5.4", "Lua.workspace.ignoreDir": ["rawData", "**/dist", ".worktrees"] });
+  expect(r.config).toEqual(forced(["rawData", "**/dist", ".worktrees"]));
   expect(r.args.at(-1)).toBe("--stdio");
   expect(r.args.some((a) => a.startsWith("--logpath="))).toBe(true);
 });
 
-t("lua-language-server: handles the unprefixed key", async () => {
-  const r = await launch(JSON.stringify({ "workspace.ignoreDir": ["docs"] }));
-  expect(r.config).toEqual({ "workspace.ignoreDir": ["docs", ".worktrees"] });
+// ignoreDir in the --configpath file replaces the repo's, so an entry missed here would be indexed again.
+t("lua-language-server: carries the repo's ignoreDir over from every spelling LuaLS reads", async () => {
+  const r = await launch(JSON.stringify({
+    "workspace.ignoreDir": ["a"], workspace: { ignoreDir: ["b"] },
+    "Lua.workspace.ignoreDir": ["c"], "Lua.workspace": { ignoreDir: ["d"] },
+    Lua: { "workspace.ignoreDir": ["e"], workspace: { ignoreDir: ["f"] } },
+  }));
+  expect(r.code).toBe(0);
+  expect(r.config).toEqual(forced(["a", "b", "c", "d", "e", "f", ".worktrees"]));
 });
 
 t("lua-language-server: a config without ignoreDir keeps LuaLS's default next to .worktrees", async () => {
   const r = await launch(JSON.stringify({ "runtime.version": "Lua 5.4" }));
-  expect(r.config).toEqual({ "runtime.version": "Lua 5.4", "workspace.ignoreDir": [".vscode", ".worktrees"] });
+  expect(r.config).toEqual(forced([".vscode", ".worktrees"]));
 });
 
-t("lua-language-server: a workspace without .luarc.json still ignores .worktrees", async () => {
+t("lua-language-server: a workspace without .luarc.json still gets both settings", async () => {
   const r = await launch();
   expect(r.code).toBe(0);
-  expect(r.config).toEqual({ "workspace.ignoreDir": [".vscode", ".worktrees"] });
+  expect(r.config).toEqual(forced([".vscode", ".worktrees"]));
 });
 
 t("lua-language-server: does not add .worktrees twice", async () => {
   const r = await launch(JSON.stringify({ "workspace.ignoreDir": [".worktrees", "docs"] }));
-  expect(r.config).toEqual({ "workspace.ignoreDir": [".worktrees", "docs"] });
+  expect(r.config).toEqual(forced([".worktrees", "docs"]));
 });
 
-// Starting anyway would index every worktree again, so each of these must stop the launch.
+// LuaLS lets whichever spelling of a setting it reads last win within one file. The repo's own
+// workspaceDelay must therefore never land in the file that carries the forced one.
+t("lua-language-server: the repo's own workspaceDelay does not reach the forced config", async () => {
+  const r = await launch(JSON.stringify({
+    "diagnostics.workspaceDelay": 3000, "Lua.diagnostics.workspaceDelay": 500,
+    "Lua.diagnostics": { workspaceDelay: 0 }, Lua: { diagnostics: { workspaceDelay: 0 } },
+  }));
+  expect(r.code).toBe(0);
+  expect(r.config).toEqual(forced([".vscode", ".worktrees"]));
+});
+
+// Starting anyway would index what the repo ignores, so each of these must stop the launch.
 for (const [what, luarc] of [
   ["invalid JSON", "{ not json"],
-  ["a nested ignoreDir", JSON.stringify({ workspace: { ignoreDir: ["docs"] } })],
   ["an ignoreDir that is not an array", JSON.stringify({ "workspace.ignoreDir": "docs.worktrees" })],
+  ["a nested ignoreDir that is not an array", JSON.stringify({ Lua: { workspace: { ignoreDir: "docs" } } })],
+  ["a Lua section that is not an object", JSON.stringify({ Lua: "x", "workspace.ignoreDir": ["docs"] })],
   ["a top level that is not an object", "[]"],
 ] as const) {
   t(`lua-language-server: ${what} stops the launch`, async () => {
