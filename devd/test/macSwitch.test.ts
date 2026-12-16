@@ -239,15 +239,16 @@ test("an answer with an outcome devd does not know, or no object at all, records
 
 const SERVERS = { docs: { command: "npx", args: ["docs-server"], startup_timeout_sec: 30 } };
 
-function macHost(o: { vaultReady?: boolean } = {}) {
+function macHost(o: { vaultReady?: boolean; servers?: Record<string, unknown> } = {}) {
   const sent: unknown[][] = [];
   const listener = {
     macSwitchAccount: async (id: string, req: MacSwitchRequest) => { sent.push(["macSwitchAccount", id, req]); return { outcome: "restarted", conversationId: SID }; },
   } as unknown as ListenerClient;
   const host = new MacHost({
     db: openDb(":memory:"), listener, devdUrl: "http://100.64.0.1:7711", listenerConfigured: () => true,
-    vaultReady: () => o.vaultReady ?? true, mcpServers: () => SERVERS,
+    vaultReady: () => o.vaultReady ?? true, mcpServers: () => o.servers ?? SERVERS,
     claudeLease: () => ({ accountId: "acc1", label: "First" }), codexSelect: () => ({ accountId: "cx1", label: "cx1" }),
+    log: (...a) => sent.push(["log", ...a]),
   });
   return { host, sent };
 }
@@ -270,6 +271,13 @@ test("MacHost.switchAccount sends the session's env with the new account label a
   await expect(locked.host.switchAccount(MAC, "acc2", "Second")).rejects.toBeInstanceOf(MacUnavailableError);
   await expect(locked.host.switchAccount(MAC, "acc2", "Second")).rejects.toMatchObject({ message: "the vault is locked: unlock it first" });
   expect(locked.sent).toEqual([]);
+});
+
+test("MacHost.switchAccount leaves out vault servers that run from a container path and logs them on the session", async () => {
+  const { host, sent } = macHost({ servers: { ...SERVERS, "team-docs": { command: "node", args: ["/opt/devbox-tools/docs-mcp/server.mjs"] } } });
+  await host.switchAccount(MAC, "acc2", "Second");
+  expect(sent[0]).toEqual(["log", MAC.id, "mac-mcp-container-only", { names: ["team-docs"] }]);
+  expect((sent[1]![2] as MacSwitchRequest).claude).toEqual({ mcpConfig: macClaudeMcpConfig(SERVERS), denyTools: [] });
 });
 
 test("MacHost.switchAccount: a network failure is MacOfflineError, a listener refusal passes through", async () => {

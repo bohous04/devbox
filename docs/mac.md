@@ -235,6 +235,11 @@ profile, writes the session's settings and starts the agent.
 reach devd over the tailnet (hooks, OTEL), e.g. `http://<vps-tailnet-ip>:4300`. Without it Mac
 sessions are off.
 
+**MCP servers.** A Mac session gets the vault's MCP servers on the agent's command line, except
+those whose command or an argument is a container path (under `/opt`, `/home/dev` or
+`/workspace`): they cannot start on the Mac, so they are left out and logged on the session as
+`mac-mcp-container-only`.
+
 **Listener config.** The `mac` block of `~/.config/devbox-listener/config.json` is optional; every
 key has a default and every path must be absolute:
 
