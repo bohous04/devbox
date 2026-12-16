@@ -317,7 +317,17 @@ kind, thread = sys.argv[5], sys.argv[6]
 `;
 
 const PY_SEND_TAIL = String.raw`
-# Below the docker exec timeout (15 s), so a hung tmux never leaves this running to type later.
+# The alarm raises instead of killing the script, so the buffer below is still deleted. A BaseException: the probes'
+# own except clauses (OSError, ValueError) must not take it for a file they could not read.
+class AlarmFired(BaseException):
+    pass
+
+def alarm_fired(signum, frame):
+    raise AlarmFired("the send ran past its alarm")
+
+signal.signal(signal.SIGALRM, alarm_fired)
+# With the buffer's cleanup after it (2 s at most, below), below the docker exec timeout (15 s), so a hung tmux never
+# leaves this running to type later.
 signal.alarm(12)
 text = sys.stdin.buffer.read()
 target = "=" + session + ":"
@@ -325,13 +335,25 @@ refused = ready(session, expected, agents)
 if refused:
     fail(refused)
 buf = "devd-mirror-" + uuid.uuid4().hex
-subprocess.run(TMUX + ["load-buffer", "-b", buf, "-"], input=text, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-# The last check before the paste: the agent may have exited while the buffer loaded.
-refused = check(session, expected, agents)
-if refused:
-    subprocess.run(TMUX + ["delete-buffer", "-b", buf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    fail(refused)
-subprocess.run(TMUX + ["paste-buffer", "-p", "-d", "-b", buf, "-t", target], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# A named buffer outlives this script and holds the message text: every way out before the paste deletes it
+# (paste-buffer -d deletes it once it pasted).
+pasted = False
+try:
+    subprocess.run(TMUX + ["load-buffer", "-b", buf, "-"], input=text, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # The last check before the paste: the agent may have exited while the buffer loaded.
+    refused = check(session, expected, agents)
+    if refused:
+        fail(refused)
+    subprocess.run(TMUX + ["paste-buffer", "-p", "-d", "-b", buf, "-t", target], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pasted = True
+finally:
+    if not pasted:
+        signal.alarm(0)
+        # A hung cleanup must not replace the result already on its way out (a refusal, or the error that got here).
+        try:
+            subprocess.run(TMUX + ["delete-buffer", "-b", buf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+        except subprocess.TimeoutExpired:
+            sys.stderr.write("tmux delete-buffer " + buf + " timed out; the buffer may be left in tmux\n")
 # The agent takes the paste asynchronously; an Enter right behind it can land before the pasted text.
 time.sleep(0.3)
 # Enter only into the same agent whose prompt now holds the paste. Otherwise

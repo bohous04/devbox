@@ -1,6 +1,6 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { socketWriter } from "../../shared/socketWriter";
+import { MAX_PENDING, socketWriter } from "../../shared/socketWriter";
 import { MacHostError } from "./git";
 
 export const RELAY_SOCK = "ssh-agent.sock";
@@ -22,6 +22,7 @@ interface Conn {
   writer: ReturnType<typeof socketWriter>;
   // Bytes the client sends before the WebSocket is open, in order; copies, since Bun reuses its read buffer.
   early: Uint8Array[];
+  earlyBytes: number;
   done: boolean;
   conns: Set<Conn>;
 }
@@ -68,7 +69,7 @@ export class SshRelay {
         unix: path,
         socket: {
           open: (s) => { s.data = this.connect(id, url, s, conns); },
-          data: (s, d) => this.fromClient(s.data, d),
+          data: (s, d) => this.fromClient(id, s.data, d),
           drain: (s) => s.data.writer.drain(),
           close: (s) => this.finish(s.data),
           error: (s, e) => { this.log(`ssh relay of ${id}: the local socket failed: ${e.message}`); this.finish(s.data); },
@@ -95,7 +96,7 @@ export class SshRelay {
   private log(m: string): void { (this.d.log ?? ((x) => console.warn(x)))(m); }
 
   private connect(id: string, url: string, s: { write(d: Uint8Array): number; end(): void }, conns: Set<Conn>): Conn {
-    const conn: Conn = { sock: s, ws: null, writer: socketWriter(s), early: [], done: false, conns };
+    const conn: Conn = { sock: s, ws: null, writer: socketWriter(s), early: [], earlyBytes: 0, done: false, conns };
     conns.add(conn);
     const WS = this.d.WS ?? WebSocket;
     // Bun's WebSocket takes request headers as a second-argument option.
@@ -105,6 +106,7 @@ export class SshRelay {
     ws.addEventListener("open", () => {
       for (const b of conn.early) ws.send(b);
       conn.early = [];
+      conn.earlyBytes = 0;
     });
     ws.addEventListener("message", (ev) => {
       if (conn.done) return;
@@ -117,16 +119,27 @@ export class SshRelay {
     ws.addEventListener("error", () => { this.log(`ssh relay of ${id}: the connection to devd failed`); });
     ws.addEventListener("close", (ev) => {
       if (conn.done) return;
+      // Only a close while the ssh client still uses the relay gets here (its own close finishes the relay first), so
+      // even devd's 1000 is news: the session's ssh-agent closed the connection under it (stopped, replaced, or it
+      // dropped a bad message).
       this.log(`ssh relay of ${id} closed by devd: ${ev.code} ${ev.reason}`);
       this.finish(conn);
     });
     return conn;
   }
 
-  private fromClient(c: Conn, d: Uint8Array): void {
+  // MAX_PENDING, the cap of the relay's socket writes here and in devd: the WebSocket buffers without a limit of its
+  // own, and dropping bytes would break the agent protocol, so this much waiting for devd ends the connection instead.
+  private fromClient(id: string, c: Conn, d: Uint8Array): void {
     if (c.done) return;
-    if (c.ws && c.ws.readyState === 1) c.ws.send(d);
-    else c.early.push(d.slice());
+    const open = c.ws !== null && c.ws.readyState === 1;
+    if ((open ? c.ws!.bufferedAmount : c.earlyBytes) + d.length > MAX_PENDING) {
+      this.log(`ssh relay of ${id}: ${open ? "devd is not reading" : "the connection to devd is still opening"}, and more than ${MAX_PENDING} bytes wait for it; closing the connection`);
+      this.finish(c);
+      return;
+    }
+    if (open) c.ws!.send(d);
+    else { c.early.push(d.slice()); c.earlyBytes += d.length; }
   }
 
   private finish(c: Conn): void {

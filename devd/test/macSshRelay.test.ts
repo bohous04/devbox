@@ -6,6 +6,7 @@ import type { Socket } from "bun";
 import { getConnInfo, websocket } from "hono/bun";
 import { createApp } from "../src/api";
 import { insertSession, type SessionRow } from "../src/db";
+import { MAX_PENDING } from "../../shared/socketWriter";
 import { bearerMatches, MAX_RELAYS_PER_SESSION, relayAgent } from "../src/sshRelay";
 import { fakeDeps } from "./helpers/apiHarness";
 
@@ -247,9 +248,28 @@ test("a dropped send to the listener closes both sides 1011 instead of losing ag
   const warn = console.warn; const warned: string[] = [];
   console.warn = (m: string) => { warned.push(m); };
   try {
-    relayAgent("dev-mac-notes", join(dir, "ssh-agent.sock"), { send: () => 0, close: (code, reason) => { closes.push([code, reason]); } });
+    relayAgent("dev-mac-notes", join(dir, "ssh-agent.sock"), { send: () => 0, bufferedAmount: () => 0, close: (code, reason) => { closes.push([code, reason]); } });
     await waitFor(() => closes.length > 0 && agent.state.closes === 1);
   } finally { console.warn = warn; }
+  expect(closes).toEqual([[1011, "the listener is not reading"]]);
+  expect(warned.join("\n")).toContain("dev-mac-notes");
+});
+
+test("agent bytes that would put more than the pending cap in the WebSocket's buffer close both sides 1011 instead of queueing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const agent = fakeAgent(join(dir, "ssh-agent.sock"), { greeting: bytes(10) });
+  const closes: [number, string][] = [];
+  const sent: number[] = [];
+  const warn = console.warn; const warned: string[] = [];
+  console.warn = (m: string) => { warned.push(m); };
+  try {
+    relayAgent("dev-mac-notes", join(dir, "ssh-agent.sock"), {
+      send: (b) => { sent.push(b.length); return -1; }, bufferedAmount: () => MAX_PENDING - 9, close: (code, reason) => { closes.push([code, reason]); },
+    });
+    await waitFor(() => closes.length > 0 && agent.state.closes === 1);
+  } finally { console.warn = warn; }
+  expect(sent).toEqual([]);
   expect(closes).toEqual([[1011, "the listener is not reading"]]);
   expect(warned.join("\n")).toContain("dev-mac-notes");
 });
@@ -259,7 +279,7 @@ test("frames sent before the agent connection is up reach the agent in order, as
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const agent = fakeAgent(join(dir, "ssh-agent.sock"));
   const sent: Uint8Array[] = [];
-  const relay = relayAgent("dev-mac-notes", join(dir, "ssh-agent.sock"), { send: (b) => { sent.push(new Uint8Array(b)); return b.length; }, close: () => { throw new Error("must stay open"); } });
+  const relay = relayAgent("dev-mac-notes", join(dir, "ssh-agent.sock"), { send: (b) => { sent.push(new Uint8Array(b)); return b.length; }, bufferedAmount: () => 0, close: () => { throw new Error("must stay open"); } });
   const first = bytes(4);
   relay.message(first); // the connect is still pending: this is queued
   first.fill(0);

@@ -175,9 +175,10 @@ export class MacSessionHost {
   private tmux(...args: string[]) { return [this.d.cfg.tmuxBin, "-u", "-L", this.d.cfg.tmuxSocket, ...args]; }
   private get hook() { return join(this.d.repoRoot, "image", "vendor", "devd-hooks", "devd-hook.sh"); }
   private get launcher() { return join(this.d.repoRoot, "listener", "bin", "mac-agent-launch.sh"); }
-  // The start and a relaunch run the same Claude; a relaunch adds --resume.
-  private claudeArgv(settings: string, mcpConfig: string) {
-    return [this.d.cfg.claudeBin, "--dangerously-skip-permissions", "--settings", settings, "--mcp-config", mcpConfig];
+  // The start and a relaunch run the same Claude; a relaunch, and a continue that resumes, add --resume.
+  private claudeArgv(settings: string, mcpConfig: string, resume?: string) {
+    return [this.d.cfg.claudeBin, "--dangerously-skip-permissions", "--settings", settings, "--mcp-config", mcpConfig,
+      ...(resume !== undefined ? ["--resume", resume] : [])];
   }
 
   private refuseBusy(id: string): void {
@@ -528,7 +529,7 @@ export class MacSessionHost {
       // exception: tmux gives the new process the calling client's PATH, so the listener runs the client with the session's.
       const r = await this.d.run(this.tmux("respawn-pane", "-k", "-t", `=${macTmuxName(id)}:`, "-c", session.worktree,
         ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
-        "/bin/sh", this.launcher, ...this.claudeArgv(settings, x.mcpConfig), "--resume", x.resume), { timeoutMs: x.timeoutMs, env: { PATH: x.path } });
+        "/bin/sh", this.launcher, ...this.claudeArgv(settings, x.mcpConfig, x.resume)), { timeoutMs: x.timeoutMs, env: { PATH: x.path } });
       if (r.code !== 0) throw new MacHostError(500, "tmux-failed", `tmux respawn-pane failed: ${r.stderr.trim()}`);
       // Only after the respawn: a failed one leaves the session's environment as it was.
       for (const [k, v] of Object.entries(env)) {
@@ -709,7 +710,7 @@ export class MacSessionHost {
       const resume = req.continue?.resume;
       let agent: string[];
       if (req.agent === "claude") {
-        agent = [...this.claudeArgv(this.writeClaudeSettings(req.id, req.env, req.claude!.denyTools), req.claude!.mcpConfig), ...(resume ? ["--resume", resume] : [])];
+        agent = this.claudeArgv(this.writeClaudeSettings(req.id, req.env, req.claude!.denyTools), req.claude!.mcpConfig, resume);
       } else {
         // Not rolled back: the account profile is shared with the owner's other Codex sessions, and the seed only
         // replaces devd's own entries.

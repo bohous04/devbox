@@ -2,8 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { MacStartRequest } from "../../shared/macHost";
-import { realRunner, type Runner } from "../src/git";
-import { MacHostError } from "../src/git";
+import { MacHostError, realRunner, type Runner } from "../src/git";
 import { CODEX_TITLE, loginShellPath } from "../src/macSessions";
 import {
   callOpts, calls, cfg, claudeBin, claudePool, codexBin, codexPool, commandOf, envOf, fake, git, gitBin, host, launcher, makeHost, newSession, origin,
@@ -806,6 +805,13 @@ describe("the ssh relay follows the session", () => {
     writeFileSync(join(sessionsDir, "dev-a", "session.json"), JSON.stringify({ devdUrl: "http://100.64.0.1:4300" }));
     fake.relayOpenError = new MacHostError(409, "socket-path-too-long", "the socket path is too long");
     expect(host.restoreRelays()).toEqual({ opened: [], skipped: [{ id: "dev-a", reason: "the socket path is too long" }] });
+  });
+
+  test("restoreRelays surfaces a sessions dir it cannot list instead of reading it as no sessions", () => {
+    mkdirSync(join(sessionsDir, ".."), { recursive: true });
+    writeFileSync(sessionsDir, "a file, not a directory");
+    expect(() => host.restoreRelays()).toThrow(expect.objectContaining({ status: 500, code: "fs-failed", message: expect.stringContaining("could not be listed") }));
+    expect(relayCalls).toEqual([]);
   });
 });
 

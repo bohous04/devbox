@@ -46,9 +46,15 @@ export async function resolveContinue(d: Deps, repo: string, c: MacStartContinue
     if (on !== c.branch) throw changed(`is no longer on ${c.branch} (${on === null ? "its HEAD is detached" : `it is on ${on}`})`);
     const at = (await mustGit(d, wt, "rev-parse", "--verify", "HEAD^{commit}")).trim();
     if (at !== c.head) {
-      // 1: not an ancestor; anything else (an unknown commit included) is git failing, never read as either answer.
+      const notFollowing = () => changed(`is at ${at.slice(0, 7)}, which does not follow ${c.head.slice(0, 7)}, the commit the session ended on`);
+      // A commit the repo does not have (rev-parse exits 1, for either hash length) is one the worktree does not follow;
+      // merge-base would exit 128 on it, as it does when git fails.
+      const known = await d.run([d.cfg.gitBin, "-C", wt, "rev-parse", "--verify", "--quiet", `${c.head}^{commit}`]);
+      if (known.code === 1) throw notFollowing();
+      if (known.code !== 0) throw new MacHostError(500, "git-failed", `git rev-parse of ${c.head} in ${wt} failed: ${known.stderr.trim()}`);
+      // 1: not an ancestor; anything else is git failing, never read as either answer.
       const a = await d.run([d.cfg.gitBin, "-C", wt, "merge-base", "--is-ancestor", c.head, at]);
-      if (a.code === 1) throw changed(`is at ${at.slice(0, 7)}, which does not follow ${c.head.slice(0, 7)}, the commit the session ended on`);
+      if (a.code === 1) throw notFollowing();
       if (a.code !== 0) throw new MacHostError(500, "git-failed", `git merge-base --is-ancestor in ${wt} failed: ${a.stderr.trim()}`);
     }
     return { kind: "kept-worktree", worktree: wt, branch: c.branch, head: at };
@@ -116,7 +122,7 @@ export function checkConversation(cfg: MacConfig, req: MacConversationCheck): Ma
         if (findClaudeTranscript(cfg.claudeProjectsDir, r.conversationId) !== null) return { found: true };
       } catch (e) {
         // The mirror refuses a conversation in two folders, so a resume would run on one nobody can read.
-        if (ambiguous(e)) return { found: false, reason: `the Claude conversation ${r.conversationId} is in two project folders on the Mac` };
+        if (ambiguous(e)) return { found: false, reason: `the Claude conversation ${r.conversationId} has its transcript file in more than one Claude projects folder on the Mac, so it is not resumed` };
         throw e;
       }
       return { found: false, reason: `the Claude conversation ${r.conversationId} is not on the Mac` };
