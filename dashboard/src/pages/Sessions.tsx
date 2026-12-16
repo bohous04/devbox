@@ -170,7 +170,8 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
           {ccState === "outdated" && <Badge variant="outline" className="hidden text-[10px] sm:inline-flex">CC update</Badge>}
         </button>
         {running && <Button size="sm" variant="outline" className="min-h-11" aria-label={`Open terminal for ${nick ?? s.repo}`} onClick={() => openTerminalTab(s.id)}><Terminal className="size-4" /><span className="hidden sm:inline">Terminal</span></Button>}
-        {running && <Button size="sm" variant="outline" className="min-h-11" aria-label={`Share terminal of ${nick ?? s.repo}`} onClick={() => setSharing(true)}><Share2 className="size-4" /><span className="hidden sm:inline">Share</span></Button>}
+        {/* devd refuses sharing a Mac session (409 mac-session). */}
+        {running && s.host !== "mac" && <Button size="sm" variant="outline" className="min-h-11" aria-label={`Share terminal of ${nick ?? s.repo}`} onClick={() => setSharing(true)}><Share2 className="size-4" /><span className="hidden sm:inline">Share</span></Button>}
         {running && <ShareTerminalDialog sessionId={s.id} title={nick ?? s.repo} open={sharing} onOpenChange={setSharing} onCreated={onShared} />}
       </div>
       {open && (
@@ -213,11 +214,12 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
                   onAction={async () => { await api.setNotificationsMuted(s.id, notifyOff !== "muted"); await onChanged(); }}
                   icon={notifyOff ? <BellOff className="size-4" /> : <Bell className="size-4" />}>{notifyOff === "shared" ? NOTIFY_SHARED_NOTE : notifyOff ? "Notifications off" : "Notifications on"}</ActionButton>
 
-                <ActionButton
+                {/* devd refuses turning the critic on for a Mac session (409 mac-session); turning it off stays allowed. */}
+                {(s.host !== "mac" || critic) && <ActionButton
                   variant={critic ? "secondary" : "outline"} size="sm" aria-pressed={critic} onError={setErr}
                   title="An independent critic checks every turn before the agent reports done"
                   onAction={async () => { await api.setCritic(s.id, !critic); await onChanged(); }}
-                  icon={<ShieldCheck className="size-4" />}>{critic ? "Review enabled" : "Enable review"}</ActionButton>
+                  icon={<ShieldCheck className="size-4" />}>{critic ? "Review enabled" : "Enable review"}</ActionButton>}
 
                 </div>
               {badge && (
@@ -243,8 +245,9 @@ function SessionRow({ s, usage, cc, ccLatest, open, onToggle, onChanged, onShare
                 <div><h3 className="text-sm font-semibold">Agent &amp; account</h3><p className="mt-1 text-xs text-muted-foreground">{profileFor(s.agent).label}{s.accountId ? ` · ${s.accountId}` : ""}</p></div>
               {/* Live agent (harness) switch — devd restarts the panes on the new
                   profile in place (without recreating the container): claude→claude* keeps
-                  the conversation via --resume, switching to a different CLI loses it. */}
-              {running && (
+                  the conversation via --resume, switching to a different CLI loses it. devd refuses it for a Mac
+                  session (409 mac-session). */}
+              {running && s.host !== "mac" && (
                 <div className="flex flex-wrap items-center gap-2 rounded-md bg-muted/40 px-3 py-2 text-xs">
                   <span className="text-sm text-muted-foreground">Switch profile</span>
                   <span className="flex-1" />
