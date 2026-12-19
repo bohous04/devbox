@@ -188,10 +188,24 @@ struct ChatText: View {
     }
 }
 
+private struct ShowImageKey: EnvironmentKey {
+    static let defaultValue: ((PlatformImage) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    /// Opens a chat image over the whole window (the Mac's MacImageLightbox); nil where there is none (iOS), which
+    /// shows it full screen instead.
+    var showImage: ((PlatformImage) -> Void)? {
+        get { self[ShowImageKey.self] }
+        set { self[ShowImageKey.self] = newValue }
+    }
+}
+
 /// A user image from devd (`GET /thread/attachments/:name`), loaded through `DevdClient` for the CF headers.
 struct AttachmentThumbnail: View {
     let path: String
     let client: DevdClient
+    @Environment(\.showImage) private var showImage
     /// An image the agent named: one devd will not serve (gone, outside the session's folders, not an image) is no
     /// image, shown as nothing rather than a broken one.
     var hidesUnavailable = false
@@ -208,7 +222,7 @@ struct AttachmentThumbnail: View {
         Group {
             if let image {
                 Image(platformImage: image).resizable().scaledToFill()
-                    .onTapGesture { full = true }
+                    .onTapGesture { if let showImage { showImage(image) } else { full = true } }
             } else if let failed {
                 Image(systemName: "photo.badge.exclamationmark").accessibilityLabel("Image not loaded: \(failed)")
             } else {
@@ -228,13 +242,21 @@ struct AttachmentThumbnail: View {
             }
         }
         .fullScreenOrSheet(isPresented: $full) {
-            if let image {
-                ZStack(alignment: .topTrailing) {
-                    Color.black.ignoresSafeArea()
-                    Image(platformImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Button("Close") { full = false }.padding().foregroundStyle(.white)
-                }
-            }
+            if let image { FullImage(image: image) { full = false } }
+        }
+    }
+}
+
+/// A chat image on its own, where the window has no MacImageLightbox (the iPhone's full-screen cover).
+struct FullImage: View {
+    let image: PlatformImage
+    let close: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            Image(platformImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
+            Button("Close", action: close).padding().foregroundStyle(.white)
         }
     }
 }

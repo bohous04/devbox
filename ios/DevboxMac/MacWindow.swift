@@ -75,6 +75,8 @@ struct MacWindowContent: View {
     @EnvironmentObject private var appModel: AppModel
     /// Logs the sidebar's layout when it rests inconsistent, with what happened in the window just before.
     @State private var diagnostics = MacSidebarDiagnostics()
+    /// A chat image opened over the window (MacImageLightbox).
+    @State private var lightbox: NSImage?
 
     var body: some View {
         if let client = appModel.client, let inbox = state.inbox, let live = state.live, let usage = state.usage {
@@ -119,6 +121,15 @@ struct MacWindowContent: View {
             }
             .environmentObject(live)
             .environment(\.macSidebarDiagnostics, diagnostics)
+            .environment(\.showImage) { image in withAnimation(.easeOut(duration: 0.15)) { lightbox = image } }
+            .overlay {
+                if let lightbox {
+                    MacImageLightbox(image: lightbox) { withAnimation(.easeOut(duration: 0.15)) { self.lightbox = nil } }
+                }
+            }
+            // The image belongs to the thread it was opened from.
+            .onChange(of: thread) { lightbox = nil }
+            .onChange(of: page) { lightbox = nil }
             .sheet(isPresented: $newSession) {
                 // The iPhone's cascade with the Mac's own layout and devd's progress; the new session opens in this window.
                 MacNewSessionSheet(actions: SessionActions(client: client), onStarted: { await live.refreshNow() },
@@ -205,7 +216,7 @@ struct MacInboxSidebar: View {
             let usageHeight = UsageBarsBlock.height(rows: usage.rows(now: now), stale: usage.stale)
             // Rows squeezed to no height (a short window, the headers first) are out of ↑/↓'s reach.
             let seam = (list: list.map(\.sessionId),
-                        shelves: shelfSize(rows: shelfRows, usageHeight: usageHeight).rows > 0 ? shelfRows : [])
+                        shelves: shelfSize(shelfLayout(pinned, rows: shelfRows, usageHeight: usageHeight)).rows > 0 ? shelfRows : [])
             ScrollViewReader { proxy in List(selection: $selection) {
                 if store.paused || store.badFrame != nil {
                     Text(store.paused ? "Live updates paused — refreshing every 5 s\(store.loadError.map { " (last refresh failed: \($0))" } ?? "")"
@@ -418,9 +429,12 @@ struct MacInboxSidebar: View {
     }
 
     /// The shelves, pinned under the list and over the footer, under a rule: what runs on its own, and
-    /// what was put aside. Their headers are a fixed strip, so they stay in view; under it a list of their own, sharing
-    /// the selection, shows the open shelf's rows (while searching, every shelf's matches), as tall as its rows until
-    /// the block reaches `shelfShare` of the sidebar and scrolling inside beyond that. Each account's weekly usage is
+    /// what was put aside. The headers down to the open shelf's are a fixed strip, so they stay in view; under it a list
+    /// of their own, sharing the selection, shows the open shelf's rows, so they sit under their own header, then the
+    /// headers of the shelves after it (scrolling with the rows: past a long open shelf they are reached by scrolling,
+    /// and Settled, the long one, is last, with no header after it) (while searching, every header is in the strip and the list has every shelf's
+    /// matches), as tall as its content until the block reaches `shelfShare` of the sidebar and scrolling inside
+    /// beyond that. Each account's weekly usage is
     /// the list's last section: inside the list, the bars count in its measured height and scroll with it, instead of
     /// growing the footer after the main list has taken its insets; with every shelf shut they sit right under the
     /// strip. Nothing, rule included, while every shelf is empty and no account is known.
@@ -429,26 +443,14 @@ struct MacInboxSidebar: View {
     private func shelves(_ pinned: [InboxView.Shelf], rows: [String], usageHeight: CGFloat, now: Int,
                          seam: (list: [String], shelves: [String])) -> some View {
         if !pinned.isEmpty || usageHeight > 0 {
-            let layout = MacSidebarLayout.ShelfLayout(rows: rows, usageHeight: usageHeight)
-            let size = shelfSize(rows: rows, usageHeight: usageHeight)
             let open = openShelf(in: pinned)
+            let (strip, after) = MacSidebarLayout.splitHeads(pinned.map(\.label), open: filtering ? nil : open)
+            let layout = shelfLayout(pinned, rows: rows, usageHeight: usageHeight)
+            let size = shelfSize(layout)
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    ForEach(pinned, id: \.label) { shelf in
-                        MacGroupHead(label: shelf.label, count: shelf.count, open: filtering || shelf.label == open) {
-                            toggle(shelf.label, in: pinned)
-                        }
-                        #if DEBUG
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
-                            MacSidebarLayout.debugHeadFrames[shelf.label] = $0
-                        }
-                        #endif
-                        if let note = shelf.note {
-                            Text(note).font(Theme.F.meta).foregroundStyle(Theme.C.dangerText)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                // Wraps where the rows' text ends, as the header's count does.
-                                .padding(.top, 4).padding(.trailing, 14)
-                        }
+                    ForEach(pinned.filter { strip.contains($0.label) }, id: \.label) { shelf in
+                        head(shelf, open: open, in: pinned)
                     }
                 }
                 // The chevron where the rows' titles start, the count where they end (MacGroupHead's own trailing inset).
@@ -456,7 +458,7 @@ struct MacInboxSidebar: View {
                 // Its own height whatever the block is given: the rows under it give way, not the headers.
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stripHeight = $0; diagnostics?.geometry.strip = $0 }
-                if !rows.isEmpty || usageHeight > 0 {
+                if !rows.isEmpty || !after.isEmpty || usageHeight > 0 {
                     ScrollViewReader { proxy in
                         List(selection: $selection) {
                             // While searching, every shelf's matches under a heading of their own, in the strip's order.
@@ -467,7 +469,17 @@ struct MacInboxSidebar: View {
                                         Text(shelf.label).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.C.mutedForeground)
                                     }
                                 } else if shelf.label == open {
-                                    Section { shelfRows(shelf, now: now) }
+                                    Section {
+                                        shelfRows(shelf, now: now)
+                                        ForEach(pinned.filter { after.contains($0.label) }, id: \.label) { later in
+                                            // Lined up with the strip's headers: the sidebar list insets its rows' content
+                                            // 16 pt more than the strip does.
+                                            head(later, open: open, in: pinned)
+                                                .padding(.leading, -2).padding(.trailing, -14)
+                                                .listRowInsets(EdgeInsets())
+                                                .selectionDisabled()
+                                        }
+                                    }
                                 }
                             }
                             if usageHeight > 0 {
@@ -480,6 +492,8 @@ struct MacInboxSidebar: View {
                             }
                         }
                         .listStyle(.sidebar)
+                        // The headers after the open shelf's rows as low as the strip's, not a row's minimum.
+                        .environment(\.defaultMinListRowHeight, 0)
                         .focused($focusedList, equals: .shelves)
                         .onKeyPress(.upArrow) { cross(down: false, seam) }
                         .onChange(of: focusedList) { _, part in reveal(in: part, .shelves, proxy) }
@@ -504,11 +518,37 @@ struct MacInboxSidebar: View {
 
     private var rule: some View { Rectangle().fill(Theme.C.border).frame(height: 1 / 3).accessibilityHidden(true) }
 
-    /// The shelves block's height and its rows' list's (MacSidebarLayout.shelfBlock), for the shown rows' ids and the
-    /// usage bars' height.
-    private func shelfSize(rows: [String], usageHeight: CGFloat) -> (block: CGFloat, rows: CGFloat) {
-        let listed = !rows.isEmpty || usageHeight > 0
-        let content = listed ? MacSidebarLayout.shelfContent(measured: shelfMeasure, layout: .init(rows: rows, usageHeight: usageHeight)) : 0
+    /// A shelf's header with its note (an error under it), one row in the list; a click opens it and shuts the others.
+    private func head(_ shelf: InboxView.Shelf, open: String?, in pinned: [InboxView.Shelf]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            MacGroupHead(label: shelf.label, count: shelf.count, open: filtering || shelf.label == open) {
+                toggle(shelf.label, in: pinned)
+            }
+            #if DEBUG
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                MacSidebarLayout.debugHeadFrames[shelf.label] = $0
+            }
+            #endif
+            if let note = shelf.note {
+                Text(note).font(Theme.F.meta).foregroundStyle(Theme.C.dangerText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Wraps where the rows' text ends, as the header's count does.
+                    .padding(.top, 4).padding(.trailing, 14)
+            }
+        }
+    }
+
+    /// What the shelves' list shows: the shown rows' ids (`visibleRows`), the headers after the open shelf's rows and
+    /// the usage bars.
+    private func shelfLayout(_ pinned: [InboxView.Shelf], rows: [String], usageHeight: CGFloat) -> MacSidebarLayout.ShelfLayout {
+        let after = MacSidebarLayout.splitHeads(pinned.map(\.label), open: filtering ? nil : openShelf(in: pinned)).after
+        return MacSidebarLayout.ShelfLayout(rows: rows, heads: after.count, usageHeight: usageHeight)
+    }
+
+    /// The shelves block's height and its rows' list's (MacSidebarLayout.shelfBlock), for what the list shows.
+    private func shelfSize(_ layout: MacSidebarLayout.ShelfLayout) -> (block: CGFloat, rows: CGFloat) {
+        let listed = !layout.rows.isEmpty || layout.heads > 0 || layout.usageHeight > 0
+        let content = listed ? MacSidebarLayout.shelfContent(measured: shelfMeasure, layout: layout) : 0
         return MacSidebarLayout.shelfBlock(strip: stripHeight, rows: content, sidebar: sidebarHeight, chrome: toolsHeight + footerHeight)
     }
 
@@ -687,6 +727,8 @@ enum MacSidebarLayout {
     /// as macOS draws them at the default sidebar size (measured on the screenshot test's render). Without usage bars
     /// the gap is not there and the estimate runs a few points tall.
     static let rowHeight: CGFloat = 50, listPadding: CGFloat = 42
+    /// A shelf header as a row of the list (after the open shelf's rows), with its row padding.
+    static let headHeight: CGFloat = 32
 
     /// Where ↑/↓ goes across the seam between the lists' visible rows: from the last row of the list down to the first
     /// shelf row, and back up. Nil elsewhere, where the list itself moves the selection.
@@ -727,9 +769,20 @@ enum MacSidebarLayout {
         return (block, strip.isFinite ? max(0, block - max(0, strip.rounded())) : 0)
     }
 
-    /// What the shelves' rows' list shows: which rows (none of a shut shelf), and the usage bars under them.
+    /// The headers in the fixed strip and those under the open shelf's rows, in the shelves' order: the open one's
+    /// rows sit under its own header, so the headers after it follow them in the list. With none open (or while
+    /// searching, `open` nil) every header is in the strip.
+    static func splitHeads(_ shelves: [String], open: String?) -> (strip: [String], after: [String]) {
+        guard let open, let i = shelves.firstIndex(of: open) else { return (shelves, []) }
+        return (Array(shelves[...i]), Array(shelves[(i + 1)...]))
+    }
+
+    /// What the shelves' rows' list shows: which rows (none of a shut shelf), the headers after the open shelf's rows,
+    /// and the usage bars under them.
     struct ShelfLayout: Equatable {
         let rows: [String]
+        /// The headers in the list, after the open shelf's rows (`splitHeads`).
+        var heads: Int = 0
         /// The usage bars' block under the shelves (UsageBarsBlock.height, 0 without it): counted in the estimate,
         /// which is all macOS 14 has, and a change re-measures the list from it.
         var usageHeight: CGFloat = 0
@@ -747,7 +800,7 @@ enum MacSidebarLayout {
     /// the estimate the list measures itself again, and grows if its rows are taller than estimated.
     static func shelfContent(measured: ShelfMeasure?, layout: ShelfLayout) -> CGFloat {
         if let measured, measured.layout == layout { return measured.height }
-        return estimatedContent(rows: layout.rows.count) + layout.usageHeight
+        return estimatedContent(rows: layout.rows.count) + CGFloat(layout.heads) * headHeight + layout.usageHeight
     }
 
     /// The rows' list height from its visible rows, for before it has measured itself (its first layout or new rows)
