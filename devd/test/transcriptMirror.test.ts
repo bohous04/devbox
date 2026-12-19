@@ -616,15 +616,15 @@ test("a sent message that never shows up gets a warn notice; one that shows up d
   expect(warns).toHaveLength(1);
 });
 
-test("answerPlan: a digit per option, Type something for free text, → after ticks, the review after the last of several", () => {
+test("answerPlan: the option picked, text for Type something, ticks for a multi-select one, the review after the last of several", () => {
   const single = { prompt: "Pick a fruit?", options: [{ label: "Apple" }, { label: "Pear" }], multiSelect: false };
   const multi = { prompt: "Pick snacks?", options: [{ label: "Chips" }, { label: "Nuts, salted" }, { label: "Candy" }], multiSelect: true };
-  expect(answerPlan(single, "Pear", { index: 0, count: 1 })).toEqual({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, keys: [{ key: "2" }], review: false });
-  expect(answerPlan(single, "Mango", { index: 0, count: 2 })).toMatchObject({ keys: [{ key: "3" }, { text: "Mango" }, { key: "Enter" }], review: false });
-  expect(answerPlan(single, "Apple", { index: 1, count: 2 })).toMatchObject({ keys: [{ key: "1" }], review: true });
+  expect(answerPlan(single, "Pear", { index: 0, count: 1 })).toEqual({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, picks: [2], text: null, review: false });
+  expect(answerPlan(single, "Mango", { index: 0, count: 2 })).toMatchObject({ picks: [], text: "Mango", review: false });
+  expect(answerPlan(single, "Apple", { index: 1, count: 2 })).toMatchObject({ picks: [1], text: null, review: true });
   // A label holding ", " is still one label; a pick sent twice is ticked once.
-  expect(answerPlan(multi, "Candy, Nuts, salted, Candy", { index: 0, count: 1 })).toMatchObject({ multi: true, keys: [{ key: "3" }, { key: "2" }, { key: "Right" }], review: true });
-  expect(answerPlan(multi, "Chips", { index: 0, count: 2 })).toMatchObject({ keys: [{ key: "1" }, { key: "Right" }], review: false });
+  expect(answerPlan(multi, "Candy, Nuts, salted, Candy", { index: 0, count: 1 })).toMatchObject({ multi: true, picks: [3, 2], text: null, review: true });
+  expect(answerPlan(multi, "Chips", { index: 0, count: 2 })).toMatchObject({ picks: [1], review: false });
   expect(answerPlan(multi, "Pretzels", { index: 0, count: 1 })).toBe("answer-unsupported");
   expect(answerPlan(single, "two\nlines", { index: 0, count: 1 })).toBe("bad-request");
   expect(answerPlan({ prompt: "Free?", options: [], multiSelect: false }, "x", { index: 0, count: 1 })).toBe("answer-unsupported");
@@ -650,7 +650,7 @@ test("answer types each question's keys in order through the answer script, and 
   expect(answers(t)).toHaveLength(1);
   expect(answers(t)[0]!.cmd.slice(0, 3)).toEqual(["python3", "-I", "-c"]);
   expect(answers(t)[0]!.cmd.slice(4)).toEqual(["main", "20", AGENT_RUNTIMES.join(","), "777", "claude", ""]);
-  expect(JSON.parse(answers(t)[0]!.stdin!)).toEqual({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, keys: [{ key: "3" }, { text: "Mango" }, { key: "Enter" }], review: false });
+  expect(JSON.parse(answers(t)[0]!.stdin!)).toEqual({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, picks: [], text: "Mango", review: false });
   // Typed, but the terminal has not finished the call yet: the question stays open and is not typed twice.
   expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:0", "Pear"))).toBe("request-not-open");
   expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Pretzels"))).toBe("answer-unsupported");
@@ -660,7 +660,7 @@ test("answer types each question's keys in order through the answer script, and 
   expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Chips"))).toBe("pane-changed");
   pane.answerResult = undefined;
   expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Chips, Nuts"))).toBe("sent");
-  expect(JSON.parse(answers(t).at(-1)!.stdin!)).toMatchObject({ keys: [{ key: "1" }, { key: "2" }, { key: "Right" }], review: true });
+  expect(JSON.parse(answers(t).at(-1)!.stdin!)).toMatchObject({ picks: [1, 2], text: null, review: true });
   t.write(SID, [askResult("u2", "toolu_q", 'The user answered: "Pick a fruit?"="Mango", "Pick snacks?"="Chips, Nuts".')]);
   await t.mirror.refresh(TMUX.id);
   expect(t.mirror.store(TMUX.id).snapshot().pending).toEqual([]);

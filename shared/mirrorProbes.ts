@@ -385,14 +385,18 @@ print(json.dumps({"error": refused} if refused else {"ok": True}))
 export const MAC_MIRROR_READY = `# MAC_MIRROR_READY${PY_LOCATE_MAC}${PY_PANE_CHECK}${PY_READY_TAIL}`;
 
 // Answers the question Claude's AskUserQuestion dialog shows, for one question of the call (stdin: {question,
-// labels, multi, keys, review} from devd's answerPlan). Types only into the expected Claude process while it waits and
-// its dialog asks exactly that question with those options, none ticked. Verified on Claude Code 2.1.325:
+// labels, multi, picks, text, review} from devd's answerPlan). Types only into the expected Claude process while it
+// waits and its dialog asks exactly that question with those options, none ticked, and checks the screen again before
+// every further key. Verified on Claude Code 2.1.325:
 // - a digit picks a single-select option and moves on (the next question, or with one question, submits);
 // - in a multi-select question a digit ticks (the cursor stays), → moves on;
 // - "Type something." is the option after the last: its digit puts the cursor there, the typed text replaces it, Enter
-//   moves on (not in a multi-select question: there the digit only ticks it and the text goes nowhere);
-// - more than one question, or a multi-select one, ends on "Review your answers" with "1. Submit answers".
-// Then the dialog has to move off the question (or off the review after its 1): else not-submitted.
+//   moves on (not in a multi-select question: there the digit only ticks it and the text goes nowhere); digits in the
+//   text are text there;
+// - more than one question, or a multi-select one, ends on "Review your answers" (no footer: the heading below the
+//   tab bar, "❯ 1. Submit answers" and "2. Cancel" last), confirmed with 1 once it lists this answer.
+// Then the dialog has to move off the question (or off the review after its 1): else not-submitted. The text goes in
+// after `--`, so one starting with "-" is not read as send-keys flags.
 const PY_ANSWER_TAIL = String.raw`
 OPTION = re.compile(r"^\s*(?:❯\s*)?(\d)\.\s+(?:\[(.)\]\s+)?(.*?)\s*$")
 SPACES = re.compile(r"\s+")
@@ -452,12 +456,67 @@ def wait_for(test, seconds):
             return False
         time.sleep(0.1)
 
-def keys(seq):
-    for k in seq:
-        args = ["-l", k["text"]] if "text" in k else [k["key"]]
-        subprocess.run(TMUX + ["send-keys", "-t", "=" + session + ":"] + args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Each key is its own redraw: one typed into a dialog still drawing the last lands on the wrong row.
-        time.sleep(0.25)
+def key(*args):
+    subprocess.run(TMUX + ["send-keys", "-t", "=" + session + ":"] + list(args), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def asks(plain):
+    d = dialog(plain)
+    return d is not None and plan["question"] in flat(" ".join(d))
+
+def options(plain):
+    """The dialog's option rows as {number: (box, text, has the cursor)}; {} when it does not ask plan's question."""
+    if not asks(plain):
+        return {}
+    found = {}
+    for l in dialog(plain):
+        m = OPTION.match(l)
+        if m and m.group(1) not in found:
+            found[m.group(1)] = (m.group(2), m.group(3), l.lstrip().startswith("❯"))
+    return found
+
+def on_other(plain):
+    """The cursor is on "Type something" (its digit was taken), nothing typed into it yet."""
+    row = options(plain).get(str(len(plan["labels"]) + 1))
+    return row is not None and row[2] and row[1].startswith("Type something")
+
+def holds_text(plain):
+    """The "Type something" row under the cursor shows the typed text (its first line, when it wraps)."""
+    row = options(plain).get(str(len(plan["labels"]) + 1))
+    if row is None or not row[2]:
+        return False
+    want, got = flat(plan["text"]), flat(row[1])
+    return bool(got) and want.startswith(got) and len(got) >= min(len(want), 10)
+
+def ticked(plain):
+    """Exactly the planned options are ticked, still on the question."""
+    rows = options(plain)
+    return bool(rows) and {int(n) for n, r in rows.items() if r[0] not in (None, " ")} == set(plan["picks"])
+
+def review(plain):
+    """Claude's "Review your answers" screen: below the last rule, the tab bar, the heading, and the two choices last."""
+    plain = shown(plain)
+    rules = [i for i in range(len(plain)) if RULE.match(plain[i])]
+    if not rules:
+        return None
+    rest = [l.strip() for l in plain[rules[-1] + 1:] if l.strip()]
+    if len(rest) < 4 or not rest[0].startswith("←") or "Review your answers" not in rest[1:3]:
+        return None
+    if not re.match(r"^❯\s*1\.\s+Submit answers$", rest[-2]) or not re.match(r"^2\.\s+Cancel$", rest[-1]):
+        return None
+    return rest
+
+def reviewed(plain):
+    """The review lists plan's question with this answer."""
+    rest = review(plain)
+    if rest is None:
+        return False
+    for i, l in enumerate(rest[:-1]):
+        if flat(l.lstrip("●").strip()) == flat(plan["question"]) and rest[i + 1].startswith("→"):
+            got = flat(rest[i + 1][1:])
+            if plan["text"] is not None:
+                return flat(plan["text"]).startswith(got) and bool(got)
+            return all(plan["labels"][n - 1] in got for n in plan["picks"])
+    return False
 
 class AlarmFired(BaseException):
     pass
@@ -476,17 +535,33 @@ plain = capture_plain()
 refused = "question-not-shown" if plain is None else shows(plain, plan)
 if refused:
     fail(refused)
-keys(plan["keys"])
-asked = lambda plain: (lambda d: d is not None and plan["question"] in flat(" ".join(d)))(dialog(plain))
+# Each key waits for the screen it is meant for: one that lands after the dialog closed (answered in the terminal
+# meanwhile) would type into Claude's prompt instead.
+if plan["text"] is not None:
+    key(str(len(plan["labels"]) + 1))
+    if not wait_for(on_other, 2):
+        fail("not-submitted")
+    key("-l", "--", plan["text"])
+    if not wait_for(holds_text, 2):
+        fail("not-submitted")
+    key("Enter")
+elif plan["multi"]:
+    for n in plan["picks"]:
+        key(str(n))
+        time.sleep(0.2)
+    if not wait_for(ticked, 2):
+        fail("not-submitted")
+    key("Right")
+else:
+    key(str(plan["picks"][0]))
 if plan["review"]:
     # More than one question, or a multi-select one: Claude shows the answers for a last confirmation.
-    review = lambda p: any("Review your answers" in l for l in shown(p)[-30:])
-    if not wait_for(lambda p: review(p) and any(re.match(r"^\s*(?:❯\s*)?1\.\s+Submit answers", l) for l in shown(p)[-30:]), 3):
+    if not wait_for(reviewed, 3):
         fail("not-submitted")
-    keys([{"key": "1"}])
-    if not wait_for(lambda p: not review(p), 3):
+    key("1")
+    if not wait_for(lambda p: review(p) is None, 3):
         fail("not-submitted")
-elif not wait_for(lambda p: not asked(p), 3):
+elif not wait_for(lambda p: not asks(p), 3):
     fail("not-submitted")
 print(json.dumps({"ok": True}))
 `;

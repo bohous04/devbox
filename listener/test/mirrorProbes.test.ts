@@ -199,40 +199,89 @@ test("the VPS scripts still call plain tmux and keep their first lines", () => {
 });
 
 // As Claude Code 2.1.325 draws its AskUserQuestion dialog in a pane taller than the conversation: blank rows below.
-const QUESTION_SCREEN = `❯ ask me\n${RULE}\n←  ☐ Fruit  ☐ Snacks  ✔ Submit  →\nPick a fruit?\n❯ 1. Apple\n     A crisp apple\n  2. Pear\n     Pear\n`
-  + `  3. Type something.\n${RULE}\n  4. Chat about this\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n` + "\n".repeat(20);
+const dialogScreen = (body: string) => `❯ ask me\n${RULE}\n←  ☐ Fruit  ☐ Snacks  ✔ Submit  →\n${body}${RULE}\n  4. Chat about this\n`
+  + "Enter to select · Tab/Arrow keys to navigate · Esc to cancel\n" + "\n".repeat(20);
+const QUESTION_SCREEN = dialogScreen("Pick a fruit?\n❯ 1. Apple\n     A crisp apple\n  2. Pear\n     Pear\n  3. Type something.\n");
+const ON_OTHER = dialogScreen("Pick a fruit?\n  1. Apple\n     A crisp apple\n  2. Pear\n     Pear\n❯ 3. Type something.\n");
+const TYPED = (text: string) => dialogScreen(`Pick a fruit?\n  1. Apple\n     A crisp apple\n  2. Pear\n     Pear\n❯ 3. ${text}\n`);
+const NEXT_QUESTION = dialogScreen("Pick snacks?\n❯ 1. [ ] Chips\n  2. [ ] Nuts\n  3. [ ] Type something\n     Submit\n");
+const REVIEW = (answer: string) => `❯ ask me\n${RULE}\n←  ☒ Fruit  ☒ Snacks  ✔ Submit  →\n\nReview your answers\n\n ● Pick a fruit?\n   → ${answer}\n`
+  + "\nReady to submit your answers?\n\n❯ 1. Submit answers\n  2. Cancel\n" + "\n".repeat(20);
 const ANSWER_ARGS = ["dev-mac-notes", "20", "claude,codex", "Mon Dec 4 09:00:00 2026", "claude", ""];
-const fruitPlan = (keys: unknown[]) => JSON.stringify({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, keys, review: false });
+const fruitPlan = (o: { picks?: number[]; text?: string | null; review?: boolean } = {}) =>
+  JSON.stringify({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, picks: o.picks ?? [], text: o.text ?? null, review: o.review ?? false });
 
-test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER types the plan's keys into the dialog that asks its question, then sees it move on", () => {
-  const m = fakeMac({ status: "waiting" });
-  writeFileSync(join(m.dir, "screen"), QUESTION_SCREEN);
-  const r = m.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan([{ key: "3" }, { text: "Mango" }, { key: "Enter" }]));
-  expect(r.out.trim()).toBe('{"ok": true}');
-  const sent = m.tmuxLog().split("\n").filter((l) => l.includes("send-keys"));
-  expect(sent.map((l) => l.replace(/^.*send-keys -t =dev-mac-notes: /, ""))).toEqual(["3", "-l Mango", "Enter"]);
+/** A fake Mac whose screen is `first`, then `after[n - 1]` after its n-th send-keys (the last one stays). */
+function dialogMac(status: string, first: string, after: string[]) {
+  const m = fakeMac({ status });
+  writeFileSync(join(m.dir, "screen"), first);
+  after.forEach((sc, i) => writeFileSync(join(m.dir, `screen-${i + 1}`), sc));
+  const tmux = join(m.dir, "bin", "tmux");
+  const count = join(m.dir, "keys");
+  writeFileSync(tmux, readFileSync(tmux, "utf8").replace(/ {2}send-keys\) [^\n]*\n/,
+    `  send-keys) n=$(( $(cat '${count}' 2>/dev/null || echo 0) + 1 )); echo $n > '${count}'; [ -f '${m.dir}/screen-'$n ] && cp '${m.dir}/screen-'$n '${join(m.dir, "screen")}' ;;\n`));
+  const sent = () => m.tmuxLog().split("\n").filter((l) => l.includes("send-keys")).map((l) => l.replace(/^.*send-keys -t =dev-mac-notes: /, ""));
+  return { ...m, sent };
+}
+
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER picks an option, and types text only once the cursor sits on Type something", () => {
+  const picked = dialogMac("waiting", QUESTION_SCREEN, [NEXT_QUESTION]);
+  expect(picked.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan({ picks: [2] })).out.trim()).toBe('{"ok": true}');
+  expect(picked.sent()).toEqual(["2"]);
+  const typed = dialogMac("waiting", QUESTION_SCREEN, [ON_OTHER, TYPED("-N 3 cats"), NEXT_QUESTION]);
+  expect(typed.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan({ text: "-N 3 cats" })).out.trim()).toBe('{"ok": true}');
+  expect(typed.sent()).toEqual(["3", "-l -- -N 3 cats", "Enter"]);
 }, 10_000);
 
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER stops typing when the dialog went away between its keys", () => {
+  const READY_SCREEN = `⏺ done\n${RULE}\n❯ \n${RULE}\n`;
+  // Answered in the terminal right after the digit: neither the text nor Enter goes into Claude's prompt.
+  const gone = dialogMac("waiting", QUESTION_SCREEN, [READY_SCREEN]);
+  expect(gone.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan({ text: "Mango" })).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(gone.sent()).toEqual(["3"]);
+  // The text did not show up in the row: no Enter.
+  const lost = dialogMac("waiting", QUESTION_SCREEN, [ON_OTHER, ON_OTHER]);
+  expect(lost.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan({ text: "Mango" })).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(lost.sent()).toEqual(["3", "-l -- Mango"]);
+}, 20_000);
+
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER confirms the review only once it lists this answer", () => {
+  const ok = dialogMac("waiting", QUESTION_SCREEN, [REVIEW("Pear"), `⏺ thanks\n${RULE}\n❯ \n${RULE}\n`]);
+  expect(ok.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan({ picks: [2], review: true })).out.trim()).toBe('{"ok": true}');
+  expect(ok.sent()).toEqual(["2", "1"]);
+  // The review shows another answer (picked in the terminal meanwhile): 1 is not pressed.
+  const other = dialogMac("waiting", QUESTION_SCREEN, [REVIEW("Apple")]);
+  expect(other.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan({ picks: [2], review: true })).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(other.sent()).toEqual(["2"]);
+  // Conversation text that quotes the review's words is no review.
+  const quoted = dialogMac("waiting", QUESTION_SCREEN, [`Review your answers\n❯ 1. Submit answers\n${NEXT_QUESTION}`]);
+  expect(quoted.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan({ picks: [2], review: true })).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(quoted.sent()).toEqual(["2"]);
+}, 20_000);
+
 test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER types nothing when the dialog asks something else, has a pick ticked, or the agent does not wait", () => {
+  const multiPlan = JSON.stringify({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: true, picks: [2], text: null, review: true });
   const cases: [string, string, string][] = [
-    ["waiting", QUESTION_SCREEN.replace("Pick a fruit?", "Pick a drink?"), fruitPlan([{ key: "1" }])],
-    ["waiting", QUESTION_SCREEN.replace("2. Pear", "2. Plum"), fruitPlan([{ key: "1" }])],
-    ["waiting", QUESTION_SCREEN.replace("3. Type something.", "3. Mango half typed"), fruitPlan([{ key: "1" }])],
-    ["waiting", QUESTION_SCREEN.replace("1. Apple", "1. [✔] Apple").replace("2. Pear", "2. [ ] Pear"),
-      JSON.stringify({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: true, keys: [{ key: "2" }, { key: "Right" }], review: true })],
-    ["idle", QUESTION_SCREEN, fruitPlan([{ key: "1" }])],
+    ["waiting", QUESTION_SCREEN.replace("Pick a fruit?", "Pick a drink?"), fruitPlan({ picks: [1] })],
+    ["waiting", QUESTION_SCREEN.replace("2. Pear", "2. Plum"), fruitPlan({ picks: [1] })],
+    ["waiting", QUESTION_SCREEN.replace("3. Type something.", "3. Mango half typed"), fruitPlan({ picks: [1] })],
+    ["waiting", QUESTION_SCREEN.replace("1. Apple", "1. [✔] Apple").replace("2. Pear", "2. [ ] Pear"), multiPlan],
+    ["idle", QUESTION_SCREEN, fruitPlan({ picks: [1] })],
   ];
   for (const [status, screen, plan] of cases) {
-    const m = fakeMac({ status });
-    writeFileSync(join(m.dir, "screen"), screen);
+    const m = dialogMac(status, screen, []);
     expect(m.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, plan).out.trim()).toBe('{"error": "question-not-shown"}');
-    expect(m.tmuxLog()).not.toContain("send-keys");
+    expect(m.sent()).toEqual([]);
   }
 }, 20_000);
 
-test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER reports not-submitted when the dialog still asks the question after the keys", () => {
-  const m = fakeMac({ status: "waiting" });
-  writeFileSync(join(m.dir, "screen"), QUESTION_SCREEN);
-  writeFileSync(join(m.dir, "screen-enter"), QUESTION_SCREEN);
-  expect(m.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan([{ key: "2" }])).out.trim()).toBe('{"error": "not-submitted"}');
-}, 10_000);
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER ticks a multi-select question's picks and moves on only when exactly they are ticked", () => {
+  const multiPlan = JSON.stringify({ question: "Pick snacks?", labels: ["Chips", "Nuts"], multi: true, picks: [1, 2], text: null, review: false });
+  const ticked = (a: string, b: string) => dialogScreen(`Pick snacks?\n❯ 1. [${a}] Chips\n  2. [${b}] Nuts\n  3. [ ] Type something\n     Submit\n`);
+  const ok = dialogMac("waiting", ticked(" ", " "), [ticked("✔", " "), ticked("✔", "✔"), QUESTION_SCREEN]);
+  expect(ok.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, multiPlan).out.trim()).toBe('{"ok": true}');
+  expect(ok.sent()).toEqual(["1", "2", "Right"]);
+  const off = dialogMac("waiting", ticked(" ", " "), [ticked("✔", " "), ticked(" ", " ")]);
+  expect(off.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, multiPlan).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(off.sent()).toEqual(["1", "2"]);
+}, 20_000);

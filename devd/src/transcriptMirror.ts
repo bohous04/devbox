@@ -307,15 +307,21 @@ const ANSWER_MESSAGES: Partial<Record<MirrorSendError | MirrorAnswerError, strin
 /** An answer that may have been typed into the pane, or may not. */
 const ANSWER_UNKNOWN = "devd could not confirm the answer reached the terminal. Check the terminal before answering again.";
 
-/** What answer()'s script types for one question: a key name (tmux send-keys) or literal text. */
+/** What answer()'s script (MIRROR_ANSWER) picks in the dialog for one question. */
 export interface AnswerPlan {
   question: string;
   labels: string[];
   multi: boolean;
-  keys: ({ key: string } | { text: string })[];
-  /** After these keys Claude shows "Review your answers": the script confirms it. */
+  /** The options picked (ticked, for a multi-select question), numbered from 1 as the dialog numbers them. */
+  picks: number[];
+  /** Typed into "Type something" instead of picking; null when an option is picked. */
+  text: string | null;
+  /** After this answer Claude shows "Review your answers": the script confirms it. */
   review: boolean;
 }
+
+/** The longest answer typed into the dialog: one tmux argument, typed key by key while the script's alarm runs. */
+export const MAX_ANSWER_CHARS = 2_000;
 
 /** The picks a multi-select answer names ("A, B", as the chat sends them), or null when a part is no option. A label
  *  may itself hold ", ": the longest label that fits wins. */
@@ -346,11 +352,10 @@ export function answerPlan(req: Pick<PendingRequest, "prompt" | "options" | "mul
   if (multi) {
     const picked = picks(answer, labels);
     if (picked === null) return "answer-unsupported";
-    return { ...base, keys: [...picked.map((n) => ({ key: String(n + 1) })), { key: "Right" }], review: last };
+    return { ...base, picks: picked.map((n) => n + 1), text: null, review: last };
   }
   const n = labels.indexOf(answer);
-  const keys = n >= 0 ? [{ key: String(n + 1) }] : [{ key: String(labels.length + 1) }, { text: answer }, { key: "Enter" }];
-  return { ...base, keys, review: last && at.count > 1 };
+  return { ...base, picks: n >= 0 ? [n + 1] : [], text: n >= 0 ? null : answer, review: last && at.count > 1 };
 }
 
 /** A send that may have typed into the pane, or may not: said so, and never retried. */
@@ -1200,7 +1205,7 @@ export class TranscriptMirror {
    *  that question on screen (MIRROR_ANSWER). */
   async answer(id: string, requestId: string, answer: string): Promise<void> {
     if (answer === "") throw new MirrorSendRefused("bad-request", "answer must be a non-empty string");
-    if (answer.length > MAX_MESSAGE_CHARS) throw new MirrorSendRefused("bad-request", `answer is longer than ${MAX_MESSAGE_CHARS} characters`);
+    if (answer.length > MAX_ANSWER_CHARS) throw new MirrorSendRefused("bad-request", `The answer is longer than ${MAX_ANSWER_CHARS} characters. Answer in the terminal.`);
     const r = this.session(id);
     if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
     const { s } = r;
