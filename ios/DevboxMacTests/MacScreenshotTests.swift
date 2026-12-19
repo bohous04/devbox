@@ -633,6 +633,23 @@ final class MacScreenshotTests: XCTestCase {
         state.live?.stop()
     }
 
+    /// A chat image opened over the window: a large screenshot fits the window, a small one keeps its own size.
+    func testImageLightbox() throws {
+        for (name, size) in [("large", NSSize(width: 2400, height: 1500)), ("small", NSSize(width: 320, height: 200))] {
+            let image = NSImage(size: size, flipped: false) { r in
+                NSColor.systemTeal.setFill(); r.fill()
+                NSColor.white.setStroke(); NSBezierPath(rect: r.insetBy(dx: 8, dy: 8)).stroke()
+                return true
+            }
+            let renderer = ImageRenderer(content: MacImageLightbox(image: image, close: {}).frame(width: 1200, height: 800)
+                .background(Color.gray))
+            renderer.scale = 2
+            let cg = try XCTUnwrap(renderer.cgImage)
+            let png = try XCTUnwrap(NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]))
+            try png.write(to: dir.appending(path: "mac-lightbox-\(name).png"))
+        }
+    }
+
     private static func dropCompositing(_ layer: CALayer) {
         layer.compositingFilter = nil
         layer.filters = nil

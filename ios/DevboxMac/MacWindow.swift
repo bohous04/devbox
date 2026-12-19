@@ -75,6 +75,8 @@ struct MacWindowContent: View {
     @EnvironmentObject private var appModel: AppModel
     /// Logs the sidebar's layout when it rests inconsistent, with what happened in the window just before.
     @State private var diagnostics = MacSidebarDiagnostics()
+    /// A chat image opened over the window (MacImageLightbox).
+    @State private var lightbox: NSImage?
 
     var body: some View {
         if let client = appModel.client, let inbox = state.inbox, let live = state.live, let usage = state.usage {
@@ -119,6 +121,12 @@ struct MacWindowContent: View {
             }
             .environmentObject(live)
             .environment(\.macSidebarDiagnostics, diagnostics)
+            .environment(\.showImage) { image in withAnimation(.easeOut(duration: 0.15)) { lightbox = image } }
+            .overlay {
+                if let lightbox {
+                    MacImageLightbox(image: lightbox) { withAnimation(.easeOut(duration: 0.15)) { self.lightbox = nil } }
+                }
+            }
             .sheet(isPresented: $newSession) {
                 // The iPhone's cascade with the Mac's own layout and devd's progress; the new session opens in this window.
                 MacNewSessionSheet(actions: SessionActions(client: client), onStarted: { await live.refreshNow() },
