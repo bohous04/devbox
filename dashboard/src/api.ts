@@ -630,6 +630,9 @@ export const api = {
   interrupt: (id: string) => j<void>(`/api/sessions/${encodeURIComponent(id)}/thread/interrupt`, { method: "POST" }),
   answerRequest: (id: string, requestId: string, answer: string) =>
     j<void>(`/api/sessions/${encodeURIComponent(id)}/thread/requests/${encodeURIComponent(requestId)}`, post({ answer })),
+  /** A question the mirror opened from the pane's AskUserQuestion: devd types the answer into Claude's dialog. */
+  answerMirrorRequest: (id: string, requestId: string, answer: string) =>
+    j<{ sent: true }>(`/api/sessions/${encodeURIComponent(id)}/mirror/requests/${encodeURIComponent(requestId)}`, post({ answer })),
   chatTarget: (id: string) => j<ChatTarget>(`/api/sessions/${encodeURIComponent(id)}/thread/target`),
   switchChatModel: (id: string, model: string) =>
     j<ChatSwitchResult>(`/api/sessions/${encodeURIComponent(id)}/thread/model`, post({ model })),

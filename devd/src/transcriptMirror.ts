@@ -18,9 +18,9 @@ import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, 
 import { join } from "node:path";
 import type { MacTranscriptRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
 import type { MirrorInfo, MirrorSendError } from "../../shared/mirror";
-import { MIRROR_LOCATE, MIRROR_SEND } from "../../shared/mirrorProbes";
+import { MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND } from "../../shared/mirrorProbes";
 import { codexTitleThread, locateFrom as locateAmong, type PaneAgent } from "../../shared/paneAgent";
-import type { BridgeEvent, LoggedEvent } from "../../shared/thread";
+import type { BridgeEvent, LoggedEvent, PendingRequest } from "../../shared/thread";
 import { CHUNK_BYTES, HEAD_BYTES, headHash, LINE_CAP, readChunk, rewritten, type Chunk } from "../../shared/transcriptChunk";
 import { AGENT_RUNTIMES, AGENTS } from "./agents";
 import { CODEX_PROFILE_ROOT } from "./codexAccountProfiles";
@@ -47,7 +47,7 @@ const INPUT_STRING_CHARS = 4_000;
 export const MAX_MESSAGE_CHARS = 100_000;
 
 // The in-container probes live in shared/ with the Mac ones the listener runs.
-export { MIRROR_LOCATE, MIRROR_SEND };
+export { MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND };
 // The pane probe's parser lives in shared/, where the Mac listener's account switch reads the probe with it too.
 export { codexTitleThread, type PaneAgent };
 // The chunk read lives in shared/, where the listener reads a Mac session's transcript with it too.
@@ -90,6 +90,10 @@ export interface MapState {
   openRun: string | null;
   /** The newest run, for tool results arriving after their run was closed. */
   lastRun: string | null;
+  /** AskUserQuestion calls whose result has not come yet: tool use id → its questions, in order. Each question is an
+   *  open request `<tool use id>:<index>` (the agent bridge's ids for the same tool), answered from the chat
+   *  (TranscriptMirror.answer) or in the terminal. Absent in a cursor saved before it. */
+  questions?: Record<string, string[]>;
 }
 
 export interface Mapped {
@@ -115,6 +119,33 @@ export function clipInput(v: unknown, depth = 0): unknown {
 
 export function clipOutput(text: string): string {
   return text.length > OUTPUT_CHARS ? `${text.slice(0, OUTPUT_CHARS)}\n… (output clipped)` : text;
+}
+
+interface Question { question: string; options?: { label: string; description?: string }[]; multiSelect?: boolean }
+
+/** The questions of an AskUserQuestion call's input; null when it has none or one without its text. */
+function askedQuestions(input: unknown): Question[] | null {
+  const qs = (input as { questions?: unknown } | null)?.questions;
+  if (!Array.isArray(qs) || qs.length === 0) return null;
+  const out: Question[] = [];
+  for (const q of qs as Record<string, unknown>[]) {
+    if (typeof q?.question !== "string" || q.question === "") return null;
+    const options = Array.isArray(q.options)
+      ? (q.options as Record<string, unknown>[]).filter((o) => typeof o?.label === "string")
+        .map((o) => ({ label: o.label as string, ...(typeof o.description === "string" ? { description: o.description } : {}) }))
+      : undefined;
+    out.push({ question: q.question, ...(options ? { options } : {}), ...(typeof q.multiSelect === "boolean" ? { multiSelect: q.multiSelect } : {}) });
+  }
+  return out;
+}
+
+/** The answer to `question` in an AskUserQuestion result: Claude Code records them in the entry's `toolUseResult`
+ *  (not every write of it has them), and says them in the result text as `"<question>"="<answer>"`. null when neither. */
+function answerFrom(entry: Record<string, unknown>, text: string, question: string): string | null {
+  const recorded = (entry.toolUseResult as { answers?: Record<string, unknown> } | null | undefined)?.answers?.[question];
+  if (typeof recorded === "string") return recorded;
+  for (const m of text.matchAll(/"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"/g)) if (m[1] === question) return m[2]!;
+  return null;
 }
 
 function resultText(content: unknown): string {
@@ -171,6 +202,14 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
         hadResult = true;
         const runId = st.openRun ?? st.lastRun;
         if (runId !== null) push({ type: "tool.finished", runId, itemId: b.tool_use_id, isError: b.is_error === true, output: clipOutput(resultText(b.content)) });
+        const asked = st.questions?.[b.tool_use_id];
+        if (asked) {
+          // Rejected (Esc in the terminal, or the turn interrupted): nothing was answered.
+          const text = resultText(b.content);
+          asked.forEach((q, i) => push({ type: "request.resolved", requestId: `${b.tool_use_id}:${i}`,
+            answer: b.is_error === true ? null : answerFrom(j, text, q), by: b.is_error === true ? "expired" : "user" }));
+          delete st.questions![b.tool_use_id];
+        }
       }
       if (hadResult) continue;
       const texts = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string);
@@ -202,6 +241,12 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
         } else if (b?.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
           if (st.openRun === null) startRun(`mirror:${uuid}`, "agent");
           push({ type: "tool.started", runId: st.openRun!, itemId: b.id, tool: b.name, input: clipInput(b.input ?? null) });
+          const asked = b.name === "AskUserQuestion" && !st.questions?.[b.id] ? askedQuestions(b.input) : null;
+          if (asked) {
+            asked.forEach((q, i) => push({ type: "request.opened", runId: st.openRun!, requestId: `${b.id}:${i}`, kind: "question", prompt: q.question,
+              ...(q.options ? { options: q.options } : {}), ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}) }));
+            st.questions = { ...st.questions, [b.id]: asked.map((q) => q.question) };
+          }
         }
       });
     }
@@ -230,9 +275,12 @@ export interface Cursor {
   watch?: CodexWatch;
 }
 
-/** `status`: the HTTP status the route answers with (409 for a MirrorSendError). */
+/** Why an answer to a mirrored question cannot go into the terminal (answer()), besides a MirrorSendError. */
+export type MirrorAnswerError = "request-not-open" | "answer-out-of-order" | "answer-unsupported" | "question-not-shown";
+
+/** `status`: the HTTP status the route answers with (409 for a MirrorSendError or a MirrorAnswerError). */
 export class MirrorSendRefused extends Error {
-  constructor(readonly code: MirrorSendError | "bad-request" | "unknown-session" | "not-a-tmux-session" | "session-ending", message: string,
+  constructor(readonly code: MirrorSendError | MirrorAnswerError | "bad-request" | "unknown-session" | "not-a-tmux-session" | "session-ending", message: string,
     readonly status: 400 | 404 | 409 = code === "bad-request" ? 400 : code === "unknown-session" ? 404 : 409) { super(message); }
 }
 
@@ -249,6 +297,61 @@ export const SEND_MESSAGES: Record<MirrorSendError, string> = {
   // MIRROR_SEND pasted the text, then did not press Enter, or pressed it and the prompt still holds the text.
   "not-submitted": "The message was typed into the terminal but not submitted (the terminal changed, or a popup or suggestion took the Enter); it may still be in the terminal's prompt. Check the terminal.",
 };
+
+const ANSWER_MESSAGES: Partial<Record<MirrorSendError | MirrorAnswerError, string>> = {
+  "request-not-open": "This question is no longer open, or its answer is already on its way to the terminal.",
+  "question-not-shown": "The terminal isn't showing this question as asked (answered there already, or an option is ticked). Check the terminal.",
+  "not-submitted": "The answer was typed into the terminal, but the question did not move on. Check the terminal.",
+};
+
+/** An answer that may have been typed into the pane, or may not. */
+const ANSWER_UNKNOWN = "devd could not confirm the answer reached the terminal. Check the terminal before answering again.";
+
+/** What answer()'s script types for one question: a key name (tmux send-keys) or literal text. */
+export interface AnswerPlan {
+  question: string;
+  labels: string[];
+  multi: boolean;
+  keys: ({ key: string } | { text: string })[];
+  /** After these keys Claude shows "Review your answers": the script confirms it. */
+  review: boolean;
+}
+
+/** The picks a multi-select answer names ("A, B", as the chat sends them), or null when a part is no option. A label
+ *  may itself hold ", ": the longest label that fits wins. */
+function picks(answer: string, labels: string[]): number[] | null {
+  const parts = answer.split(", ");
+  const out: number[] = [];
+  for (let i = 0; i < parts.length;) {
+    let j = parts.length;
+    while (j > i && !labels.includes(parts.slice(i, j).join(", "))) j--;
+    if (j === i) return null;
+    const n = labels.indexOf(parts.slice(i, j).join(", "));
+    if (!out.includes(n)) out.push(n);
+    i = j;
+  }
+  return out;
+}
+
+/** The keys that answer question `at.index` of `at.count` in Claude Code's AskUserQuestion dialog (MIRROR_ANSWER
+ *  says how the dialog takes them), or why it cannot be answered from the chat. */
+export function answerPlan(req: Pick<PendingRequest, "prompt" | "options" | "multiSelect">, answer: string, at: { index: number; count: number }): AnswerPlan | "bad-request" | "answer-unsupported" {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(answer)) return "bad-request";
+  const labels = (req.options ?? []).map((o) => o.label);
+  // Options are numbered 1-9 in the dialog, "Type something." right after the last.
+  if (labels.length === 0 || labels.length > 8) return "answer-unsupported";
+  const multi = req.multiSelect === true;
+  const last = at.index === at.count - 1;
+  const base = { question: req.prompt, labels, multi };
+  if (multi) {
+    const picked = picks(answer, labels);
+    if (picked === null) return "answer-unsupported";
+    return { ...base, keys: [...picked.map((n) => ({ key: String(n + 1) })), { key: "Right" }], review: last };
+  }
+  const n = labels.indexOf(answer);
+  const keys = n >= 0 ? [{ key: String(n + 1) }] : [{ key: String(labels.length + 1) }, { text: answer }, { key: "Enter" }];
+  return { ...base, keys, review: last && at.count > 1 };
+}
 
 /** A send that may have typed into the pane, or may not: said so, and never retried. */
 const SEND_UNKNOWN = "devd could not confirm the message reached the terminal. Check the terminal before sending again.";
@@ -303,8 +406,20 @@ interface CodexWatch { proc: string; known: string[]; waitAfter: number | null }
 /** Chunks of a Codex backlog read per refresh. */
 export const CODEX_TICK_CHUNKS = 4;
 
+/** Questions still open in a conversation Claude no longer asks in (it is idle, or the mirror left it): expired, so
+ *  the chat stops offering an answer nothing would take. */
+function expireQuestions(map: MapState | CodexMapState, pre: BridgeEvent[]): void {
+  const questions = "questions" in map ? map.questions : undefined;
+  if (!questions) return;
+  for (const [call, asked] of Object.entries(questions)) {
+    asked.forEach((_, i) => pre.push({ type: "request.resolved", requestId: `${call}:${i}`, answer: null, by: "expired" }));
+  }
+  delete (map as MapState).questions;
+}
+
 /** Starting over (another conversation, a rewritten file): a run left open there is over. */
 function closeOpenRun(cur: Cursor, pre: BridgeEvent[]): void {
+  expireQuestions(cur.map, pre);
   if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
 }
 
@@ -322,6 +437,8 @@ export class TranscriptMirror {
   private infos = new Map<string, MirrorInfo>();
   private pending = new Map<string, Pending[]>();
   private sending = new Set<string>();
+  /** Per session, the questions (request ids) answer() typed whose call the transcript has not finished yet. */
+  private answered = new Map<string, Set<string>>();
   /** Bumped by release: a refresh that started before it stops at its next step instead of reopening the store. */
   private generation = new Map<string, number>();
   private timers = new Map<string, Set<ReturnType<typeof setTimeout>>>();
@@ -565,6 +682,7 @@ export class TranscriptMirror {
     this.codexWatch.delete(id);
     this.macPaneFailed.delete(id);
     this.pending.delete(id);
+    this.answered.delete(id);
   }
 
   private async locate(s: SessionRow): Promise<PaneAgent | null> {
@@ -626,10 +744,13 @@ export class TranscriptMirror {
     if (pane.sid === null) return { ...base, state: "unresolved", agent, sendBlock: block("conversation-unknown") };
     const waiting = pane.status === "waiting";
     const live = waiting ? this.d.live(id) : null;
+    // A question the mirror opened is answered from its card in the chat (answer()), not only in the terminal.
+    const asks = waiting && this.stores.get(id)?.snapshot({ limit: 0 }).pending.some((p) => p.kind === "question") === true;
     return {
       state: "live", agent, conversationId: pane.sid, activity: pane.status,
       terminalPrompt: waiting ? { text: live?.status === "waiting" && live.reason ? live.reason : "The agent is waiting for an answer in the terminal." } : null,
-      sendBlock: waiting ? block("agent-waiting-in-terminal") : pane.inMode ? block("terminal-scrolled") : null,
+      sendBlock: waiting ? block("agent-waiting-in-terminal", asks ? "The agent is waiting for an answer: pick it in its question above, or in the terminal." : undefined)
+        : pane.inMode ? block("terminal-scrolled") : null,
     };
   }
 
@@ -693,6 +814,8 @@ export class TranscriptMirror {
       } else {
         this.setInfo(id, info);
         if (conv) await this.read(id, conv.sid, conv.idle, current);
+        // The read may have opened or ended a question, which the lock's message names.
+        if (conv && current()) this.setInfo(id, this.infoFor(id, pane));
       }
       if (!current()) return;
       this.panes.set(id, pane);
@@ -944,12 +1067,15 @@ export class TranscriptMirror {
     return { cur, pre };
   }
 
-  /** Claude says it is idle and everything written is read: a turn whose end entry never came is over. */
+  /** Claude says it is idle and everything written is read: a turn whose end entry never came is over, and a question
+   *  whose result never came is no longer asked. */
   private closeIdleRun(id: string, store: ThreadStore, cur: Cursor, sid: string): void {
-    if (cur.map.openRun === null) return;
-    const done: BridgeEvent = { type: "run.completed", runId: cur.map.openRun, nativeThreadId: sid, usage: null, costUsd: null };
+    const done: BridgeEvent[] = [];
+    expireQuestions(cur.map, done);
+    if (cur.map.openRun !== null) done.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: sid, usage: null, costUsd: null });
+    if (done.length === 0) return;
     cur.map.openRun = null;
-    this.commit(id, store, [done], [], cur);
+    this.commit(id, store, done, [], cur);
   }
 
   /** How far one read of a backlog goes. `more(chunk, at)` after chunk number `chunk` stopped at `at` short of the
@@ -1066,6 +1192,66 @@ export class TranscriptMirror {
     const set = this.timers.get(id) ?? new Set();
     set.add(timer);
     this.timers.set(id, set);
+  }
+
+  /** Answers an AskUserQuestion question the mirror opened (mapClaudeLines) by typing into Claude's dialog in the pane,
+   *  or refuses with the reason. A call's questions go in order, as the dialog asks them; each is typed once, and stays
+   *  open until the transcript has the call's result. Only into a verified VPS pane whose Claude waits with exactly
+   *  that question on screen (MIRROR_ANSWER). */
+  async answer(id: string, requestId: string, answer: string): Promise<void> {
+    if (answer === "") throw new MirrorSendRefused("bad-request", "answer must be a non-empty string");
+    if (answer.length > MAX_MESSAGE_CHARS) throw new MirrorSendRefused("bad-request", `answer is longer than ${MAX_MESSAGE_CHARS} characters`);
+    const r = this.session(id);
+    if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
+    const { s } = r;
+    if (s.status !== "running") throw new MirrorSendRefused("agent-not-running", "The session is not running.");
+    if (isMacSession(s)) {
+      throw new MirrorSendRefused("answer-unsupported", "Answering from the chat works for sessions on the VPS for now. Answer in the terminal.");
+    }
+    if (this.sending.has(id)) throw new MirrorSendRefused("pane-changed", "Something else is being typed into this terminal. Try again in a moment.");
+    this.sending.add(id);
+    try {
+      await this.refresh(id);
+      const open = this.store(id).snapshot({ limit: 0 }).pending;
+      const typed = this.answered.get(id) ?? new Set<string>();
+      // Typed answers whose call has ended are done with.
+      for (const t of typed) if (!open.some((p) => p.requestId === t)) typed.delete(t);
+      this.answered.set(id, typed);
+      const req = open.find((p) => p.requestId === requestId && p.kind === "question");
+      const sep = requestId.lastIndexOf(":");
+      if (!req || sep < 0 || typed.has(requestId)) throw new MirrorSendRefused("request-not-open", ANSWER_MESSAGES["request-not-open"]!);
+      const call = requestId.slice(0, sep + 1);
+      const index = (p: PendingRequest) => Number(p.requestId.slice(call.length));
+      const asked = open.filter((p) => p.requestId.startsWith(call) && /^\d+$/.test(p.requestId.slice(call.length))).sort((a, b) => index(a) - index(b));
+      const next = asked.find((p) => !typed.has(p.requestId));
+      if (next !== req) {
+        throw new MirrorSendRefused("answer-out-of-order", `The terminal asks these questions in order: answer “${next!.prompt}” first.`);
+      }
+      const plan = answerPlan(req, answer, { index: asked.indexOf(req), count: asked.length });
+      if (plan === "bad-request") throw new MirrorSendRefused("bad-request", "The answer has to be one line without control characters. Answer in the terminal for anything else.");
+      if (plan === "answer-unsupported") {
+        throw new MirrorSendRefused("answer-unsupported", req.multiSelect
+          ? "The terminal takes only the listed options for this question. Pick from them, or answer in the terminal."
+          : "This question can't be answered from the chat. Answer it in the terminal.");
+      }
+      const pane = this.panes.get(id);
+      if (pane === undefined) throw new MirrorSendRefused("terminal-not-ready", "devd could not check the terminal just now. Try again, or use the terminal.");
+      if (pane === null || pane.kind === "no-pane" || pane.kind === "no-agent") throw new MirrorSendRefused("agent-not-running", SEND_MESSAGES["agent-not-running"]);
+      if (pane.kind !== "claude") throw new MirrorSendRefused("answer-unsupported", "Only Claude Code's questions can be answered from the chat. Answer in the terminal.");
+      if (this.info(id).activity !== "waiting") throw new MirrorSendRefused("question-not-shown", ANSWER_MESSAGES["question-not-shown"]!);
+      const out = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_ANSWER, MIRROR_PANE, String(pane.pid), AGENT_RUNTIMES.join(","), pane.start, "claude", ""], 15_000, JSON.stringify(plan));
+      let got: { ok?: unknown; error?: unknown } | null = null;
+      try { got = JSON.parse(out.stdout); } catch { got = null; }
+      if (out.code !== 0 || out.timedOut || got === null || typeof got !== "object") throw new MirrorSendRefused("pane-changed", ANSWER_UNKNOWN);
+      if (got.ok !== true) {
+        const code = typeof got.error === "string" && (got.error in ANSWER_MESSAGES || got.error in SEND_MESSAGES) ? got.error as MirrorSendError | MirrorAnswerError : "pane-changed";
+        throw new MirrorSendRefused(code, ANSWER_MESSAGES[code] ?? SEND_MESSAGES[code as MirrorSendError] ?? ANSWER_UNKNOWN);
+      }
+      typed.add(requestId);
+    } finally {
+      this.sending.delete(id);
+    }
+    void this.refresh(id);
   }
 
   /** The listener's answer, or the refusal when it gave none. Every failure but the listener's `no-session` leaves it

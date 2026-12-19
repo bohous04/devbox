@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MAC_MIRROR_LOCATE, MAC_MIRROR_READY, MAC_MIRROR_SEND, MAC_PROBE_ENV, MIRROR_LOCATE, MIRROR_SEND, type MacProbeConfig } from "../../shared/mirrorProbes";
+import { MAC_MIRROR_ANSWER, MAC_MIRROR_LOCATE, MAC_MIRROR_READY, MAC_MIRROR_SEND, MAC_PROBE_ENV, MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND, type MacProbeConfig } from "../../shared/mirrorProbes";
 
 const SID = "5f0c2a8e-1b7d-4c3e-9a01-2b3c4d5e6f70";
 const TID = "01aaaaaa-0000-7000-8000-000000000001";
@@ -194,4 +194,45 @@ test("the VPS scripts still call plain tmux and keep their first lines", () => {
   expect(MIRROR_SEND.startsWith("# MIRROR_SEND")).toBe(true);
   expect(MIRROR_LOCATE).toContain('TMUX = ["tmux"]');
   expect(MIRROR_SEND).not.toContain("DEVBOX_MIRROR");
+  expect(MIRROR_ANSWER.startsWith("# MIRROR_ANSWER")).toBe(true);
+  expect(MIRROR_ANSWER).not.toContain("DEVBOX_MIRROR");
 });
+
+// As Claude Code 2.1.325 draws its AskUserQuestion dialog in a pane taller than the conversation: blank rows below.
+const QUESTION_SCREEN = `❯ ask me\n${RULE}\n←  ☐ Fruit  ☐ Snacks  ✔ Submit  →\nPick a fruit?\n❯ 1. Apple\n     A crisp apple\n  2. Pear\n     Pear\n`
+  + `  3. Type something.\n${RULE}\n  4. Chat about this\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n` + "\n".repeat(20);
+const ANSWER_ARGS = ["dev-mac-notes", "20", "claude,codex", "Mon Dec 4 09:00:00 2026", "claude", ""];
+const fruitPlan = (keys: unknown[]) => JSON.stringify({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, keys, review: false });
+
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER types the plan's keys into the dialog that asks its question, then sees it move on", () => {
+  const m = fakeMac({ status: "waiting" });
+  writeFileSync(join(m.dir, "screen"), QUESTION_SCREEN);
+  const r = m.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan([{ key: "3" }, { text: "Mango" }, { key: "Enter" }]));
+  expect(r.out.trim()).toBe('{"ok": true}');
+  const sent = m.tmuxLog().split("\n").filter((l) => l.includes("send-keys"));
+  expect(sent.map((l) => l.replace(/^.*send-keys -t =dev-mac-notes: /, ""))).toEqual(["3", "-l Mango", "Enter"]);
+}, 10_000);
+
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER types nothing when the dialog asks something else, has a pick ticked, or the agent does not wait", () => {
+  const cases: [string, string, string][] = [
+    ["waiting", QUESTION_SCREEN.replace("Pick a fruit?", "Pick a drink?"), fruitPlan([{ key: "1" }])],
+    ["waiting", QUESTION_SCREEN.replace("2. Pear", "2. Plum"), fruitPlan([{ key: "1" }])],
+    ["waiting", QUESTION_SCREEN.replace("3. Type something.", "3. Mango half typed"), fruitPlan([{ key: "1" }])],
+    ["waiting", QUESTION_SCREEN.replace("1. Apple", "1. [✔] Apple").replace("2. Pear", "2. [ ] Pear"),
+      JSON.stringify({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: true, keys: [{ key: "2" }, { key: "Right" }], review: true })],
+    ["idle", QUESTION_SCREEN, fruitPlan([{ key: "1" }])],
+  ];
+  for (const [status, screen, plan] of cases) {
+    const m = fakeMac({ status });
+    writeFileSync(join(m.dir, "screen"), screen);
+    expect(m.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, plan).out.trim()).toBe('{"error": "question-not-shown"}');
+    expect(m.tmuxLog()).not.toContain("send-keys");
+  }
+}, 20_000);
+
+test.skipIf(!Bun.which("python3"))("MAC_MIRROR_ANSWER reports not-submitted when the dialog still asks the question after the keys", () => {
+  const m = fakeMac({ status: "waiting" });
+  writeFileSync(join(m.dir, "screen"), QUESTION_SCREEN);
+  writeFileSync(join(m.dir, "screen-enter"), QUESTION_SCREEN);
+  expect(m.run(MAC_MIRROR_ANSWER, ANSWER_ARGS, fruitPlan([{ key: "2" }])).out.trim()).toBe('{"error": "not-submitted"}');
+}, 10_000);

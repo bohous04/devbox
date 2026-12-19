@@ -267,9 +267,9 @@ def fail(code):
     print(json.dumps({"error": code}))
     sys.exit(0)
 
-def check(session, expected, agents):
-    """None when the pane still runs the expected agent process (pid and start), not waiting and not scrolled back;
-    else the refusal."""
+def check(session, expected, agents, waiting=False):
+    """None when the pane still runs the expected agent process (pid and start), not scrolled back, and waiting for an
+    answer exactly when waiting says so (a Claude pane); else the refusal."""
     now = locate(session)
     pane = now["pane"]
     if pane is None:
@@ -295,8 +295,8 @@ def check(session, expected, agents):
         ids = TITLE_THREAD.findall(pane.get("title") or "")
         if len(ids) != 1 or len(ids[0]) < 24 or not thread.startswith(ids[0]):
             return "conversation-unknown"
-    elif (now["claude"].get(str(expected)) or {}).get("status") == "waiting":
-        return "agent-waiting-in-terminal"
+    elif ((now["claude"].get(str(expected)) or {}).get("status") == "waiting") != waiting:
+        return "question-not-shown" if waiting else "agent-waiting-in-terminal"
     if pane["inMode"]:
         return "terminal-scrolled"
     return None
@@ -383,6 +383,116 @@ refused = ready(session, expected, agents)
 print(json.dumps({"error": refused} if refused else {"ok": True}))
 `;
 export const MAC_MIRROR_READY = `# MAC_MIRROR_READY${PY_LOCATE_MAC}${PY_PANE_CHECK}${PY_READY_TAIL}`;
+
+// Answers the question Claude's AskUserQuestion dialog shows, for one question of the call (stdin: {question,
+// labels, multi, keys, review} from devd's answerPlan). Types only into the expected Claude process while it waits and
+// its dialog asks exactly that question with those options, none ticked. Verified on Claude Code 2.1.325:
+// - a digit picks a single-select option and moves on (the next question, or with one question, submits);
+// - in a multi-select question a digit ticks (the cursor stays), → moves on;
+// - "Type something." is the option after the last: its digit puts the cursor there, the typed text replaces it, Enter
+//   moves on (not in a multi-select question: there the digit only ticks it and the text goes nowhere);
+// - more than one question, or a multi-select one, ends on "Review your answers" with "1. Submit answers".
+// Then the dialog has to move off the question (or off the review after its 1): else not-submitted.
+const PY_ANSWER_TAIL = String.raw`
+OPTION = re.compile(r"^\s*(?:❯\s*)?(\d)\.\s+(?:\[(.)\]\s+)?(.*?)\s*$")
+SPACES = re.compile(r"\s+")
+flat = lambda s: SPACES.sub(" ", s).strip()
+
+def shown(plain):
+    """The screen without the blank rows a pane taller than its content ends in."""
+    end = len(plain)
+    while end > 0 and not plain[end - 1].strip():
+        end -= 1
+    return plain[:end]
+
+def dialog(plain):
+    """The question dialog's lines (from the rule above it to the rule over "Chat about this"); None when no
+    selection dialog is the last thing on screen."""
+    plain = shown(plain)
+    foot = next((i for i in range(len(plain) - 1, max(-1, len(plain) - 6), -1) if DIALOG.search(plain[i])), None)
+    if foot is None:
+        return None
+    rules = [i for i in range(foot) if RULE.match(plain[i])]
+    if len(rules) < 2:
+        return None
+    return plain[rules[-2] + 1:rules[-1]]
+
+def shows(plain, plan):
+    """None when the dialog asks plan's question with plan's options, none of them ticked; else the refusal."""
+    lines = dialog(plain)
+    if lines is None or plan["question"] not in flat(" ".join(lines)):
+        return "question-not-shown"
+    found = {}
+    for l in lines:
+        m = OPTION.match(l)
+        if m and m.group(1) not in found:
+            found[m.group(1)] = (m.group(2), m.group(3))
+    labels = plan["labels"]
+    for n, label in enumerate(labels, 1):
+        box, text = found.get(str(n), (None, ""))
+        # A long label wraps: its first line starts it.
+        if not text or not label.startswith(text) or (plan["multi"] and box != " "):
+            return "question-not-shown"
+    other = found.get(str(len(labels) + 1), (None, ""))[1]
+    if not other.startswith("Type something"):
+        return "question-not-shown"
+    return None
+
+def capture_plain():
+    got = capture("=" + session + ":")
+    return None if got is None else got[1]
+
+def wait_for(test, seconds):
+    deadline = time.time() + seconds
+    while True:
+        plain = capture_plain()
+        if plain is not None and test(plain):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.1)
+
+def keys(seq):
+    for k in seq:
+        args = ["-l", k["text"]] if "text" in k else [k["key"]]
+        subprocess.run(TMUX + ["send-keys", "-t", "=" + session + ":"] + args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Each key is its own redraw: one typed into a dialog still drawing the last lands on the wrong row.
+        time.sleep(0.25)
+
+class AlarmFired(BaseException):
+    pass
+
+def alarm_fired(signum, frame):
+    raise AlarmFired("the answer ran past its alarm")
+
+signal.signal(signal.SIGALRM, alarm_fired)
+# Below the docker exec timeout (15 s).
+signal.alarm(12)
+plan = json.loads(sys.stdin.read())
+refused = check(session, expected, agents, waiting=True)
+if refused:
+    fail(refused)
+plain = capture_plain()
+refused = "question-not-shown" if plain is None else shows(plain, plan)
+if refused:
+    fail(refused)
+keys(plan["keys"])
+asked = lambda plain: (lambda d: d is not None and plan["question"] in flat(" ".join(d)))(dialog(plain))
+if plan["review"]:
+    # More than one question, or a multi-select one: Claude shows the answers for a last confirmation.
+    review = lambda p: any("Review your answers" in l for l in shown(p)[-30:])
+    if not wait_for(lambda p: review(p) and any(re.match(r"^\s*(?:❯\s*)?1\.\s+Submit answers", l) for l in shown(p)[-30:]), 3):
+        fail("not-submitted")
+    keys([{"key": "1"}])
+    if not wait_for(lambda p: not review(p), 3):
+        fail("not-submitted")
+elif not wait_for(lambda p: not asked(p), 3):
+    fail("not-submitted")
+print(json.dumps({"ok": True}))
+`;
+
+export const MIRROR_ANSWER = `# MIRROR_ANSWER${PY_LOCATE_LINUX}${PY_PANE_CHECK}${PY_ANSWER_TAIL}`;
+export const MAC_MIRROR_ANSWER = `# MAC_MIRROR_ANSWER${PY_LOCATE_MAC}${PY_PANE_CHECK}${PY_ANSWER_TAIL}`;
 
 // Finds the thread's rollout and reads complete lines from the cursor (from 0 for another thread, or when the file is
 // not the one the cursor read: shorter, a changed head, or another inode in the same home; a thread moved to another

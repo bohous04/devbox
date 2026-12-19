@@ -13,7 +13,7 @@ import { EventBus } from "../src/eventBus";
 import { registerMirrorRoutes } from "../src/mirrorApi";
 import { ThreadStore } from "../src/threadStore";
 import {
-  CODEX_TICK_CHUNKS, mapClaudeLines, MIRROR_LOCATE, MIRROR_SEND, MirrorSendRefused, parseLocate, readChunk, SEEN_TIMEOUT_MS,
+  answerPlan, CODEX_TICK_CHUNKS, mapClaudeLines, MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND, MirrorSendRefused, parseLocate, readChunk, SEEN_TIMEOUT_MS,
   TranscriptMirror, type MapState,
 } from "../src/transcriptMirror";
 
@@ -76,6 +76,7 @@ test("the fixture maps onto user, assistant, tool and notice items; thinking, si
     "assistant: Two.",
     "user: What is in this screenshot?\n[image]",
     "tool AskUserQuestion done error: The user doesn't want to proceed with this tool use.",
+    "request: Which file?",
     "notice: Conversation compacted",
     "assistant: The background task finished.",
   ]);
@@ -89,6 +90,48 @@ test("the fixture maps onto user, assistant, tool and notice items; thinking, si
   expect(JSON.stringify(snapshot)).not.toContain("private reasoning");
   expect(JSON.stringify(snapshot)).not.toContain("subagent text");
   expect(JSON.stringify(snapshot)).not.toContain("Summary:");
+});
+
+const askLine = (uuid: string, id: string, questions: unknown[]) =>
+  JSON.stringify({ type: "assistant", uuid, timestamp: "2026-12-19T12:00:01.000Z", message: { content: [{ type: "tool_use", id, name: "AskUserQuestion", input: { questions } }] } });
+const askResult = (uuid: string, id: string, text: string, extra: Record<string, unknown> = {}) =>
+  JSON.stringify({ type: "user", uuid, timestamp: "2026-12-19T12:00:09.000Z", message: { content: [{ type: "tool_result", tool_use_id: id, content: text, ...extra }] } });
+const QUESTIONS = [
+  { question: "Pick a fruit?", header: "Fruit", options: [{ label: "Apple", description: "A crisp apple" }, { label: "Pear" }], multiSelect: false },
+  { question: "Pick snacks?", header: "Snacks", options: [{ label: "Chips" }, { label: "Nuts" }], multiSelect: true },
+];
+
+test("AskUserQuestion opens one request per question, which its result answers", () => {
+  const user = JSON.stringify({ type: "user", uuid: "u1", timestamp: "2026-12-19T12:00:00.000Z", message: { content: "ask me" } });
+  const open = render([user, askLine("a1", "toolu_q", QUESTIONS)]).snapshot;
+  expect(open.pending.map((p) => [p.requestId, p.kind, p.prompt, p.options, p.multiSelect ?? null])).toEqual([
+    ["toolu_q:0", "question", "Pick a fruit?", [{ label: "Apple", description: "A crisp apple" }, { label: "Pear" }], false],
+    ["toolu_q:1", "question", "Pick snacks?", [{ label: "Chips" }, { label: "Nuts" }], true],
+  ]);
+  // The same call seen again opens nothing new, and a later result without the answers keeps the first ones.
+  const answered = render([user, askLine("a1", "toolu_q", QUESTIONS), askLine("a1", "toolu_q", QUESTIONS),
+    askResult("u2", "toolu_q", 'The user answered: "Pick a fruit?"="Mango", "Pick snacks?"="Chips, Nuts". Read the answers carefully.'),
+    askResult("u3", "toolu_q", "The user answered."),
+  ]);
+  expect(answered.snapshot.pending).toEqual([]);
+  expect(answered.snapshot.items.filter((i) => i.kind === "request").map((i) => [i.itemId, i.status, i.output])).toEqual([
+    ["toolu_q:0", "answered", "Mango"], ["toolu_q:1", "answered", "Chips, Nuts"],
+  ]);
+  expect(answered.st.questions ?? {}).toEqual({});
+});
+
+test("the answers come from toolUseResult when Claude records them there", () => {
+  const line = JSON.stringify({ type: "user", uuid: "u2", timestamp: "2026-12-19T12:00:09.000Z", toolUseResult: { answers: { "Pick a fruit?": "Pear", "Pick snacks?": "Nuts" } },
+    message: { content: [{ type: "tool_result", tool_use_id: "toolu_q", content: "Your questions have been answered." }] } });
+  const { snapshot } = render([askLine("a1", "toolu_q", QUESTIONS), line]);
+  expect(snapshot.items.filter((i) => i.kind === "request").map((i) => i.output)).toEqual(["Pear", "Nuts"]);
+});
+
+test("a question rejected in the terminal (Esc) expires; a call without questions opens nothing", () => {
+  const rejected = render([askLine("a1", "toolu_q", QUESTIONS), askResult("u2", "toolu_q", "The user doesn't want to proceed with this tool use.", { is_error: true })]).snapshot;
+  expect(rejected.items.filter((i) => i.kind === "request").map((i) => i.status)).toEqual(["expired", "expired"]);
+  expect(render([askLine("a1", "toolu_e", [])]).snapshot.pending).toEqual([]);
+  expect(render([askLine("a1", "toolu_e", [{ header: "no question" }])]).snapshot.pending).toEqual([]);
 });
 
 test("Claude Code's recap (away_summary) is a recap notice; an empty one adds nothing", () => {
@@ -184,7 +227,7 @@ const CHAT: SessionRow = { ...TMUX, id: "dev-a-chat", container: "dev-a-chat", r
  *  the read script runs for real against it), `homes` maps further reported homes; `codexOpen`: the threads whose
  *  rollouts the codex process has open; `pid`/`start`: the agent process (20, "777"). */
 interface Pane {
-  sid: string | null; status?: string; agent?: string; inMode?: boolean; sendResult?: string; noPane?: boolean;
+  sid: string | null; status?: string; agent?: string; inMode?: boolean; sendResult?: string; answerResult?: string; noPane?: boolean;
   /** The locate exec itself fails (a timeout, docker gone). */
   locateFails?: boolean;
   /** The container is stopped (the backup stopped it): every exec fails with exit 1, docker reports it exited. */
@@ -226,6 +269,7 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
       return { code: r.exitCode ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut: false };
     }
     if (cmd[3] === MIRROR_SEND) return ok(pane.sendResult ?? '{"ok": true}');
+    if (cmd[3] === MIRROR_ANSWER) return ok(pane.answerResult ?? '{"ok": true}');
     throw new Error(`unexpected exec ${cmd.join(" ")}`);
   };
   const bus = new EventBus();
@@ -235,7 +279,7 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
   const write = (sid: string, lines: string[]) => appendFileSync(join(projects, `${sid}.jsonl`), lines.map((l) => `${l}\n`).join(""));
   /** A hook event of the session naming agent thread `thread` (what Codex's hooks record). */
   const hook = (thread: string, event = "user_prompt_submit") => insertNotifyLog(db, { ts: now, session_id: TMUX.id, event, decision: "sent", reason: null, inflight: 0, teammates: 0, agent_session_id: thread, detail: null });
-  const t = { mirror, calls, logs, bus, projects, write, root, hook, advance: (ms: number) => { now += ms; },
+  const t = { pane, mirror, calls, logs, bus, projects, write, root, hook, advance: (ms: number) => { now += ms; },
     /** devd restarts: a new mirror over the same root and database. */
     restart: () => {
       t.mirror.release(TMUX.id);
@@ -570,6 +614,108 @@ test("a sent message that never shows up gets a warn notice; one that shows up d
   await t.mirror.refresh(TMUX.id);
   const warns = t.mirror.store(TMUX.id).snapshot().items.filter((i) => i.tone === "warn");
   expect(warns).toHaveLength(1);
+});
+
+test("answerPlan: a digit per option, Type something for free text, → after ticks, the review after the last of several", () => {
+  const single = { prompt: "Pick a fruit?", options: [{ label: "Apple" }, { label: "Pear" }], multiSelect: false };
+  const multi = { prompt: "Pick snacks?", options: [{ label: "Chips" }, { label: "Nuts, salted" }, { label: "Candy" }], multiSelect: true };
+  expect(answerPlan(single, "Pear", { index: 0, count: 1 })).toEqual({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, keys: [{ key: "2" }], review: false });
+  expect(answerPlan(single, "Mango", { index: 0, count: 2 })).toMatchObject({ keys: [{ key: "3" }, { text: "Mango" }, { key: "Enter" }], review: false });
+  expect(answerPlan(single, "Apple", { index: 1, count: 2 })).toMatchObject({ keys: [{ key: "1" }], review: true });
+  // A label holding ", " is still one label; a pick sent twice is ticked once.
+  expect(answerPlan(multi, "Candy, Nuts, salted, Candy", { index: 0, count: 1 })).toMatchObject({ multi: true, keys: [{ key: "3" }, { key: "2" }, { key: "Right" }], review: true });
+  expect(answerPlan(multi, "Chips", { index: 0, count: 2 })).toMatchObject({ keys: [{ key: "1" }, { key: "Right" }], review: false });
+  expect(answerPlan(multi, "Pretzels", { index: 0, count: 1 })).toBe("answer-unsupported");
+  expect(answerPlan(single, "two\nlines", { index: 0, count: 1 })).toBe("bad-request");
+  expect(answerPlan({ prompt: "Free?", options: [], multiSelect: false }, "x", { index: 0, count: 1 })).toBe("answer-unsupported");
+});
+
+const askedOnScreen = (t: ReturnType<typeof setup>) => {
+  t.write(SID, [
+    JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "ask me" } }),
+    askLine("a1", "toolu_q", QUESTIONS),
+  ]);
+};
+const answers = (t: ReturnType<typeof setup>) => t.calls.filter((c) => c.cmd[3] === MIRROR_ANSWER);
+
+test("answer types each question's keys in order through the answer script, and refuses what it cannot answer", async () => {
+  const pane: Pane = { sid: SID, status: "waiting" };
+  const t = setup(pane);
+  askedOnScreen(t);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.info(TMUX.id).sendBlock).toEqual({ code: "agent-waiting-in-terminal", message: expect.stringContaining("question above") });
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Chips"))).toBe("answer-out-of-order");
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_x:0", "Chips"))).toBe("request-not-open");
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:0", "Mango"))).toBe("sent");
+  expect(answers(t)).toHaveLength(1);
+  expect(answers(t)[0]!.cmd.slice(0, 3)).toEqual(["python3", "-I", "-c"]);
+  expect(answers(t)[0]!.cmd.slice(4)).toEqual(["main", "20", AGENT_RUNTIMES.join(","), "777", "claude", ""]);
+  expect(JSON.parse(answers(t)[0]!.stdin!)).toEqual({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, keys: [{ key: "3" }, { text: "Mango" }, { key: "Enter" }], review: false });
+  // Typed, but the terminal has not finished the call yet: the question stays open and is not typed twice.
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:0", "Pear"))).toBe("request-not-open");
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Pretzels"))).toBe("answer-unsupported");
+  pane.answerResult = '{"error": "question-not-shown"}';
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Chips"))).toBe("question-not-shown");
+  pane.answerResult = "garbage";
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Chips"))).toBe("pane-changed");
+  pane.answerResult = undefined;
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Chips, Nuts"))).toBe("sent");
+  expect(JSON.parse(answers(t).at(-1)!.stdin!)).toMatchObject({ keys: [{ key: "1" }, { key: "2" }, { key: "Right" }], review: true });
+  t.write(SID, [askResult("u2", "toolu_q", 'The user answered: "Pick a fruit?"="Mango", "Pick snacks?"="Chips, Nuts".')]);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.store(TMUX.id).snapshot().pending).toEqual([]);
+});
+
+test("a question still open when Claude is idle, or in a conversation the pane left, expires", async () => {
+  const pane: Pane = { sid: SID, status: "waiting" };
+  const t = setup(pane);
+  askedOnScreen(t);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.store(TMUX.id).snapshot().pending).toHaveLength(2);
+  pane.status = "idle";
+  await t.mirror.refresh(TMUX.id);
+  const snap = t.mirror.store(TMUX.id).snapshot();
+  expect(snap.pending).toEqual([]);
+  expect(snap.items.filter((i) => i.kind === "request").map((i) => i.status)).toEqual(["expired", "expired"]);
+
+  const u = setup({ sid: SID, status: "waiting" });
+  askedOnScreen(u);
+  await u.mirror.refresh(TMUX.id);
+  u.pane.sid = SID2;
+  u.write(SID2, [JSON.stringify({ type: "user", uuid: "n1", origin: { kind: "human" }, message: { content: "Fresh start" } })]);
+  await u.mirror.refresh(TMUX.id);
+  expect(u.mirror.store(TMUX.id).snapshot().pending).toEqual([]);
+});
+
+test("answer refuses without typing when the agent stopped asking, exited or is another one", async () => {
+  for (const [pane, want] of [
+    // Idle: the question expired.
+    [{ sid: SID, status: "idle" }, "request-not-open"],
+    [{ sid: SID, status: "busy" }, "question-not-shown"],
+    [{ sid: SID, agent: "none" }, "agent-not-running"],
+    [{ sid: SID, agent: "grok" }, "answer-unsupported"],
+  ] as [Pane, string][]) {
+    const t = setup({ sid: SID, status: "waiting" });
+    askedOnScreen(t);
+    await t.mirror.refresh(TMUX.id);
+    Object.assign(t.pane, pane);
+    expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:0", "Apple"))).toBe(want);
+    expect(answers(t)).toEqual([]);
+  }
+});
+
+test("routes: an answer to the mirror's question is 202, a bad body 400, a refusal 409 with its message", async () => {
+  const t = setup({ sid: SID, status: "waiting" });
+  askedOnScreen(t);
+  await t.mirror.refresh(TMUX.id);
+  const a = app(t);
+  const post = (id: string, body: unknown) => a.request(`/api/sessions/${TMUX.id}/mirror/requests/${id}`, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
+  expect((await post("toolu_q:0", { answer: "" })).status).toBe(400);
+  expect((await post("toolu_q:0", { text: "Apple" })).status).toBe(400);
+  const late = await post("toolu_q:1", { answer: "Chips" });
+  expect(late.status).toBe(409);
+  expect(await late.json()).toEqual({ error: "answer-out-of-order", message: expect.stringContaining("Pick a fruit?") });
+  expect((await post("toolu_q:0", { answer: "Apple" })).status).toBe(202);
 });
 
 function app(t: ReturnType<typeof setup>) {

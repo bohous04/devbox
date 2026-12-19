@@ -907,8 +907,13 @@ final class ThreadStore: ObservableObject {
         try await client.postVoid("\(base)/thread/interrupt", body: Empty())
     }
 
-    /// Forwarded verbatim: a plan is approved by exactly "Approve", anything else is the user's reply.
+    /// Forwarded verbatim: a plan is approved by exactly "Approve", anything else is the user's reply. A tmux session's
+    /// question (its pane's AskUserQuestion, mirrored) goes to the mirror, which types it into Claude's dialog.
     func answer(requestId: String, answer: String) async throws {
+        if isTmux {
+            let _: Sent = try await client.post("\(base)/mirror/requests/\(pathSegment(requestId))", body: Answer(answer: answer))
+            return
+        }
         try await client.postVoid("\(base)/thread/requests/\(pathSegment(requestId))", body: Answer(answer: answer))
     }
 }
