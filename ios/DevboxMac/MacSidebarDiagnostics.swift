@@ -9,12 +9,13 @@ import os
 /// sidebar logs nothing.
 @MainActor
 final class MacSidebarDiagnostics {
-    /// The sidebar's measures, in points. `shelf` is 0 while no shelf shows.
+    /// The sidebar's measures, in points. `shelf` is 0 while no shelf shows; `strip` is its headers' part.
     struct Geometry: Equatable {
         var sidebar: CGFloat = 0
         var tools: CGFloat = 0
         var footer: CGFloat = 0
         var shelf: CGFloat = 0
+        var strip: CGFloat = 0
         var mainList: CGFloat = 0
         /// The window's content view, the whole height the column can have.
         var window: CGFloat?
@@ -39,7 +40,8 @@ final class MacSidebarDiagnostics {
         let parts = g.tools + g.mainList + g.shelf + g.footer
         if abs(parts - g.sidebar) > slack { out.append("parts \(Int(parts)) != sidebar \(Int(g.sidebar))") }
         if let window = g.window, g.sidebar > window + slack { out.append("sidebar \(Int(g.sidebar)) > window \(Int(window))") }
-        let cap = MacSidebarLayout.shelfHeight(content: .greatestFiniteMagnitude, sidebar: g.sidebar, chrome: g.tools + g.footer)
+        // The layout's own rule: the share cap, or the headers whole in a short window (MacSidebarLayout.shelfBlock).
+        let cap = MacSidebarLayout.shelfBlock(strip: g.strip, rows: .greatestFiniteMagnitude, sidebar: g.sidebar, chrome: g.tools + g.footer).block
         if g.shelf > cap + slack { out.append("shelf \(Int(g.shelf)) > cap \(Int(cap))") }
         if let s = g.scroll {
             if s.insetTop < g.tools - slack { out.append("top inset \(Int(s.insetTop)) < tools \(Int(g.tools))") }

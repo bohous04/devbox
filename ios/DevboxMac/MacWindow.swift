@@ -449,7 +449,7 @@ struct MacInboxSidebar: View {
                 .padding(.leading, 14).padding(.trailing, 2).padding(.bottom, pinned.isEmpty ? 0 : 6)
                 // Its own height whatever the block is given: the rows under it give way, not the headers.
                 .fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stripHeight = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stripHeight = $0; diagnostics?.geometry.strip = $0 }
                 if !rows.isEmpty || usageHeight > 0 {
                     ScrollViewReader { proxy in
                         List(selection: $selection) {
@@ -487,7 +487,7 @@ struct MacInboxSidebar: View {
             .frame(height: size.block, alignment: .top)
             .clipped()
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { diagnostics?.geometry.shelf = $0 }
-            .onDisappear { diagnostics?.geometry.shelf = 0 }
+            .onDisappear { diagnostics?.geometry.shelf = 0; diagnostics?.geometry.strip = 0 }
             .background(MacTone.sidebar)
             .overlay(alignment: .top) { rule }
         }
