@@ -88,16 +88,36 @@ final class MacScreenshotTests: XCTestCase {
         for look in ["light", "dark"] {
             try shoot(name: "sidebar-settled-scrolled-\(look)", look: look, thread: nil, width: 1100, height: 820, sidebarOnly: true,
                       inspect: { frame in
-                let shelves = try XCTUnwrap(Self.sidebarLists(in: frame).last, "no shelves list")
+                let lists = Self.sidebarLists(in: frame)
+                let list = try XCTUnwrap(lists.first?.enclosingScrollView, "no main list")
+                let shelves = try XCTUnwrap(lists.last, "no shelves list")
                 let scroll = try XCTUnwrap(shelves.enclosingScrollView)
+                let window = try XCTUnwrap(frame.window)
                 XCTAssertGreaterThan(shelves.numberOfRows, 40, "Settled is open with its rows")
-                let before = scroll.convert(scroll.bounds, to: nil)
                 try Self.shelvesPinned(headers: 3, capped: true)(frame)
+                // The strip: from the top of the rows' list up to the bottom of the main list's room, in screen points.
+                let rows = scroll.convert(scroll.bounds, to: nil), room = list.convert(list.bounds, to: nil)
+                let strip = window.convertToScreen(NSRect(x: rows.minX, y: rows.maxY, width: rows.width,
+                                                          height: room.minY + list.contentInsets.bottom - rows.maxY))
+                func heads() -> [String: NSRect] {
+                    var found: [String: NSRect] = [:]
+                    for element in Self.accessibilityTree(frame) {
+                        guard element.accessibilityRole() == .button, let label = element.accessibilityLabel(),
+                              let shelf = ["Working", "Snoozed", "Settled"].first(where: { label.hasPrefix("\($0), ") }) else { continue }
+                        found[shelf] = element.accessibilityFrame()
+                    }
+                    return found
+                }
+                let before = heads()
+                XCTAssertEqual(before.keys.sorted(), ["Settled", "Snoozed", "Working"], "every header is there")
+                for (shelf, head) in before {
+                    XCTAssertTrue(strip.insetBy(dx: -1, dy: -1).contains(head), "\(shelf)'s header \(head) lies in the strip \(strip)")
+                }
                 scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
                 scroll.reflectScrolledClipView(scroll.contentView)
                 RunLoop.main.run(until: Date().addingTimeInterval(0.8))
                 XCTAssertGreaterThan(scroll.contentView.bounds.minY, 600, "the rows scrolled")
-                XCTAssertEqual(scroll.convert(scroll.bounds, to: nil), before, "the rows' list stays put under the strip")
+                XCTAssertEqual(heads(), before, "the headers stay put while the rows scroll")
                 try Self.shelvesPinned(headers: 3, capped: true)(frame)
             }, prepare: { state in
                 guard let store = state.inbox, let base = store.items?.first(where: { $0.sessionId == "dev-acme-logo" }) else {
@@ -598,6 +618,11 @@ final class MacScreenshotTests: XCTestCase {
     }
 
     private static func allViews(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(allViews) }
+
+    /// The accessibility tree under `element`: SwiftUI's controls (a plain button among them) have no view of their own.
+    private static func accessibilityTree(_ element: NSAccessibilityProtocol) -> [NSAccessibilityProtocol] {
+        [element] + (element.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityProtocol }.flatMap(accessibilityTree)
+    }
 
     private static func views(in view: NSView, prefixed prefix: String) -> [NSView] {
         (String(describing: type(of: view)).hasPrefix(prefix) ? [view] : []) + view.subviews.flatMap { views(in: $0, prefixed: prefix) }

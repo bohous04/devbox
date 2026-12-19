@@ -201,6 +201,11 @@ final class MacAppTests: XCTestCase {
         XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 72, rows: 2_000, sidebar: 800, chrome: 90) == (360, 288), "capped: the rows scroll")
         XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 72, rows: 0, sidebar: 800, chrome: 90) == (72, 0), "every shelf shut")
         XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 72, rows: 400, sidebar: 150, chrome: 90) == (0, 0), "no room at all: no block")
+        // 220 pt sidebar: the share cap is 99, under the strip; the list keeps its 120 pt, and the strip its 100.
+        XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 100, rows: 400, sidebar: 220, chrome: 0) == (100, 0), "the headers stay whole")
+        // 400 pt sidebar: the share cap is 180; a 200 pt strip (headers and a note) gets the 190 the list leaves.
+        XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 200, rows: 50, sidebar: 400, chrome: 90) == (190, 0),
+                      "never into the list's minimum")
     }
 
     /// The pinned block is as tall as its content, up to 45 % of the sidebar; it scrolls inside beyond that.
