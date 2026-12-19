@@ -36,6 +36,22 @@ final class MirrorViewTests: XCTestCase {
         XCTAssertEqual(MirrorView.images(in: "Attached image: \(b)").text, "")
     }
 
+    /// The agent's images: absolute image paths in its answer (not in a URL), then a SendUserFile call's image files,
+    /// each once and at most six; the path goes to devd as a query value.
+    func testAgentImagesAreTheImagePathsItNames() {
+        let text = "Saved `/workspace/shots/a.png` and /tmp/claude-1000/-workspace/s/b.JPG.\nSee https://x.dev/c.png, docs/d.png and /workspace/shots/a.png again; /etc/notes.txt"
+        XCTAssertEqual(MirrorView.agentImages(text: text), ["/workspace/shots/a.png", "/tmp/claude-1000/-workspace/s/b.JPG"])
+        let input = JSONValue.object(["files": .array([.string("/w/report.pdf"), .string("/w/r.png.pdf"), .string("/w/e.webp"), .string("/w/my shot.png"), .string("rel.png")]),
+                                      "caption": .string("x")])
+        XCTAssertEqual(MirrorView.agentImages(text: "", tool: "SendUserFile", input: input), ["/w/e.webp", "/w/my shot.png"])
+        XCTAssertEqual(MirrorView.agentImages(text: "", tool: "Bash", input: input), [])
+        let many = (1...9).map { "/w/\($0).png" }.joined(separator: " ")
+        XCTAssertEqual(MirrorView.agentImages(text: many).count, MirrorView.agentImageLimit)
+        XCTAssertTrue(MirrorView.imageUnavailable(DevdHTTPError(statusCode: 403, serverMessage: "outside")))
+        XCTAssertFalse(MirrorView.imageUnavailable(DevdHTTPError(statusCode: 502, serverMessage: "unreadable")))
+        XCTAssertEqual(ImagePrep.agentImagePath(sessionId: "dev-a b", path: "/w/my shot.png"), "/api/sessions/dev-a%20b/mirror/files?path=%2Fw%2Fmy%20shot.png")
+    }
+
     func testARefusedSendBecomesTheLockOtherFailuresStayErrors() {
         let draft = DevdHTTPError(statusCode: 409, serverMessage: "terminal-has-draft", serverDetail: "Text is already typed.")
         XCTAssertEqual(MirrorView.sendLock(draft), MirrorLock(code: "terminal-has-draft", message: "Text is already typed."))

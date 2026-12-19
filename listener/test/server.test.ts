@@ -571,3 +571,24 @@ test("POST /conversations/check needs the token and refuses a malformed body", a
   const off = createListener(cfg, {} as Actions);
   expect((await off.fetch(new Request("http://l/conversations/check", { method: "POST", headers: { authorization: "Bearer secret" }, body: "{}" }))).status).toBe(503);
 });
+
+test("GET /sessions/:id/image?path= answers the image's bytes and type with the token; a refusal is its JSON error", async () => {
+  const auth = { authorization: "Bearer secret" };
+  const asked: unknown[] = [];
+  const sessions = {
+    agentImage: (id: string, path: string) => {
+      asked.push([id, path]);
+      if (path === "/etc/hosts") throw new MacHostError(403, "outside-session", "not in the session's folders");
+      return { type: "image/png", bytes: new Uint8Array([1, 2]) };
+    },
+  } as unknown as MacSessionHost;
+  const app = createListener(cfg, {} as Actions, { run: async () => { throw new Error("git must not run"); }, sessions });
+  const get = (q: string, headers: Record<string, string> = auth) => app.fetch(new Request(`http://l/sessions/dev-x/image${q}`, { headers }));
+  const ok = await get("?path=%2Fw%2Fshot.png");
+  expect([ok.status, ok.headers.get("content-type"), [...new Uint8Array(await ok.arrayBuffer())]]).toEqual([200, "image/png", [1, 2]]);
+  expect(asked).toEqual([["dev-x", "/w/shot.png"]]);
+  const refused = await get("?path=%2Fetc%2Fhosts");
+  expect([refused.status, await refused.json()]).toEqual([403, { error: "not in the session's folders", code: "outside-session" }]);
+  expect((await get("")).status).toBe(400);
+  expect((await get("?path=%2Fw%2Fshot.png", {})).status).toBe(401);
+});

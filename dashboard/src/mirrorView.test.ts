@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { MirrorInfo } from "../../shared/mirror";
 import { ApiError } from "./api";
 import { activeTrigger, offeredTrigger } from "./composerTrigger";
-import { MIRROR_SEND_UNCONFIRMED, mirrorAttachmentUrl, mirrorComposerProps, mirrorImages, mirrorFieldOff, mirrorMacOffline, mirrorMessageText, mirrorNotice, mirrorSendLock, mirrorUnsupported, sendToMirror, type MirrorLock } from "./mirrorView";
+import { AGENT_IMAGE_LIMIT, agentImages, agentImageUrl, MIRROR_SEND_UNCONFIRMED, mirrorAttachmentUrl, mirrorComposerProps, mirrorImages, mirrorFieldOff, mirrorMacOffline, mirrorMessageText, mirrorNotice, mirrorSendLock, mirrorUnsupported, sendToMirror, type MirrorLock } from "./mirrorView";
 import { streamUrl } from "./useEventStream";
 
 const live: MirrorInfo = { state: "live", agent: "Claude Code", conversationId: "c", activity: "idle", terminalPrompt: null, sendBlock: null, queued: [], commands: null };
@@ -114,4 +114,18 @@ test("a message's images are its Attached image lines that name an upload, where
   const other = "Attached image: /tmp/shot.png\nAttached image: /inbox/s/73287655-6041-4D50-B142-10769595AE7C.png";
   expect(mirrorImages(other)).toEqual({ text: other, paths: [] });
   expect(mirrorAttachmentUrl("dev-mac-x", a)).toBe("/api/sessions/dev-mac-x/mirror/attachments/37b17d5c-0fb8-4187-b0ae-f8b4d7f20ff2.png");
+});
+
+test("the agent's images: absolute image paths in its answer (not in a URL), then a SendUserFile call's image files, each once, at most six", () => {
+  const text = "Saved `/workspace/shots/a.png` and /tmp/claude-1000/-workspace/s/b.JPG.\nSee https://x.dev/c.png, docs/d.png and /workspace/shots/a.png again; /etc/notes.txt";
+  expect(agentImages(text)).toEqual(["/workspace/shots/a.png", "/tmp/claude-1000/-workspace/s/b.JPG"]);
+  const input = { files: ["/w/report.pdf", "/w/r.png.pdf", "/w/e.webp", "/w/my shot.png", "rel.png"], caption: "x" };
+  expect(agentImages("", "SendUserFile", input)).toEqual(["/w/e.webp", "/w/my shot.png"]);
+  // A long run of slashes stays quick (the path's length is bounded).
+  const t0 = performance.now();
+  agentImages(",/a".repeat(40_000));
+  expect(performance.now() - t0).toBeLessThan(200);
+  expect(agentImages("", "Bash", input)).toEqual([]);
+  expect(agentImages(Array.from({ length: 9 }, (_, i) => `/w/${i}.png`).join(" "))).toHaveLength(AGENT_IMAGE_LIMIT);
+  expect(agentImageUrl("dev-a b", "/w/my shot.png")).toBe("/api/sessions/dev-a%20b/mirror/files?path=%2Fw%2Fmy+shot.png");
 });

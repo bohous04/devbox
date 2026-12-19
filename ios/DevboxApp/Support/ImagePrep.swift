@@ -113,6 +113,12 @@ enum ImagePrep {
         return "/api/sessions/\(pathSegment(sessionId))/mirror/attachments/\(pathSegment(name))"
     }
 
+    /// An image a tmux session's agent names by path, read where it runs (devd/src/mirrorApi.ts `/mirror/files`).
+    static func agentImagePath(sessionId: String, path: String) -> String {
+        let q = path.addingPercentEncoding(withAllowedCharacters: ChangesStore.unreserved) ?? path
+        return "/api/sessions/\(pathSegment(sessionId))/mirror/files?path=\(q)"
+    }
+
     /// The same image of an ended session's transcript, from its archive (devd/src/endedApi.ts).
     static func endedAttachmentPath(endedId: String, path: String) -> String {
         let name = path.split(separator: "/").last.map(String.init) ?? path

@@ -81,6 +81,16 @@ export class FakeMac implements MacMirrorOps {
     return this.typeResult;
   }
 
+  /** What `agentImage` answers; an Error is thrown (a ListenerError: the listener's refusal). */
+  image: { type: string; bytes: Uint8Array } | Error = new ListenerError(404, "no such file", "not-found");
+
+  async agentImage(id: string, path: string): Promise<{ type: string; bytes: Uint8Array }> {
+    this.calls.push(["agentImage", id, path]);
+    if (this.fail) throw this.fail;
+    if (this.image instanceof Error) throw this.image;
+    return this.image;
+  }
+
   /** The `type` requests, as [session id, request]. */
   get typed(): unknown[][] { return this.calls.filter((c) => c[0] === "type").map((c) => c.slice(1)); }
 }

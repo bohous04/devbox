@@ -14,8 +14,9 @@ import { registerMirrorRoutes } from "../src/mirrorApi";
 import { stageThreadImage } from "../src/threadImages";
 import { ThreadStore } from "../src/threadStore";
 import { png } from "./helpers/images";
+import { MAX_AGENT_IMAGE_BYTES } from "../../shared/macHost";
 import {
-  ANSWER_MESSAGES, answerPlan, CLAUDE_BUILTIN_COMMANDS, CODEX_TICK_CHUNKS, mapClaudeLines, MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND, MirrorSendRefused, parseLocate,
+  ANSWER_MESSAGES, answerPlan, CLAUDE_BUILTIN_COMMANDS, CODEX_TICK_CHUNKS, mapClaudeLines, MIRROR_ANSWER, MIRROR_IMAGE, MIRROR_LOCATE, MIRROR_SEND, MirrorSendRefused, parseLocate,
   queuedTexts, readChunk, SEEN_TIMEOUT_MS, TranscriptMirror, type MapState,
 } from "../src/transcriptMirror";
 
@@ -251,6 +252,8 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
   const calls: { cmd: string[]; stdin?: string }[] = [];
   const logs: string[] = [];
   let now = 1_000_000;
+  // The container's /workspace; the image script runs for real against it (and the local /tmp).
+  const workspace = realpathSync(tmp("mirror-ws-"));
   const exec = async (_c: string, cmd: string[], _t: number, stdin?: string): Promise<ExecResult> => {
     calls.push({ cmd, stdin });
     const ok = (stdout: string): ExecResult => ({ code: 0, stdout, stderr: "", timedOut: false });
@@ -270,6 +273,11 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
       const r = Bun.spawnSync(["python3", ...cmd.slice(1, 4), homes[cmd[4]!] ?? cmd[4]!, ...cmd.slice(5)]);
       return { code: r.exitCode ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut: false };
     }
+    if (cmd[3] === MIRROR_IMAGE) {
+      const local = (p: string) => (p === "/workspace" || p.startsWith("/workspace/") ? workspace + p.slice("/workspace".length) : p);
+      const r = Bun.spawnSync(["python3", ...cmd.slice(1, 4), ...cmd.slice(4).map(local)]);
+      return { code: r.exitCode ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut: false };
+    }
     if (cmd[3] === MIRROR_SEND) return ok(pane.sendResult ?? '{"ok": true}');
     if (cmd[3] === MIRROR_ANSWER) return ok(pane.answerResult ?? '{"ok": true}');
     throw new Error(`unexpected exec ${cmd.join(" ")}`);
@@ -281,7 +289,7 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
   const write = (sid: string, lines: string[]) => appendFileSync(join(projects, `${sid}.jsonl`), lines.map((l) => `${l}\n`).join(""));
   /** A hook event of the session naming agent thread `thread` (what Codex's hooks record). */
   const hook = (thread: string, event = "user_prompt_submit") => insertNotifyLog(db, { ts: now, session_id: TMUX.id, event, decision: "sent", reason: null, inflight: 0, teammates: 0, agent_session_id: thread, detail: null });
-  const t = { pane, mirror, calls, logs, bus, projects, write, root, hook, advance: (ms: number) => { now += ms; },
+  const t = { pane, mirror, calls, logs, bus, projects, write, root, hook, workspace, advance: (ms: number) => { now += ms; },
     /** devd restarts: a new mirror over the same root and database. */
     restart: () => {
       t.mirror.release(TMUX.id);
@@ -635,6 +643,24 @@ test("a `/` command alone goes to Claude, is not waited for, and the info offers
   expect(t.mirror.store(TMUX.id).snapshot().items.filter((i) => i.tone === "warn")).toHaveLength(0);
 });
 
+test("a message sent while the agent works is not overdue until it is free again; then it gets the usual time", async () => {
+  const pane: Pane = { sid: SID, status: "busy" };
+  const t = setup(pane);
+  t.write(SID, [JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "start" } })]);
+  await t.mirror.refresh(TMUX.id);
+  await t.mirror.send(TMUX.id, "after this turn");
+  const warns = () => t.mirror.store(TMUX.id).snapshot().items.filter((i) => i.tone === "warn");
+  t.advance(SEEN_TIMEOUT_MS * 3);
+  await t.mirror.refresh(TMUX.id);
+  expect([warns().length, t.mirror.info(TMUX.id).queued]).toEqual([0, ["after this turn"]]);
+  pane.status = "idle";
+  await t.mirror.refresh(TMUX.id);
+  expect(warns()).toHaveLength(0);
+  t.advance(SEEN_TIMEOUT_MS);
+  await t.mirror.refresh(TMUX.id);
+  expect(warns()).toHaveLength(1);
+});
+
 test("a sent message that never shows up gets a warn notice; one that shows up does not", async () => {
   const t = setup({ sid: SID });
   t.write(SID, ["{}"]);
@@ -892,6 +918,30 @@ test("routes: an image uploaded for the session is served by its name; any other
     expect((await app(t).request(`/api/sessions/${TMUX.id}/mirror/attachments/${other}`)).status).toBe(404);
   }
   expect((await app(t).request(`/api/sessions/${CHAT.id}/mirror/attachments/${name}`)).status).toBe(409);
+});
+
+test("routes: an image the agent names is read in its container from the session's folders, by its bytes", async () => {
+  const t = setup({ sid: SID });
+  mkdirSync(join(t.workspace, "shots"));
+  writeFileSync(join(t.workspace, "shots", "a.png"), png(4, 4));
+  writeFileSync(join(t.workspace, "notes.png"), "not an image");
+  // Outside the workspace, /inbox and /tmp on Linux and macOS alike (a tmp directory would be under /tmp on Linux).
+  symlinkSync("/etc/hosts", join(t.workspace, "link.png"));
+  const get = (path: string) => app(t).request(`/api/sessions/${TMUX.id}/mirror/files?${new URLSearchParams({ path })}`);
+  const got = await get("/workspace/shots/a.png");
+  expect([got.status, got.headers.get("content-type"), got.headers.get("cache-control")]).toEqual([200, "image/png", "private, max-age=30"]);
+  expect(new Uint8Array(await got.arrayBuffer())).toEqual(png(4, 4));
+  expect((await get("/workspace/notes.png")).status).toBe(415);
+  expect((await get("/workspace/missing.png")).status).toBe(404);
+  // A symlink the agent planted is followed to where it points, which is outside the session's folders.
+  expect((await get("/workspace/link.png")).status).toBe(403);
+  expect((await get("/etc/hosts")).status).toBe(403);
+  expect((await get("relative.png")).status).toBe(400);
+  mkdirSync(join(t.workspace, "dir.png"));
+  expect((await get("/workspace/dir.png")).status).toBe(404);
+  writeFileSync(join(t.workspace, "huge.png"), new Uint8Array(MAX_AGENT_IMAGE_BYTES + 1));
+  expect((await get("/workspace/huge.png")).status).toBe(413);
+  expect((await app(t).request(`/api/sessions/${CHAT.id}/mirror/files?path=/workspace/shots/a.png`)).status).toBe(409);
 });
 
 test("routes: 404 unknown, 409 for a chat session, the snapshot with its info, 400 for a command, 409 with the lock reason", async () => {

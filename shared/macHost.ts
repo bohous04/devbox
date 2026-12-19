@@ -66,5 +66,21 @@ export interface MacInboxResult { path: string }
 export const THREAD_IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", webp: "image/webp", gif: "image/gif" } as const;
 /** Per image, whoever uploads it (the dashboard sends at most 4 MB and 2048 px; Claude takes up to 5 MB and 8000 px). */
 export const MAX_THREAD_IMAGE_BYTES = 5 * 1024 * 1024;
+/** An image the agent names by path (a SendUserFile file, a path in its answer) that the chat previews: read where
+ *  the agent runs, from its session's own folders (devd for a container, the listener for a Mac session). */
+export const MAX_AGENT_IMAGE_BYTES = 10 * 1024 * 1024;
+
+const startsWith = (b: Uint8Array, sig: number[], at = 0) => b.length >= at + sig.length && sig.every((x, i) => b[at + i] === x);
+const ascii = (s: string) => [...s].map((c) => c.charCodeAt(0));
+
+/** The image type by the file's own bytes (not its name or the request's claim); null for anything else. */
+export function sniffImage(b: Uint8Array): keyof typeof THREAD_IMAGE_TYPES | null {
+  if (startsWith(b, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "png";
+  if (startsWith(b, [0xff, 0xd8, 0xff])) return "jpg";
+  if (startsWith(b, ascii("GIF87a")) || startsWith(b, ascii("GIF89a"))) return "gif";
+  if (startsWith(b, ascii("RIFF")) && startsWith(b, ascii("WEBP"), 8)) return "webp";
+  return null;
+}
+
 /** A stored chat image's name: `<uuid>.<ext>`; group 1 is the extension. */
 export const THREAD_IMAGE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/;

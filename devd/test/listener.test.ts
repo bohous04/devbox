@@ -357,7 +357,7 @@ test("an unconfigured client refuses the four mirror and image calls with a perm
   const c = createListenerClient(undefined, undefined);
   const calls = [
     c.macPane("dev-mac-notes"), c.macTranscript({} as never), c.macType("dev-mac-notes", TYPE_REQ),
-    c.macInboxImage("dev-mac-notes", "a.png", new Uint8Array(1)),
+    c.macInboxImage("dev-mac-notes", "a.png", new Uint8Array(1)), c.macAgentImage("dev-mac-notes", "/w/a.png"),
   ];
   for (const p of calls) await expect(p).rejects.toMatchObject({ message: expect.stringContaining("not configured"), status: 400 });
 });
@@ -385,4 +385,19 @@ test("macSwitchAccount posts once with the bearer token; a 409 becomes ListenerE
   expect(f.seen.map((s) => [s.method, s.path, s.auth])).toEqual([
     ["POST", "/sessions/dev-mac-notes/switch-account", "Bearer t"], ["POST", "/sessions/dev-mac-notes/switch-account", "Bearer t"]]);
   expect(f.seen[0].body).toEqual(SWITCH_REQ);
+});
+
+test("macAgentImage asks for the path with the token and answers the bytes and type; a refusal is a ListenerError", async () => {
+  const seen: string[] = [];
+  const fake = macFake((req) => {
+    const u = new URL(req.url);
+    seen.push(`${req.method} ${u.pathname}?${u.search.slice(1)} ${req.headers.get("authorization")}`);
+    if (u.searchParams.get("path") === "/etc/hosts") return Response.json({ error: "outside", code: "outside-session" }, { status: 403 });
+    return new Response(new Uint8Array([1, 2]), { headers: { "content-type": "image/png" } });
+  });
+  const c = createListenerClient(fake.url, "t");
+  expect(await c.macAgentImage("dev-mac-notes", "/w/my shot.png")).toEqual({ type: "image/png", bytes: new Uint8Array([1, 2]) });
+  expect(seen).toEqual(["GET /sessions/dev-mac-notes/image?path=%2Fw%2Fmy+shot.png Bearer t"]);
+  await expect(c.macAgentImage("dev-mac-notes", "/etc/hosts")).rejects.toMatchObject({ status: 403, code: "outside-session" });
+  fake.srv.stop(true);
 });

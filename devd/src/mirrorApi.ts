@@ -6,7 +6,7 @@ import { isMacSession } from "./macGate";
 import { MacOfflineError, MacUnavailableError } from "./macHost";
 import { threadImageByName } from "./threadImages";
 import type { ThreadStore } from "./threadStore";
-import { MirrorSendRefused, type TranscriptMirror } from "./transcriptMirror";
+import { AgentImageError, MirrorSendRefused, type TranscriptMirror } from "./transcriptMirror";
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -25,6 +25,9 @@ function nonNegInt(raw: string): number | null {
  *    a Mac session also 503 {error, code: "mac-offline" | "mac-unavailable"} before anything is typed;
  *  - `POST /api/sessions/:id/mirror/requests/:requestId` {answer} → 202 once typed into Claude's question dialog
  *    (the chat thread's answer, for a question the mirror opened), 400, 409 {error, message}.
+ *  - `GET /api/sessions/:id/mirror/files?path=` → an image the agent names by path (a SendUserFile file, a path in
+ *    its answer), read where it runs from the session's own folders (TranscriptMirror.agentImage); 400, 403 outside
+ *    them, 404, 413, 415 not an image, 502 unreadable, 503 Mac offline.
  *  - `GET /api/sessions/:id/mirror/attachments/:name`: an image uploaded for the session (`?for=thread`), whose path a
  *    message names ("Attached image: …"), from devd's copy (`o.root`); 404 for any other name.
  *  A Mac session's chat reads and types into a pane on the owner's Mac: every route answers it 403 unless
@@ -118,6 +121,25 @@ export function registerMirrorRoutes(app: Hono, mirror: TranscriptMirror, o: { m
     return new Response(Bun.file(img.file), {
       headers: { "content-type": img.type, "x-content-type-options": "nosniff", "cache-control": "private, max-age=31536000, immutable" },
     });
+  });
+
+  // Briefly cached: each read is a docker exec (or a listener call), and the agent may write the same path again (a
+  // screenshot taken anew), which shows within half a minute.
+  app.get("/api/sessions/:id/mirror/files", async (c) => {
+    const id = c.req.param("id");
+    const bad = session(c, id);
+    if (bad) return bad;
+    const path = c.req.query("path");
+    if (!path) return c.json({ error: "path required" }, 400);
+    try {
+      const img = await mirror.agentImage(id, path);
+      return new Response(img.bytes, { headers: { "content-type": img.type, "x-content-type-options": "nosniff", "cache-control": "private, max-age=30" } });
+    } catch (e) {
+      if (e instanceof AgentImageError) return c.json({ error: e.message }, e.status);
+      if (e instanceof MirrorSendRefused) return c.json({ error: e.code }, e.status);
+      if (e instanceof MacOfflineError || e instanceof MacUnavailableError) return c.json({ error: e.message, code: e.code }, 503);
+      throw e;
+    }
   });
 
   app.get("/api/sessions/:id/mirror/stream", (c) => {

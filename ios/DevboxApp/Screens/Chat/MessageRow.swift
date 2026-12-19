@@ -32,12 +32,17 @@ struct MessageRow: View, Equatable {
         case .assistant:
             VStack(alignment: .leading, spacing: 4) {
                 ChatMarkdown(text: item.text)
+                agentImages
                 if item.status == .streaming {
                     Image(systemName: "ellipsis").symbolEffect(.variableColor.iterative).foregroundStyle(Theme.C.mutedForeground)
                         .accessibilityLabel("writing")
                 }
             }
-        case .tool: ToolCallView(item: item)
+        case .tool:
+            VStack(alignment: .leading, spacing: 6) {
+                ToolCallView(item: item)
+                agentImages
+            }
         case .request: request
         case .notice, .unknown: notice // an item kind of a later devd: its text, shown like a notice rather than dropped
         }
@@ -72,6 +77,22 @@ struct MessageRow: View, Equatable {
                 Rectangle().fill(Theme.C.border).frame(height: 1 / 3)
             }
             .padding(.vertical, 2)
+        }
+    }
+
+    /// A tmux session's agent answer or SendUserFile call: the images it names, read where the agent runs.
+    @ViewBuilder
+    private var agentImages: some View {
+        let paths = mirrored && endedId == nil ? MirrorView.agentImages(text: item.kind == .assistant ? item.text : "", tool: item.tool, input: item.input) : []
+        if !paths.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(paths, id: \.self) { p in
+                        AttachmentThumbnail(path: ImagePrep.agentImagePath(sessionId: sessionId, path: p), client: client, hidesUnavailable: true)
+                            .help(p)
+                    }
+                }
+            }
         }
     }
 
@@ -171,11 +192,19 @@ struct ChatText: View {
 struct AttachmentThumbnail: View {
     let path: String
     let client: DevdClient
+    /// An image the agent named: one devd will not serve (gone, outside the session's folders, not an image) is no
+    /// image, shown as nothing rather than a broken one.
+    var hidesUnavailable = false
     @State private var image: PlatformImage?
     @State private var failed: String?
+    @State private var unavailable = false
     @State private var full = false
 
     var body: some View {
+        if !unavailable { thumbnail }
+    }
+
+    private var thumbnail: some View {
         Group {
             if let image {
                 Image(platformImage: image).resizable().scaledToFill()
@@ -194,6 +223,7 @@ struct AttachmentThumbnail: View {
                 guard let img = PlatformImage(data: data) else { failed = "not an image"; return }
                 image = img
             } catch {
+                if hidesUnavailable, MirrorView.imageUnavailable(error) { unavailable = true; return }
                 failed = errorText(error)
             }
         }

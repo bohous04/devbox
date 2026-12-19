@@ -218,6 +218,11 @@ export class MacHost implements MacOps {
 
   async type(id: string, req: MacTypeRequest): Promise<MacTypeResult> { this.requireOnline(); return this.call(() => this.d.listener.macType(id, req)); }
 
+  async agentImage(id: string, path: string): Promise<{ type: string; bytes: Uint8Array }> {
+    this.requireOnline();
+    return this.call(() => this.d.listener.macAgentImage(id, path));
+  }
+
   async inboxImage(id: string, name: string, bytes: Uint8Array): Promise<MacInboxResult> {
     this.requireOnline();
     return this.call(() => this.d.listener.macInboxImage(id, name, bytes));

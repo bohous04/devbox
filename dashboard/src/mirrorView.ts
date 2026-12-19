@@ -64,6 +64,27 @@ export function mirrorAttachmentUrl(sessionId: string, path: string): string {
   return `/api/sessions/${encodeURIComponent(sessionId)}/mirror/attachments/${encodeURIComponent(path.slice(path.lastIndexOf("/") + 1))}`;
 }
 
+export const AGENT_IMAGE_LIMIT = 6;
+// An absolute path ending in an image's extension, not part of a URL or a longer word; at most 512 characters, so a long
+// run of slashes cannot make the search slow.
+const IMAGE_PATH = /(?<![\w/:.~-])(\/[^\s`'"()<>[\]{}*|]{1,512}\.(?:png|jpe?g|gif|webp))(?![\w/])/gi;
+const IMAGE_FILE = /^\/.*\.(?:png|jpe?g|gif|webp)$/i;
+
+/** The images an agent's answer names by absolute path (`/…/shot.png`) and the files a SendUserFile call sends that
+ *  are images, in order, each once, at most AGENT_IMAGE_LIMIT. devd reads them where the agent runs (`/mirror/files`)
+ *  and refuses any outside the session's folders. */
+export function agentImages(text: string, tool?: string | null, input?: unknown): string[] {
+  const files = tool === "SendUserFile" && typeof input === "object" && input !== null && Array.isArray((input as { files?: unknown }).files)
+    ? ((input as { files: unknown[] }).files).filter((f): f is string => typeof f === "string" && IMAGE_FILE.test(f)) : [];
+  const named = [...text.matchAll(IMAGE_PATH)].map((m) => m[1]!);
+  return [...new Set([...files, ...named])].slice(0, AGENT_IMAGE_LIMIT);
+}
+
+/** An image a tmux session's agent names by path, read where it runs (devd/src/mirrorApi.ts). */
+export function agentImageUrl(sessionId: string, path: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/mirror/files?${new URLSearchParams({ path })}`;
+}
+
 /** The text typed into the pane: the images, uploaded as a chat's are (a container path `/inbox/<id>/…` on the VPS, a path on the Mac for a Mac session),
  *  follow as their paths, one per line, for the agent to read. devd refuses a `/` command among other lines. */
 export function mirrorMessageText(text: string, imagePaths: string[]): string {

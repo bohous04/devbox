@@ -482,3 +482,35 @@ test("the read after a Mac end that the Mac does not answer is cut short, never 
   // The tail read asked for the pinned conversation only.
   expect(transcriptCalls(t).at(-1)).toMatchObject(["transcript", { agent: "claude", conversationId: SID }]);
 });
+
+test("an image the agent names comes from the Mac's listener, only if its bytes are an image; its refusal and an offline Mac pass through", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  const app = new Hono();
+  registerMirrorRoutes(app, t.mirror, { macTrusted: () => true });
+  const get = (path: string) => app.request(`/api/sessions/${MAC.id}/mirror/files?${new URLSearchParams({ path })}`);
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  t.mac.image = { type: "image/png", bytes: pngBytes };
+  const got = await get("/w/notes/shot.png");
+  expect([got.status, got.headers.get("content-type")]).toEqual([200, "image/png"]);
+  expect(new Uint8Array(await got.arrayBuffer())).toEqual(pngBytes);
+  expect(t.mac.calls).toEqual([["agentImage", MAC.id, "/w/notes/shot.png"]]);
+  // The listener's claim is not trusted: devd checks the bytes itself.
+  t.mac.image = { type: "image/png", bytes: new TextEncoder().encode("hello") };
+  expect((await get("/w/notes/shot.png")).status).toBe(415);
+  t.mac.image = new ListenerError(403, "/etc/hosts is not in the session's worktree, inbox or scratchpad", "outside-session");
+  const refused = await get("/etc/hosts");
+  expect([refused.status, await refused.json()]).toEqual([403, { error: "/etc/hosts is not in the session's worktree, inbox or scratchpad" }]);
+  // Any other answer of the listener (an fs error on the Mac) is a 502, not devd's own 500.
+  t.mac.image = new ListenerError(500, "EPERM: operation not permitted", "fs-failed");
+  expect((await get("/w/notes/shot.png")).status).toBe(502);
+  t.mac.fail = new MacOfflineError("asleep");
+  expect((await get("/w/notes/shot.png")).status).toBe(503);
+  // A VPS row never asks the Mac.
+  expect(t.mac.calls.filter((c) => c[1] === VPS.id)).toEqual([]);
+  // A device the Mac does not trust gets nothing, and the Mac is not asked.
+  const untrusted = new Hono();
+  registerMirrorRoutes(untrusted, t.mirror, { macTrusted: () => false });
+  const before = t.mac.calls.length;
+  expect((await untrusted.request(`/api/sessions/${MAC.id}/mirror/files?path=%2Fw%2Fnotes%2Fshot.png`)).status).toBe(403);
+  expect(t.mac.calls.length).toBe(before);
+});

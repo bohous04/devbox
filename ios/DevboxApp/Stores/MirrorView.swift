@@ -42,6 +42,30 @@ enum MirrorView {
         return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), paths)
     }
 
+    /// The images an agent's answer names by absolute path (`/…/shot.png`) and the files a SendUserFile call sends
+    /// that are images, in order, each once, at most `agentImageLimit` (dashboard/src/mirrorView.ts agentImages). devd
+    /// reads them where the agent runs (`/mirror/files`) and refuses any outside the session's folders.
+    static func agentImages(text: String, tool: String? = nil, input: JSONValue? = nil) -> [String] {
+        var found: [String] = []
+        if tool == "SendUserFile", case .object(let o)? = input, case .array(let files)? = o["files"] {
+            for case .string(let f) in files where imageFile.firstMatch(in: f, range: NSRange(f.startIndex..., in: f)) != nil {
+                found.append(f)
+            }
+        }
+        let ns = text as NSString
+        for m in imagePath.matches(in: text, range: NSRange(location: 0, length: ns.length)) { found.append(ns.substring(with: m.range(at: 1))) }
+        var seen = Set<String>()
+        return Array(found.filter { seen.insert($0).inserted }.prefix(agentImageLimit))
+    }
+
+    static let agentImageLimit = 6
+    /// An absolute path ending in an image's extension, not part of a URL or a longer word; at most 512 characters, so a
+    /// long run of slashes cannot make the search slow.
+    nonisolated(unsafe) private static let imagePath = try! NSRegularExpression(
+        pattern: #"(?<![\w/:.~-])(/[^\s`'"()<>\[\]{}*|]{1,512}\.(?:png|jpe?g|gif|webp))(?![\w/])"#, options: [.caseInsensitive])
+    /// A SendUserFile file that is an image: the whole path (spaces allowed).
+    nonisolated(unsafe) private static let imageFile = try! NSRegularExpression(pattern: #"^/.*\.(?:png|jpe?g|gif|webp)$"#, options: [.caseInsensitive])
+
     private static let imageLead = "Attached image: "
 
     /// `<lowercase uuid>.<png|jpg|webp|gif>`.
@@ -74,6 +98,13 @@ enum MirrorView {
     /// its error.
     /// The error of the attempt made last: when both network paths failed (DevdClientError), the fallback's; nil
     /// when no attempt was made.
+    /// devd refused to serve an image the agent named (gone, outside the session's folders, not an image), also on the
+    /// fallback path: the thread shows nothing for it.
+    static func imageUnavailable(_ error: Error) -> Bool {
+        guard let e = lastAttempt(error) as? DevdHTTPError else { return false }
+        return [403, 404, 415].contains(e.statusCode)
+    }
+
     private static func lastAttempt(_ error: Error) -> Error? {
         guard let both = error as? DevdClientError else { return error }
         return both.underlying.last

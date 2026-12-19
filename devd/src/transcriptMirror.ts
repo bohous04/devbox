@@ -17,7 +17,7 @@
 import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentCommand } from "../../shared/commands";
-import type { MacTranscriptRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
+import { MAX_AGENT_IMAGE_BYTES, sniffImage, THREAD_IMAGE_TYPES, type MacTranscriptRequest, type MacTypeRequest, type MacTypeResult } from "../../shared/macHost";
 import type { MirrorInfo, MirrorSendError } from "../../shared/mirror";
 import { MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND } from "../../shared/mirrorProbes";
 import { codexTitleThread, locateFrom as locateAmong, type PaneAgent } from "../../shared/paneAgent";
@@ -33,6 +33,7 @@ import type { EventBus } from "./eventBus";
 import { ListenerError } from "./listener";
 import { isMacSession } from "./macGate";
 import { MacUnavailableError } from "./macHost";
+import { sessionWorkdir } from "./tree";
 import { withDir } from "./noFollowFs";
 import { storedRuntime } from "./sessions";
 import { ThreadStore } from "./threadStore";
@@ -386,6 +387,48 @@ export class MirrorSendRefused extends Error {
     readonly status: 400 | 404 | 409 = code === "bad-request" ? 400 : code === "unknown-session" ? 404 : 409) { super(message); }
 }
 
+/** Why an image the agent names cannot be shown (TranscriptMirror.agentImage). */
+export class AgentImageError extends Error {
+  constructor(readonly status: 400 | 403 | 404 | 413 | 415 | 502, message: string) { super(message); }
+}
+
+/** Reads an image the agent names, inside its container: `argv` the path, the byte cap, then the folders it may be in
+ *  (resolved, as the path, through any symlink the agent planted). Prints {"data": base64} or {"error": code}; the
+ *  bytes' type is devd's check. */
+export const MIRROR_IMAGE = String.raw`# MIRROR_IMAGE
+import base64, json, os, signal, stat, sys
+signal.alarm(8)
+path, cap, roots = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+def done(o):
+    sys.stdout.write(json.dumps(o))
+    sys.exit(0)
+inside = lambda p: any(p.startswith(os.path.realpath(r).rstrip("/") + "/") for r in roots)
+real = os.path.realpath(path)
+if not inside(real):
+    done({"error": "outside-session"})
+try:
+    fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except (FileNotFoundError, NotADirectoryError):
+    done({"error": "not-found"})
+# A folder on the way swapped for a symlink after the check: what was opened is checked again (Linux's /proc).
+if os.path.isdir("/proc/self/fd") and not inside(os.path.realpath("/proc/self/fd/%d" % fd)):
+    done({"error": "outside-session"})
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode):
+    done({"error": "not-found"})
+if st.st_size > cap:
+    done({"error": "too-large"})
+data = b""
+while len(data) <= cap:
+    chunk = os.read(fd, 1 << 20)
+    if not chunk:
+        break
+    data += chunk
+if len(data) > cap:
+    done({"error": "too-large"})
+done({"data": base64.b64encode(data).decode("ascii")})
+`;
+
 export const SEND_MESSAGES: Record<MirrorSendError, string> = {
   "agent-not-running": "No agent runs in the terminal; it may have exited. Open the terminal to start it again.",
   "agent-waiting-in-terminal": "The agent is waiting for an answer in the terminal. Answer it there.",
@@ -475,6 +518,8 @@ export interface MacMirrorOps {
   /** A MacTranscriptChunk, unchecked. */
   transcript(req: MacTranscriptRequest): Promise<unknown>;
   type(id: string, req: MacTypeRequest): Promise<MacTypeResult>;
+  /** An image from the session's folders on the Mac (the listener's MacSessionHost.agentImage); throws ListenerError. */
+  agentImage(id: string, path: string): Promise<{ type: string; bytes: Uint8Array }>;
 }
 
 export interface MirrorDeps {
@@ -1281,6 +1326,13 @@ export class TranscriptMirror {
     const list = this.pending.get(id);
     if (!list) return;
     const now = this.now();
+    // A message typed while the agent works waits in its queue (Codex records a Tab-queued one only when its turn
+    // ends): its time to show up counts from when the agent is free again. Any agent: a lost message warns once the
+    // agent reports idle (not while its activity reads busy, even a stale busy).
+    if (this.infos.get(id)?.activity === "busy") {
+      for (const p of list) p.at = now;
+      return;
+    }
     const late = list.filter((p) => now - p.at >= SEEN_TIMEOUT_MS);
     if (late.length === 0) return;
     const left = list.filter((p) => now - p.at < SEEN_TIMEOUT_MS);
@@ -1368,6 +1420,46 @@ export class TranscriptMirror {
     const set = this.timers.get(id) ?? new Set();
     set.add(timer);
     this.timers.set(id, set);
+  }
+
+  /** An image the session's agent names by path (a SendUserFile file, a path in its answer), for the chat's preview.
+   *  Read where the agent runs and only from the session's own folders: in its container the workspace, /inbox and
+   *  /tmp (its scratchpad); on the Mac what the listener allows (MacSessionHost.agentImage). Only a png, jpeg, webp or
+   *  gif by its bytes, at most MAX_AGENT_IMAGE_BYTES. */
+  async agentImage(id: string, path: string): Promise<{ type: string; bytes: Uint8Array }> {
+    if (!path.startsWith("/") || path.includes("\0") || path.length > 4096) throw new AgentImageError(400, "path must be an absolute path");
+    const r = this.session(id);
+    if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
+    const { s } = r;
+    let bytes: Uint8Array;
+    if (isMacSession(s)) {
+      const mac = this.mac();
+      mac.requireOnline();
+      try { bytes = (await mac.agentImage(id, path)).bytes; }
+      catch (e) {
+        // The listener's refusals keep their status; any other answer of it (an fs error, not configured) is a 502.
+        // An offline Mac (MacOfflineError) stays a 503 of its own.
+        if (!(e instanceof ListenerError)) throw e;
+        const s = e.status;
+        throw new AgentImageError(s === 400 || s === 403 || s === 404 || s === 413 || s === 415 ? s : 502, e.message);
+      }
+    } else {
+      const out = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_IMAGE, path, String(MAX_AGENT_IMAGE_BYTES),
+        "/workspace", sessionWorkdir(this.d.root, s), "/inbox", "/tmp"], 10_000);
+      let answer: { data?: unknown; error?: unknown } | null = null;
+      try { answer = out.code === 0 ? JSON.parse(out.stdout) : null; } catch { answer = null; }
+      if (answer === null || (typeof answer.data !== "string" && typeof answer.error !== "string")) {
+        throw new AgentImageError(502, `the container could not read ${path}${out.timedOut ? " (timed out)" : ""}`);
+      }
+      if (answer.error === "outside-session") throw new AgentImageError(403, `${path} is not in the session's workspace, inbox or /tmp`);
+      if (answer.error === "not-found") throw new AgentImageError(404, `${path} is not a file in the container`);
+      if (answer.error === "too-large") throw new AgentImageError(413, `${path} is over ${MAX_AGENT_IMAGE_BYTES} bytes`);
+      if (typeof answer.data !== "string") throw new AgentImageError(502, `the container answered ${String(answer.error)} for ${path}`);
+      bytes = new Uint8Array(Buffer.from(answer.data, "base64"));
+    }
+    const ext = sniffImage(bytes);
+    if (!ext) throw new AgentImageError(415, `${path} is not a png, jpeg, webp or gif`);
+    return { type: THREAD_IMAGE_TYPES[ext], bytes };
   }
 
   /** Answers an AskUserQuestion question the mirror opened (mapClaudeLines) by typing into Claude's dialog in the pane,
