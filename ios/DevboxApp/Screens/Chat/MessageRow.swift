@@ -242,13 +242,21 @@ struct AttachmentThumbnail: View {
             }
         }
         .fullScreenOrSheet(isPresented: $full) {
-            if let image {
-                ZStack(alignment: .topTrailing) {
-                    Color.black.ignoresSafeArea()
-                    Image(platformImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Button("Close") { full = false }.padding().foregroundStyle(.white)
-                }
-            }
+            if let image { FullImage(image: image) { full = false } }
+        }
+    }
+}
+
+/// A chat image on its own, where the window has no MacImageLightbox (the iPhone's full-screen cover).
+struct FullImage: View {
+    let image: PlatformImage
+    let close: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            Image(platformImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
+            Button("Close", action: close).padding().foregroundStyle(.white)
         }
     }
 }

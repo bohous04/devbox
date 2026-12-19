@@ -62,10 +62,11 @@ final class MacScreenshotTests: XCTestCase {
         }
     }
 
-    /// The sidebar as a new window shows it (shelves shut), then with Working opened and its row selected. The inbox is
-    /// short, so the shelves must still sit at the bottom, right over the footer, not under the list's last row. Then a
-    /// short window from before one shelf opened at a time, with every shelf stored open: only Working opens, and its
-    /// rows stop short of the list's room and scroll inside under the headers.
+    /// The sidebar as a new window shows it (shelves shut), then with Working opened and its row selected: its rows
+    /// under its own header, the other two headers after them. The inbox is short, so the shelves must still sit at the
+    /// bottom, right over the footer, not under the list's last row. Then a short window from before one shelf opened at
+    /// a time, with every shelf stored open: only Working opens, and its rows stop short of the list's room and scroll
+    /// inside under its header.
     func testSidebarShelves() throws {
         for look in ["light", "dark"] { try shoot(name: "sidebar-\(look)", look: look, thread: nil, inspect: Self.shelvesPinned(headers: 3)) }
         MacSidebarLayout.debugOpenShelves = ["Working"]
@@ -74,18 +75,25 @@ final class MacScreenshotTests: XCTestCase {
             // tall as the estimate says, all macOS 14 has (MacSidebarLayout.estimatedContent).
             var usageHeight: CGFloat = 0
             try shoot(name: "sidebar-working-open-\(look)", look: look, thread: "dev-lumen-app", inspect: { frame in
-                try Self.shelvesPinned(headers: 3, capped: true)(frame)
+                try Self.shelvesPinned(headers: 1, capped: true)(frame)
                 let shelves = try XCTUnwrap(Self.sidebarLists(in: frame).last)
                 XCTAssertGreaterThan(usageHeight, 0, "the fixture has usage bars")
-                XCTAssertEqual(shelves.frame.height, MacSidebarLayout.estimatedContent(rows: 3) + usageHeight, accuracy: 3,
-                               "Working's three rows and the usage bars, as estimated")
+                // The estimate does not know Settled's note (the fixture's ended sessions fail to load): up to its line more.
+                let estimate = MacSidebarLayout.estimatedContent(rows: 3) + 2 * MacSidebarLayout.headHeight + usageHeight
+                XCTAssertGreaterThanOrEqual(shelves.frame.height, estimate - 3, "Working's three rows, the Snoozed and Settled headers and the usage bars")
+                XCTAssertLessThanOrEqual(shelves.frame.height, estimate + 24, "Working's three rows, the Snoozed and Settled headers and the usage bars")
+                // Working's three rows first, then the Snoozed and Settled headers (lower than a row, Settled's with its
+                // note), under the section's top spacing.
+                let heights = (0..<shelves.numberOfRows).map { shelves.rect(ofRow: $0).height }
+                XCTAssertEqual(heights.filter { $0 >= 25 }.prefix(5).map { abs($0 - MacSidebarLayout.rowHeight) <= 1 }, [true, true, true, false, false],
+                               "rows, then the later headers: \(heights)")
             }, prepare: { state in
                 usageHeight = state.usage.map { UsageBarsBlock.height(rows: $0.rows(now: InboxView.ms(Date())), stale: $0.stale) } ?? 0
             })
         }
         MacSidebarLayout.debugOpenShelves = ["Working", "Snoozed", "Settled"]
         try shoot(name: "sidebar-short-window-light", look: "light", thread: nil, height: 420, inspect: { frame in
-            try Self.shelvesPinned(headers: 3, capped: true)(frame)
+            try Self.shelvesPinned(headers: 1, capped: true)(frame)
             let shelves = try XCTUnwrap(Self.sidebarLists(in: frame).last)
             let sessionRows = (0..<shelves.numberOfRows).filter { (40...60).contains(shelves.rect(ofRow: $0).height) }
             XCTAssertEqual(sessionRows.count, 3, "Working's three rows: the other shelves stay shut")

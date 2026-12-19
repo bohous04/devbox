@@ -49,6 +49,9 @@ struct ComposerView: View {
     @State private var links = ComposerLinks()
     #endif
     @State private var images: [Attached] = []
+    /// An attached image opened large: over the Mac's window (`showImage`), else full screen.
+    @Environment(\.showImage) private var showImage
+    @State private var enlarged: PlatformImage?
     @State private var picks: [PhotosPickerItem] = []
     @State private var choosingFiles = false
     @State private var dropping = false
@@ -102,6 +105,12 @@ struct ComposerView: View {
                                     if let p = a.preview { Image(platformImage: p).resizable().scaledToFill() } else { Color.gray }
                                 }
                                 .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: Theme.R.md))
+                                .contentShape(Rectangle())
+                                .onTapGesture { enlarge(a) }
+                                .help("Show larger")
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityLabel("Attached image")
+                                .accessibilityHint("Shows it larger")
                                 // The web's: a small round button on the corner. Without the plain style the Mac drew
                                 // its push-button bezel behind the symbol.
                                 Button { images.removeAll { $0.id == a.id } } label: {
@@ -213,6 +222,9 @@ struct ComposerView: View {
         #if os(macOS)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in saveDraft(draftKey) }
         #endif
+        .fullScreenOrSheet(isPresented: Binding(get: { enlarged != nil }, set: { if !$0 { enlarged = nil } })) {
+            if let enlarged { FullImage(image: enlarged) { self.enlarged = nil } }
+        }
         .onChange(of: draftKey) { old, new in
             saveDraft(old)
             restoreDraft(new)
@@ -423,6 +435,12 @@ struct ComposerView: View {
                 self.error = "Image: \(chatErrorText(error))"
             }
         }
+    }
+
+    /// The image as it will be sent (the prepared upload), not the small preview.
+    private func enlarge(_ a: Attached) {
+        guard let image = PlatformImage(data: a.data) else { return }
+        if let showImage { showImage(image) } else { enlarged = image }
     }
 
     private func send() {

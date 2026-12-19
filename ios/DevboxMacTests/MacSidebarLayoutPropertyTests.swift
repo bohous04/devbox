@@ -62,6 +62,18 @@ final class MacSidebarLayoutPropertyTests: XCTestCase {
         XCTAssertEqual(MacSidebarLayout.shelfHeight(content: 200, sidebar: 0, chrome: 0), 0, "before the first measurement")
     }
 
+    /// The open shelf's rows sit under its own header: the headers after it go under its rows, the rest in the strip.
+    func testHeadersSplitAtTheOpenShelf() {
+        let all = ["Working", "Snoozed", "Settled"]
+        XCTAssertEqual(MacSidebarLayout.splitHeads(all, open: nil).strip, all)
+        XCTAssertEqual(MacSidebarLayout.splitHeads(all, open: nil).after, [])
+        XCTAssertEqual(MacSidebarLayout.splitHeads(all, open: "Working").strip, ["Working"])
+        XCTAssertEqual(MacSidebarLayout.splitHeads(all, open: "Working").after, ["Snoozed", "Settled"])
+        XCTAssertEqual(MacSidebarLayout.splitHeads(all, open: "Snoozed").after, ["Settled"])
+        XCTAssertEqual(MacSidebarLayout.splitHeads(all, open: "Settled").strip, all)
+        XCTAssertEqual(MacSidebarLayout.splitHeads(all, open: "Gone").strip, all)
+    }
+
     /// The estimate grows with the rows and is never below the list's own padding.
     func testEstimatedContentForAnyCount() {
         for rows in [0, 1, 50, 5_000] {
