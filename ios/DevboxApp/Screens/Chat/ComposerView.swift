@@ -609,7 +609,7 @@ enum ComposerDrafts {
 
     static func save(_ key: String, text: String, images: [ComposerView.Attached]) {
         drafts[key] = text.isEmpty && images.isEmpty ? nil : (text, images)
-        guard FixtureMode.requested == nil else { return }
+        guard !overFixtures else { return }
         // Newest last: the oldest go first once there are more than `keptTexts`.
         var kept = savedTexts().filter { $0.key != key }
         if !text.isEmpty { kept.append((key, text)) }
@@ -618,8 +618,17 @@ enum ComposerDrafts {
 
     static func load(_ key: String) -> (text: String, images: [ComposerView.Attached]) {
         if let d = drafts[key] { return d }
-        guard FixtureMode.requested == nil else { return ("", []) }
+        guard !overFixtures else { return ("", []) }
         return (savedTexts().last { $0.key == key }?.text ?? "", [])
+    }
+
+    /// Fixture data exists only in DEBUG builds (FixtureMode).
+    private static var overFixtures: Bool {
+        #if DEBUG
+        FixtureMode.requested != nil
+        #else
+        false
+        #endif
     }
 
     /// The texts kept across launches; an entry of another shape (a later version's) is skipped.
