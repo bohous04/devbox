@@ -715,6 +715,42 @@ describe("saveInboxImage", () => {
   });
 });
 
+describe("agentImage", () => {
+  const id = "dev-lnrt-web-2";
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
+  beforeEach(async () => { await host.start(req()); });
+
+  test("an image in the session's worktree, inbox or Claude's scratchpad for the worktree is read; its type is its bytes'", () => {
+    const wt = host.session(id)!.worktree;
+    mkdirSync(join(wt, "shots"), { recursive: true });
+    writeFileSync(join(wt, "shots", "a.png"), PNG);
+    expect(host.agentImage(id, join(wt, "shots", "a.png"))).toEqual({ type: "image/png", bytes: PNG });
+    const NAME = "0f8fad5b-d9cb-469f-a165-70867728950e.png";
+    const inboxed = host.saveInboxImage(id, NAME, PNG).path;
+    expect(host.agentImage(id, inboxed).type).toBe("image/png");
+    const scratch = join("/tmp", `claude-${process.getuid!()}`, wt.replace(/[^A-Za-z0-9]/g, "-"));
+    mkdirSync(join(scratch, "conv", "scratchpad"), { recursive: true });
+    try {
+      writeFileSync(join(scratch, "conv", "scratchpad", "shot.png"), PNG);
+      expect(host.agentImage(id, join(scratch, "conv", "scratchpad", "shot.png")).type).toBe("image/png");
+    } finally { rmSync(scratch, { recursive: true, force: true }); }
+  });
+
+  test("refuses a path outside those folders (also through a symlink), a missing file, one that is not an image, a relative path", () => {
+    const wt = host.session(id)!.worktree;
+    const elsewhere = join(tmp, "elsewhere"); mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, "secret.png"), PNG);
+    symlinkSync(join(elsewhere, "secret.png"), join(wt, "link.png"));
+    writeFileSync(join(wt, "notes.png"), "text");
+    expect(() => host.agentImage(id, join(elsewhere, "secret.png"))).toThrow(expect.objectContaining({ status: 403, code: "outside-session" }));
+    expect(() => host.agentImage(id, join(wt, "link.png"))).toThrow(expect.objectContaining({ status: 403, code: "outside-session" }));
+    expect(() => host.agentImage(id, join(wt, "missing.png"))).toThrow(expect.objectContaining({ status: 404, code: "not-found" }));
+    expect(() => host.agentImage(id, join(wt, "notes.png"))).toThrow(expect.objectContaining({ status: 415, code: "not-an-image" }));
+    expect(() => host.agentImage(id, "shot.png")).toThrow(expect.objectContaining({ status: 400, code: "bad-request" }));
+    expect(() => host.agentImage("dev-none", join(wt, "notes.png"))).toThrow(expect.objectContaining({ status: 404, code: "no-session" }));
+  });
+});
+
 describe("the ssh relay follows the session", () => {
   const id = "dev-lnrt-web-2";
 

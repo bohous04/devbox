@@ -279,7 +279,7 @@ struct ChatScreen: View {
                         case .tools(let t): ToolsGroupView(tools: t).equatable().modifier(ThreadEdge.Track(id: row.id, frames: rowFrames))
                         case .item(let r, _):
                             MessageRow(row: r, sessionId: sessionId, client: client,
-                                       onAnswer: { try await store.answer(requestId: $0, answer: $1) })
+                                       onAnswer: { try await store.answer(requestId: $0, answer: $1) }, mirrored: store.isTmux)
                                 .equatable()
                                 .modifier(ThreadEdge.Track(id: row.id, frames: rowFrames, quiet: r.item.kind == .notice && !r.failedRun && !r.item.warns && !r.item.recap))
                                 // A prompt opens a turn: a little more room above it, so prompt, work and answer read
@@ -291,6 +291,9 @@ struct ChatScreen: View {
                                     .modifier(ThreadEdge.Track(id: Self.changesId, frames: rowFrames))
                             }
                         }
+                    }
+                    ForEach(store.waitingRows) { r in
+                        MessageRow(row: r, sessionId: sessionId, client: client, onAnswer: { _, _ in }, mirrored: true)
                     }
                     // The thread's end says the agent is at work, as the CLI's spinner line does, whether or not a
                     // call shows its own progress above.
@@ -334,7 +337,7 @@ struct ChatScreen: View {
             .scrollDismissesKeyboard(.interactively)
             .modifier(MacTopEdgeEffect())
             // lastSeq moves with events; a notice adds an item without one; the Working… row comes with the pane's status.
-            .onChange(of: [t.lastSeq, t.items.count, MirrorView.working(store.mirror, thread: t) ? 1 : 0]) { _, _ in
+            .onChange(of: [t.lastSeq, t.items.count, MirrorView.working(store.mirror, thread: t) ? 1 : 0, store.waitingRows.count]) { _, _ in
                 if atEnd { proxy.scrollTo("end", anchor: .bottom) }
             }
             .onChange(of: revealChanges + ownReveal) { _, _ in
@@ -364,7 +367,7 @@ struct ChatScreen: View {
             .safeAreaInset(edge: .bottom) {
                 Group {
                     if let mirror = store.mirror {
-                        mirrorComposer(mirror)
+                        mirrorComposer(mirror, history: PromptHistory.prompts(t.items))
                     } else {
                         ChatSwitchers(sessionId: sessionId, thread: t, targetKey: store.switchKey, client: client) { chip, status in
                             VStack(alignment: .leading, spacing: 6) {
@@ -374,7 +377,8 @@ struct ChatScreen: View {
                                              onStop: { try await store.interrupt() },
                                              // A chat session always runs on the VPS (devd's chatRuntimeBlock), where devd lists files.
                                              commands: t.commands,
-                                             searchFiles: { [client, sessionId] in try await searchSessionFiles(client, sessionId: sessionId, query: $0) })
+                                             searchFiles: { [client, sessionId] in try await searchSessionFiles(client, sessionId: sessionId, query: $0) },
+                                             history: PromptHistory.prompts(t.items), draftKey: sessionId)
                             }
                         }
                     }
@@ -419,9 +423,9 @@ struct ChatScreen: View {
         ChangesChip(store: store, client: client, shown: { chipShown = $0 }) { ownReveal += 1 }
     }
 
-    /// The terminal's agent: what is typed here goes into its pane. No model or effort chip, no `/` commands (devd
-    /// refuses them: they belong in the terminal) and no `@` files; images go as files (ThreadStore.sendToPane).
-    private func mirrorComposer(_ mirror: MirrorInfo) -> some View {
+    /// The terminal's agent: what is typed here goes into its pane. No model or effort chip and no `@` files; a live
+    /// Claude's `/` commands (devd takes one alone on its line); images go as files (ThreadStore.sendToPane).
+    private func mirrorComposer(_ mirror: MirrorInfo, history: [String]) -> some View {
         let notice = MirrorView.notice(mirror, lock: store.sendLock)
         return VStack(alignment: .leading, spacing: 6) {
             if let notice {
@@ -430,7 +434,9 @@ struct ChatScreen: View {
             ComposerView(running: false, chip: nil,
                          onSend: { try await store.sendToPane(text: $0, images: $1) },
                          onStop: {},
-                         placeholder: MirrorView.placeholder, fieldOff: MirrorView.fieldOff(mirror))
+                         commands: mirror.commands,
+                         placeholder: MirrorView.placeholder, fieldOff: MirrorView.fieldOff(mirror),
+                         history: history, draftKey: sessionId)
         }
         // VoiceOver hears each new line once, as the web's live region says it: the one there on opening too.
         .onAppear { if let text = notice?.announcement { AccessibilityNotification.Announcement(text).post() } }

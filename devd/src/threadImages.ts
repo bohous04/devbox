@@ -1,26 +1,17 @@
 import { existsSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { join } from "node:path";
-import { MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_NAME, THREAD_IMAGE_TYPES } from "../../shared/macHost";
-export { MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_TYPES };
+import { MAX_THREAD_IMAGE_BYTES, sniffImage, THREAD_IMAGE_NAME, THREAD_IMAGE_TYPES } from "../../shared/macHost";
+export { MAX_THREAD_IMAGE_BYTES, sniffImage, THREAD_IMAGE_TYPES };
 export type ThreadImageExt = keyof typeof THREAD_IMAGE_TYPES;
 export const THREAD_IMAGE_KINDS = "png, jpeg, webp or gif";
 export const MAX_THREAD_IMAGE_SIDE = 8000;
 
-/** A chat image devd refuses: 415 for what is not a readable png/jpeg/webp/gif, 413 for one over the caps. */
-export class ThreadImageError extends Error {
-  constructor(message: string, public status: 413 | 415) { super(message); }
-}
-
 const startsWith = (b: Uint8Array, sig: number[], at = 0) => b.length >= at + sig.length && sig.every((x, i) => b[at + i] === x);
 const ascii = (s: string) => [...s].map((c) => c.charCodeAt(0));
 
-/** The image type by the file's own bytes (not its name or the request's claim); null for anything else. */
-export function sniffImage(b: Uint8Array): ThreadImageExt | null {
-  if (startsWith(b, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "png";
-  if (startsWith(b, [0xff, 0xd8, 0xff])) return "jpg";
-  if (startsWith(b, ascii("GIF87a")) || startsWith(b, ascii("GIF89a"))) return "gif";
-  if (startsWith(b, ascii("RIFF")) && startsWith(b, ascii("WEBP"), 8)) return "webp";
-  return null;
+/** A chat image devd refuses: 415 for what is not a readable png/jpeg/webp/gif, 413 for one over the caps. */
+export class ThreadImageError extends Error {
+  constructor(message: string, public status: 413 | 415) { super(message); }
 }
 
 const be16 = (b: Uint8Array, i: number) => (b[i]! << 8) | b[i + 1]!;

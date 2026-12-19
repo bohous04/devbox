@@ -454,6 +454,29 @@ final class ThreadStore: ObservableObject {
     /// A tmux session: the last refused send's reason. It goes with a sent message, the dismiss button, Open terminal,
     /// or a real change of the pane (MirrorView.keepsLock).
     @Published var sendLock: MirrorLock?
+    /// Messages on their way into the terminal (sendToPane): shown at once, before devd answers.
+    /// Messages on their way into the pane, each with the thread's last seq when it went: one the thread has recorded
+    /// since then is no longer waiting (Claude writes it before the send returns when it is idle).
+    @Published private(set) var sending: [(text: String, afterSeq: Int)] = []
+
+    /// The terminal's messages not in its conversation yet, oldest first: devd's queue (MirrorInfo.queued), then
+    /// what is still on its way there. Rows at the thread's end, marked queued.
+    var waitingRows: [ChatRow] {
+        // devd's copy carries the image lines devd typed after the text (MirrorView.messageText): the row shows them as
+        // the images; the text alone is what matches a message still on its way.
+        let queued = mirror?.queued ?? []
+        let queuedTexts = queued.map { MirrorView.images(in: $0).text }
+        let items = thread?.items ?? []
+        let typed = sending.filter { s in
+            !queuedTexts.contains(s.text) && !items.contains { $0.kind == .user && $0.seq > s.afterSeq && MirrorView.images(in: $0.text).text == s.text }
+        }
+        let texts = queued + typed.map(\.text)
+        return texts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.enumerated().map { i, text in
+            // Ids below any item's (older items count down from 0), apart from them.
+            ChatRow(id: Int.min / 2 + i, item: ThreadItem(seq: 0, runId: nil, itemId: nil, kind: .user, text: text, ts: 0),
+                    pending: nil, queued: true, critic: false)
+        }
+    }
     /// The stream is down and reconnecting.
     @Published private(set) var paused = false
     /// The last frame that could not be read (also logged); the thread may miss that update until a reload.
@@ -879,6 +902,9 @@ final class ThreadStore: ObservableObject {
     /// (MirrorView.messageText). A refusal devd explains (409, 404, a Mac session's 503 mac-offline) becomes `sendLock`
     /// and returns false, so the composer keeps the text; other failures throw.
     func sendToPane(text: String, images: [Data] = []) async throws -> Bool {
+        let entry = (text: text.trimmingCharacters(in: .whitespacesAndNewlines), afterSeq: thread?.lastSeq ?? 0)
+        sending.append(entry)
+        defer { if let i = sending.firstIndex(where: { $0 == entry }) { sending.remove(at: i) } }
         // Outside the catch below: a failed upload typed nothing, so it is its own error, not "may have arrived". Only
         // an offline Mac locks here: the image is fine, it can go once the Mac answers.
         let paths: [String]

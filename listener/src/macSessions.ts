@@ -1,7 +1,7 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
-  HANDOFF_PATH_TOKEN, MAX_THREAD_IMAGE_BYTES, THREAD_IMAGE_NAME, macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacSessionsList,
+  HANDOFF_PATH_TOKEN, MAX_AGENT_IMAGE_BYTES, MAX_THREAD_IMAGE_BYTES, sniffImage, THREAD_IMAGE_NAME, THREAD_IMAGE_TYPES, macTmuxName, type MacAgent, type MacEndResult, type MacInboxResult, type MacSessionsList,
   type MacStartRequest, type MacStartResult,
 } from "../../shared/macHost";
 import { buildClaudeSettings } from "./claudeSettings";
@@ -295,6 +295,63 @@ export class MacSessionHost {
         throw e;
       }
       return { path };
+    } catch (e) {
+      if (e instanceof MacHostError) throw e;
+      throw new MacHostError(500, "fs-failed", (e as Error).message);
+    }
+  }
+
+  /** An image the session's agent names by path (a SendUserFile file, a path in its answer), for the chat's preview.
+   *  Only from the session's own folders: its worktree, its inbox, and Claude's temporary folder for the worktree
+   *  (`/tmp/claude-<uid>/<worktree path with every other character a dash>`, where its scratchpad is; named after the
+   *  path as given and as resolved, since Claude's cwd is the resolved one), after symlinks are resolved; only a
+   *  png/jpeg/webp/gif by its bytes, at most MAX_AGENT_IMAGE_BYTES. Read through one descriptor opened without
+   *  blocking, so a file swapped for a FIFO or grown after the check holds nothing up. */
+  agentImage(id: string, path: string): { type: string; bytes: Uint8Array } {
+    this.checkId(id);
+    if (!path.startsWith("/") || path.includes("\0")) throw new MacHostError(400, "bad-request", "the path must be absolute");
+    const code = (e: unknown) => (e as NodeJS.ErrnoException).code ?? "";
+    const missing = (e: unknown) => ["ENOENT", "ENOTDIR"].includes(code(e));
+    try {
+      const s = this.readSession(id);
+      if (!s) throw new MacHostError(404, "no-session", `no session ${id} on the Mac`);
+      const tmpOf = (wt: string) => join("/tmp", `claude-${process.getuid!()}`, wt.replace(/[^A-Za-z0-9]/g, "-"));
+      const candidates = [s.worktree, join(this.d.cfg.sessionsDir, id, "inbox"), tmpOf(s.worktree)];
+      try { candidates.push(tmpOf(realpathSync(s.worktree))); } catch (e) { if (!missing(e)) throw e; }
+      const roots: string[] = [];
+      for (const root of candidates) {
+        // A folder that does not exist (no inbox yet, no scratchpad), or one the listener may not open (macOS privacy
+        // rules), holds nothing it could serve: the file is looked for in the others.
+        try { roots.push(realpathSync(root)); } catch (e) { if (!missing(e) && !["EACCES", "EPERM"].includes(code(e))) throw e; }
+      }
+      let file: string;
+      try { file = realpathSync(path); } catch (e) {
+        if (missing(e)) throw new MacHostError(404, "not-found", `${path} does not exist`);
+        throw e;
+      }
+      if (!roots.some((r) => file === r || file.startsWith(r + "/"))) {
+        throw new MacHostError(403, "outside-session", `${path} is not in the session's worktree, inbox or scratchpad`);
+      }
+      let fd: number;
+      try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch (e) {
+        if (missing(e) || code(e) === "ELOOP") throw new MacHostError(404, "not-found", `${path} does not exist`);
+        throw e;
+      }
+      let bytes: Uint8Array;
+      try {
+        const st = fstatSync(fd);
+        if (!st.isFile()) throw new MacHostError(404, "not-found", `${path} is not a file`);
+        if (st.size > MAX_AGENT_IMAGE_BYTES) throw new MacHostError(413, "too-large", `${path} is over ${MAX_AGENT_IMAGE_BYTES} bytes`);
+        // One byte past the cap tells a file that grew since the fstat.
+        const buf = new Uint8Array(MAX_AGENT_IMAGE_BYTES + 1);
+        let n = 0;
+        for (let r; n < buf.length && (r = readSync(fd, buf, n, buf.length - n, null)) > 0;) n += r;
+        if (n > MAX_AGENT_IMAGE_BYTES) throw new MacHostError(413, "too-large", `${path} is over ${MAX_AGENT_IMAGE_BYTES} bytes`);
+        bytes = buf.slice(0, n);
+      } finally { closeSync(fd); }
+      const ext = sniffImage(bytes);
+      if (!ext) throw new MacHostError(415, "not-an-image", `${path} is not a png, jpeg, webp or gif`);
+      return { type: THREAD_IMAGE_TYPES[ext], bytes };
     } catch (e) {
       if (e instanceof MacHostError) throw e;
       throw new MacHostError(500, "fs-failed", (e as Error).message);

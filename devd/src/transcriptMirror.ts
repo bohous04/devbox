@@ -16,7 +16,8 @@
 // Transcript content never goes to logs.
 import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import type { MacTranscriptRequest, MacTypeRequest, MacTypeResult } from "../../shared/macHost";
+import type { AgentCommand } from "../../shared/commands";
+import { MAX_AGENT_IMAGE_BYTES, sniffImage, THREAD_IMAGE_TYPES, type MacTranscriptRequest, type MacTypeRequest, type MacTypeResult } from "../../shared/macHost";
 import type { MirrorInfo, MirrorSendError } from "../../shared/mirror";
 import { MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND } from "../../shared/mirrorProbes";
 import { codexTitleThread, locateFrom as locateAmong, type PaneAgent } from "../../shared/paneAgent";
@@ -32,6 +33,7 @@ import type { EventBus } from "./eventBus";
 import { ListenerError } from "./listener";
 import { isMacSession } from "./macGate";
 import { MacUnavailableError } from "./macHost";
+import { sessionWorkdir } from "./tree";
 import { withDir } from "./noFollowFs";
 import { storedRuntime } from "./sessions";
 import { ThreadStore } from "./threadStore";
@@ -94,6 +96,66 @@ export interface MapState {
    *  open request `<tool use id>:<index>` (the agent bridge's ids for the same tool), answered from the chat
    *  (TranscriptMirror.answer) or in the terminal. Absent in a cursor saved before it. */
   questions?: Record<string, string[]>;
+  /** Claude's message queue as its `queue-operation` entries leave it, oldest first: what was typed while it worked
+   *  and is not in the conversation yet (null: an entry without content). Missing in cursors saved before it. */
+  queue?: (string | null)[];
+  /** The skills Claude listed to itself (`skill_listing` attachments), for the composer's `/` menu. Missing in cursors
+   *  saved before it. */
+  skills?: AgentCommand[];
+}
+
+/** Claude Code's own commands for the `/` menu of a terminal's Claude (2.1.x): a fixed list, as the transcript names
+ *  only skills. Only the ones that run without opening a dialog in the terminal (/model, /config, /resume, /cost (now
+ *  /usage), … do, and the chat would then wait on the terminal). send() takes no other name (see there). */
+export const CLAUDE_BUILTIN_COMMANDS: AgentCommand[] = [
+  { name: "clear", description: "Clear the conversation and start a new one" },
+  { name: "compact", description: "Clear the conversation but keep a summary in context" },
+  { name: "context", description: "Show the context usage" },
+  { name: "init", description: "Write a CLAUDE.md for the codebase" },
+  { name: "review", description: "Review a pull request" },
+  { name: "security-review", description: "Security review of the pending changes" },
+];
+
+/** The skills of a `skill_listing` attachment: its `names`, each described by its "- name: description" line. */
+function listedSkills(a: { names?: unknown; content?: unknown }): AgentCommand[] {
+  const described = new Map<string, string>();
+  for (const line of typeof a.content === "string" ? a.content.split("\n") : []) {
+    const m = /^- (\S+?): (.+)$/.exec(line);
+    if (m) described.set(m[1]!, m[2]!.length > 160 ? `${m[2]!.slice(0, 159)}…` : m[2]!);
+  }
+  return (Array.isArray(a.names) ? a.names : []).filter((n): n is string => typeof n === "string" && /^[^\s/]\S*$/.test(n))
+    .map((name) => (described.has(name) ? { name, description: described.get(name)! } : { name }));
+}
+
+/** Entries kept in MapState.queue: an operation the mapper misses must not grow it without end. */
+const QUEUE_CAP = 50;
+
+/** A queued entry Claude made itself: a notification, another agent's or session's message (`<agent-message …>`,
+ *  `<cross-session-message …>`), a hook's output. All of them start with a tag; what the user types does not. */
+const QUEUED_BOOKKEEPING = /^<[a-z][\w-]*[\s>]/;
+
+/** The queue's messages a client shows as queued: what the user typed, not Claude's own notifications. */
+export function queuedTexts(st: MapState): string[] {
+  return (st.queue ?? []).filter((t): t is string => t !== null && t.trim() !== "" && !QUEUED_BOOKKEEPING.test(t));
+}
+
+/** A message Claude recorded in the conversation is out of its queue, whatever the queue operations said (a missed
+ *  or reordered one must not leave it shown as queued). */
+function dropQueued(st: MapState, text: string) {
+  const i = (st.queue ?? []).indexOf(text);
+  if (i >= 0) st.queue!.splice(i, 1);
+}
+
+/** A user entry's text and how many images it holds (`content`: a string or Claude's content blocks). */
+function userContent(content: unknown): { text: string; images: number; blocks: Block[] } {
+  const blocks: Block[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+  const texts = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string);
+  return { text: unwrapPasted(texts.join("\n")), images: blocks.filter((b) => b?.type === "image").length, blocks };
+}
+
+/** A user message as the thread shows it: its text, then a line per image. */
+function shownUser(text: string, images: number): string {
+  return images > 0 ? [text, ...Array(images).fill("[image]")].filter(Boolean).join("\n") : text;
 }
 
 export interface Mapped {
@@ -107,6 +169,13 @@ export interface Mapped {
 const BOOKKEEPING = /^<(command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|bash-input|bash-stdout|bash-stderr|task-notification|system-reminder|user-prompt-submit-hook)>/;
 const COMMAND = /^<command-name>\s*([^<\s]{1,80})\s*<\/command-name>/;
 const INTERRUPTED = /^\[Request interrupted by user/;
+const PASTED = /<pasted_content id="[^"\n]*">\n?|\n?<\/pasted_content id="[^"\n]*">/g;
+
+/** What the user typed: Claude records a pasted text (devd's send pastes) inside `<pasted_content id="…">` tags,
+ *  which are its own and no part of the message. */
+export function unwrapPasted(text: string): string {
+  return text.includes("<pasted_content id=") ? text.replace(PASTED, "").trim() : text;
+}
 
 type Block = { type?: unknown; text?: unknown; id?: unknown; name?: unknown; input?: unknown; tool_use_id?: unknown; content?: unknown; is_error?: unknown };
 
@@ -181,7 +250,45 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
     const message = j.message as { content?: unknown } | undefined;
 
     if (j.type === "queue-operation") {
-      if (j.operation === "enqueue" && typeof j.content === "string") seen.push(j.content);
+      const q = (st.queue ??= []);
+      const content = typeof j.content === "string" ? unwrapPasted(j.content) : null;
+      if (j.operation === "enqueue") {
+        q.push(content);
+        if (q.length > QUEUE_CAP) q.shift();
+        if (content !== null) seen.push(content);
+      } else if (j.operation === "dequeue") {
+        // Claude takes the user's messages ahead of its own notifications, whichever came first.
+        const i = q.findIndex((t) => t !== null && !QUEUED_BOOKKEEPING.test(t));
+        q.splice(i >= 0 ? i : 0, 1);
+      }
+      else if (j.operation === "remove") {
+        const i = content === null ? 0 : q.indexOf(content);
+        if (i >= 0) q.splice(i, 1);
+      }
+      continue;
+    }
+    if (j.type === "attachment" && (j.attachment as { type?: unknown } | undefined)?.type === "skill_listing") {
+      const a = j.attachment as { isInitial?: unknown; names?: unknown; content?: unknown };
+      const listed = listedSkills(a);
+      // The first listing is the whole set; later ones add what changed.
+      const kept = a.isInitial === true ? [] : (st.skills ?? []).filter((s) => !listed.some((l) => l.name === s.name));
+      st.skills = [...kept, ...listed];
+      continue;
+    }
+    // A message typed while Claude worked and taken into the running turn ("absorbed mid-turn"): the user's prompt,
+    // which a run holds one of, so what follows it is a run of its own (codexMirror's steer). With a pasted image its
+    // prompt is content blocks, as a user entry's.
+    if (j.type === "attachment" && uuid !== null) {
+      const a = j.attachment as { type?: unknown; prompt?: unknown; commandMode?: unknown; origin?: { kind?: unknown } } | undefined;
+      if (a?.type !== "queued_command" || a.commandMode !== "prompt") continue;
+      if (a.origin !== undefined && a.origin?.kind !== "human") continue;
+      const { text, images } = userContent(a.prompt);
+      if ((text.trim() === "" && images === 0) || BOOKKEEPING.test(text)) continue;
+      const runId = `mirror:${uuid}`;
+      startRun(runId, "user");
+      push({ type: "message.final", runId, itemId: `user:${uuid}`, role: "user", text: shownUser(text, images) });
+      dropQueued(st, text);
+      seen.push(text);
       continue;
     }
     if (j.type === "system") {
@@ -194,8 +301,7 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
     }
     if (j.type === "user" && uuid !== null && message) {
       if (j.isMeta === true || j.isCompactSummary === true) continue;
-      const content = message.content;
-      const blocks: Block[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+      const { text, images, blocks } = userContent(message.content);
       let hadResult = false;
       for (const b of blocks) {
         if (b?.type !== "tool_result" || typeof b.tool_use_id !== "string") continue;
@@ -212,9 +318,6 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
         }
       }
       if (hadResult) continue;
-      const texts = blocks.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text as string);
-      const images = blocks.filter((b) => b?.type === "image").length;
-      const text = texts.join("\n");
       if (INTERRUPTED.test(text)) {
         if (st.openRun !== null) push({ type: "run.interrupted", runId: st.openRun });
         st.openRun = null;
@@ -226,10 +329,10 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
       if (command) { push({ type: "bridge.notice", text: `Ran ${command[1]}` }); continue; }
       if (BOOKKEEPING.test(text)) continue;
       if (text.trim() === "" && images === 0) continue;
-      const shown = images > 0 ? [text, ...Array(images).fill("[image]")].filter(Boolean).join("\n") : text;
       const runId = `mirror:${uuid}`;
       startRun(runId, "user");
-      push({ type: "message.final", runId, itemId: `user:${uuid}`, role: "user", text: shown });
+      push({ type: "message.final", runId, itemId: `user:${uuid}`, role: "user", text: shownUser(text, images) });
+      dropQueued(st, text);
       seen.push(text);
       continue;
     }
@@ -283,6 +386,48 @@ export class MirrorSendRefused extends Error {
   constructor(readonly code: MirrorSendError | MirrorAnswerError | "bad-request" | "unknown-session" | "not-a-tmux-session" | "session-ending", message: string,
     readonly status: 400 | 404 | 409 = code === "bad-request" ? 400 : code === "unknown-session" ? 404 : 409) { super(message); }
 }
+
+/** Why an image the agent names cannot be shown (TranscriptMirror.agentImage). */
+export class AgentImageError extends Error {
+  constructor(readonly status: 400 | 403 | 404 | 413 | 415 | 502, message: string) { super(message); }
+}
+
+/** Reads an image the agent names, inside its container: `argv` the path, the byte cap, then the folders it may be in
+ *  (resolved, as the path, through any symlink the agent planted). Prints {"data": base64} or {"error": code}; the
+ *  bytes' type is devd's check. */
+export const MIRROR_IMAGE = String.raw`# MIRROR_IMAGE
+import base64, json, os, signal, stat, sys
+signal.alarm(8)
+path, cap, roots = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+def done(o):
+    sys.stdout.write(json.dumps(o))
+    sys.exit(0)
+inside = lambda p: any(p.startswith(os.path.realpath(r).rstrip("/") + "/") for r in roots)
+real = os.path.realpath(path)
+if not inside(real):
+    done({"error": "outside-session"})
+try:
+    fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except (FileNotFoundError, NotADirectoryError):
+    done({"error": "not-found"})
+# A folder on the way swapped for a symlink after the check: what was opened is checked again (Linux's /proc).
+if os.path.isdir("/proc/self/fd") and not inside(os.path.realpath("/proc/self/fd/%d" % fd)):
+    done({"error": "outside-session"})
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode):
+    done({"error": "not-found"})
+if st.st_size > cap:
+    done({"error": "too-large"})
+data = b""
+while len(data) <= cap:
+    chunk = os.read(fd, 1 << 20)
+    if not chunk:
+        break
+    data += chunk
+if len(data) > cap:
+    done({"error": "too-large"})
+done({"data": base64.b64encode(data).decode("ascii")})
+`;
 
 export const SEND_MESSAGES: Record<MirrorSendError, string> = {
   "agent-not-running": "No agent runs in the terminal; it may have exited. Open the terminal to start it again.",
@@ -373,6 +518,8 @@ export interface MacMirrorOps {
   /** A MacTranscriptChunk, unchecked. */
   transcript(req: MacTranscriptRequest): Promise<unknown>;
   type(id: string, req: MacTypeRequest): Promise<MacTypeResult>;
+  /** An image from the session's folders on the Mac (the listener's MacSessionHost.agentImage); throws ListenerError. */
+  agentImage(id: string, path: string): Promise<{ type: string; bytes: Uint8Array }>;
 }
 
 export interface MirrorDeps {
@@ -444,6 +591,10 @@ export class TranscriptMirror {
   private running = new Map<string, Promise<void>>();
   private infos = new Map<string, MirrorInfo>();
   private pending = new Map<string, Pending[]>();
+  /** Claude's queue as the transcript last left it (queuedTexts): what it holds until the turn takes it. */
+  private queues = new Map<string, string[]>();
+  /** The skills Claude listed in the transcript (MapState.skills), for MirrorInfo.commands. */
+  private skills = new Map<string, AgentCommand[]>();
   private sending = new Set<string>();
   /** Per session, the questions (request ids) answer() typed whose call the transcript has not finished yet. */
   private answered = new Map<string, Set<string>>();
@@ -498,7 +649,7 @@ export class TranscriptMirror {
   }
 
   info(id: string): MirrorInfo {
-    return this.infos.get(id) ?? { state: "no-pane", agent: null, conversationId: null, activity: null, terminalPrompt: null, sendBlock: null };
+    return this.infos.get(id) ?? { state: "no-pane", agent: null, conversationId: null, activity: null, terminalPrompt: null, sendBlock: null, queued: [], commands: null };
   }
 
   /** A read of the pane got as far as its info since devd started (or since release): `info` is what it found. */
@@ -691,6 +842,8 @@ export class TranscriptMirror {
     this.macPaneFailed.delete(id);
     this.pending.delete(id);
     this.answered.delete(id);
+    this.queues.delete(id);
+    this.skills.delete(id);
   }
 
   private async locate(s: SessionRow): Promise<PaneAgent | null> {
@@ -713,14 +866,51 @@ export class TranscriptMirror {
     return pane;
   }
 
-  private setInfo(id: string, info: MirrorInfo) {
+  private setInfo(id: string, base: Omit<MirrorInfo, "queued" | "commands">) {
+    // Only Claude takes a command from the chat (send()).
+    const claude = base.state === "live" && base.agent === runtimeLabel("claude");
+    const info: MirrorInfo = { ...base, queued: this.queued(id, base), commands: claude ? this.commandsFor(id) : null };
     if (JSON.stringify(this.infos.get(id)) === JSON.stringify(info)) return;
     this.infos.set(id, info);
     this.d.bus.publish(`mirror:${id}`, { mirror: info });
   }
 
+  /** The `/` commands a live Claude takes from the chat: its own and the skills its transcript lists. */
+  private commandsFor(id: string): AgentCommand[] {
+    return [...CLAUDE_BUILTIN_COMMANDS, ...(this.skills.get(id) ?? [])];
+  }
+
+  /** MirrorInfo.queued: Claude's queue, then what devd typed that the transcript has not recorded yet. Only while an
+   *  agent is live: a queue left behind by an agent that exited is nobody's. An idle Claude has taken everything it
+   *  queued, so the transcript's queue is not shown then (an operation the mapper missed leaves no stale entry). */
+  private queued(id: string, info: Pick<MirrorInfo, "state" | "activity">): string[] {
+    if (info.state !== "live") return [];
+    const queue = info.activity === "idle" ? [] : this.queues.get(id) ?? [];
+    const typed = (this.pending.get(id) ?? []).map((p) => p.text).filter((t) => !queue.includes(t));
+    return [...queue, ...typed];
+  }
+
+  /** The queue or the sent messages changed: the info says so now, not at the next refresh. */
+  private requeue(id: string) {
+    const info = this.infos.get(id);
+    if (info) this.setInfo(id, info);
+  }
+
+  /** What a read left in the cursor's map that the info shows: Claude's queue and its skills. */
+  private setFromMap(id: string, map: MapState) {
+    const q = queuedTexts(map);
+    const was = this.queues.get(id) ?? [];
+    const skills = map.skills ?? [];
+    const queueChanged = q.length !== was.length || q.some((t, i) => t !== was[i]);
+    const skillsChanged = JSON.stringify(skills) !== JSON.stringify(this.skills.get(id) ?? []);
+    if (!queueChanged && !skillsChanged) return;
+    if (q.length) this.queues.set(id, q); else this.queues.delete(id);
+    if (skills.length) this.skills.set(id, skills); else this.skills.delete(id);
+    this.requeue(id);
+  }
+
   /** `codex`: what reading the rollout found (null: it could not be read). */
-  private infoFor(id: string, pane: PaneAgent | null, codex: CodexState | null = null): MirrorInfo {
+  private infoFor(id: string, pane: PaneAgent | null, codex: CodexState | null = null): Omit<MirrorInfo, "queued" | "commands"> {
     const base = { conversationId: null, activity: null, terminalPrompt: null } as const;
     const block = (code: MirrorSendError, message = SEND_MESSAGES[code]) => ({ code, message });
     if (pane === null || pane.kind === "no-pane") {
@@ -765,7 +955,7 @@ export class TranscriptMirror {
 
   /** A Codex pane's info apart from the agent and the send lock. Codex reports no status of its own: waiting comes
    *  from its hook events, a running turn from the rollout. */
-  private codexLive(id: string, thread: string, busy: boolean): Omit<MirrorInfo, "agent" | "sendBlock"> {
+  private codexLive(id: string, thread: string, busy: boolean): Omit<MirrorInfo, "agent" | "sendBlock" | "queued" | "commands"> {
     const live = this.d.live(id);
     const waiting = live?.status === "waiting";
     return {
@@ -950,8 +1140,8 @@ export class TranscriptMirror {
       const advanced = out.next !== from;
       const moved = cur.proc !== proc || cur.home !== pane.home;
       cur = { ...cur, ino: out.ino, offset: out.next, headLen: out.headLen, headHash: out.headHash, home: pane.home, proc };
-      if (advanced || pre.length || moved) this.commit(id, store, pre, mapped.events, cur);
       this.markSeen(id, mapped.seen);
+      if (advanced || pre.length || moved) this.commit(id, store, pre, mapped.events, cur);
       const done = !advanced || out.next >= out.size;
       if (done || !more(chunk, out)) return { thread: out.id, busy: map.turn !== null };
       if (!current()) return null;
@@ -1009,8 +1199,10 @@ export class TranscriptMirror {
       const mapped = mapClaudeLines(out.lines, cur.map, this.now());
       const advanced = out.next !== cur.offset;
       cur = { ...cur, ino: out.ino, offset: out.next, headLen: out.headLen, headHash: out.headHash };
-      if (advanced || pre.length) this.commit(id, store, pre.splice(0), mapped.events, cur);
+      // The info drops a message from `queued` before the thread shows it: a client never has it twice.
+      this.setFromMap(id, cur.map);
       this.markSeen(id, mapped.seen);
+      if (advanced || pre.length) this.commit(id, store, pre.splice(0), mapped.events, cur);
       const atEnd = out.next >= out.size;
       if (!advanced || atEnd) {
         if (idle && atEnd) this.closeIdleRun(id, store, cur, sid);
@@ -1049,8 +1241,10 @@ export class TranscriptMirror {
         const mapped = mapClaudeLines(chunk.lines, cur.map, this.now());
         const advanced = chunk.next !== cur.offset;
         cur.offset = chunk.next;
-        if (advanced || pre.length) this.commit(id, store, pre.splice(0), mapped.events, cur);
+        // The info drops a message from `queued` before the thread shows it: a client never has it twice.
+        this.setFromMap(id, cur.map);
         this.markSeen(id, mapped.seen);
+        if (advanced || pre.length) this.commit(id, store, pre.splice(0), mapped.events, cur);
         if (!advanced || cur.offset >= st.size) {
           if (idle && cur.offset >= st.size) this.closeIdleRun(id, store, cur, sid);
           break;
@@ -1123,17 +1317,27 @@ export class TranscriptMirror {
     const norm = (t: string) => t.replace(/\r\n?/g, "\n").trim();
     const got = new Set(seen.map(norm));
     const left = list.filter((p) => !got.has(norm(p.text)));
+    if (left.length === list.length) return;
     if (left.length) this.pending.set(id, left); else this.pending.delete(id);
+    this.requeue(id);
   }
 
   private checkPending(id: string) {
     const list = this.pending.get(id);
     if (!list) return;
     const now = this.now();
+    // A message typed while the agent works waits in its queue (Codex records a Tab-queued one only when its turn
+    // ends): its time to show up counts from when the agent is free again. Any agent: a lost message warns once the
+    // agent reports idle (not while its activity reads busy, even a stale busy).
+    if (this.infos.get(id)?.activity === "busy") {
+      for (const p of list) p.at = now;
+      return;
+    }
     const late = list.filter((p) => now - p.at >= SEEN_TIMEOUT_MS);
     if (late.length === 0) return;
     const left = list.filter((p) => now - p.at < SEEN_TIMEOUT_MS);
     if (left.length) this.pending.set(id, left); else this.pending.delete(id);
+    this.requeue(id);
     const store = this.store(id);
     late.forEach(() => store.addNotice("A sent message has not shown up in the conversation yet. Check the terminal.", now, "warn"));
   }
@@ -1149,8 +1353,12 @@ export class TranscriptMirror {
     if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(text)) {
       throw new MirrorSendRefused("bad-request", "The message contains invisible control characters (from a paste?); remove them and send again.");
     }
-    if (text.split("\n").some((line) => /^[/!#]/.test(line.trimStart()))) {
-      throw new MirrorSendRefused("bad-request", "Commands (a line starting with /, ! or #) can't be sent from the chat; type them in the terminal.");
+    // A `/` command alone on one line goes to Claude (checked below, with the pane). Any other line starting with
+    // `/`, `!` (a shell command) or `#` (memory) stays the terminal's: without bracketed paste it would run on its own.
+    // A path (`/tmp/x.log fails`) is no command: a name has no `/` in it.
+    const command = /^\/[\w:-]+(?:\s|$)/.test(text) && !text.includes("\n");
+    if (!command && text.split("\n").some((line) => /^[/!#]/.test(line.trimStart()))) {
+      throw new MirrorSendRefused("bad-request", "Only a `/` command on a line of its own can be sent from the chat; type `!` and `#` lines, or a command among other lines, in the terminal.");
     }
     const r = this.session(id);
     if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
@@ -1171,6 +1379,13 @@ export class TranscriptMirror {
         const b = info.sendBlock ?? { code: "agent-not-running" as const, message: SEND_MESSAGES["agent-not-running"] };
         throw new MirrorSendRefused(b.code, b.message);
       }
+      if (command && pane.kind !== "claude") throw new MirrorSendRefused("bad-request", "Commands can be sent from the chat only to Claude; type it in the terminal.");
+      // Enter runs the suggestion Claude highlights, so a partial or unknown name (`/cont`) would run another command
+      // (/context): only a name of the menu goes, which Claude highlights itself.
+      const name = command ? text.slice(1).split(/\s/, 1)[0]! : null;
+      if (name !== null && !this.commandsFor(id).some((c) => c.name === name)) {
+        throw new MirrorSendRefused("bad-request", `/${name} is not one of the commands the chat offers; type it in the terminal.`);
+      }
       const thread = pane.kind === "codex" ? info.conversationId! : "";
       let out: { ok?: unknown; error?: unknown } | null = null;
       if (isMacSession(s)) {
@@ -1188,9 +1403,13 @@ export class TranscriptMirror {
         const code = typeof out.error === "string" && out.error in SEND_MESSAGES ? out.error as MirrorSendError : "pane-changed";
         throw new MirrorSendRefused(code, SEND_MESSAGES[code]);
       }
-      const list = this.pending.get(id) ?? [];
-      list.push({ text, at: this.now() });
-      this.pending.set(id, list);
+      // A command shows in the conversation as "Ran /name", not as the message: there is nothing to wait for.
+      if (!command) {
+        const list = this.pending.get(id) ?? [];
+        list.push({ text, at: this.now() });
+        this.pending.set(id, list);
+        this.requeue(id);
+      }
     } finally {
       this.sending.delete(id);
     }
@@ -1201,6 +1420,46 @@ export class TranscriptMirror {
     const set = this.timers.get(id) ?? new Set();
     set.add(timer);
     this.timers.set(id, set);
+  }
+
+  /** An image the session's agent names by path (a SendUserFile file, a path in its answer), for the chat's preview.
+   *  Read where the agent runs and only from the session's own folders: in its container the workspace, /inbox and
+   *  /tmp (its scratchpad); on the Mac what the listener allows (MacSessionHost.agentImage). Only a png, jpeg, webp or
+   *  gif by its bytes, at most MAX_AGENT_IMAGE_BYTES. */
+  async agentImage(id: string, path: string): Promise<{ type: string; bytes: Uint8Array }> {
+    if (!path.startsWith("/") || path.includes("\0") || path.length > 4096) throw new AgentImageError(400, "path must be an absolute path");
+    const r = this.session(id);
+    if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
+    const { s } = r;
+    let bytes: Uint8Array;
+    if (isMacSession(s)) {
+      const mac = this.mac();
+      mac.requireOnline();
+      try { bytes = (await mac.agentImage(id, path)).bytes; }
+      catch (e) {
+        // The listener's refusals keep their status; any other answer of it (an fs error, not configured) is a 502.
+        // An offline Mac (MacOfflineError) stays a 503 of its own.
+        if (!(e instanceof ListenerError)) throw e;
+        const s = e.status;
+        throw new AgentImageError(s === 400 || s === 403 || s === 404 || s === 413 || s === 415 ? s : 502, e.message);
+      }
+    } else {
+      const out = await this.d.exec(s.container, ["python3", "-I", "-c", MIRROR_IMAGE, path, String(MAX_AGENT_IMAGE_BYTES),
+        "/workspace", sessionWorkdir(this.d.root, s), "/inbox", "/tmp"], 10_000);
+      let answer: { data?: unknown; error?: unknown } | null = null;
+      try { answer = out.code === 0 ? JSON.parse(out.stdout) : null; } catch { answer = null; }
+      if (answer === null || (typeof answer.data !== "string" && typeof answer.error !== "string")) {
+        throw new AgentImageError(502, `the container could not read ${path}${out.timedOut ? " (timed out)" : ""}`);
+      }
+      if (answer.error === "outside-session") throw new AgentImageError(403, `${path} is not in the session's workspace, inbox or /tmp`);
+      if (answer.error === "not-found") throw new AgentImageError(404, `${path} is not a file in the container`);
+      if (answer.error === "too-large") throw new AgentImageError(413, `${path} is over ${MAX_AGENT_IMAGE_BYTES} bytes`);
+      if (typeof answer.data !== "string") throw new AgentImageError(502, `the container answered ${String(answer.error)} for ${path}`);
+      bytes = new Uint8Array(Buffer.from(answer.data, "base64"));
+    }
+    const ext = sniffImage(bytes);
+    if (!ext) throw new AgentImageError(415, `${path} is not a png, jpeg, webp or gif`);
+    return { type: THREAD_IMAGE_TYPES[ext], bytes };
   }
 
   /** Answers an AskUserQuestion question the mirror opened (mapClaudeLines) by typing into Claude's dialog in the pane,

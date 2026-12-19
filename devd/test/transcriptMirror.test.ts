@@ -11,10 +11,13 @@ import { insertNotifyLog, insertSession, openDb, type SessionRow } from "../src/
 import { CODEX_CHUNK_BYTES, mapCodexLines, MIRROR_CODEX_READ, newCodexMapState } from "../src/codexMirror";
 import { EventBus } from "../src/eventBus";
 import { registerMirrorRoutes } from "../src/mirrorApi";
+import { stageThreadImage } from "../src/threadImages";
 import { ThreadStore } from "../src/threadStore";
+import { png } from "./helpers/images";
+import { MAX_AGENT_IMAGE_BYTES } from "../../shared/macHost";
 import {
-  ANSWER_MESSAGES, answerPlan, CODEX_TICK_CHUNKS, mapClaudeLines, MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND, MirrorSendRefused, parseLocate, readChunk, SEEN_TIMEOUT_MS,
-  TranscriptMirror, type MapState,
+  ANSWER_MESSAGES, answerPlan, CLAUDE_BUILTIN_COMMANDS, CODEX_TICK_CHUNKS, mapClaudeLines, MIRROR_ANSWER, MIRROR_IMAGE, MIRROR_LOCATE, MIRROR_SEND, MirrorSendRefused, parseLocate,
+  queuedTexts, readChunk, SEEN_TIMEOUT_MS, TranscriptMirror, type MapState,
 } from "../src/transcriptMirror";
 
 const FIXTURE = join(import.meta.dir, "../../shared/fixtures/mirror/claude-transcript.jsonl");
@@ -249,6 +252,8 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
   const calls: { cmd: string[]; stdin?: string }[] = [];
   const logs: string[] = [];
   let now = 1_000_000;
+  // The container's /workspace; the image script runs for real against it (and the local /tmp).
+  const workspace = realpathSync(tmp("mirror-ws-"));
   const exec = async (_c: string, cmd: string[], _t: number, stdin?: string): Promise<ExecResult> => {
     calls.push({ cmd, stdin });
     const ok = (stdout: string): ExecResult => ({ code: 0, stdout, stderr: "", timedOut: false });
@@ -268,6 +273,11 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
       const r = Bun.spawnSync(["python3", ...cmd.slice(1, 4), homes[cmd[4]!] ?? cmd[4]!, ...cmd.slice(5)]);
       return { code: r.exitCode ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut: false };
     }
+    if (cmd[3] === MIRROR_IMAGE) {
+      const local = (p: string) => (p === "/workspace" || p.startsWith("/workspace/") ? workspace + p.slice("/workspace".length) : p);
+      const r = Bun.spawnSync(["python3", ...cmd.slice(1, 4), ...cmd.slice(4).map(local)]);
+      return { code: r.exitCode ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut: false };
+    }
     if (cmd[3] === MIRROR_SEND) return ok(pane.sendResult ?? '{"ok": true}');
     if (cmd[3] === MIRROR_ANSWER) return ok(pane.answerResult ?? '{"ok": true}');
     throw new Error(`unexpected exec ${cmd.join(" ")}`);
@@ -279,7 +289,7 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
   const write = (sid: string, lines: string[]) => appendFileSync(join(projects, `${sid}.jsonl`), lines.map((l) => `${l}\n`).join(""));
   /** A hook event of the session naming agent thread `thread` (what Codex's hooks record). */
   const hook = (thread: string, event = "user_prompt_submit") => insertNotifyLog(db, { ts: now, session_id: TMUX.id, event, decision: "sent", reason: null, inflight: 0, teammates: 0, agent_session_id: thread, detail: null });
-  const t = { pane, mirror, calls, logs, bus, projects, write, root, hook, advance: (ms: number) => { now += ms; },
+  const t = { pane, mirror, calls, logs, bus, projects, write, root, hook, workspace, advance: (ms: number) => { now += ms; },
     /** devd restarts: a new mirror over the same root and database. */
     restart: () => {
       t.mirror.release(TMUX.id);
@@ -563,7 +573,9 @@ const typed = (t: ReturnType<typeof setup>) => t.calls.filter((c) => c.cmd[3] ==
 
 test("send refuses commands, control characters, an exited, waiting or unknown agent without typing", async () => {
   for (const [pane, text, want] of [
-    [{ sid: SID }, "/exit", "bad-request"],
+    [{ sid: SID }, "/exit\nand more", "bad-request"],
+    [{ sid: SID }, " /exit", "bad-request"],
+    [{ sid: SID }, "/tmp/x.log fails", "bad-request"],
     [{ sid: SID }, "  !rm -rf x", "bad-request"],
     [{ sid: SID }, "# remember", "bad-request"],
     [{ sid: SID }, "fine first line\n/exit", "bad-request"],
@@ -602,6 +614,51 @@ test("send types the text through the send script's stdin and maps its refusals"
   expect(await refusal(t.mirror.send(TMUX.id, "again"))).toBe("not-submitted");
   pane.sendResult = "garbage";
   expect(await refusal(t.mirror.send(TMUX.id, "again"))).toBe("pane-changed");
+});
+
+test("a `/` command alone goes to Claude, is not waited for, and the info offers Claude's commands with the listed skills", async () => {
+  const t = setup({ sid: SID });
+  t.write(SID, [
+    JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "start" } }),
+    JSON.stringify({ type: "attachment", uuid: "s1", attachment: { type: "skill_listing", isInitial: true, names: ["plane-task", "bad name", "superpowers:brainstorming"],
+      content: "- plane-task: Bracket a coding session around a Plane task.\n- other: not listed by name\n- superpowers:brainstorming: Use it first: before building." } }),
+    JSON.stringify({ type: "attachment", uuid: "s2", attachment: { type: "skill_listing", isInitial: false, names: ["ship"], content: "- ship: Ship it." } }),
+  ]);
+  await t.mirror.refresh(TMUX.id);
+  const commands = t.mirror.info(TMUX.id).commands!;
+  expect(commands.slice(0, CLAUDE_BUILTIN_COMMANDS.length)).toEqual(CLAUDE_BUILTIN_COMMANDS);
+  expect(commands.slice(CLAUDE_BUILTIN_COMMANDS.length)).toEqual([
+    { name: "plane-task", description: "Bracket a coding session around a Plane task." },
+    { name: "superpowers:brainstorming", description: "Use it first: before building." }, { name: "ship", description: "Ship it." },
+  ]);
+  // Enter would run the suggestion Claude highlights for a partial or unknown name: only the menu's names go.
+  for (const other of ["/cont", "/model", "/notaskill"]) expect(await refusal(t.mirror.send(TMUX.id, other))).toBe("bad-request");
+  expect(typed(t)).toHaveLength(0);
+  expect(await refusal(t.mirror.send(TMUX.id, "/compact keep the plan"))).toBe("sent");
+  expect(await refusal(t.mirror.send(TMUX.id, "/superpowers:brainstorming"))).toBe("sent");
+  expect(typed(t).map((c) => c.stdin)).toEqual(["/compact keep the plan", "/superpowers:brainstorming"]);
+  expect(t.mirror.info(TMUX.id).queued).toEqual([]);
+  t.advance(SEEN_TIMEOUT_MS);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.store(TMUX.id).snapshot().items.filter((i) => i.tone === "warn")).toHaveLength(0);
+});
+
+test("a message sent while the agent works is not overdue until it is free again; then it gets the usual time", async () => {
+  const pane: Pane = { sid: SID, status: "busy" };
+  const t = setup(pane);
+  t.write(SID, [JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "start" } })]);
+  await t.mirror.refresh(TMUX.id);
+  await t.mirror.send(TMUX.id, "after this turn");
+  const warns = () => t.mirror.store(TMUX.id).snapshot().items.filter((i) => i.tone === "warn");
+  t.advance(SEEN_TIMEOUT_MS * 3);
+  await t.mirror.refresh(TMUX.id);
+  expect([warns().length, t.mirror.info(TMUX.id).queued]).toEqual([0, ["after this turn"]]);
+  pane.status = "idle";
+  await t.mirror.refresh(TMUX.id);
+  expect(warns()).toHaveLength(0);
+  t.advance(SEEN_TIMEOUT_MS);
+  await t.mirror.refresh(TMUX.id);
+  expect(warns()).toHaveLength(1);
 });
 
 test("a sent message that never shows up gets a warn notice; one that shows up does not", async () => {
@@ -757,11 +814,135 @@ test("routes: an answer to the mirror's question is 202, a bad body 400, a refus
   expect((await post("toolu_q:0", { answer: "Apple" })).status).toBe(202);
 });
 
+test("a pasted message shows without Claude's pasted_content tags, and confirms the message devd sent", () => {
+  const sent = "look at this\n\nAttached image: /inbox/s/a.png";
+  const { snapshot, seen } = render([JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" },
+    message: { content: `\n\n<pasted_content id="027a">\n${sent}\n</pasted_content id="027a">\n` } })]);
+  expect(snapshot.items.map(brief)).toEqual([`user: ${sent}`]);
+  expect(seen).toEqual([sent]);
+});
+
+test("Claude's queue follows its queue operations; a message taken into the running turn is a user message of its own run", () => {
+  const q = (operation: string, content?: string) => JSON.stringify({ type: "queue-operation", operation, timestamp: "2026-12-19T14:16:23.270Z",
+    sessionId: SID, ...(content === undefined ? {} : { content }) });
+  const absorbed = (uuid: string, prompt: string, extra: Record<string, unknown> = {}) => JSON.stringify({ type: "attachment", uuid, isSidechain: false,
+    timestamp: "2026-12-19T14:16:23.133Z", attachment: { type: "queued_command", prompt, commandMode: "prompt", origin: { kind: "human" }, ...extra } });
+  const lines = [
+    JSON.stringify({ type: "user", uuid: "u1", timestamp: "2026-12-19T14:16:00.000Z", message: { content: "start" } }),
+    JSON.stringify({ type: "assistant", uuid: "a1", message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] } }),
+    q("enqueue", "first while busy"),
+    q("enqueue", "<task-notification>\n<task-id>x</task-id>"),
+    q("enqueue", "second while busy"),
+  ];
+  const before = render(lines);
+  // Claude's own notification is not the user's message.
+  expect(queuedTexts(before.st)).toEqual(["first while busy", "second while busy"]);
+  expect(before.seen).toContain("first while busy");
+
+  const after = render([...lines,
+    q("remove", "first while busy"),
+    absorbed("m1", "first while busy"),
+    absorbed("m2", "<task-notification>x", { commandMode: "task-notification" }),
+    JSON.stringify({ type: "assistant", uuid: "a2", message: { content: [{ type: "text", text: "Got it." }] } }),
+    q("dequeue"),
+    q("dequeue"),
+  ]);
+  expect(queuedTexts(after.st)).toEqual([]);
+  expect(after.snapshot.items.map(brief)).toEqual(["user: start", "tool Bash done: ", "user: first while busy", "assistant: Got it."]);
+  // The message started a run of its own, which the answer belongs to.
+  expect(after.snapshot.runs.map((r) => r.origin)).toEqual(["user", "user"]);
+  expect(after.snapshot.items.at(-1)!.runId).toBe("mirror:m1");
+});
+
+test("the info's queued lists a sent message until the transcript shows it, then Claude's queue until the turn takes it", async () => {
+  const pane: Pane = { sid: SID, status: "busy" };
+  const t = setup(pane);
+  t.write(SID, [JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "start" } })]);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.info(TMUX.id).queued).toEqual([]);
+  await t.mirror.send(TMUX.id, "while busy");
+  expect(t.mirror.info(TMUX.id).queued).toEqual(["while busy"]);
+  t.write(SID, [JSON.stringify({ type: "queue-operation", operation: "enqueue", content: "while busy" })]);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.info(TMUX.id).queued).toEqual(["while busy"]);
+  t.write(SID, [JSON.stringify({ type: "queue-operation", operation: "dequeue" }),
+    JSON.stringify({ type: "user", uuid: "u2", origin: { kind: "human" }, message: { content: "while busy" } })]);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.info(TMUX.id).queued).toEqual([]);
+  expect(t.mirror.store(TMUX.id).snapshot().items.filter((i) => i.tone === "warn")).toHaveLength(0);
+  // An entry whose dequeue the transcript never recorded: shown while Claude works, gone once it is idle.
+  t.write(SID, [JSON.stringify({ type: "queue-operation", operation: "enqueue", content: "stuck" })]);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.info(TMUX.id).queued).toEqual(["stuck"]);
+  pane.status = "idle";
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.info(TMUX.id).queued).toEqual([]);
+});
+
+test("Claude takes the user's message off its queue ahead of an older notification; a recorded message leaves the queue; other agents' messages are not the user's", () => {
+  const q = (operation: string, content?: string) => JSON.stringify({ type: "queue-operation", operation, ...(content === undefined ? {} : { content }) });
+  const { st } = render([
+    q("enqueue", "<task-notification>\n<task-id>x</task-id>"),
+    q("enqueue", "refresh the screenshots"),
+    q("enqueue", '<agent-message from="a">hi</agent-message>'),
+    q("enqueue", "<cross-session-message from=\"b\">yo</cross-session-message>"),
+    q("enqueue", "later"),
+    q("dequeue"),
+    q("enqueue", "recorded without a dequeue"),
+    JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "recorded without a dequeue" } }),
+  ]);
+  expect(queuedTexts(st)).toEqual(["later"]);
+});
+
+test("a message taken into the running turn with a pasted image shows its text and the image", () => {
+  const { snapshot, seen } = render([JSON.stringify({ type: "attachment", uuid: "m1",
+    attachment: { type: "queued_command", commandMode: "prompt", origin: { kind: "human" },
+      prompt: [{ type: "text", text: "[Image #1] what is this" }, { type: "image", source: { type: "base64", data: "x" } }] } })]);
+  expect(snapshot.items.map(brief)).toEqual(["user: [Image #1] what is this\n[image]"]);
+  expect(seen).toEqual(["[Image #1] what is this"]);
+});
+
 function app(t: ReturnType<typeof setup>) {
   const a = new Hono();
-  registerMirrorRoutes(a, t.mirror);
+  registerMirrorRoutes(a, t.mirror, { root: t.root });
   return a;
 }
+
+test("routes: an image uploaded for the session is served by its name; any other name is 404", async () => {
+  const t = setup({ sid: SID });
+  const name = stageThreadImage(t.root, TMUX.id, png(4, 4)).split("/").pop()!;
+  const got = await app(t).request(`/api/sessions/${TMUX.id}/mirror/attachments/${name}`);
+  expect([got.status, got.headers.get("content-type")]).toEqual([200, "image/png"]);
+  expect(new Uint8Array(await got.arrayBuffer())).toEqual(png(4, 4));
+  for (const other of ["nope.png", "..%2F..%2Fdevd.sqlite", (name[0] === "a" ? "b" : "a") + name.slice(1)]) {
+    expect((await app(t).request(`/api/sessions/${TMUX.id}/mirror/attachments/${other}`)).status).toBe(404);
+  }
+  expect((await app(t).request(`/api/sessions/${CHAT.id}/mirror/attachments/${name}`)).status).toBe(409);
+});
+
+test("routes: an image the agent names is read in its container from the session's folders, by its bytes", async () => {
+  const t = setup({ sid: SID });
+  mkdirSync(join(t.workspace, "shots"));
+  writeFileSync(join(t.workspace, "shots", "a.png"), png(4, 4));
+  writeFileSync(join(t.workspace, "notes.png"), "not an image");
+  // Outside the workspace, /inbox and /tmp on Linux and macOS alike (a tmp directory would be under /tmp on Linux).
+  symlinkSync("/etc/hosts", join(t.workspace, "link.png"));
+  const get = (path: string) => app(t).request(`/api/sessions/${TMUX.id}/mirror/files?${new URLSearchParams({ path })}`);
+  const got = await get("/workspace/shots/a.png");
+  expect([got.status, got.headers.get("content-type"), got.headers.get("cache-control")]).toEqual([200, "image/png", "private, max-age=30"]);
+  expect(new Uint8Array(await got.arrayBuffer())).toEqual(png(4, 4));
+  expect((await get("/workspace/notes.png")).status).toBe(415);
+  expect((await get("/workspace/missing.png")).status).toBe(404);
+  // A symlink the agent planted is followed to where it points, which is outside the session's folders.
+  expect((await get("/workspace/link.png")).status).toBe(403);
+  expect((await get("/etc/hosts")).status).toBe(403);
+  expect((await get("relative.png")).status).toBe(400);
+  mkdirSync(join(t.workspace, "dir.png"));
+  expect((await get("/workspace/dir.png")).status).toBe(404);
+  writeFileSync(join(t.workspace, "huge.png"), new Uint8Array(MAX_AGENT_IMAGE_BYTES + 1));
+  expect((await get("/workspace/huge.png")).status).toBe(413);
+  expect((await app(t).request(`/api/sessions/${CHAT.id}/mirror/files?path=/workspace/shots/a.png`)).status).toBe(409);
+});
 
 test("routes: 404 unknown, 409 for a chat session, the snapshot with its info, 400 for a command, 409 with the lock reason", async () => {
   const t = setup({ sid: SID, agent: "none" });
@@ -775,9 +956,11 @@ test("routes: 404 unknown, 409 for a chat session, the snapshot with its info, 4
   const body = await got.json() as MirrorResponse;
   expect(body.mirror.state).toBe("agent-exited");
   const post = (text: unknown) => a.request(`/api/sessions/${TMUX.id}/mirror/messages`, { method: "POST", body: JSON.stringify({ text }), headers: { "content-type": "application/json" } });
-  const cmd = await post("/clear");
+  const cmd = await post("!ls");
   expect(cmd.status).toBe(400);
-  expect(((await cmd.json()) as { error: string }).error).toContain("type them in the terminal");
+  expect(((await cmd.json()) as { error: string }).error).toContain("in the terminal");
+  // A command alone gets past the text check: the pane refuses it here.
+  expect((await post("/clear")).status).toBe(409);
   const locked = await post("hi");
   expect([locked.status, ((await locked.json()) as { error: string }).error]).toEqual([409, "agent-not-running"]);
   expect((await post(5)).status).toBe(400);

@@ -11,7 +11,7 @@ import { ListenerError } from "../src/listener";
 import { MacOfflineError } from "../src/macHost";
 import { registerMirrorRoutes } from "../src/mirrorApi";
 import { AGENT_RUNTIMES } from "../src/agents";
-import { CODEX_TICK_CHUNKS, LINE_CAP, SEEN_TIMEOUT_MS, SEND_MESSAGES, TranscriptMirror } from "../src/transcriptMirror";
+import { CLAUDE_BUILTIN_COMMANDS, CODEX_TICK_CHUNKS, LINE_CAP, SEEN_TIMEOUT_MS, SEND_MESSAGES, TranscriptMirror } from "../src/transcriptMirror";
 import { ACCOUNT, cleanupMacs, MAC, setupMac, VPS } from "./helpers/fakeMac";
 
 afterEach(cleanupMacs);
@@ -36,7 +36,8 @@ test("a Mac session's Claude transcript is mirrored through the listener and giv
   const t = setupMac({ sid: SID, status: "idle" });
   t.write(SID, fixtureLines());
   await t.mirror.refresh(MAC.id);
-  expect(t.mirror.info(MAC.id)).toEqual({ state: "live", agent: "Claude Code", conversationId: SID, activity: "idle", terminalPrompt: null, sendBlock: null });
+  expect(t.mirror.info(MAC.id)).toEqual({ state: "live", agent: "Claude Code", conversationId: SID, activity: "idle", terminalPrompt: null, sendBlock: null, queued: [],
+    commands: CLAUDE_BUILTIN_COMMANDS });
   const shown = items(t);
   expect(shown.slice(0, 3)).toEqual(["notice: Ran /model", "user: List the files in the repository", "assistant: I'll list them."]);
   expect(shown).toContain("user: What is in this screenshot?\n[image]"); // previews stay "[image]"
@@ -102,7 +103,7 @@ test("a Mac that does not answer keeps the stored transcript and locks the compo
   t.mac.fail = new MacOfflineError("connect timed out");
   await t.mirror.refresh(MAC.id);
   expect(t.mirror.info(MAC.id)).toEqual({ state: "no-pane", agent: null, conversationId: null, activity: null, terminalPrompt: null,
-    sendBlock: { code: "agent-not-running", message: "the Mac is offline: connect timed out" } });
+    sendBlock: { code: "agent-not-running", message: "the Mac is offline: connect timed out" }, queued: [], commands: null });
   expect(t.mirror.store(MAC.id).snapshot().items.length).toBe(before);
   t.mac.fail = null;
   t.write(SID, [userLine("n1", "Back online")]);
@@ -239,7 +240,7 @@ test("a transcript the Mac keeps failing to give is no live chat: the composer i
   await t.mirror.refresh(MAC.id);
   await t.mirror.refresh(MAC.id);
   const failed: MirrorInfo = { state: "unresolved", agent: "Claude Code", conversationId: null, activity: "idle", terminalPrompt: null,
-    sendBlock: { code: "conversation-unknown", message: "devd could not read the conversation from the Mac: the listener's answer is not a transcript chunk. Use the terminal." } };
+    sendBlock: { code: "conversation-unknown", message: "devd could not read the conversation from the Mac: the listener's answer is not a transcript chunk. Use the terminal." }, queued: [], commands: null };
   expect(t.mirror.info(MAC.id)).toEqual(failed);
   // Each failed refresh says it once, never live in between.
   expect(infos).toEqual([failed]);
@@ -433,7 +434,7 @@ test("a session the Mac no longer knows locks the composer as not running", asyn
 
 test("commands, control characters and an over-long text are refused before the Mac is asked", async () => {
   const t = setupMac({ sid: SID, status: "idle" });
-  for (const text of ["/clear", "a\u001bb", "x".repeat(100_001)]) expect((await sendTo(t.mirror, text)).status).toBe(400);
+  for (const text of ["!ls", "/clear\nmore", "a\u001bb", "x".repeat(100_001)]) expect((await sendTo(t.mirror, text)).status).toBe(400);
   expect(t.mac.calls).toEqual([]);
 });
 
@@ -480,4 +481,36 @@ test("the read after a Mac end that the Mac does not answer is cut short, never 
   expect(t.logs.at(-1)).toBe(`mirror ${MAC.id}: the read after the stop failed, the transcript ends where the last read got to: the Mac is offline: connect timed out`);
   // The tail read asked for the pinned conversation only.
   expect(transcriptCalls(t).at(-1)).toMatchObject(["transcript", { agent: "claude", conversationId: SID }]);
+});
+
+test("an image the agent names comes from the Mac's listener, only if its bytes are an image; its refusal and an offline Mac pass through", async () => {
+  const t = setupMac({ sid: SID, status: "idle" });
+  const app = new Hono();
+  registerMirrorRoutes(app, t.mirror, { macTrusted: () => true });
+  const get = (path: string) => app.request(`/api/sessions/${MAC.id}/mirror/files?${new URLSearchParams({ path })}`);
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  t.mac.image = { type: "image/png", bytes: pngBytes };
+  const got = await get("/w/notes/shot.png");
+  expect([got.status, got.headers.get("content-type")]).toEqual([200, "image/png"]);
+  expect(new Uint8Array(await got.arrayBuffer())).toEqual(pngBytes);
+  expect(t.mac.calls).toEqual([["agentImage", MAC.id, "/w/notes/shot.png"]]);
+  // The listener's claim is not trusted: devd checks the bytes itself.
+  t.mac.image = { type: "image/png", bytes: new TextEncoder().encode("hello") };
+  expect((await get("/w/notes/shot.png")).status).toBe(415);
+  t.mac.image = new ListenerError(403, "/etc/hosts is not in the session's worktree, inbox or scratchpad", "outside-session");
+  const refused = await get("/etc/hosts");
+  expect([refused.status, await refused.json()]).toEqual([403, { error: "/etc/hosts is not in the session's worktree, inbox or scratchpad" }]);
+  // Any other answer of the listener (an fs error on the Mac) is a 502, not devd's own 500.
+  t.mac.image = new ListenerError(500, "EPERM: operation not permitted", "fs-failed");
+  expect((await get("/w/notes/shot.png")).status).toBe(502);
+  t.mac.fail = new MacOfflineError("asleep");
+  expect((await get("/w/notes/shot.png")).status).toBe(503);
+  // A VPS row never asks the Mac.
+  expect(t.mac.calls.filter((c) => c[1] === VPS.id)).toEqual([]);
+  // A device the Mac does not trust gets nothing, and the Mac is not asked.
+  const untrusted = new Hono();
+  registerMirrorRoutes(untrusted, t.mirror, { macTrusted: () => false });
+  const before = t.mac.calls.length;
+  expect((await untrusted.request(`/api/sessions/${MAC.id}/mirror/files?path=%2Fw%2Fnotes%2Fshot.png`)).status).toBe(403);
+  expect(t.mac.calls.length).toBe(before);
 });

@@ -49,6 +49,31 @@ final class TerminalScreenModelTests: XCTestCase {
         XCTAssertTrue(transport.sent.isEmpty, "without a completed layout (no handleSizeChanged) resize(0,0) must not be sent")
     }
 
+    func testMacTabTakesControlOnEveryOpen() {
+        let transport = FakeTerminalTransport()
+        let model = TerminalScreenModel(session: transport)
+        model.takesControlOnOpen = true
+
+        transport.onStateChange?(.open)
+        XCTAssertTrue(model.granted)
+        XCTAssertEqual(transport.sent, [TerminalProto.encodeUnlock()])
+
+        // A reconnect drops control and the tab takes it again.
+        transport.onStateChange?(.connecting)
+        transport.onStateChange?(.open)
+        XCTAssertTrue(model.granted)
+        XCTAssertEqual(transport.sent, [TerminalProto.encodeUnlock(), TerminalProto.encodeUnlock()])
+    }
+
+    func testSheetStaysReadOnlyOnOpen() {
+        let transport = FakeTerminalTransport()
+        let model = TerminalScreenModel(session: transport)
+
+        transport.onStateChange?(.open)
+        XCTAssertFalse(model.granted)
+        XCTAssertTrue(transport.sent.isEmpty)
+    }
+
     func testPastedTextIsSentOnlyAfterTakingControl() {
         let transport = FakeTerminalTransport()
         let model = TerminalScreenModel(session: transport)

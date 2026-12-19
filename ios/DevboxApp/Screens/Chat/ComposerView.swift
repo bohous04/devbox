@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Message input (dashboard/src/components/chat/Composer.tsx). A message sent while a run is active is queued by the
-/// bridge and shows as queued. On a failed send the text and images stay and nothing is retried. Images picked
+/// bridge and shows as queued. The field empties on send; on a failed one the text and images come back and nothing is retried. Images picked
 /// from Photos or Files, pasted (the paperclip's menu; ⌘V on the Mac) or dropped on the box (at most 10) are scaled
 /// down and re-encoded (`ImagePrep`), previewed, and go with the next message; anything that is not an image is said.
 /// One box (the web's composer): attach, the field, the model chip and send on one row; from the field's second line
@@ -25,8 +25,12 @@ struct ComposerView: View {
     var placeholder: String? = nil
     /// Why nothing can be sent now: the empty field is off and says it (text already typed stays editable).
     var fieldOff: String? = nil
+    /// The session's earlier prompts, newest last (PromptHistory.prompts): ↑/↓ walk them.
+    var history: [String] = []
+    /// Whose draft this is (the session id): what is typed and attached stays while another thread is open.
+    var draftKey: String? = nil
 
-    private struct Attached: Identifiable {
+    struct Attached: Identifiable {
         let id = UUID()
         let data: Data
         let preview: PlatformImage?
@@ -39,6 +43,7 @@ struct ComposerView: View {
     static var debugSent: ((String) -> Void)?
     #endif
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var text = ""
     #if os(macOS)
     @State private var links = ComposerLinks()
@@ -69,6 +74,7 @@ struct ComposerView: View {
     /// What VoiceOver last heard of the open menu; nil once it closes.
     @State private var announced: String?
     @State private var fileResult: FileSearchResult?
+    @State private var walk: PromptHistory.Walk?
 
     private var hasCommands: Bool { commands?.isEmpty == false }
     /// The trigger at the caret that this session offers, Escape or not.
@@ -96,16 +102,26 @@ struct ComposerView: View {
                                     if let p = a.preview { Image(platformImage: p).resizable().scaledToFill() } else { Color.gray }
                                 }
                                 .frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: Theme.R.md))
+                                // The web's: a small round button on the corner. Without the plain style the Mac drew
+                                // its push-button bezel behind the symbol.
                                 Button { images.removeAll { $0.id == a.id } } label: {
-                                    Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.6))
+                                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.C.mutedForeground)
+                                        .frame(width: 20, height: 20)
+                                        .background(Theme.C.background, in: Circle())
+                                        .overlay(Circle().strokeBorder(Theme.C.border))
+                                        .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
+                                        .contentShape(Circle())
                                 }
+                                .labelOnlyButton()
+                                .help("Remove image")
                                 .accessibilityLabel("Remove image")
-                                .offset(x: 4, y: -4)
+                                .offset(x: 6, y: -6)
                             }
                         }
                         if preparing > 0 { ProgressView().frame(width: 56, height: 56) }
                     }
-                    .padding(.top, 4)
+                    // Room for the remove buttons over the corners: the scroll view clips what sticks out.
+                    .padding(.top, 8).padding(.trailing, 8)
                 }
             }
             #if os(iOS)
@@ -189,6 +205,31 @@ struct ComposerView: View {
         #if os(macOS)
         .background(ImagePasteKey(active: focused) { attach($0) })
         #endif
+        // Kept when the composer goes (another thread opens in its place) and taken back when it comes again.
+        .onAppear { restoreDraft(draftKey) }
+        .onDisappear { saveDraft(draftKey) }
+        // The app may go without the composer disappearing first: quit on the Mac, killed in the background on iOS.
+        .onChange(of: scenePhase) { _, phase in if phase != .active { saveDraft(draftKey) } }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in saveDraft(draftKey) }
+        #endif
+        .onChange(of: draftKey) { old, new in
+            saveDraft(old)
+            restoreDraft(new)
+        }
+    }
+
+    private func saveDraft(_ key: String?) {
+        guard let key else { return }
+        ComposerDrafts.save(key, text: text, images: images)
+    }
+
+    private func restoreDraft(_ key: String?) {
+        guard let key else { return }
+        walk = nil
+        let d = ComposerDrafts.load(key)
+        text = d.text
+        images = d.images
     }
 
     private var attach: some View {
@@ -250,6 +291,16 @@ struct ComposerView: View {
     /// Mac (the web's with a keyboard; the field's own Return only ended editing and selected the whole text) and
     /// Shift-Return is a new line; on iOS Return keeps the field's own new line and the send button sends.
     private func onKey(_ press: KeyPress) -> KeyPress.Result {
+        if menu == nil, press.key == .upArrow || press.key == .downArrow, // Arrow keys come with the numeric-pad flag on the Mac: only the real modifiers count.
+           press.modifiers.isDisjoint(with: [.shift, .control, .option, .command]), !Self.composing,
+           let next = PromptHistory.step(up: press.key == .upArrow, text: text, caret: caret, prompts: history, walk: walk) {
+            walk = next.walk
+            if next.text != text {
+                text = next.text
+                setCaret = next.text.utf16.count
+            }
+            return .handled
+        }
         let name: String
         switch press.key {
         case .return: name = "Enter"
@@ -383,15 +434,25 @@ struct ComposerView: View {
         #if DEBUG
         Self.debugSent?(sent)
         #endif
+        // The field empties at once (the thread shows the message as on its way); a send that fails puts the text
+        // and images back in front of anything typed or added meanwhile, within the image limit (the newest added
+        // ones go).
+        text = ""
+        images.removeAll { a in sentImages.contains { $0.id == a.id } }
+        walk = nil
+        // The sent text is no draft any more: a crash or quit before the composer goes must not bring it back.
+        saveDraft(draftKey)
+        func restore() {
+            text = text.isEmpty ? sent : sent + "\n" + text
+            images = Array((sentImages + images).prefix(ImagePrep.maxImagesPerMessage))
+        }
         Task {
             do {
-                if try await onSend(sent, sentImages.map(\.data)) {
-                    // Text typed and images added while the send was in flight stay.
-                    if text == sent { text = "" }
-                    images.removeAll { a in sentImages.contains { $0.id == a.id } }
-                }
+                let ok = try await onSend(sent, sentImages.map(\.data))
+                if !ok { restore() }
             } catch {
                 self.error = chatErrorText(error)
+                restore()
             }
             busy = false
         }
@@ -533,4 +594,42 @@ private struct SelectionField: View {
               range.lowerBound >= text.startIndex, range.lowerBound <= text.endIndex else { return nil }
         return range.lowerBound.utf16Offset(in: text)
     }
+}
+
+/// What each session's composer held when another thread took its place: the composer is built again on the way back.
+/// The text is also kept across launches (the newest `keptTexts` sessions', in `store`), except over fixture data (the
+/// screenshot and UI tests', whose drafts must not reach the app's own defaults); the images only while the app runs
+/// (megabytes each, no place for them in the defaults).
+@MainActor
+enum ComposerDrafts {
+    private static var drafts: [String: (text: String, images: [ComposerView.Attached])] = [:]
+    static var store: UserDefaults = .standard
+    static let storeKey = "composerDrafts"
+    static let keptTexts = 50
+
+    static func save(_ key: String, text: String, images: [ComposerView.Attached]) {
+        drafts[key] = text.isEmpty && images.isEmpty ? nil : (text, images)
+        guard FixtureMode.requested == nil else { return }
+        // Newest last: the oldest go first once there are more than `keptTexts`.
+        var kept = savedTexts().filter { $0.key != key }
+        if !text.isEmpty { kept.append((key, text)) }
+        store.set(kept.suffix(keptTexts).map { ["key": $0.key, "text": $0.text] }, forKey: storeKey)
+    }
+
+    static func load(_ key: String) -> (text: String, images: [ComposerView.Attached]) {
+        if let d = drafts[key] { return d }
+        guard FixtureMode.requested == nil else { return ("", []) }
+        return (savedTexts().last { $0.key == key }?.text ?? "", [])
+    }
+
+    /// The texts kept across launches; an entry of another shape (a later version's) is skipped.
+    private static func savedTexts() -> [(key: String, text: String)] {
+        (store.array(forKey: storeKey) as? [[String: String]] ?? []).compactMap { e in
+            guard let key = e["key"], let text = e["text"] else { return nil }
+            return (key, text)
+        }
+    }
+
+    /// Tests: forgets what this run kept in memory (a new launch).
+    static func forgetRun() { drafts = [:] }
 }

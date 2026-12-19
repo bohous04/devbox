@@ -60,6 +60,8 @@ export interface ListenerClient {
   macTranscript(req: MacTranscriptRequest): Promise<unknown>;
   macType(id: string, req: MacTypeRequest): Promise<MacTypeResult>;
   macInboxImage(id: string, name: string, bytes: Uint8Array): Promise<MacInboxResult>;
+  /** An image the session's agent names by path, read from the session's folders on the Mac (MacSessionHost.agentImage). */
+  macAgentImage(id: string, path: string): Promise<{ type: string; bytes: Uint8Array }>;
   /** Moves a Claude session to another pool account in its pane; answers once Claude is back on its conversation. */
   macSwitchAccount(id: string, req: MacSwitchRequest): Promise<MacSwitchResult>;
   /** Whether the Mac still has a conversation to resume, as the listener answers it. */
@@ -89,8 +91,15 @@ export function createListenerClient(url: string | undefined, token: string | un
   };
   // The Mac routes answer JSON errors `{error, code, files?}`. Kept apart from `post` so open/openUrl/
   // notify keep their error type and sendWithRetry's classification.
+  const unconfigured = () => permanentError("listener is not configured (DEVD_LISTENER_URL / secrets.listenerToken)");
   const call = async <T>(method: "GET" | "POST", path: string, body: unknown, tmo: number): Promise<T> => {
-    if (!base || !token) throw permanentError("listener is not configured (DEVD_LISTENER_URL / secrets.listenerToken)");
+    // Before any await: the call rejects at once, as it did before `answer` was split out of it.
+    if (!base || !token) throw unconfigured();
+    const res = await answer(method, path, body, tmo);
+    return res.status === 204 ? undefined as T : await res.json() as T;
+  };
+  const answer = async (method: "GET" | "POST", path: string, body: unknown, tmo: number): Promise<Response> => {
+    if (!base || !token) throw unconfigured();
     const res = await fetch(`${base}${path}`, {
       method,
       headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": body instanceof Uint8Array ? "application/octet-stream" : "application/json" }) },
@@ -103,7 +112,7 @@ export function createListenerClient(url: string | undefined, token: string | un
         typeof b?.code === "string" ? b.code : undefined, Array.isArray(b?.files) ? b.files : undefined,
         typeof b?.accountId === "string" ? b.accountId : undefined);
     }
-    return res.status === 204 ? undefined as T : await res.json() as T;
+    return res;
   };
   return {
     macProjects: () => call("GET", "/projects", undefined, timeoutMs),
@@ -118,6 +127,10 @@ export function createListenerClient(url: string | undefined, token: string | un
     macTranscript: (req) => call("POST", "/transcripts/read", req, 15_000),
     macType: (id, req) => call("POST", `/sessions/${encodeURIComponent(id)}/type`, req, 17_000),
     macInboxImage: (id, name, bytes) => call("POST", `/sessions/${encodeURIComponent(id)}/inbox/${encodeURIComponent(name)}`, bytes, 30_000),
+    async macAgentImage(id, path) {
+      const res = await answer("GET", `/sessions/${encodeURIComponent(id)}/image?${new URLSearchParams({ path })}`, undefined, 15_000);
+      return { type: res.headers.get("content-type") ?? "", bytes: new Uint8Array(await res.arrayBuffer()) };
+    },
     // The listener's switch ends within a few seconds of its 120 s budget; a shorter wait would report the Mac offline
     // while Claude is relaunched. One attempt: a repeat would /exit the conversation the first one just resumed.
     macSwitchAccount: (id, req) => call("POST", `/sessions/${encodeURIComponent(id)}/switch-account`, req, 150_000),

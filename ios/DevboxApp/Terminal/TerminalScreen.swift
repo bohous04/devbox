@@ -103,6 +103,7 @@ final class TerminalScreenModel: ObservableObject {
                 if let cols = lastCols, let rows = lastRows {
                     self.session.send(TerminalProto.encodeResize(cols: cols, rows: rows))
                 }
+                if takesControlOnOpen { takeControl() }
             }
         }
         session.onText = { [weak self] text in
@@ -138,6 +139,10 @@ final class TerminalScreenModel: ObservableObject {
         terminalView?.focus()
     }
 
+    /// Control is taken on every (re)connect without the button: the Mac's Terminal tab, which the user opened to type
+    /// into. The iPhone's sheet stays read-only until tapped, or its keyboard would slide up on every open.
+    var takesControlOnOpen = false
+
     /// The agent runs on this Mac (a Mac session) and reads the pasteboard itself on Ctrl+V; see `TerminalPaste`.
     var agentReadsPasteboard = false
 
@@ -169,6 +174,8 @@ final class TerminalScreenModel: ObservableObject {
     fileprivate func attach(_ view: DevboxTerminalView) {
         terminalView = view
         view.isInputEnabled = granted
+        // Control taken before the view was there: the keys go to it once it is in its window.
+        if granted, takesControlOnOpen { DispatchQueue.main.async { [weak view] in view?.focus() } }
     }
 
     /// `TerminalViewDelegate.send` — input from the soft/hardware keyboard. The read-only lock
@@ -438,7 +445,7 @@ private struct TerminalHostView: NSViewRepresentable {
 /// sends `unlock` and only then enables input), read-only/control taken badge, status text
 /// connecting…/empty/disconnected, key bar (`KEY_BAR`) only after taking control, dark background
 /// `#0b0e14`. Unlike the web, the app reconnects by itself (see `TerminalSession`); after every
-/// (re)connect control reverts to read-only.
+/// (re)connect control reverts to read-only, except on the Mac's tab, which takes it again (`takesControlOnOpen`).
 struct TerminalScreen: View {
     let title: String
     @Environment(\.dismiss) private var dismiss
@@ -459,6 +466,7 @@ struct TerminalScreen: View {
         self.agentReadsPasteboard = agentReadsPasteboard
         let model = TerminalScreenModel(sessionId: sessionId, client: client)
         model.agentReadsPasteboard = agentReadsPasteboard
+        model.takesControlOnOpen = !closable
         _model = StateObject(wrappedValue: model)
     }
 

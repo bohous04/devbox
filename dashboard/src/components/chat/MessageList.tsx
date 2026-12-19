@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, CircleAlert, Copy, Loader2, ShieldCheck, Sparkle, TriangleAlert } from "lucide-react";
 import type { PendingRequest, RunRow, ThreadItem } from "../../../../shared/thread";
 import { Badge } from "@/components/ui/badge";
@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { changesAnchor } from "../../changesView";
 import { attachmentUrl } from "../../imageView";
 import { endedAttachmentUrl, openRequestLabel } from "../../endedView";
+import { agentImages, agentImageUrl, mirrorAttachmentUrl, mirrorImages } from "../../mirrorView";
 import { opensTurn, rowKey, runningTool, threadRows, toolsLabel, workLabel, workSummary, type ThreadRow, type ToolLabel } from "../../workGroups";
 import { Collapse } from "../primitives";
 import { Markdown } from "./Markdown";
@@ -16,6 +17,30 @@ import { ToolCall } from "./ToolCall";
 /** An ended session's transcript (endedView.ts) shows its images from the archive, has no changes card, and its open
  *  requests will never be answered. */
 const Transcript = createContext<string | null>(null);
+/** A tmux session's thread, by its session id: a message names its images in its text (mirrorImages), and the agent's
+ *  answers and SendUserFile calls name images devd reads where it runs (agentImages). null for any other thread. */
+const Mirrored = createContext<string | null>(null);
+
+/** The images a tmux session's agent names in an answer or sends with SendUserFile. */
+function AgentImages({ item }: { item: ThreadItem }) {
+  const sessionId = useContext(Mirrored);
+  const text = item.kind === "assistant" ? item.text : "";
+  const paths = useMemo(() => (sessionId === null ? [] : agentImages(text, item.tool, item.input)), [sessionId, text, item.tool, item.input]);
+  // A path devd will not serve (gone, outside the session's folders, not an image) is no image: shown as nothing.
+  const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
+  const shown = paths.filter((p) => !failed.has(p));
+  if (sessionId === null || shown.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-1.5">
+      {shown.map((p) => (
+        <a key={p} href={agentImageUrl(sessionId, p)} target="_blank" rel="noreferrer" title={p}>
+          <img src={agentImageUrl(sessionId, p)} alt={p} loading="lazy" onError={() => setFailed((f) => new Set(f).add(p))}
+            className="max-h-40 max-w-full rounded-lg border border-border/60 object-cover" />
+        </a>
+      ))}
+    </div>
+  );
+}
 
 function RequestItem({ item, pending, onAnswer }: { item: ThreadItem; pending: PendingRequest | undefined; onAnswer: (requestId: string, answer: string) => Promise<void> }) {
   const inTranscript = useContext(Transcript) !== null;
@@ -34,7 +59,8 @@ function RequestItem({ item, pending, onAnswer }: { item: ThreadItem; pending: P
 
 function Images({ sessionId, paths }: { sessionId: string; paths: string[] }) {
   const endedId = useContext(Transcript);
-  const url = (p: string) => (endedId !== null ? endedAttachmentUrl(endedId, p) : attachmentUrl(sessionId, p));
+  const mirrored = useContext(Mirrored) !== null;
+  const url = (p: string) => (endedId !== null ? endedAttachmentUrl(endedId, p) : mirrored ? mirrorAttachmentUrl(sessionId, p) : attachmentUrl(sessionId, p));
   return (
     <div className="mb-2 flex flex-wrap gap-1.5">
       {paths.map((p) => (
@@ -48,14 +74,31 @@ function Images({ sessionId, paths }: { sessionId: string; paths: string[] }) {
 
 /** The owner's message: a quiet bubble on the right of the reading column. */
 function UserMessage({ sessionId, item, queued }: { sessionId: string; item: ThreadItem; queued: boolean }) {
+  const mirrored = useContext(Mirrored) !== null;
+  const shown = mirrored ? mirrorImages(item.text) : { text: item.text, paths: item.attachments ?? [] };
   return (
     <div className="flex justify-end">
       <div className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md border border-border/70 bg-muted/70 px-3.5 py-2 text-[0.9375rem] leading-normal text-foreground sm:max-w-[80%] sm:px-4 sm:py-2.5 sm:leading-relaxed", queued && "opacity-60")}>
-        {item.attachments && <Images sessionId={sessionId} paths={item.attachments} />}
-        <ClampedText text={item.text} />
+        {shown.paths.length > 0 && <Images sessionId={sessionId} paths={shown.paths} />}
+        {shown.text !== "" && <ClampedText text={shown.text} />}
         {queued && <Badge variant="secondary" className="ml-2 align-middle">queued</Badge>}
       </div>
     </div>
+  );
+}
+
+/** Messages typed into the terminal's agent while it worked, not in its conversation yet (MirrorInfo.queued). */
+export function QueuedMessages({ sessionId, texts }: { sessionId: string; texts: string[] }) {
+  if (texts.length === 0) return null;
+  return (
+    // devd's copy carries the image lines it typed: shown as the images, as in the thread.
+    <Mirrored.Provider value={sessionId}>
+    <div className="mt-4 space-y-3 sm:mt-5">
+      {texts.map((text, i) => (
+        <UserMessage key={`${i}:${text}`} sessionId={sessionId} item={{ seq: 0, runId: null, itemId: null, kind: "user", text, ts: 0 }} queued />
+      ))}
+    </div>
+    </Mirrored.Provider>
   );
 }
 
@@ -106,6 +149,7 @@ function Prose({ item, quiet }: { item: ThreadItem; quiet?: boolean }) {
   return (
     <div className={cn(quiet ? "py-1 text-[0.8125rem] leading-normal text-muted-foreground/85" : "text-[0.9375rem] leading-[1.55] text-foreground/90")}>
       <Markdown text={item.text} />
+      <AgentImages item={item} />
       {item.status === "streaming" && <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-muted-foreground/60 align-text-bottom" role="img" aria-label="writing" />}
     </div>
   );
@@ -172,7 +216,7 @@ function WorkGroup({ row }: { row: WorkRow }) {
       <Collapse open={open}>
         <ol className="mt-1 space-y-0.5">
           {row.items.map((it, i) => (
-            <li key={`${it.seq}:${it.itemId}:${i}`}>{it.kind === "tool" ? <ToolCall item={it} /> : <Prose item={it} quiet />}</li>
+            <li key={`${it.seq}:${it.itemId}:${i}`}>{it.kind === "tool" ? <><ToolCall item={it} /><AgentImages item={it} /></> : <Prose item={it} quiet />}</li>
           ))}
         </ol>
       </Collapse>
@@ -219,7 +263,7 @@ function ToolsGroup({ row }: { row: ToolsRow }) {
       </button>
       <Collapse open={open}>
         <ol className="mt-1 space-y-0.5">
-          {row.items.map((it, i) => <li key={`${it.seq}:${it.itemId}:${i}`}><ToolCall item={it} /></li>)}
+          {row.items.map((it, i) => <li key={`${it.seq}:${it.itemId}:${i}`}><><ToolCall item={it} /><AgentImages item={it} /></></li>)}
         </ol>
       </Collapse>
     </div>
@@ -229,9 +273,11 @@ function ToolsGroup({ row }: { row: ToolsRow }) {
 /** The thread: user and assistant messages, tool calls (folded: a finished run's under one line, a working run's by
  *  stretch), requests (open ones as a form) and notices. */
 
-export function MessageList({ sessionId, endedId = null, items, partialRun = null, runs, pending, queued, critic, onAnswer, onLayout }: {
+export function MessageList({ sessionId, endedId = null, mirrored = false, items, partialRun = null, runs, pending, queued, critic, onAnswer, onLayout }: {
   /** For the user's images (attachmentUrl). */
   sessionId: string;
+  /** A tmux session's thread (the terminal's transcript): its messages name their images in the text. */
+  mirrored?: boolean;
   /** The thread is this ended session's read-only transcript: images from its archive, no changes card (the session
    *  id may belong to a later session by now). */
   endedId?: string | null;
@@ -255,6 +301,7 @@ export function MessageList({ sessionId, endedId = null, items, partialRun = nul
   const failed = new Set(runs.filter((r) => r.status === "failed").map((r) => r.runId));
   return (
     <Transcript.Provider value={endedId}>
+    <Mirrored.Provider value={mirrored ? sessionId : null}>
     <ol className="flex flex-col gap-4 sm:gap-5" aria-label="Conversation">
       {rows.map((row, i) => {
         // data-row-key: what OlderItems keeps in place while older items go in above.
@@ -286,7 +333,7 @@ export function MessageList({ sessionId, endedId = null, items, partialRun = nul
                 {anchor?.item === it && <ChangesCard sessionId={sessionId} refreshKey={anchor.endedSeq} onLayout={onLayout} />}
               </>
             ) : it.kind === "tool" ? (
-              <ToolCall item={it} />
+              <><ToolCall item={it} /><AgentImages item={it} /></>
             ) : it.kind === "request" ? (
               <RequestItem item={it} pending={pending.find((p) => p.requestId === it.itemId)} onAnswer={onAnswer} />
             ) : (
@@ -320,6 +367,7 @@ export function MessageList({ sessionId, endedId = null, items, partialRun = nul
         );
       })}
     </ol>
+    </Mirrored.Provider>
     </Transcript.Provider>
   );
 }

@@ -56,6 +56,7 @@ const SESSION_ACTION = /^\/sessions\/([A-Za-z0-9_-]+)\/(end|copy-mode-cancel|swi
 const SESSION_PANE = /^\/sessions\/([A-Za-z0-9_-]+)\/pane$/;
 const SESSION_INBOX = /^\/sessions\/([A-Za-z0-9_-]+)\/inbox\/([^/]+)$/;
 const SESSION_TYPE = /^\/sessions\/([A-Za-z0-9_-]+)\/type$/;
+const SESSION_IMAGE = /^\/sessions\/([A-Za-z0-9_-]+)\/image$/;
 
 export interface MacOps { run: Runner; sessions?: MacSessionHost; pty?: ReturnType<typeof ptyHandlers>; mirror?: MacMirror; switcher?: MacAccountSwitch }
 
@@ -130,8 +131,15 @@ export function createListener(cfg: ListenerConfig, actions: Actions, mac?: MacO
         }
         if (!mac?.sessions) return notConfigured();
         const changes = url.pathname.match(SESSION_CHANGES);
+        const image = url.pathname.match(SESSION_IMAGE);
         try {
           if (changes) return Response.json({ files: await mac.sessions.changes(changes[1]!) });
+          if (image) {
+            const path = url.searchParams.get("path");
+            if (!path) throw new MacHostError(400, "bad-request", "missing path");
+            const img = mac.sessions.agentImage(image[1]!, path);
+            return new Response(img.bytes, { headers: { "content-type": img.type } });
+          }
           if (url.pathname !== "/sessions") return new Response(null, { status: 404 });
           return Response.json(await mac.sessions.list());
         } catch (e) { return macError(e); }

@@ -32,16 +32,61 @@ export function mirrorMacOffline(e: unknown): MirrorLock | null {
   return b.code === "mac-offline" && typeof b.error === "string" ? { code: "mac-offline", message: b.error } : null;
 }
 
-/** The mirror composer's fixed props. What is typed goes into the pane: no `/` commands (devd refuses them, they
- *  belong in the terminal), no `@` files; images go as files (mirrorMessageText). devd's standing reason turns the
- *  empty field off and says it. */
+/** The mirror composer's props. What is typed goes into the pane: a live Claude's `/` commands (MirrorInfo.commands;
+ *  devd takes one alone on its line), no `@` files; images go as files (mirrorMessageText). devd's standing reason turns
+ *  the empty field off and says it. */
 export function mirrorComposerProps(info: MirrorInfo) {
   const fieldOff = mirrorFieldOff(info);
-  return { commands: undefined, searchFiles: undefined, fieldOff, placeholder: fieldOff ?? "Message the agent in the terminal" } as const;
+  // An older devd sends no commands.
+  return { commands: info.commands ?? undefined, searchFiles: undefined, fieldOff, placeholder: fieldOff ?? "Message the agent in the terminal" } as const;
+}
+
+const IMAGE_LEAD = "Attached image: ";
+// shared/macHost.ts THREAD_IMAGE_NAME: devd serves no other name.
+const UPLOAD_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/;
+
+/** The images a terminal message names (mirrorMessageText's "Attached image: …" lines, wherever the agent's transcript
+ *  put them) and its text without those lines. Only a name devd gave an upload counts. */
+export function mirrorImages(text: string): { text: string; paths: string[] } {
+  const paths: string[] = [];
+  const kept = text.split("\n").filter((line) => {
+    if (!line.startsWith(IMAGE_LEAD)) return true;
+    const path = line.slice(IMAGE_LEAD.length).trim();
+    if (!UPLOAD_NAME.test(path.slice(path.lastIndexOf("/") + 1))) return true;
+    paths.push(path);
+    return false;
+  });
+  return { text: kept.join("\n").trim(), paths };
+}
+
+/** A tmux session's image, named in its message's text (devd/src/mirrorApi.ts). */
+export function mirrorAttachmentUrl(sessionId: string, path: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/mirror/attachments/${encodeURIComponent(path.slice(path.lastIndexOf("/") + 1))}`;
+}
+
+export const AGENT_IMAGE_LIMIT = 6;
+// An absolute path ending in an image's extension, not part of a URL or a longer word; at most 512 characters, so a long
+// run of slashes cannot make the search slow.
+const IMAGE_PATH = /(?<![\w/:.~-])(\/[^\s`'"()<>[\]{}*|]{1,512}\.(?:png|jpe?g|gif|webp))(?![\w/])/gi;
+const IMAGE_FILE = /^\/.*\.(?:png|jpe?g|gif|webp)$/i;
+
+/** The images an agent's answer names by absolute path (`/…/shot.png`) and the files a SendUserFile call sends that
+ *  are images, in order, each once, at most AGENT_IMAGE_LIMIT. devd reads them where the agent runs (`/mirror/files`)
+ *  and refuses any outside the session's folders. */
+export function agentImages(text: string, tool?: string | null, input?: unknown): string[] {
+  const files = tool === "SendUserFile" && typeof input === "object" && input !== null && Array.isArray((input as { files?: unknown }).files)
+    ? ((input as { files: unknown[] }).files).filter((f): f is string => typeof f === "string" && IMAGE_FILE.test(f)) : [];
+  const named = [...text.matchAll(IMAGE_PATH)].map((m) => m[1]!);
+  return [...new Set([...files, ...named])].slice(0, AGENT_IMAGE_LIMIT);
+}
+
+/** An image a tmux session's agent names by path, read where it runs (devd/src/mirrorApi.ts). */
+export function agentImageUrl(sessionId: string, path: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/mirror/files?${new URLSearchParams({ path })}`;
 }
 
 /** The text typed into the pane: the images, uploaded as a chat's are (a container path `/inbox/<id>/…` on the VPS, a path on the Mac for a Mac session),
- *  follow as their paths, one per line, for the agent to read. A line may not start with `/`: devd refuses commands. */
+ *  follow as their paths, one per line, for the agent to read. devd refuses a `/` command among other lines. */
 export function mirrorMessageText(text: string, imagePaths: string[]): string {
   return imagePaths.length === 0 ? text : `${text}\n\n${imagePaths.map((p) => `Attached image: ${p}`).join("\n")}`;
 }

@@ -171,6 +171,7 @@ const listener: ListenerClient = {
   macTranscript: (r) => listenerInner.macTranscript(r),
   macType: (id, r) => listenerInner.macType(id, r),
   macInboxImage: (id, n, b) => listenerInner.macInboxImage(id, n, b),
+  macAgentImage: (id, p) => listenerInner.macAgentImage(id, p),
   macSwitchAccount: (id, r) => listenerInner.macSwitchAccount(id, r),
   macConversationCheck: (r) => listenerInner.macConversationCheck(r),
   macPty: (id, n, c, r) => listenerInner.macPty(id, n, c, r),
