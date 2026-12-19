@@ -248,6 +248,15 @@ test("a transcript the Mac keeps failing to give is no live chat: the composer i
   expect(t.mirror.info(MAC.id)).toMatchObject({ state: "live", conversationId: SID, sendBlock: null });
 });
 
+test("a question asked in a Mac pane points to the terminal: the chat cannot answer it there yet", async () => {
+  const t = setupMac({ sid: SID, status: "waiting" });
+  t.write(SID, [userLine("u1", "ask me"), JSON.stringify({ type: "assistant", uuid: "a1", message: { content: [{ type: "tool_use", id: "toolu_q",
+    name: "AskUserQuestion", input: { questions: [{ question: "Pick a fruit?", header: "Fruit", options: [{ label: "Apple" }, { label: "Pear" }], multiSelect: false }] } }] } })]);
+  await t.mirror.refresh(MAC.id);
+  expect(t.mirror.store(MAC.id).snapshot({ limit: 0 }).pending).toHaveLength(1);
+  expect(t.mirror.info(MAC.id).sendBlock).toEqual({ code: "agent-waiting-in-terminal", message: SEND_MESSAGES["agent-waiting-in-terminal"] });
+});
+
 test("a prompt waiting in the terminal stays shown while the Mac fails to give the transcript", async () => {
   const t = setupMac({ sid: SID, status: "waiting" });
   t.mac.transcriptAnswer = () => ({ id: SID, lines: "not a list" });

@@ -307,7 +307,7 @@ function ChatPage({ id }: { id: string }) {
               ? <EmptyState title="No messages yet" hint={mirrored ? "The agent's conversation in the terminal shows up here." : "Write the first message below."} />
               : <>
                 <OlderItems firstSeq={thread.items[0]?.seq} more={more} load={loadOlder} />
-                <MessageList sessionId={id} items={view!.items} partialRun={view!.partialRun} runs={thread.runs} pending={thread.pending} queued={queuedRunIds(thread)} critic={criticRunIds(thread)} onAnswer={(rid, a) => api.answerRequest(id, rid, a)} onLayout={pinEnd} />
+                <MessageList sessionId={id} items={view!.items} partialRun={view!.partialRun} runs={thread.runs} pending={thread.pending} queued={queuedRunIds(thread)} critic={criticRunIds(thread)} onAnswer={(rid, a) => mirrored ? api.answerMirrorRequest(id, rid, a).then(() => {}) : api.answerRequest(id, rid, a)} onLayout={pinEnd} />
               </>}
             {working && (
               <p role="status" className="mt-4 flex items-center gap-1.5 text-sm text-muted-foreground sm:mt-5">
