@@ -13,7 +13,7 @@ import { EventBus } from "../src/eventBus";
 import { registerMirrorRoutes } from "../src/mirrorApi";
 import { ThreadStore } from "../src/threadStore";
 import {
-  answerPlan, CODEX_TICK_CHUNKS, mapClaudeLines, MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND, MirrorSendRefused, parseLocate, readChunk, SEEN_TIMEOUT_MS,
+  ANSWER_MESSAGES, answerPlan, CODEX_TICK_CHUNKS, mapClaudeLines, MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND, MirrorSendRefused, parseLocate, readChunk, SEEN_TIMEOUT_MS,
   TranscriptMirror, type MapState,
 } from "../src/transcriptMirror";
 
@@ -644,7 +644,6 @@ test("answer types each question's keys in order through the answer script, and 
   askedOnScreen(t);
   await t.mirror.refresh(TMUX.id);
   expect(t.mirror.info(TMUX.id).sendBlock).toEqual({ code: "agent-waiting-in-terminal", message: expect.stringContaining("question above") });
-  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Chips"))).toBe("answer-out-of-order");
   expect(await refusal(t.mirror.answer(TMUX.id, "toolu_x:0", "Chips"))).toBe("request-not-open");
   expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:0", "Mango"))).toBe("sent");
   expect(answers(t)).toHaveLength(1);
@@ -664,6 +663,46 @@ test("answer types each question's keys in order through the answer script, and 
   t.write(SID, [askResult("u2", "toolu_q", 'The user answered: "Pick a fruit?"="Mango", "Pick snacks?"="Chips, Nuts".')]);
   await t.mirror.refresh(TMUX.id);
   expect(t.mirror.store(TMUX.id).snapshot().pending).toEqual([]);
+});
+
+test("the terminal keeps a call's order: a later question goes once the screen shows it, one repeating an earlier one's text waits", async () => {
+  // The first question was answered in the terminal (or before devd restarted): the chat answers the second; the
+  // script refuses it if the screen still asks the first.
+  const t = setup({ sid: SID, status: "waiting" });
+  askedOnScreen(t);
+  await t.mirror.refresh(TMUX.id);
+  expect(await refusal(t.mirror.answer(TMUX.id, "toolu_q:1", "Chips"))).toBe("sent");
+  expect(JSON.parse(answers(t)[0]!.stdin!)).toMatchObject({ question: "Pick snacks?", picks: [1], review: true });
+  // Two questions with the same text: the screen cannot tell them apart, so they go in order.
+  const twice = setup({ sid: SID, status: "waiting" });
+  twice.write(SID, [
+    JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "ask me" } }),
+    askLine("a1", "toolu_t", [QUESTIONS[0], QUESTIONS[0]]),
+  ]);
+  await twice.mirror.refresh(TMUX.id);
+  expect(await refusal(twice.mirror.answer(TMUX.id, "toolu_t:1", "Pear"))).toBe("answer-out-of-order");
+  expect(await refusal(twice.mirror.answer(TMUX.id, "toolu_t:0", "Pear"))).toBe("sent");
+  expect(await refusal(twice.mirror.answer(TMUX.id, "toolu_t:1", "Apple"))).toBe("sent");
+  expect(answers(twice).map((c) => JSON.parse(c.stdin!).review)).toEqual([false, true]);
+});
+
+test("a rewritten transcript leaves a question the terminal still asks open, and its result answers it", async () => {
+  const t = setup({ sid: SID, status: "waiting" });
+  askedOnScreen(t);
+  await t.mirror.refresh(TMUX.id);
+  rmSync(join(t.projects, `${SID}.jsonl`));
+  t.write(SID, [
+    JSON.stringify({ type: "file-history-snapshot", messageId: "m-replaced", snapshot: {} }),
+    JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "ask me" } }),
+    askLine("a1", "toolu_q", QUESTIONS),
+  ]);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.store(TMUX.id).snapshot().pending.map((p) => p.requestId)).toEqual(["toolu_q:0", "toolu_q:1"]);
+  t.write(SID, [askResult("u2", "toolu_q", 'The user answered: "Pick a fruit?"="Pear", "Pick snacks?"="Nuts".')]);
+  await t.mirror.refresh(TMUX.id);
+  const snap = t.mirror.store(TMUX.id).snapshot();
+  expect(snap.pending).toEqual([]);
+  expect(snap.items.filter((i) => i.kind === "request").map((i) => i.status)).toEqual(["answered", "answered"]);
 });
 
 test("a question still open when Claude is idle, or in a conversation the pane left, expires", async () => {
@@ -712,9 +751,9 @@ test("routes: an answer to the mirror's question is 202, a bad body 400, a refus
   const post = (id: string, body: unknown) => a.request(`/api/sessions/${TMUX.id}/mirror/requests/${id}`, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
   expect((await post("toolu_q:0", { answer: "" })).status).toBe(400);
   expect((await post("toolu_q:0", { text: "Apple" })).status).toBe(400);
-  const late = await post("toolu_q:1", { answer: "Chips" });
-  expect(late.status).toBe(409);
-  expect(await late.json()).toEqual({ error: "answer-out-of-order", message: expect.stringContaining("Pick a fruit?") });
+  const gone = await post("toolu_x:0", { answer: "Chips" });
+  expect(gone.status).toBe(409);
+  expect(await gone.json()).toEqual({ error: "request-not-open", message: ANSWER_MESSAGES["request-not-open"] });
   expect((await post("toolu_q:0", { answer: "Apple" })).status).toBe(202);
 });
 
@@ -848,7 +887,7 @@ const READY = `⏺ done\n${RULE}\n\x1b[39m❯\u00a0\x1b[2mTry "create a util"\x1
 
 /** `onLoad`/`onPaste`: shell run by the fake tmux on load-buffer/paste-buffer (`$PROC` is the fake /proc). */
 // capture-pane shows `screen`, after a paste `screenAfterPaste`, after Enter `screenAfterEnter` (default: the empty prompt).
-function fakeContainer(opts: { status: string; agent?: string; procStart?: string; inMode?: boolean; screen?: string; screenAfterPaste?: string; screenAfterEnter?: string; onLoad?: string; onPaste?: string; title?: string }) {
+function fakeContainer(opts: { status: string; agent?: string; procStart?: string; inMode?: boolean; screen?: string; screenAfterPaste?: string; screenAfterEnter?: string; onLoad?: string; onPaste?: string; title?: string; screensAfterKeys?: string[] }) {
   const dir = tmp("mirror-py-");
   const proc = join(dir, "proc");
   const home = join(dir, "home");
@@ -866,10 +905,13 @@ function fakeContainer(opts: { status: string; agent?: string; procStart?: strin
   writeFileSync(join(dir, "screen"), opts.screen ?? READY);
   writeFileSync(join(dir, "screen-after"), opts.screenAfterPaste ?? `${RULE}\n❯ pasted\n${RULE}\n`);
   writeFileSync(join(dir, "screen-enter"), opts.screenAfterEnter ?? opts.screen ?? READY);
+  // With screensAfterKeys, the n-th send-keys shows its n-th screen instead (the last one stays).
+  (opts.screensAfterKeys ?? []).forEach((sc, i) => writeFileSync(join(dir, `screen-key-${i + 1}`), sc));
+  const keyCount = join(dir, "keys");
   // display-message prints the pane's title from this file, so a test can change it mid-send (onLoad, onPaste).
   writeFileSync(join(dir, "title"), opts.title ?? "dev");
   // capture-pane shows `screen` until a paste, then `screen-after`.
-  writeFileSync(join(bin, "tmux"), `#!/bin/sh\necho "$@" >> '${log}'\ncase "$1" in\n  display-message) printf '10\\t${opts.inMode ? 1 : 0}\\t%s\\n' "$(cat '${join(dir, "title")}')" ;;\n  load-buffer) cat > '${join(dir, "pasted")}'; PROC='${proc}'; ${opts.onLoad ?? ":"} ;;\n  paste-buffer) cp '${join(dir, "screen-after")}' '${join(dir, "screen")}'; PROC='${proc}'; ${opts.onPaste ?? ":"} ;;\n  send-keys) cp '${join(dir, "screen-enter")}' '${join(dir, "screen")}' ;;\n  capture-pane) cat '${join(dir, "screen")}' ;;\nesac\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "tmux"), `#!/bin/sh\necho "$@" >> '${log}'\ncase "$1" in\n  display-message) printf '10\\t${opts.inMode ? 1 : 0}\\t%s\\n' "$(cat '${join(dir, "title")}')" ;;\n  load-buffer) cat > '${join(dir, "pasted")}'; PROC='${proc}'; ${opts.onLoad ?? ":"} ;;\n  paste-buffer) cp '${join(dir, "screen-after")}' '${join(dir, "screen")}'; PROC='${proc}'; ${opts.onPaste ?? ":"} ;;\n  send-keys) n=$(( $(cat '${keyCount}' 2>/dev/null || echo 0) + 1 )); echo $n > '${keyCount}'; if [ -f '${dir}/screen-key-'$n ]; then cp '${dir}/screen-key-'$n '${join(dir, "screen")}'; elif [ ${opts.screensAfterKeys ? 1 : 0} = 0 ]; then cp '${join(dir, "screen-enter")}' '${join(dir, "screen")}'; fi ;;\n  capture-pane) cat '${join(dir, "screen")}' ;;\nesac\n`, { mode: 0o755 });
   const run = (script: string, args: string[], stdin = "") => {
     const r = Bun.spawnSync(["python3", "-I", "-c", HARNESS, script, ...args], {
       stdin: Buffer.from(stdin), env: { FAKE_PROC: proc, PATH: `${bin}:/usr/bin:/bin` },
@@ -948,6 +990,34 @@ test.skipIf(!Bun.which("python3"))("MIRROR_SEND: an agent that exits during the 
   expect(atPaste.run(MIRROR_SEND, ["main", "20", "claude", "777", "claude", ""], "x").out.trim()).toBe('{"error": "not-submitted"}');
   expect(atPaste.tmuxLog()).not.toContain("send-keys");
 });
+
+// Claude Code 2.1.325's AskUserQuestion dialog, as the pane shows it (blank rows below: the pane is taller).
+const askScreen = (body: string) => `❯ ask me\n${RULE}\n←  ☐ Fruit  ☐ Snacks  ✔ Submit  →\n\n${body}\n${RULE}\n  4. Chat about this\n`
+  + "Enter to select · Tab/Arrow keys to navigate · Esc to cancel\n" + "\n".repeat(12);
+const FRUIT = (cursor: number, other = "Type something.") => askScreen(["Pick a fruit?", "", ...["1. Apple", "     A crisp apple", "2. Pear", `3. ${other}`]
+  .map((l) => (/^\d/.test(l) ? (l.startsWith(`${cursor}.`) ? `❯ ${l}` : `  ${l}`) : l))].join("\n"));
+const SNACKS = askScreen("Pick snacks?\n\n❯ 1. [ ] Chips\n  2. [ ] Nuts\n  3. [ ] Type something\n     Submit");
+const PLAN = (o: Record<string, unknown>) => JSON.stringify({ question: "Pick a fruit?", labels: ["Apple", "Pear"], multi: false, picks: [], text: null, review: false, ...o });
+const ARGS = ["main", "20", "claude,codex", "777", "claude", ""];
+const keysSent = (c: ReturnType<typeof fakeContainer>) => c.tmuxLog().split("\n").filter((l) => l.startsWith("send-keys")).map((l) => l.replace("send-keys -t =main: ", ""));
+
+test.skipIf(!Bun.which("python3"))("MIRROR_ANSWER picks the option, or types text once the cursor sits on Type something, and stops when the dialog left", () => {
+  const picked = fakeContainer({ status: "waiting", screen: FRUIT(1), screensAfterKeys: [SNACKS] });
+  expect(picked.run(MIRROR_ANSWER, ARGS, PLAN({ picks: [2] })).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(picked)).toEqual(["2"]);
+  const typed = fakeContainer({ status: "waiting", screen: FRUIT(1), screensAfterKeys: [FRUIT(3), FRUIT(3, "-N 3 cats"), SNACKS] });
+  expect(typed.run(MIRROR_ANSWER, ARGS, PLAN({ text: "-N 3 cats" })).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(typed)).toEqual(["3", "-l -- -N 3 cats", "Enter"]);
+  // Answered in the terminal right after the digit: the text and Enter would go into Claude's prompt, so they don't.
+  const gone = fakeContainer({ status: "waiting", screen: FRUIT(1), screensAfterKeys: [`⏺ ok\n${RULE}\n❯ \n${RULE}\n`] });
+  expect(gone.run(MIRROR_ANSWER, ARGS, PLAN({ text: "Mango" })).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(keysSent(gone)).toEqual(["3"]);
+  // Another question on screen, or the agent not waiting: nothing typed.
+  expect(fakeContainer({ status: "waiting", screen: SNACKS }).run(MIRROR_ANSWER, ARGS, PLAN({ picks: [1] })).out.trim()).toBe('{"error": "question-not-shown"}');
+  const busy = fakeContainer({ status: "busy", screen: FRUIT(1) });
+  expect(busy.run(MIRROR_ANSWER, ARGS, PLAN({ picks: [1] })).out.trim()).toBe('{"error": "question-not-shown"}');
+  expect(keysSent(busy)).toEqual([]);
+}, 20_000);
 
 // Codex 0.172's composer, as `tmux capture-pane -e` shows it (verified against the real TUI in tmux): a bold `›`, then
 // the dim placeholder when empty. Past prompts in the history carry a dim bold `›` on a background; a selection

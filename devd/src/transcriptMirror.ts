@@ -298,7 +298,7 @@ export const SEND_MESSAGES: Record<MirrorSendError, string> = {
   "not-submitted": "The message was typed into the terminal but not submitted (the terminal changed, or a popup or suggestion took the Enter); it may still be in the terminal's prompt. Check the terminal.",
 };
 
-const ANSWER_MESSAGES: Partial<Record<MirrorSendError | MirrorAnswerError, string>> = {
+export const ANSWER_MESSAGES: Partial<Record<MirrorSendError | MirrorAnswerError, string>> = {
   "request-not-open": "This question is no longer open, or its answer is already on its way to the terminal.",
   "question-not-shown": "The terminal isn't showing this question as asked (answered there already, or an option is ticked). Check the terminal.",
   "not-submitted": "The answer was typed into the terminal, but the question did not move on. Check the terminal.",
@@ -428,11 +428,14 @@ function closeOpenRun(cur: Cursor, pre: BridgeEvent[]): void {
   if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
 }
 
-/** A Claude transcript read again from its start (another inode, shorter, another head). */
+/** A Claude transcript read again from its start (another inode, shorter, another head). Its open questions stay
+ *  open: the same conversation still asks them, and the re-read meets their calls again (re-announcing them would be
+ *  dropped as such); Claude going idle expires them if their calls are gone. */
 function restartClaude(cur: Cursor, pre: BridgeEvent[]): Cursor {
-  closeOpenRun(cur, pre);
+  const questions = (cur.map as MapState).questions;
+  if (cur.map.openRun !== null) pre.push({ type: "run.completed", runId: cur.map.openRun, nativeThreadId: cur.sid ?? "", usage: null, costUsd: null });
   pre.push({ type: "bridge.notice", text: "The transcript was rewritten; it is read again from the start" });
-  return { ...cur, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null } };
+  return { ...cur, offset: 0, headLen: 0, headHash: "", map: { openRun: null, lastRun: null, ...(questions ? { questions } : {}) } };
 }
 
 export class TranscriptMirror {
@@ -750,7 +753,8 @@ export class TranscriptMirror {
     const waiting = pane.status === "waiting";
     const live = waiting ? this.d.live(id) : null;
     // A question the mirror opened is answered from its card in the chat (answer()), not only in the terminal.
-    const asks = waiting && this.stores.get(id)?.snapshot({ limit: 0 }).pending.some((p) => p.kind === "question") === true;
+    const row = waiting ? getSession(this.d.db, id) : null;
+    const asks = row !== null && !isMacSession(row) && this.stores.get(id)?.snapshot({ limit: 0 }).pending.some((p) => p.kind === "question") === true;
     return {
       state: "live", agent, conversationId: pane.sid, activity: pane.status,
       terminalPrompt: waiting ? { text: live?.status === "waiting" && live.reason ? live.reason : "The agent is waiting for an answer in the terminal." } : null,
@@ -1228,9 +1232,11 @@ export class TranscriptMirror {
       const call = requestId.slice(0, sep + 1);
       const index = (p: PendingRequest) => Number(p.requestId.slice(call.length));
       const asked = open.filter((p) => p.requestId.startsWith(call) && /^\d+$/.test(p.requestId.slice(call.length))).sort((a, b) => index(a) - index(b));
-      const next = asked.find((p) => !typed.has(p.requestId));
+      // The script answers only the question the dialog shows, so the order is the terminal's to keep (an earlier one
+      // may have been answered there). Two questions with the same text the screen cannot tell apart: those go in order.
+      const next = asked.find((p) => !typed.has(p.requestId) && p.prompt === req.prompt);
       if (next !== req) {
-        throw new MirrorSendRefused("answer-out-of-order", `The terminal asks these questions in order: answer “${next!.prompt}” first.`);
+        throw new MirrorSendRefused("answer-out-of-order", `The terminal asks these questions in order: answer the first “${req.prompt}” first.`);
       }
       const plan = answerPlan(req, answer, { index: asked.indexOf(req), count: asked.length });
       if (plan === "bad-request") throw new MirrorSendRefused("bad-request", "The answer has to be one line without control characters. Answer in the terminal for anything else.");

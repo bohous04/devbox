@@ -421,10 +421,21 @@ def dialog(plain):
         return None
     return plain[rules[-2] + 1:rules[-1]]
 
+def question(lines):
+    """The question the dialog's lines ask: what stands between its tab bar (several questions: "← ☐ A ☐ B ✔ Submit →",
+    one: "☐ A") and its first option, flattened."""
+    asked = []
+    for l in lines:
+        if OPTION.match(l):
+            break
+        if l.strip() and not (not asked and l.strip()[:1] in ("←", "☐", "☒")):
+            asked.append(l)
+    return flat(" ".join(asked))
+
 def shows(plain, plan):
     """None when the dialog asks plan's question with plan's options, none of them ticked; else the refusal."""
     lines = dialog(plain)
-    if lines is None or plan["question"] not in flat(" ".join(lines)):
+    if lines is None or question(lines) != flat(plan["question"]):
         return "question-not-shown"
     found = {}
     for l in lines:
@@ -461,7 +472,7 @@ def key(*args):
 
 def asks(plain):
     d = dialog(plain)
-    return d is not None and plan["question"] in flat(" ".join(d))
+    return d is not None and question(d) == flat(plan["question"])
 
 def options(plain):
     """The dialog's option rows as {number: (box, text, has the cursor)}; {} when it does not ask plan's question."""
