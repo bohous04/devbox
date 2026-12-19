@@ -62,16 +62,73 @@ final class MacScreenshotTests: XCTestCase {
     }
 
     /// The sidebar as a new window shows it (shelves shut), then with Working opened and its row selected. The inbox is
-    /// short, so the shelves must still sit at the bottom, right over the footer, not under the list's last row. Then a short window
-    /// with every shelf open: the shelves stop short of the list's room and scroll inside.
+    /// short, so the shelves must still sit at the bottom, right over the footer, not under the list's last row. Then a
+    /// short window from before one shelf opened at a time, with every shelf stored open: only Working opens, and its
+    /// rows stop short of the list's room and scroll inside under the headers.
     func testSidebarShelves() throws {
-        for look in ["light", "dark"] { try shoot(name: "sidebar-\(look)", look: look, thread: nil, inspect: Self.shelvesPinned()) }
+        for look in ["light", "dark"] { try shoot(name: "sidebar-\(look)", look: look, thread: nil, inspect: Self.shelvesPinned(headers: 3)) }
         MacSidebarLayout.debugOpenShelves = ["Working"]
         for look in ["light", "dark"] {
-            try shoot(name: "sidebar-working-open-\(look)", look: look, thread: "dev-lumen-app", inspect: Self.shelvesPinned())
+            // The fixture's usage bars under Working's rows take the block to its cap.
+            try shoot(name: "sidebar-working-open-\(look)", look: look, thread: "dev-lumen-app", inspect: Self.shelvesPinned(headers: 3, capped: true))
         }
         MacSidebarLayout.debugOpenShelves = ["Working", "Snoozed", "Settled"]
-        try shoot(name: "sidebar-short-window-light", look: "light", thread: nil, height: 420, inspect: Self.shelvesPinned(capped: true))
+        try shoot(name: "sidebar-short-window-light", look: "light", thread: nil, height: 420, inspect: { frame in
+            try Self.shelvesPinned(headers: 3, capped: true)(frame)
+            let shelves = try XCTUnwrap(Self.sidebarLists(in: frame).last)
+            let sessionRows = (0..<shelves.numberOfRows).filter { (40...60).contains(shelves.rect(ofRow: $0).height) }
+            XCTAssertEqual(sessionRows.count, 3, "Working's three rows: the other shelves stay shut")
+        })
+    }
+
+    /// Settled open with many rows, scrolled inside: the rows move under the strip of headers, which stays put over
+    /// them, so the shelves can be shut or switched while their rows are scrolled.
+    func testTheOpenShelfScrollsUnderItsHeaders() throws {
+        MacSidebarLayout.debugOpenShelves = ["Settled"]
+        for look in ["light", "dark"] {
+            try shoot(name: "sidebar-settled-scrolled-\(look)", look: look, thread: nil, width: 1100, height: 820, sidebarOnly: true,
+                      inspect: { frame in
+                let lists = Self.sidebarLists(in: frame)
+                let list = try XCTUnwrap(lists.first?.enclosingScrollView, "no main list")
+                let shelves = try XCTUnwrap(lists.last, "no shelves list")
+                let scroll = try XCTUnwrap(shelves.enclosingScrollView)
+                let window = try XCTUnwrap(frame.window)
+                XCTAssertGreaterThan(shelves.numberOfRows, 40, "Settled is open with its rows")
+                try Self.shelvesPinned(headers: 3, capped: true)(frame)
+                // The strip: from the top of the rows' list up to the bottom of the main list's room, in screen points.
+                let rows = scroll.convert(scroll.bounds, to: nil), room = list.convert(list.bounds, to: nil)
+                let strip = window.convertToScreen(NSRect(x: rows.minX, y: rows.maxY, width: rows.width,
+                                                          height: room.minY + list.contentInsets.bottom - rows.maxY))
+                func heads() -> [String: NSRect] {
+                    var found: [String: NSRect] = [:]
+                    for element in Self.accessibilityTree(frame) {
+                        guard element.accessibilityRole() == .button, let label = element.accessibilityLabel(),
+                              let shelf = ["Working", "Snoozed", "Settled"].first(where: { label.hasPrefix("\($0), ") }) else { continue }
+                        found[shelf] = element.accessibilityFrame()
+                    }
+                    return found
+                }
+                let before = heads()
+                XCTAssertEqual(before.keys.sorted(), ["Settled", "Snoozed", "Working"], "every header is there")
+                for (shelf, head) in before {
+                    XCTAssertTrue(strip.insetBy(dx: -1, dy: -1).contains(head), "\(shelf)'s header \(head) lies in the strip \(strip)")
+                }
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+                XCTAssertGreaterThan(scroll.contentView.bounds.minY, 600, "the rows scrolled")
+                XCTAssertEqual(heads(), before, "the headers stay put while the rows scroll")
+                try Self.shelvesPinned(headers: 3, capped: true)(frame)
+            }, prepare: { state in
+                guard let store = state.inbox, let base = store.items?.first(where: { $0.sessionId == "dev-acme-logo" }) else {
+                    return XCTFail("the fixture's settled row is missing")
+                }
+                store.items = (store.items ?? []) + (0..<60).map { i in
+                    InboxItem(sessionId: "dev-done-\(i)", runtime: base.runtime, title: "Settled task \(i)", project: base.project,
+                              repo: base.repo, agent: base.agent, branch: base.branch, attention: base.attention, lastText: nil, topic: nil)
+                }
+            })
+        }
     }
 
     /// Rows leaving the open shelves (here a search that keeps one settled row) shrink the shelves to what is left,
@@ -82,20 +139,21 @@ final class MacScreenshotTests: XCTestCase {
         MacSidebarLayout.debugOpenShelves = ["Settled"]
         for look in ["light", "dark"] {
             try shoot(name: "sidebar-shelves-shrunk-\(look)", look: look, thread: nil, width: 1100, height: 820, sidebarOnly: true) { frame in
-                let shelves = try XCTUnwrap(Self.sidebarLists(in: frame).last, "no shelves list")
+                let list = try XCTUnwrap(Self.sidebarLists(in: frame).first?.enclosingScrollView, "no main list")
                 let window = try XCTUnwrap(frame.window)
-                func height() -> CGFloat { shelves.enclosingScrollView?.frame.height ?? 0 }
+                // The shelves' block and the footer under it: the main list's bottom inset.
+                func height() -> CGFloat { list.contentInsets.bottom }
                 let open = height()
-                XCTAssertGreaterThan(open, MacSidebarLayout.estimatedContent(headers: 3, rows: 0) + 40, "Settled is open")
+                XCTAssertGreaterThan(open, MacSidebarLayout.estimatedContent(rows: 0) + 40, "Settled is open")
                 let search = try XCTUnwrap(Self.allViews(frame).first { ($0 as? NSTextField)?.placeholderString == "Search" }, "no search field")
                 window.makeFirstResponder(search)
                 let editor = try XCTUnwrap(window.firstResponder as? NSTextView, "the search field has no editor")
                 editor.insertText("footer logo", replacementRange: NSRange(location: NSNotFound, length: 0))
                 RunLoop.main.run(until: Date().addingTimeInterval(1.5))
                 XCTAssertLessThan(height(), open - 30, "the shelves shrank")
-                // As tall as what is left (Settled, its match and any note), not the open height: shelvesPinned
-                // checks the block against the list's own rows.
-                try Self.shelvesPinned()(frame)
+                // As tall as what is left (Settled's header and its match), not the open height: shelvesPinned
+                // checks the rows' list against its own rows.
+                try Self.shelvesPinned(headers: 1)(frame)
             }
         }
     }
@@ -159,22 +217,24 @@ final class MacScreenshotTests: XCTestCase {
         return views(in: view, named: "SwiftUIOutlineListView").compactMap { $0 as? NSTableView }.sorted { top($0) > top($1) }
     }
 
-    /// The main list spans the column under its insets; the shelves' list sits in its bottom inset with only the
-    /// footer under it, as tall as its rows (or, `capped`, shorter and scrolling), at most `shelfShare` of the sidebar,
-    /// and leaving the list at least `listMinimum` of visible room.
-    private static func shelvesPinned(capped: Bool = false) -> (NSView) throws -> Void { { frame in
+    /// The main list spans the column under its insets; the shelves sit in its bottom inset with only the footer under
+    /// them: the strip of `headers` headers, then the rows' list, as tall as its rows (or, `capped`, shorter and
+    /// scrolling). The block is at most `shelfShare` of the sidebar and leaves the list at least `listMinimum` of room.
+    private static func shelvesPinned(headers: Int, capped: Bool = false) -> (NSView) throws -> Void { { frame in
         let tables = sidebarLists(in: frame)
         XCTAssertEqual(tables.count, 2, "expected the main list and the shelves' list")
         guard tables.count == 2, let list = tables[0].enclosingScrollView, let shelves = tables[1].enclosingScrollView else { return }
         let (g, s) = (list.convert(list.bounds, to: nil), shelves.convert(shelves.bounds, to: nil))
-        XCTAssertEqual(s.maxY, g.minY + list.contentInsets.bottom, accuracy: 1, "the shelves sit right under the list's room")
+        let strip = g.minY + list.contentInsets.bottom - s.maxY
+        XCTAssertGreaterThanOrEqual(strip, CGFloat(headers) * 16, "the header strip sits right under the list's room, over the rows")
+        XCTAssertLessThanOrEqual(strip, CGFloat(headers) * 32 + 48, "nothing but the headers (and Settled's note) over the rows")
         XCTAssertGreaterThan(s.minY, g.minY + 20, "the footer is under the shelves")
         if capped {
-            XCTAssertLessThan(s.height, tables[1].frame.height - 1, "capped: the shelves scroll inside")
+            XCTAssertLessThan(s.height, tables[1].frame.height - 1, "capped: the rows scroll inside")
         } else {
-            XCTAssertEqual(s.height, tables[1].frame.height, accuracy: 1, "the shelves take their rows' height")
+            XCTAssertEqual(s.height, tables[1].frame.height, accuracy: 1, "the rows' list takes their height")
         }
-        XCTAssertLessThanOrEqual(s.height, g.height * MacSidebarLayout.shelfShare + 1)
+        XCTAssertLessThanOrEqual(strip + s.height, g.height * MacSidebarLayout.shelfShare + 1)
         XCTAssertGreaterThanOrEqual(g.height - list.contentInsets.top - list.contentInsets.bottom, MacSidebarLayout.listMinimum - 1,
                                     "the list keeps its room")
     } }
@@ -516,7 +576,8 @@ final class MacScreenshotTests: XCTestCase {
         }
         // Liquid Glass panes (the sidebar, toolbar platters) draw their content through the window server, so it is
         // missing from the layer render: each one is filled with the window background and its content drawn on top.
-        for glass in Self.views(in: frame, named: "NSGlassEffectView") {
+        // The sidebar's pane is a concentric glass view on macOS 26, with its content held the same way.
+        for glass in Self.views(in: frame, named: "NSGlassEffectView") + Self.views(in: frame, named: "NSContainerConcentricGlassEffectView") {
             guard let content = glass.subviews.first?.subviews.first else { continue }
             let rect = content.convert(content.bounds, to: frame)
             context.saveGState()
@@ -557,6 +618,11 @@ final class MacScreenshotTests: XCTestCase {
     }
 
     private static func allViews(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(allViews) }
+
+    /// The accessibility tree under `element`: SwiftUI's controls (a plain button among them) have no view of their own.
+    private static func accessibilityTree(_ element: NSAccessibilityProtocol) -> [NSAccessibilityProtocol] {
+        [element] + (element.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityProtocol }.flatMap(accessibilityTree)
+    }
 
     private static func views(in view: NSView, prefixed prefix: String) -> [NSView] {
         (String(describing: type(of: view)).hasPrefix(prefix) ? [view] : []) + view.subviews.flatMap { views(in: $0, prefixed: prefix) }

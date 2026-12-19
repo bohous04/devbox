@@ -39,6 +39,21 @@ final class MacSidebarDiagnosticsTests: XCTestCase {
         XCTAssertTrue(found { $0.scroll?.offset = -300 }.contains { $0.hasPrefix("scrolled to") }, "above the top")
     }
 
+    /// A short window keeps the shelves' headers whole past the share cap (MacSidebarLayout.shelfBlock): judged by the
+    /// same rule, that is no problem, and a block past the strip still is.
+    func testHeadersKeptWholeInAShortWindowAreNoProblem() {
+        // 400 pt column, 82 pt of tools and footer: the share cap is 180, the list's minimum leaves 198.
+        let short = MacSidebarDiagnostics.Geometry(sidebar: 400, tools: 36, footer: 46, shelf: 190, strip: 190, mainList: 128, window: 450)
+        XCTAssertEqual(MacSidebarDiagnostics.problems(short), [])
+        var unmeasured = short
+        unmeasured.strip = 0
+        XCTAssertTrue(MacSidebarDiagnostics.problems(unmeasured).contains { $0.hasPrefix("shelf 190 > cap 180") }, "no strip to keep")
+        var over = short
+        over.shelf = 199
+        over.mainList = 119
+        XCTAssertTrue(MacSidebarDiagnostics.problems(over).contains { $0.hasPrefix("shelf 199 > cap 190") }, "rows past the strip")
+    }
+
     /// The scroll geometry's bottom inset lags when only the shelves grew (the usage bars arriving late); the safe area
     /// AppKit insets by has the new height, so that alone is no problem, nor is a scroll position within the real end.
     func testAStaleScrollInsetWithAWholeSafeAreaIsNoProblem() {

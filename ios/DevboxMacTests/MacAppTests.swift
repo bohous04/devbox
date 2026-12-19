@@ -170,28 +170,42 @@ final class MacAppTests: XCTestCase {
     /// than its frame, so after a shelf closes (or rows leave it) the old measurement would hold the block at its open
     /// height, headers on top of empty room: the block goes back to the estimate, and measures itself again from there.
     func testShelvesShrinkWhenTheirRowsGo() {
-        let open = MacSidebarLayout.ShelfLayout(shelves: ["Working", "Settled"], rows: ["w1", "w2", "s1"])
-        let shut = MacSidebarLayout.ShelfLayout(shelves: ["Working", "Settled"], rows: [])
+        let open = MacSidebarLayout.ShelfLayout(rows: ["s1", "s2", "s3"])
+        let shut = MacSidebarLayout.ShelfLayout(rows: [])
         let measured = MacSidebarLayout.ShelfMeasure(layout: open, height: 230)
         XCTAssertEqual(MacSidebarLayout.shelfContent(measured: measured, layout: open), 230, "the rows it was measured with")
-        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: measured, layout: shut), MacSidebarLayout.estimatedContent(headers: 2, rows: 0),
-                       "closed: back to the two headers")
-        let fewer = MacSidebarLayout.ShelfLayout(shelves: ["Working", "Settled"], rows: ["w1", "s1"])
-        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: measured, layout: fewer), MacSidebarLayout.estimatedContent(headers: 2, rows: 2),
-                       "a row left a shelf")
-        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: nil, layout: open), MacSidebarLayout.estimatedContent(headers: 2, rows: 3),
+        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: measured, layout: shut), MacSidebarLayout.estimatedContent(rows: 0),
+                       "closed: back to no rows")
+        let fewer = MacSidebarLayout.ShelfLayout(rows: ["s1", "s3"])
+        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: measured, layout: fewer), MacSidebarLayout.estimatedContent(rows: 2),
+                       "a row left the shelf")
+        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: nil, layout: open), MacSidebarLayout.estimatedContent(rows: 3),
                        "not measured yet")
     }
 
     /// The usage bars under the shelves count in the estimate, all macOS 14 has (it cannot measure a list), so they are
     /// not cut off there; a change of the bars re-measures from it.
     func testTheUsageBarsCountInTheShelvesEstimate() {
-        let withBars = MacSidebarLayout.ShelfLayout(shelves: ["Settled"], rows: [], usageHeight: 98)
-        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: nil, layout: withBars),
-                       MacSidebarLayout.estimatedContent(headers: 1, rows: 0) + 98)
-        let measured = MacSidebarLayout.ShelfMeasure(layout: MacSidebarLayout.ShelfLayout(shelves: ["Settled"], rows: []), height: 60)
+        let withBars = MacSidebarLayout.ShelfLayout(rows: [], usageHeight: 98)
+        XCTAssertEqual(MacSidebarLayout.shelfContent(measured: nil, layout: withBars), MacSidebarLayout.estimatedContent(rows: 0) + 98)
+        let measured = MacSidebarLayout.ShelfMeasure(layout: MacSidebarLayout.ShelfLayout(rows: []), height: 60)
         XCTAssertEqual(MacSidebarLayout.shelfContent(measured: measured, layout: withBars),
-                       MacSidebarLayout.estimatedContent(headers: 1, rows: 0) + 98, "measured before the bars arrived")
+                       MacSidebarLayout.estimatedContent(rows: 0) + 98, "measured before the bars arrived")
+    }
+
+    /// The header strip keeps its height and the open shelf's rows give way under it: the block (strip and rows) grows
+    /// with the rows up to its cap, then only the rows' list is shorter, and scrolls.
+    func testTheHeadersStayAndTheRowsGiveWay() {
+        // 800 pt sidebar, 90 pt of tools and footer: the block's cap is 360.
+        XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 72, rows: 100, sidebar: 800, chrome: 90) == (172, 100), "under the cap")
+        XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 72, rows: 2_000, sidebar: 800, chrome: 90) == (360, 288), "capped: the rows scroll")
+        XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 72, rows: 0, sidebar: 800, chrome: 90) == (72, 0), "every shelf shut")
+        XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 72, rows: 400, sidebar: 150, chrome: 90) == (0, 0), "no room at all: no block")
+        // 220 pt sidebar: the share cap is 99, under the strip; the list keeps its 120 pt, and the strip its 100.
+        XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 100, rows: 400, sidebar: 220, chrome: 0) == (100, 0), "the headers stay whole")
+        // 400 pt sidebar: the share cap is 180; a 200 pt strip (headers and a note) gets the 190 the list leaves.
+        XCTAssertTrue(MacSidebarLayout.shelfBlock(strip: 200, rows: 50, sidebar: 400, chrome: 90) == (190, 0),
+                      "never into the list's minimum")
     }
 
     /// The pinned block is as tall as its content, up to 45 % of the sidebar; it scrolls inside beyond that.
@@ -209,11 +223,10 @@ final class MacAppTests: XCTestCase {
         XCTAssertEqual(MacSidebarLayout.shelfHeight(content: 400, sidebar: 150, chrome: 90), 0, "no room at all: no block")
     }
 
-    /// Before the list measures itself (and on macOS 14) its height comes from its headers and visible rows.
+    /// Before the rows' list measures itself (and on macOS 14) its height comes from its visible rows.
     func testPinnedBlockEstimateMatchesTheDrawnList() {
-        // The screenshot test's render: three shut shelves are 108 pt, with Working's one row open 158 pt.
-        XCTAssertEqual(MacSidebarLayout.estimatedContent(headers: 3, rows: 0), 108)
-        XCTAssertEqual(MacSidebarLayout.estimatedContent(headers: 3, rows: 1), 158)
+        XCTAssertEqual(MacSidebarLayout.estimatedContent(rows: 0), 36)
+        XCTAssertEqual(MacSidebarLayout.estimatedContent(rows: 1), 86)
     }
 
     func testFocusingAThreadLeavesTheDashboardOnlyInItsWindow() {

@@ -62,15 +62,13 @@ final class MacSidebarLayoutPropertyTests: XCTestCase {
         XCTAssertEqual(MacSidebarLayout.shelfHeight(content: 200, sidebar: 0, chrome: 0), 0, "before the first measurement")
     }
 
-    /// The estimate grows with headers and rows and is never below the list's own padding.
+    /// The estimate grows with the rows and is never below the list's own padding.
     func testEstimatedContentForAnyCount() {
-        for headers in [0, 1, 3, 1_000] {
-            for rows in [0, 1, 50, 5_000] {
-                let e = MacSidebarLayout.estimatedContent(headers: headers, rows: rows)
-                XCTAssertTrue(e.isFinite)
-                XCTAssertGreaterThanOrEqual(e, MacSidebarLayout.listPadding)
-                XCTAssertLessThan(MacSidebarLayout.estimatedContent(headers: headers, rows: rows), MacSidebarLayout.estimatedContent(headers: headers, rows: rows + 1))
-            }
+        for rows in [0, 1, 50, 5_000] {
+            let e = MacSidebarLayout.estimatedContent(rows: rows)
+            XCTAssertTrue(e.isFinite)
+            XCTAssertGreaterThanOrEqual(e, MacSidebarLayout.listPadding)
+            XCTAssertLessThan(e, MacSidebarLayout.estimatedContent(rows: rows + 1))
         }
     }
 
@@ -78,15 +76,60 @@ final class MacSidebarLayoutPropertyTests: XCTestCase {
     func testShelfContentTakesAMeasurementOnlyForItsOwnRows() {
         var rng = Seeded(state: 0x5EED_0002)
         for _ in 0..<5_000 {
-            let a = MacSidebarLayout.ShelfLayout(shelves: Array(["Working", "Snoozed", "Settled"].prefix(Int.random(in: 0...3, using: &rng))),
-                                                 rows: ids(&rng, max: 40))
-            let b = Bool.random(using: &rng) ? a : MacSidebarLayout.ShelfLayout(shelves: a.shelves, rows: ids(&rng, max: 40))
+            let a = MacSidebarLayout.ShelfLayout(rows: ids(&rng, max: 40))
+            let b = Bool.random(using: &rng) ? a : MacSidebarLayout.ShelfLayout(rows: ids(&rng, max: 40))
             let measured = Bool.random(using: &rng) ? MacSidebarLayout.ShelfMeasure(layout: a, height: size(&rng)) : nil
             let c = MacSidebarLayout.shelfContent(measured: measured, layout: b)
             if let measured, a == b {
                 XCTAssertTrue(c == measured.height || (c.isNaN && measured.height.isNaN))
             } else {
-                XCTAssertEqual(c, MacSidebarLayout.estimatedContent(headers: b.shelves.count, rows: b.rows.count))
+                XCTAssertEqual(c, MacSidebarLayout.estimatedContent(rows: b.rows.count))
+            }
+        }
+    }
+
+    /// The block is at least `shelfHeight` of the strip and the rows together, and more only to keep the strip whole,
+    /// never into the list's `listMinimum`; its rows' list is a size SwiftUI can lay out, never over the block, and
+    /// never over the rows' own height.
+    func testShelfBlockKeepsTheCapsAndGivesTheRowsWhatIsLeft() {
+        var rng = Seeded(state: 0x5EED_0007)
+        for _ in 0..<20_000 {
+            let strip = size(&rng), rows = size(&rng), sidebar = size(&rng), chrome = size(&rng)
+            let b = MacSidebarLayout.shelfBlock(strip: strip, rows: rows, sidebar: sidebar, chrome: chrome)
+            let input = "strip \(strip), rows \(rows), sidebar \(sidebar), chrome \(chrome) -> \(b)"
+            let capped = MacSidebarLayout.shelfHeight(content: strip + rows, sidebar: sidebar, chrome: chrome)
+            XCTAssertTrue(b.block.isFinite, input)
+            XCTAssertGreaterThanOrEqual(b.block, capped, input)
+            if b.block > capped {
+                XCTAssertTrue(strip.isFinite && sidebar.isFinite && chrome.isFinite, "kept for a strip of a real size. \(input)")
+                XCTAssertLessThanOrEqual(b.block, strip.rounded() + 0.5, input)
+                XCTAssertLessThanOrEqual(b.block, (sidebar - chrome - MacSidebarLayout.listMinimum).rounded() + 0.5, input)
+            }
+            XCTAssertTrue(b.rows.isFinite, input)
+            XCTAssertGreaterThanOrEqual(b.rows, 0, input)
+            XCTAssertLessThanOrEqual(b.rows, b.block, input)
+            if strip.isFinite, strip >= 0, rows.isFinite, rows >= 0 {
+                XCTAssertLessThanOrEqual(b.rows, rows + 1, input)
+            }
+        }
+    }
+
+    /// One shelf is open at a time: a window's stored flags read as the first shown shelf stored open (several from
+    /// an older window, too; one stored open but empty, so not shown, does not hide the next), and a header's click
+    /// opens its shelf in place of the open one, or shuts it.
+    func testOneShelfOpensAtATime() {
+        let shelves = ["Working", "Snoozed", "Settled"]
+        for shown in 0..<8 {
+            let among = shelves.indices.filter { shown & (1 << $0) != 0 }.map { shelves[$0] }
+            for bits in 0..<8 {
+                let stored = (0..<3).map { bits & (1 << $0) != 0 }
+                XCTAssertEqual(MacSidebarLayout.openShelf(among: among, working: stored[0], snoozed: stored[1], settled: stored[2]),
+                               shelves.indices.first { stored[$0] && among.contains(shelves[$0]) }.map { shelves[$0] }, "\(among) \(stored)")
+            }
+        }
+        for open in [nil] + shelves {
+            for shelf in shelves {
+                XCTAssertEqual(MacSidebarLayout.toggled(open, shelf), open == shelf ? nil : shelf, "\(String(describing: open)) \(shelf)")
             }
         }
     }
