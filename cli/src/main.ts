@@ -18,7 +18,7 @@ import { runLocal } from "./local";
 import { promptName, sessionManager } from "./manager";
 import { agentSwitchSummary, exitMenuOptions, type ExitAction } from "./manager-view";
 import { agentFlag, agentOptions, folderOptions, freshLabel, gistOutcome, gistScript, NEW_SOLO, projectOptions, repoOptions, runningSolosIn, shouldAskAgent, soloActionOptions, soloMenuOptions, stripAgentFlags } from "./picker";
-import { attachLoop, createStatusPanel, type RetryStatus, TERMINAL_RESET } from "./reconnect";
+import { attachHealth, attachLoop, createStatusPanel, type RetryStatus, TERMINAL_RESET } from "./reconnect";
 import { fileLastAttached, fileRecents, flattenTree, matchSessions, resolveQuery, sortByRecent, type Target } from "./resolve";
 import { newestRecoveryRecords, ownerAlive, recoveryLaunchConfig, safeTmuxSession, sameRecoveryServer, sameRecoveryTarget, terminalRecoveryStore, waitForSavedSession, warpPaneId } from "./recovery";
 import { detectedWarpGrokSupport } from "./warp";
@@ -764,7 +764,7 @@ async function runExitAware(deps: Deps, container: string, tmuxSession: string, 
       health: async () => {
         try {
           const live = (await deps.api.sessions({ timeoutMs: 10_000 })).find((x) => x.container === container);
-          return live ? (live.status === "running" ? "running" : "gone") : "gone";
+          return attachHealth(live);
         } catch { return "unknown"; }
       },
     });

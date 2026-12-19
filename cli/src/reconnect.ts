@@ -73,6 +73,16 @@ export interface RetryStatus {
   offlineSince: number;    // ms epoch of the first drop in this outage
 }
 
+export type AttachHealth = "running" | "ending" | "gone";
+
+// A settled (or ended) session keeps `status: "running"` while devd's end runs, and the end's backup stops the
+// container early, possibly many minutes before the row goes away: going by `status` alone, the loop kept
+// dialing a stopped container for that whole time. `ending` says no attach will ever succeed again.
+export function attachHealth(live: { status: string; ending?: boolean } | undefined): AttachHealth {
+  if (!live || live.status !== "running") return "gone";
+  return live.ending ? "ending" : "running";
+}
+
 export interface AttachLoopDeps {
   retryRemoteErrors?: boolean; // cold recovery: docker/tmux may be starting while the row is running
   argv: string[];
@@ -81,7 +91,7 @@ export interface AttachLoopDeps {
   label: string; // "shop/Ledger-App · main-2" for messages
   run: (argv: string[]) => Promise<number | RunResult>;
   sleep: (ms: number) => Promise<void>;
-  health: () => Promise<"running" | "gone" | "unknown">;
+  health: () => Promise<AttachHealth | "unknown">;
   out?: (line: string) => void;
   /** In-place offline panel (TTY). When set, retries update it instead of printing a line per attempt. */
   status?: (s: RetryStatus | null) => void;
@@ -131,6 +141,11 @@ export async function attachLoop(deps: AttachLoopDeps): Promise<number> {
     if (state === "gone") {
       status?.(null);
       out(`Session ${deps.label} is no longer running (container stopped).`);
+      return 0;
+    }
+    if (state === "ending") {
+      status?.(null);
+      out(`Session ${deps.label} is ending (settled or ended elsewhere).`);
       return 0;
     }
     // After a successful (long enough) connection that then dropped, the attempt

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { attachLoop, backoffMs, countdownBar, createStatusPanel, renderRetryPanel, dialFor, isConnectFailure, MAX_MISSING_SESSION, prettyError, renderRetryStatus, retryDecision, type RetryStatus, TERMINAL_RESET } from "../src/reconnect";
+import { attachLoop, attachHealth, backoffMs, countdownBar, createStatusPanel, renderRetryPanel, dialFor, isConnectFailure, MAX_MISSING_SESSION, prettyError, renderRetryStatus, retryDecision, type RetryStatus, TERMINAL_RESET } from "../src/reconnect";
 import { lastErrorLine } from "../src/attach";
 
 test("cold recovery retries missing Docker/tmux while desired session is running", async () => {
@@ -24,6 +24,23 @@ test("cold recovery does not resurrect deliberately stopped container", async ()
   expect(await attachLoop({ argv: [], label: "exact", retryRemoteErrors: true,
     run: async () => { calls++; return 125; }, health: async () => "gone", sleep: async () => {}, out: () => {} })).toBe(0);
   expect(calls).toBe(1);
+});
+
+test("a session settled or ended elsewhere stops the retries instead of waiting out its backup", async () => {
+  let calls = 0;
+  const lines: string[] = [];
+  expect(await attachLoop({ argv: [], label: "exact", retryRemoteErrors: true,
+    run: async () => { calls++; return 255; }, health: async () => "ending", sleep: async () => {}, out: (l) => lines.push(l) })).toBe(0);
+  expect(calls).toBe(1);
+  expect(lines.at(-1)).toContain("is ending");
+});
+
+test("attachHealth: an ending session is not one to reconnect to, though its row still says running", () => {
+  expect(attachHealth({ status: "running" })).toBe("running");
+  expect(attachHealth({ status: "running", ending: false })).toBe("running");
+  expect(attachHealth({ status: "running", ending: true })).toBe("ending");
+  expect(attachHealth({ status: "stopped" })).toBe("gone");
+  expect(attachHealth(undefined)).toBe("gone");
 });
 
 test("retryDecision: 0 = silent detach, 42 = exit menu, 255 = retry, other = error", () => {
