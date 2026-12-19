@@ -438,10 +438,16 @@ struct MacInboxSidebar: View {
                         MacGroupHead(label: shelf.label, count: shelf.count, open: filtering || shelf.label == open) {
                             toggle(shelf.label, in: pinned)
                         }
+                        #if DEBUG
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                            MacSidebarLayout.debugHeadFrames[shelf.label] = $0
+                        }
+                        #endif
                         if let note = shelf.note {
                             Text(note).font(Theme.F.meta).foregroundStyle(Theme.C.dangerText)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 4)
+                                // Wraps where the rows' text ends, as the header's count does.
+                                .padding(.top, 4).padding(.trailing, 14)
                         }
                     }
                 }
@@ -674,9 +680,10 @@ enum MacSidebarLayout {
     static let shelfShare: CGFloat = 0.45
     /// The height the scrolling list keeps at least, so what needs you stays in reach in a short window.
     static let listMinimum: CGFloat = 120
-    /// A sidebar list's two-line row and its own padding, as macOS draws them at the default sidebar size (measured
-    /// on the screenshot test's render).
-    static let rowHeight: CGFloat = 50, listPadding: CGFloat = 36
+    /// A sidebar list's two-line row and its own padding with the gap between its rows' section and the usage bars',
+    /// as macOS draws them at the default sidebar size (measured on the screenshot test's render). Without usage bars
+    /// the gap is not there and the estimate runs a few points tall.
+    static let rowHeight: CGFloat = 50, listPadding: CGFloat = 42
 
     /// Where ↑/↓ goes across the seam between the lists' visible rows: from the last row of the list down to the first
     /// shelf row, and back up. Nil elsewhere, where the list itself moves the selection.
@@ -770,6 +777,8 @@ enum MacSidebarLayout {
 
     #if DEBUG
     nonisolated(unsafe) static var debugOpenShelves: Set<String> = []
+    /// Where each shelf's header is drawn, for the screenshot test that scrolls the rows under them.
+    nonisolated(unsafe) static var debugHeadFrames: [String: CGRect] = [:]
     #endif
 }
 
