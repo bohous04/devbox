@@ -462,7 +462,10 @@ struct MacInboxSidebar: View {
                             // While searching, every shelf's matches under a heading of their own, in the strip's order.
                             ForEach(pinned, id: \.label) { shelf in
                                 if filtering {
-                                    Section { shelfRows(shelf, now: now) } header: { Text(shelf.label) }
+                                    Section { shelfRows(shelf, now: now) } header: {
+                                        // The strip's look, in its muted colour rather than the list's vibrant one.
+                                        Text(shelf.label).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.C.mutedForeground)
+                                    }
                                 } else if shelf.label == open {
                                     Section { shelfRows(shelf, now: now) }
                                 }
