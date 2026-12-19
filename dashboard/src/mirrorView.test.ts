@@ -2,10 +2,10 @@ import { expect, test } from "bun:test";
 import type { MirrorInfo } from "../../shared/mirror";
 import { ApiError } from "./api";
 import { activeTrigger, offeredTrigger } from "./composerTrigger";
-import { MIRROR_SEND_UNCONFIRMED, mirrorComposerProps, mirrorFieldOff, mirrorMacOffline, mirrorMessageText, mirrorNotice, mirrorSendLock, mirrorUnsupported, sendToMirror, type MirrorLock } from "./mirrorView";
+import { MIRROR_SEND_UNCONFIRMED, mirrorAttachmentUrl, mirrorComposerProps, mirrorImages, mirrorFieldOff, mirrorMacOffline, mirrorMessageText, mirrorNotice, mirrorSendLock, mirrorUnsupported, sendToMirror, type MirrorLock } from "./mirrorView";
 import { streamUrl } from "./useEventStream";
 
-const live: MirrorInfo = { state: "live", agent: "Claude Code", conversationId: "c", activity: "idle", terminalPrompt: null, sendBlock: null };
+const live: MirrorInfo = { state: "live", agent: "Claude Code", conversationId: "c", activity: "idle", terminalPrompt: null, sendBlock: null, queued: [], commands: null };
 
 test("a refused send becomes the composer's lock; other failures stay errors", () => {
   const draft = new ApiError("terminal-has-draft", 409, { error: "terminal-has-draft", message: "Text is already typed." });
@@ -75,7 +75,10 @@ test("a tmux session streams its mirror; a chat session the shared stream", () =
   expect(streamUrl(undefined, true, undefined)).toBe("/api/stream");
 });
 
-test("the mirror composer opens no / or @ menu but takes images; its placeholder is devd's reason when sending is off", () => {
+test("the mirror composer opens a live Claude's / menu, no @ menu, takes images; its placeholder is devd's reason when sending is off", () => {
+  const withCommands = mirrorComposerProps({ ...live, commands: [{ name: "review" }] });
+  const slash = activeTrigger("/rev", 4);
+  expect(offeredTrigger(slash, withCommands)).toEqual(slash);
   const props = mirrorComposerProps(live);
   for (const text of ["/", "/rev", "look at @src", "@"]) {
     const found = activeTrigger(text, text.length);
@@ -102,4 +105,13 @@ test("a mirror send with no answer (network failure) may have reached the termin
   const locks: (MirrorLock | null)[] = [];
   await expect(sendToMirror(() => Promise.reject(new TypeError("Failed to fetch")), (l) => locks.push(l))).rejects.toThrow(MIRROR_SEND_UNCONFIRMED);
   expect(locks).toEqual([]);
+});
+
+test("a message's images are its Attached image lines that name an upload, wherever they are", () => {
+  const a = "/Users/me/.devbox/sessions/dev-mac-x/inbox/37b17d5c-0fb8-4187-b0ae-f8b4d7f20ff2.png";
+  const b = "/inbox/s/73287655-6041-4d50-b142-10769595ae7c.jpg";
+  expect(mirrorImages(`look\n\nAttached image: ${a}\nAttached image: ${b}\nafter`)).toEqual({ text: "look\n\nafter", paths: [a, b] });
+  const other = "Attached image: /tmp/shot.png\nAttached image: /inbox/s/73287655-6041-4D50-B142-10769595AE7C.png";
+  expect(mirrorImages(other)).toEqual({ text: other, paths: [] });
+  expect(mirrorAttachmentUrl("dev-mac-x", a)).toBe("/api/sessions/dev-mac-x/mirror/attachments/37b17d5c-0fb8-4187-b0ae-f8b4d7f20ff2.png");
 });

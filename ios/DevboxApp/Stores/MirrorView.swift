@@ -21,9 +21,35 @@ enum MirrorView {
     static let sendUnconfirmed = "The message may have reached the terminal — check it before sending again."
 
     /// The text typed into the pane: the images, uploaded as a chat's are (a container path `/inbox/<id>/…` on the VPS, a path on the Mac for a Mac session),
-    /// follow as their paths, one per line, for the agent to read. A line may not start with `/`: devd refuses commands.
+    /// follow as their paths, one per line, for the agent to read. devd refuses a `/` command among other lines.
     static func messageText(_ text: String, imagePaths: [String]) -> String {
         imagePaths.isEmpty ? text : text + "\n\n" + imagePaths.map { "Attached image: \($0)" }.joined(separator: "\n")
+    }
+
+    /// The images a terminal message names (messageText's "Attached image: …" lines, wherever the agent's transcript
+    /// put them) and its text without those lines. Only a name devd gave an upload (shared/macHost.ts THREAD_IMAGE_NAME)
+    /// counts: devd serves no other (`/mirror/attachments/:name`).
+    static func images(in text: String) -> (text: String, paths: [String]) {
+        var paths: [String] = []
+        let kept = text.components(separatedBy: "\n").filter { line in
+            guard line.hasPrefix(imageLead) else { return true }
+            let path = String(line.dropFirst(imageLead.count)).trimmingCharacters(in: .whitespaces)
+            let name = path.split(separator: "/").last.map(String.init) ?? ""
+            guard isUploadName(name) else { return true }
+            paths.append(path)
+            return false
+        }
+        return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), paths)
+    }
+
+    private static let imageLead = "Attached image: "
+
+    /// `<lowercase uuid>.<png|jpg|webp|gif>`.
+    private static func isUploadName(_ name: String) -> Bool {
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2, ["png", "jpg", "webp", "gif"].contains(parts[1]) else { return false }
+        let base = String(parts[0])
+        return base.count == 36 && base == base.lowercased() && UUID(uuidString: base) != nil
     }
 
     /// Whether a send that failed may still have been typed into the pane: only a request cut off on the way (a

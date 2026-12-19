@@ -1,3 +1,4 @@
+import type { AgentCommand } from "./commands";
 import type { ThreadSnapshot } from "./thread";
 
 /** Why a message cannot go into the tmux pane right now (`POST /api/sessions/:id/mirror/messages` answers 409 with it,
@@ -28,6 +29,12 @@ export interface MirrorInfo {
   terminalPrompt: { text: string } | null;
   /** Why sending would be refused now; null = devd knows no reason (the send itself still checks the screen). */
   sendBlock: { code: MirrorSendError; message: string } | null;
+  /** Messages typed while the agent worked that are not in the conversation yet, oldest first: Claude's queue as its
+   *  transcript records it, then what devd typed that the transcript has not shown yet. Empty unless `live`. */
+  queued: string[];
+  /** The `/` commands a message to a live Claude may start with: Claude Code's own and the skills its transcript lists.
+   *  null for any other pane (Codex takes no command from the chat). */
+  commands: AgentCommand[] | null;
 }
 
 /** `GET /api/sessions/:id/mirror`. The snapshot has the chat thread's shape, so clients render it unchanged. */

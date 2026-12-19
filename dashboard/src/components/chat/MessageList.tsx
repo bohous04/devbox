@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { changesAnchor } from "../../changesView";
 import { attachmentUrl } from "../../imageView";
 import { endedAttachmentUrl, openRequestLabel } from "../../endedView";
+import { mirrorAttachmentUrl, mirrorImages } from "../../mirrorView";
 import { opensTurn, rowKey, runningTool, threadRows, toolsLabel, workLabel, workSummary, type ThreadRow, type ToolLabel } from "../../workGroups";
 import { Collapse } from "../primitives";
 import { Markdown } from "./Markdown";
@@ -16,6 +17,8 @@ import { ToolCall } from "./ToolCall";
 /** An ended session's transcript (endedView.ts) shows its images from the archive, has no changes card, and its open
  *  requests will never be answered. */
 const Transcript = createContext<string | null>(null);
+/** A tmux session's thread: a message names its images in its text (mirrorImages). */
+const Mirrored = createContext(false);
 
 function RequestItem({ item, pending, onAnswer }: { item: ThreadItem; pending: PendingRequest | undefined; onAnswer: (requestId: string, answer: string) => Promise<void> }) {
   const inTranscript = useContext(Transcript) !== null;
@@ -34,7 +37,8 @@ function RequestItem({ item, pending, onAnswer }: { item: ThreadItem; pending: P
 
 function Images({ sessionId, paths }: { sessionId: string; paths: string[] }) {
   const endedId = useContext(Transcript);
-  const url = (p: string) => (endedId !== null ? endedAttachmentUrl(endedId, p) : attachmentUrl(sessionId, p));
+  const mirrored = useContext(Mirrored);
+  const url = (p: string) => (endedId !== null ? endedAttachmentUrl(endedId, p) : mirrored ? mirrorAttachmentUrl(sessionId, p) : attachmentUrl(sessionId, p));
   return (
     <div className="mb-2 flex flex-wrap gap-1.5">
       {paths.map((p) => (
@@ -48,14 +52,31 @@ function Images({ sessionId, paths }: { sessionId: string; paths: string[] }) {
 
 /** The owner's message: a quiet bubble on the right of the reading column. */
 function UserMessage({ sessionId, item, queued }: { sessionId: string; item: ThreadItem; queued: boolean }) {
+  const mirrored = useContext(Mirrored);
+  const shown = mirrored ? mirrorImages(item.text) : { text: item.text, paths: item.attachments ?? [] };
   return (
     <div className="flex justify-end">
       <div className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md border border-border/70 bg-muted/70 px-3.5 py-2 text-[0.9375rem] leading-normal text-foreground sm:max-w-[80%] sm:px-4 sm:py-2.5 sm:leading-relaxed", queued && "opacity-60")}>
-        {item.attachments && <Images sessionId={sessionId} paths={item.attachments} />}
-        <ClampedText text={item.text} />
+        {shown.paths.length > 0 && <Images sessionId={sessionId} paths={shown.paths} />}
+        {shown.text !== "" && <ClampedText text={shown.text} />}
         {queued && <Badge variant="secondary" className="ml-2 align-middle">queued</Badge>}
       </div>
     </div>
+  );
+}
+
+/** Messages typed into the terminal's agent while it worked, not in its conversation yet (MirrorInfo.queued). */
+export function QueuedMessages({ sessionId, texts }: { sessionId: string; texts: string[] }) {
+  if (texts.length === 0) return null;
+  return (
+    // devd's copy carries the image lines it typed: shown as the images, as in the thread.
+    <Mirrored.Provider value={true}>
+    <div className="mt-4 space-y-3 sm:mt-5">
+      {texts.map((text, i) => (
+        <UserMessage key={`${i}:${text}`} sessionId={sessionId} item={{ seq: 0, runId: null, itemId: null, kind: "user", text, ts: 0 }} queued />
+      ))}
+    </div>
+    </Mirrored.Provider>
   );
 }
 
@@ -229,9 +250,11 @@ function ToolsGroup({ row }: { row: ToolsRow }) {
 /** The thread: user and assistant messages, tool calls (folded: a finished run's under one line, a working run's by
  *  stretch), requests (open ones as a form) and notices. */
 
-export function MessageList({ sessionId, endedId = null, items, partialRun = null, runs, pending, queued, critic, onAnswer, onLayout }: {
+export function MessageList({ sessionId, endedId = null, mirrored = false, items, partialRun = null, runs, pending, queued, critic, onAnswer, onLayout }: {
   /** For the user's images (attachmentUrl). */
   sessionId: string;
+  /** A tmux session's thread (the terminal's transcript): its messages name their images in the text. */
+  mirrored?: boolean;
   /** The thread is this ended session's read-only transcript: images from its archive, no changes card (the session
    *  id may belong to a later session by now). */
   endedId?: string | null;
@@ -255,6 +278,7 @@ export function MessageList({ sessionId, endedId = null, items, partialRun = nul
   const failed = new Set(runs.filter((r) => r.status === "failed").map((r) => r.runId));
   return (
     <Transcript.Provider value={endedId}>
+    <Mirrored.Provider value={mirrored}>
     <ol className="flex flex-col gap-4 sm:gap-5" aria-label="Conversation">
       {rows.map((row, i) => {
         // data-row-key: what OlderItems keeps in place while older items go in above.
@@ -320,6 +344,7 @@ export function MessageList({ sessionId, endedId = null, items, partialRun = nul
         );
       })}
     </ol>
+    </Mirrored.Provider>
     </Transcript.Provider>
   );
 }

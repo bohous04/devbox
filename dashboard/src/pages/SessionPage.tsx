@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, ApiError } from "../api";
 import { Composer } from "../components/chat/Composer";
-import { MessageList } from "../components/chat/MessageList";
+import { MessageList, QueuedMessages } from "../components/chat/MessageList";
 import { OlderItems } from "../components/chat/OlderItems";
 import { Switchers } from "../components/chat/Switchers";
 import { EmptyState, RowsSkeleton } from "../components/primitives";
@@ -307,8 +307,10 @@ function ChatPage({ id }: { id: string }) {
               ? <EmptyState title="No messages yet" hint={mirrored ? "The agent's conversation in the terminal shows up here." : "Write the first message below."} />
               : <>
                 <OlderItems firstSeq={thread.items[0]?.seq} more={more} load={loadOlder} />
-                <MessageList sessionId={id} items={view!.items} partialRun={view!.partialRun} runs={thread.runs} pending={thread.pending} queued={queuedRunIds(thread)} critic={criticRunIds(thread)} onAnswer={(rid, a) => mirrored ? api.answerMirrorRequest(id, rid, a).then(() => {}) : api.answerRequest(id, rid, a)} onLayout={pinEnd} />
+                <MessageList sessionId={id} mirrored={mirrored} items={view!.items} partialRun={view!.partialRun} runs={thread.runs} pending={thread.pending} queued={queuedRunIds(thread)} critic={criticRunIds(thread)} onAnswer={(rid, a) => mirrored ? api.answerMirrorRequest(id, rid, a).then(() => {}) : api.answerRequest(id, rid, a)} onLayout={pinEnd} />
               </>}
+            {/* An older devd sends no queue. */}
+            <QueuedMessages sessionId={id} texts={mirror?.queued ?? []} />
             {working && (
               <p role="status" className="mt-4 flex items-center gap-1.5 text-sm text-muted-foreground sm:mt-5">
                 <Loader2 className="size-3.5 flex-none animate-spin" aria-hidden="true" />Working…

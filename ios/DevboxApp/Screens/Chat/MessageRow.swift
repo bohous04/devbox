@@ -12,6 +12,8 @@ struct MessageRow: View, Equatable {
     let onAnswer: (String, String) async throws -> Void
     /// An ended session's transcript: its images come from the archive (the session id may be a later session's).
     var endedId: String? = nil
+    /// A tmux session's thread: a message names its images in its text (MirrorView.images), served by the mirror.
+    var mirrored = false
 
     private var item: ThreadItem { row.item }
     private var pending: PendingRequest? { row.pending }
@@ -20,7 +22,9 @@ struct MessageRow: View, Equatable {
     /// The notice is its run's failure (run.failed), not devd's or the bridge's own.
     private var failedRun: Bool { row.failedRun }
 
-    static func == (a: MessageRow, b: MessageRow) -> Bool { a.row == b.row && a.sessionId == b.sessionId && a.endedId == b.endedId }
+    static func == (a: MessageRow, b: MessageRow) -> Bool {
+        a.row == b.row && a.sessionId == b.sessionId && a.endedId == b.endedId && a.mirrored == b.mirrored
+    }
 
     var body: some View {
         switch item.kind {
@@ -76,17 +80,19 @@ struct MessageRow: View, Equatable {
             Spacer(minLength: 48)
             VStack(alignment: .leading, spacing: 6) {
                 if critic { Badge("from the critic", variant: .secondary) }
-                if let paths = item.attachments {
+                let shown = mirrored ? MirrorView.images(in: item.text) : (text: item.text, paths: item.attachments ?? [])
+                if !shown.paths.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(paths, id: \.self) { p in
+                            ForEach(shown.paths, id: \.self) { p in
                                 AttachmentThumbnail(path: endedId.map { ImagePrep.endedAttachmentPath(endedId: $0, path: p) }
-                                                        ?? ImagePrep.attachmentPath(sessionId: sessionId, path: p), client: client)
+                                                        ?? (mirrored ? ImagePrep.mirrorAttachmentPath(sessionId: sessionId, path: p)
+                                                                     : ImagePrep.attachmentPath(sessionId: sessionId, path: p)), client: client)
                             }
                         }
                     }
                 }
-                ClampedText(text: item.text)
+                if !shown.text.isEmpty { ClampedText(text: shown.text) }
                 if queued { Badge("queued", variant: .secondary) }
             }
             .padding(.horizontal, 14).padding(.vertical, 10)

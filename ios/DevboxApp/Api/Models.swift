@@ -1200,6 +1200,12 @@ struct MirrorInfo: Decodable, Equatable {
     let terminalPrompt: TerminalPrompt?
     /// Why sending would be refused now (Codex: whenever its terminal title does not name the mirrored thread); nil = devd knows no reason.
     let sendBlock: SendBlock?
+    /// Messages typed while the agent worked that are not in its conversation yet, oldest first; nil from a devd that
+    /// predates it.
+    var queued: [String]? = nil
+    /// A live Claude's `/` commands (its own and the skills its transcript lists); nil for any other pane and from a
+    /// devd that predates them.
+    var commands: [AgentCommand]? = nil
 }
 
 /// `GET /api/sessions/:id/mirror`: the mirror's thread, in the chat thread's shape, and the pane's info.
