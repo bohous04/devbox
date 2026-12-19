@@ -165,7 +165,7 @@ struct MacInboxSidebar: View {
     /// The dashboard's AI limits page, from the usage bars.
     let openLimits: () -> Void
     @EnvironmentObject private var state: MacAppState
-    /// The shelves' open state, kept per window; they start shut.
+    /// The shelves' open state, kept per window; they start shut, and one opens at a time (`openShelf`).
     @SceneStorage("macShelfWorkingOpen") private var workingOpen = MacSidebarLayout.startsOpen("Working")
     @SceneStorage("macShelfSnoozedOpen") private var snoozedOpen = MacSidebarLayout.startsOpen("Snoozed")
     @SceneStorage("macShelfSettledOpen") private var settledOpen = MacSidebarLayout.startsOpen("Settled")
@@ -180,8 +180,10 @@ struct MacInboxSidebar: View {
     /// The tools' and the footer's heights: the shelves leave the list room under the one and over the other.
     @State private var toolsHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
-    /// The pinned shelves' list height with the rows it was measured with (macOS 15+); see `shelfContent`.
+    /// The pinned shelves' rows' list height with the rows it was measured with (macOS 15+); see `shelfContent`.
     @State private var shelfMeasure: MacSidebarLayout.ShelfMeasure?
+    /// The shelves' header strip's height, over their rows.
+    @State private var stripHeight: CGFloat = 0
     /// Which of the two lists has the keyboard, so ↑/↓ can carry it across their seam.
     @FocusState private var focusedList: MacSidebarLayout.Part?
     /// Key, active or inactive: a tmux session in a window that becomes key again is being looked at.
@@ -412,44 +414,85 @@ struct MacInboxSidebar: View {
     }
 
     /// The shelves, pinned under the list and over the footer, under a rule: what runs on its own, and
-    /// what was put aside. A list of their own, sharing the selection, as tall as its rows up to `shelfShare` of the
-    /// sidebar and scrolling inside beyond that. Each account's weekly usage is its last section: inside the list, the
-    /// bars count in its measured height and scroll with it, instead of growing the footer after the main list has
-    /// taken its insets. Nothing, rule included, while every shelf is empty and no account is known.
+    /// what was put aside. Their headers are a fixed strip, so they stay in view; under it a list of their own, sharing
+    /// the selection, shows the open shelf's rows (while searching, every shelf's matches), as tall as its rows until
+    /// the block reaches `shelfShare` of the sidebar and scrolling inside beyond that. Each account's weekly usage is
+    /// the list's last section: inside the list, the bars count in its measured height and scroll with it, instead of
+    /// growing the footer after the main list has taken its insets; with every shelf shut they sit right under the
+    /// strip. Nothing, rule included, while every shelf is empty and no account is known.
     @ViewBuilder
     private func shelves(_ pinned: [InboxView.Shelf], now: Int, seam: (list: [String], shelves: [String])) -> some View {
         let usageHeight = UsageBarsBlock.height(rows: usage.rows(now: now), stale: usage.stale)
         if !pinned.isEmpty || usageHeight > 0 {
-            let layout = MacSidebarLayout.ShelfLayout(shelves: pinned.map(\.label), rows: seam.shelves, usageHeight: usageHeight)
-            ScrollViewReader { proxy in
-                List(selection: $selection) {
-                    ForEach(pinned, id: \.label) { group($0, now: now) }
-                    if usageHeight > 0 {
-                        Section {
-                            // Insets of its own, so the row is as tall as the block says (the estimate counts on it).
-                            UsageBarsBlock(store: usage, now: now, open: openLimits)
-                                .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
-                                .selectionDisabled()
+            let layout = MacSidebarLayout.ShelfLayout(rows: seam.shelves, usageHeight: usageHeight)
+            let listed = !seam.shelves.isEmpty || usageHeight > 0
+            let size = MacSidebarLayout.shelfBlock(strip: stripHeight,
+                                                   rows: listed ? MacSidebarLayout.shelfContent(measured: shelfMeasure, layout: layout) : 0,
+                                                   sidebar: sidebarHeight, chrome: toolsHeight + footerHeight)
+            VStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    ForEach(pinned, id: \.label) { shelf in
+                        MacGroupHead(label: shelf.label, count: shelf.count, open: shows(shelf)) { toggle(shelf.label) }
+                        if let note = shelf.note {
+                            Text(note).font(Theme.F.meta).foregroundStyle(Theme.C.dangerText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 4)
                         }
                     }
                 }
-                .listStyle(.sidebar)
-                .focused($focusedList, equals: .shelves)
-                .onKeyPress(.upArrow) { cross(down: false, seam) }
-                .onChange(of: focusedList) { _, part in reveal(in: part, .shelves, proxy) }
+                // The chevron where the rows' titles start, the count where they end (MacGroupHead's own trailing inset).
+                .padding(.leading, 14).padding(.trailing, 2).padding(.bottom, pinned.isEmpty ? 0 : 6)
+                // Its own height whatever the block is given: the rows under it give way, not the headers.
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stripHeight = $0 }
+                if listed {
+                    ScrollViewReader { proxy in
+                        List(selection: $selection) {
+                            // A section per shelf: while searching, each shelf's matches keep apart in the strip's order.
+                            ForEach(pinned, id: \.label) { shelf in
+                                if shows(shelf) {
+                                    Section {
+                                        ForEach(shelf.rows) { r in
+                                            switch r {
+                                            case .session(let item): row(item, now: now, preview: shelf.preview, inList: false)
+                                            case .ended(let e): endedRow(e, now: now)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if usageHeight > 0 {
+                                Section {
+                                    // Insets of its own, so the row is as tall as the block says (the estimate counts on it).
+                                    UsageBarsBlock(store: usage, now: now, open: openLimits)
+                                        .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
+                                        .selectionDisabled()
+                                }
+                            }
+                        }
+                        .listStyle(.sidebar)
+                        .focused($focusedList, equals: .shelves)
+                        .onKeyPress(.upArrow) { cross(down: false, seam) }
+                        .onChange(of: focusedList) { _, part in reveal(in: part, .shelves, proxy) }
+                    }
+                    .scrollContentBackground(.hidden)
+                    .modifier(MacListContentHeight { shelfMeasure = MacSidebarLayout.ShelfMeasure(layout: layout, height: $0) })
+                    // Measured afresh when the list comes back, not sized by the rows it had before.
+                    .onDisappear { shelfMeasure = nil }
+                    .frame(height: size.rows)
+                    .overlay(alignment: .top) { rule }
+                }
             }
-            .scrollContentBackground(.hidden)
-            .modifier(MacListContentHeight { shelfMeasure = MacSidebarLayout.ShelfMeasure(layout: layout, height: $0) })
-            // Measured afresh when shelves come back, not sized by the rows they had before.
-            .onDisappear { shelfMeasure = nil; diagnostics?.geometry.shelf = 0 }
+            .frame(height: size.block, alignment: .top)
+            .clipped()
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { diagnostics?.geometry.shelf = $0 }
-            .frame(height: MacSidebarLayout.shelfHeight(content: MacSidebarLayout.shelfContent(measured: shelfMeasure, layout: layout),
-                                                        sidebar: sidebarHeight,
-                                                        chrome: toolsHeight + footerHeight))
+            .onDisappear { diagnostics?.geometry.shelf = 0 }
             .background(MacTone.sidebar)
-            .overlay(alignment: .top) { Rectangle().fill(Theme.C.border).frame(height: 1 / 3).accessibilityHidden(true) }
+            .overlay(alignment: .top) { rule }
         }
     }
+
+    private var rule: some View { Rectangle().fill(Theme.C.border).frame(height: 1 / 3).accessibilityHidden(true) }
 
     /// Moves the selection and the keyboard to the other list when ↑/↓ reaches the seam; elsewhere the list moves it.
     private func cross(down: Bool, _ seam: (list: [String], shelves: [String])) -> KeyPress.Result {
@@ -471,29 +514,13 @@ struct MacInboxSidebar: View {
     /// The search filters the rows (MacSidebarLayout.filters); a blank one shows the sidebar as it is.
     private var filtering: Bool { MacSidebarLayout.filters(query) }
 
-    /// The rows a shelf shows: none while shut (it is open while searching, so every match shows).
+    /// The rows a shelf shows: none while shut (while searching every shelf shows its matches).
     private func visibleRows(_ group: InboxView.Shelf) -> [InboxView.ShelfRow] {
-        isOpen(group.label) || filtering ? group.rows : []
+        shows(group) ? group.rows : []
     }
 
-    /// A shelf as a disclosure group (MacSidebarLayout leaves out the empty ones); open while searching.
-    private func group(_ group: InboxView.Shelf, now: Int) -> some View {
-        Section {
-            if let note = group.note {
-                Text(note).font(Theme.F.meta).foregroundStyle(Theme.C.dangerText).selectionDisabled()
-            }
-            if isOpen(group.label) || filtering {
-                ForEach(group.rows) { r in
-                    switch r {
-                    case .session(let item): row(item, now: now, preview: group.preview, inList: false)
-                    case .ended(let e): endedRow(e, now: now)
-                    }
-                }
-            }
-        } header: {
-            MacGroupHead(label: group.label, count: group.count, open: isOpen(group.label) || filtering) { toggle(group.label) }
-        }
-    }
+    /// Whether a shelf's rows show under the strip: the open one, or every one while searching.
+    private func shows(_ shelf: InboxView.Shelf) -> Bool { shelf.label == openShelf || filtering }
 
     /// An ended session's transcript (Settled only): it opens read-only in the detail and only hides.
     private func endedRow(_ e: EndedSession, now: Int) -> some View {
@@ -510,21 +537,18 @@ struct MacInboxSidebar: View {
             }
     }
 
-    private func isOpen(_ shelf: String) -> Bool {
-        switch shelf {
-        case "Working": return workingOpen
-        case "Snoozed": return snoozedOpen
-        default: return settledOpen
-        }
+    /// The one open shelf (MacSidebarLayout.openShelf); nil while all are shut.
+    private var openShelf: String? {
+        MacSidebarLayout.openShelf(working: workingOpen, snoozed: snoozedOpen, settled: settledOpen)
     }
 
+    /// Opens `shelf` and shuts the others, or shuts it when it is the open one.
     private func toggle(_ shelf: String) {
-        diagnostics?.record("\(isOpen(shelf) ? "shut" : "open") \(shelf)")
-        switch shelf {
-        case "Working": workingOpen.toggle()
-        case "Snoozed": snoozedOpen.toggle()
-        default: settledOpen.toggle()
-        }
+        let open = MacSidebarLayout.toggled(openShelf, shelf)
+        diagnostics?.record("\(open == shelf ? "open" : "shut") \(shelf)")
+        workingOpen = open == "Working"
+        snoozedOpen = open == "Snoozed"
+        settledOpen = open == "Settled"
     }
 
     /// `inList`: a row of the one list, which settles from its ✓ and says what it asks; `preview` for a shelf's rows.
@@ -618,8 +642,8 @@ struct MacSettleFollow {
     }
 }
 
-/// One list of what is not on a shelf scrolls; the shelves under it stay shut until opened and are pinned to the
-/// bottom of the sidebar, over the footer.
+/// One list of what is not on a shelf scrolls; the shelves under it stay shut until opened, one at a time, and are
+/// pinned to the bottom of the sidebar, over the footer.
 enum MacSidebarLayout {
     /// The sidebar's two lists.
     enum Part { case list, shelves }
@@ -628,9 +652,9 @@ enum MacSidebarLayout {
     static let shelfShare: CGFloat = 0.45
     /// The height the scrolling list keeps at least, so what needs you stays in reach in a short window.
     static let listMinimum: CGFloat = 120
-    /// A sidebar list's group header, its two-line row and its own padding, as macOS draws them at the default
-    /// sidebar size (measured on the screenshot test's render).
-    static let headerHeight: CGFloat = 24, rowHeight: CGFloat = 50, listPadding: CGFloat = 36
+    /// A sidebar list's two-line row and its own padding, as macOS draws them at the default sidebar size (measured
+    /// on the screenshot test's render).
+    static let rowHeight: CGFloat = 50, listPadding: CGFloat = 36
 
     /// Where ↑/↓ goes across the seam between the lists' visible rows: from the last row of the list down to the first
     /// shelf row, and back up. Nil elsewhere, where the list itself moves the selection.
@@ -649,9 +673,25 @@ enum MacSidebarLayout {
         return before[(i + 1)...].first(where: shown.contains) ?? before[..<i].last(where: shown.contains)
     }
 
-    /// What the shelves' list shows: which shelves, and which of their rows (none of a shut one).
+    /// The one open shelf from the window's stored flags: the first in the shelves' order. A window from before one
+    /// shelf opened at a time may have stored several; it shows the first of them, and the next toggle stores one.
+    static func openShelf(working: Bool, snoozed: Bool, settled: Bool) -> String? {
+        working ? "Working" : snoozed ? "Snoozed" : settled ? "Settled" : nil
+    }
+
+    /// The open shelf after a click on `shelf`'s header: the open one shuts, any other opens in its place.
+    static func toggled(_ open: String?, _ shelf: String) -> String? { open == shelf ? nil : shelf }
+
+    /// The shelves block's height and, within it, its rows' list's: the header strip on top as tall as it is, the
+    /// rows under it. The block is as tall as both up to `shelfHeight`'s caps, and the rows give way first, so the
+    /// headers stay in view while the rows scroll under them.
+    static func shelfBlock(strip: CGFloat, rows: CGFloat, sidebar: CGFloat, chrome: CGFloat) -> (block: CGFloat, rows: CGFloat) {
+        let block = shelfHeight(content: strip + rows, sidebar: sidebar, chrome: chrome)
+        return (block, strip.isFinite ? max(0, block - max(0, strip.rounded())) : 0)
+    }
+
+    /// What the shelves' rows' list shows: which rows (none of a shut shelf), and the usage bars under them.
     struct ShelfLayout: Equatable {
-        let shelves: [String]
         let rows: [String]
         /// The usage bars' block under the shelves (UsageBarsBlock.height, 0 without it): counted in the estimate,
         /// which is all macOS 14 has, and a change re-measures the list from it.
@@ -664,19 +704,19 @@ enum MacSidebarLayout {
         let height: CGFloat
     }
 
-    /// The shelves' content height: as measured, while it shows the rows it was measured with; else the estimate.
+    /// The rows' list's content height: as measured, while it shows the rows it was measured with; else the estimate.
     /// A scroll view's content is never shorter than its frame, so a measurement cannot shrink the block: after a
     /// shelf closed it still read the open height, and the block stayed tall with its headers over empty room. From
     /// the estimate the list measures itself again, and grows if its rows are taller than estimated.
     static func shelfContent(measured: ShelfMeasure?, layout: ShelfLayout) -> CGFloat {
         if let measured, measured.layout == layout { return measured.height }
-        return estimatedContent(headers: layout.shelves.count, rows: layout.rows.count) + layout.usageHeight
+        return estimatedContent(rows: layout.rows.count) + layout.usageHeight
     }
 
-    /// The shelves' list height from its headers and visible rows, for before it has measured itself (its first
-    /// layout or new rows) and for macOS 14, which cannot measure a list. Off only at a non-default sidebar size.
-    static func estimatedContent(headers: Int, rows: Int) -> CGFloat {
-        CGFloat(headers) * headerHeight + CGFloat(rows) * rowHeight + listPadding
+    /// The rows' list height from its visible rows, for before it has measured itself (its first layout or new rows)
+    /// and for macOS 14, which cannot measure a list. Off only at a non-default sidebar size.
+    static func estimatedContent(rows: Int) -> CGFloat {
+        CGFloat(rows) * rowHeight + listPadding
     }
 
     /// The pinned shelves' height: their content, up to `shelfShare` of the sidebar and never into the room the
@@ -757,7 +797,7 @@ private struct MacGroupHead: View {
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(Theme.C.mutedForeground)
             .padding(.top, 10)
-            // A section header runs wider than the rows; the inset ends the count where the rows' text ends.
+            // The strip runs wider than the rows; the inset ends the count where the rows' text ends.
             .padding(.trailing, 14)
             .contentShape(Rectangle())
         }
