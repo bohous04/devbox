@@ -223,10 +223,11 @@ final class MacAppTests: XCTestCase {
         XCTAssertEqual(MacSidebarLayout.shelfHeight(content: 400, sidebar: 150, chrome: 90), 0, "no room at all: no block")
     }
 
-    /// Before the rows' list measures itself (and on macOS 14) its height comes from its visible rows.
+    /// Before the rows' list measures itself (and on macOS 14) its height comes from its visible rows; the screenshot
+    /// test checks it against the drawn list (Working's three rows and the usage bars, 343 pt with 150 pt of bars).
     func testPinnedBlockEstimateMatchesTheDrawnList() {
-        XCTAssertEqual(MacSidebarLayout.estimatedContent(rows: 0), 36)
-        XCTAssertEqual(MacSidebarLayout.estimatedContent(rows: 1), 86)
+        XCTAssertEqual(MacSidebarLayout.estimatedContent(rows: 0), 42)
+        XCTAssertEqual(MacSidebarLayout.estimatedContent(rows: 3), 192)
     }
 
     func testFocusingAThreadLeavesTheDashboardOnlyInItsWindow() {

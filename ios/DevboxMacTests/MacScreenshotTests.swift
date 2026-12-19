@@ -28,6 +28,7 @@ final class MacScreenshotTests: XCTestCase {
         MacInboxRow.debugHovered = nil
         MacInboxRow.debugEmphasized = nil
         MacSidebarLayout.debugOpenShelves = []
+        MacSidebarLayout.debugHeadFrames = [:]
     }
 
     /// The sidebar alone as one list (T3 Code's model): marks only where there is something to say, a hovered row's ✓
@@ -69,8 +70,18 @@ final class MacScreenshotTests: XCTestCase {
         for look in ["light", "dark"] { try shoot(name: "sidebar-\(look)", look: look, thread: nil, inspect: Self.shelvesPinned(headers: 3)) }
         MacSidebarLayout.debugOpenShelves = ["Working"]
         for look in ["light", "dark"] {
-            // The fixture's usage bars under Working's rows take the block to its cap.
-            try shoot(name: "sidebar-working-open-\(look)", look: look, thread: "dev-lumen-app", inspect: Self.shelvesPinned(headers: 3, capped: true))
+            // The fixture's usage bars under Working's rows take the block to its cap. The rows' list is drawn as
+            // tall as the estimate says, all macOS 14 has (MacSidebarLayout.estimatedContent).
+            var usageHeight: CGFloat = 0
+            try shoot(name: "sidebar-working-open-\(look)", look: look, thread: "dev-lumen-app", inspect: { frame in
+                try Self.shelvesPinned(headers: 3, capped: true)(frame)
+                let shelves = try XCTUnwrap(Self.sidebarLists(in: frame).last)
+                XCTAssertGreaterThan(usageHeight, 0, "the fixture has usage bars")
+                XCTAssertEqual(shelves.frame.height, MacSidebarLayout.estimatedContent(rows: 3) + usageHeight, accuracy: 3,
+                               "Working's three rows and the usage bars, as estimated")
+            }, prepare: { state in
+                usageHeight = state.usage.map { UsageBarsBlock.height(rows: $0.rows(now: InboxView.ms(Date())), stale: $0.stale) } ?? 0
+            })
         }
         MacSidebarLayout.debugOpenShelves = ["Working", "Snoozed", "Settled"]
         try shoot(name: "sidebar-short-window-light", look: "light", thread: nil, height: 420, inspect: { frame in
@@ -92,32 +103,26 @@ final class MacScreenshotTests: XCTestCase {
                 let list = try XCTUnwrap(lists.first?.enclosingScrollView, "no main list")
                 let shelves = try XCTUnwrap(lists.last, "no shelves list")
                 let scroll = try XCTUnwrap(shelves.enclosingScrollView)
-                let window = try XCTUnwrap(frame.window)
                 XCTAssertGreaterThan(shelves.numberOfRows, 40, "Settled is open with its rows")
                 try Self.shelvesPinned(headers: 3, capped: true)(frame)
-                // The strip: from the top of the rows' list up to the bottom of the main list's room, in screen points.
-                let rows = scroll.convert(scroll.bounds, to: nil), room = list.convert(list.bounds, to: nil)
-                let strip = window.convertToScreen(NSRect(x: rows.minX, y: rows.maxY, width: rows.width,
-                                                          height: room.minY + list.contentInsets.bottom - rows.maxY))
-                func heads() -> [String: NSRect] {
-                    var found: [String: NSRect] = [:]
-                    for element in Self.accessibilityTree(frame) {
-                        guard element.accessibilityRole() == .button, let label = element.accessibilityLabel(),
-                              let shelf = ["Working", "Snoozed", "Settled"].first(where: { label.hasPrefix("\($0), ") }) else { continue }
-                        found[shelf] = element.accessibilityFrame()
-                    }
-                    return found
-                }
-                let before = heads()
+                // The strip in the sidebar's SwiftUI space (its hosting view's, top down), where the headers report
+                // their frames: from the bottom of the main list's room down to the top of the rows' list.
+                let host = try XCTUnwrap(Self.ancestors(scroll).first { String(describing: type(of: $0)).hasPrefix("NSHostingView") })
+                func top(_ r: NSRect) -> CGFloat { host.isFlipped ? r.minY : host.bounds.height - r.maxY }
+                func bottom(_ r: NSRect) -> CGFloat { host.isFlipped ? r.maxY : host.bounds.height - r.minY }
+                let rowsTop = top(host.convert(scroll.bounds, from: scroll))
+                let roomBottom = bottom(host.convert(list.bounds, from: list)) - list.contentInsets.bottom
+                let before = MacSidebarLayout.debugHeadFrames
                 XCTAssertEqual(before.keys.sorted(), ["Settled", "Snoozed", "Working"], "every header is there")
                 for (shelf, head) in before {
-                    XCTAssertTrue(strip.insetBy(dx: -1, dy: -1).contains(head), "\(shelf)'s header \(head) lies in the strip \(strip)")
+                    XCTAssertGreaterThanOrEqual(head.minY, roomBottom - 1, "\(shelf)'s header \(head) is under the list's room \(roomBottom)")
+                    XCTAssertLessThanOrEqual(head.maxY, rowsTop + 1, "\(shelf)'s header \(head) is over the rows \(rowsTop)")
                 }
                 scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
                 scroll.reflectScrolledClipView(scroll.contentView)
                 RunLoop.main.run(until: Date().addingTimeInterval(0.8))
                 XCTAssertGreaterThan(scroll.contentView.bounds.minY, 600, "the rows scrolled")
-                XCTAssertEqual(heads(), before, "the headers stay put while the rows scroll")
+                XCTAssertEqual(MacSidebarLayout.debugHeadFrames, before, "the headers stay put while the rows scroll")
                 try Self.shelvesPinned(headers: 3, capped: true)(frame)
             }, prepare: { state in
                 guard let store = state.inbox, let base = store.items?.first(where: { $0.sessionId == "dev-acme-logo" }) else {
@@ -128,6 +133,24 @@ final class MacScreenshotTests: XCTestCase {
                               repo: base.repo, agent: base.agent, branch: base.branch, attention: base.attention, lastText: nil, topic: nil)
                 }
             })
+        }
+    }
+
+    /// While searching, every shelf shows its matches under a heading of its own in the rows' list (here Working's and
+    /// Settled's), and the strip's chevrons all point down.
+    func testASearchHeadsEachShelfsMatches() throws {
+        for look in ["light", "dark"] {
+            try shoot(name: "sidebar-search-shelves-\(look)", look: look, thread: nil, width: 1100, height: 820, sidebarOnly: true) { frame in
+                let window = try XCTUnwrap(frame.window)
+                let search = try XCTUnwrap(Self.allViews(frame).first { ($0 as? NSTextField)?.placeholderString == "Search" }, "no search field")
+                window.makeFirstResponder(search)
+                let editor = try XCTUnwrap(window.firstResponder as? NSTextView, "the search field has no editor")
+                editor.insertText("acme", replacementRange: NSRange(location: NSNotFound, length: 0))
+                RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+                let shelves = try XCTUnwrap(Self.sidebarLists(in: frame).last, "no shelves list")
+                let sessionRows = (0..<shelves.numberOfRows).filter { (40...60).contains(shelves.rect(ofRow: $0).height) }
+                XCTAssertEqual(sessionRows.count, 2, "Working's and Settled's acme rows")
+            }
         }
     }
 
@@ -618,11 +641,6 @@ final class MacScreenshotTests: XCTestCase {
     }
 
     private static func allViews(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(allViews) }
-
-    /// The accessibility tree under `element`: SwiftUI's controls (a plain button among them) have no view of their own.
-    private static func accessibilityTree(_ element: NSAccessibilityProtocol) -> [NSAccessibilityProtocol] {
-        [element] + (element.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityProtocol }.flatMap(accessibilityTree)
-    }
 
     private static func views(in view: NSView, prefixed prefix: String) -> [NSView] {
         (String(describing: type(of: view)).hasPrefix(prefix) ? [view] : []) + view.subviews.flatMap { views(in: $0, prefixed: prefix) }
