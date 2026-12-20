@@ -1388,8 +1388,10 @@ setInterval(() => {
   // Cleanup after scheduled runs: the "finished work" notification just went out, the session
   // flagged auto_end has served its purpose. Await is not possible here (interval), hence its own
   // catch — an uncaught rejected promise would bring down all of devd.
-  if (done.length) {
-    endFinishedRuns({ db, end: (id, soloAction, opts) => mgr.end(id, soloAction, opts) }, done)
+  // Not one finished on silence alone (a background task Claude Code still lists): it may only be waiting.
+  const ended = done.filter((id) => !agentEvents.finishedOnSilence(id));
+  if (ended.length) {
+    endFinishedRuns({ db, end: (id, soloAction, opts) => mgr.end(id, soloAction, opts) }, ended)
       .catch((e) => console.error("auto-end failed:", e));
   }
 }, 5_000);
