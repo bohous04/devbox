@@ -188,7 +188,7 @@ export const MAC_MIRROR_LOCATE = `# MAC_MIRROR_LOCATE${PY_LOCATE_MAC}${PY_LOCATE
 // The screen: Claude's selection dialogs (trust, question, permission) end with a "Enter to confirm/select … Esc to
 // cancel" footer; its prompt box is a `❯` line right below a rule (which ends with the conversation's name once it
 // has one, "──── name ─"), running to the next rule, and the placeholder in an empty prompt is dim (`\e[2m` up to a
-// reset). Verified on Claude Code 2.1.325.
+// reset). Verified on Claude Code 2.1.325. 2.1.353 writes the footer in lower case ("enter to select · esc to cancel").
 //
 // Codex (verified on 0.172.0 in tmux): its composer line starts with a bold `›` (`\e[1m›\e[0m `), followed by the dim
 // placeholder when empty or the typed text. Past prompts in the history start with a dim bold `›` on a background and
@@ -215,7 +215,7 @@ RULE = re.compile(r"^\s*─{8,}\s*$")
 # The rule above the prompt carries the conversation's name once it has one (/rename): "──── name ─".
 NAMED_RULE = re.compile(r"^\s*─{8,} .+ ─+\s*$")
 PROMPT = re.compile(r"^\s*❯")
-DIALOG = re.compile(r"Enter to (confirm|select)|Esc to cancel")
+DIALOG = re.compile(r"enter to (confirm|select)|esc to cancel", re.I)
 CODEX_PROMPT = "\x1b[1m\u203a\x1b[0m"
 CODEX_DIALOG = re.compile(r"\benter\b.{0,12}\b(select|confirm|submit|insert)|\btab\b.{0,6}\binsert\b|\besc\b.{0,12}\b(back|cancel|close)|\bto (confirm|cancel|submit)\b", re.I)
 # Seconds the prompt has to empty after Enter.
@@ -272,7 +272,10 @@ def screen(target):
         return "draft" if any(t.strip() for t in typed) else "ready"
     return "unknown"
 
-def fail(code):
+def fail(code, why=None):
+    # why: what the script saw, for devd's log (never the message text).
+    if why:
+        sys.stderr.write(why + "\n")
     print(json.dumps({"error": code}))
     sys.exit(0)
 
@@ -378,13 +381,15 @@ for n, part in enumerate(parts):
 # Enter only into the same agent whose prompt now holds the paste. Otherwise
 # nothing more is typed: the pasted text is not cleared either, since a key sent to whatever now has the pane (a shell,
 # a dialog) is exactly what this avoids.
-if check(session, expected, agents) or screen(target) != "draft":
-    fail("not-submitted")
+refused = check(session, expected, agents)
+state = None if refused else screen(target)
+if state != "draft":
+    fail("not-submitted", "no Enter after the paste: " + (refused or "the screen reads " + state))
 subprocess.run(TMUX + ["send-keys", "-t", target, "Tab" if kind == "codex" else "Enter"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 deadline = time.time() + SUBMIT_WAIT
 while screen(target) == "draft":
     if time.time() >= deadline:
-        fail("not-submitted")
+        fail("not-submitted", "the prompt still held the text %d s after Enter" % SUBMIT_WAIT)
     time.sleep(0.1)
 print(json.dumps({"ok": True}))
 `;
