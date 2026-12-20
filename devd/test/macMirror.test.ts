@@ -284,9 +284,16 @@ test("a hook event reads a Mac session's transcript with nobody watching, and a 
   await until(() => items(t).at(-1) === "user: The last prompt");
   expect(items(t).at(-1)).toBe("user: The last prompt");
   // At the end the reads stop until the next event.
-  const reads = t.mac.calls.length;
+  let reads = t.mac.calls.length;
   await Bun.sleep(40);
   expect(t.mac.calls).toHaveLength(reads);
+  // A chat that opened on a backlog and closed again (one read): the rest is read without it, and without an event.
+  t.write(SID, [...Array.from({ length: Math.ceil(((CODEX_TICK_CHUNKS + 1.5) * CODEX_CHUNK_BYTES) / 1050) }, (_, i) => pad(i + 10_000)), userLine("end2", "After the night")]);
+  await t.mirror.refresh(MAC.id);
+  expect(items(t).at(-1)).toBe("user: The last prompt");
+  await until(() => items(t).at(-1) === "user: After the night");
+  expect(items(t).at(-1)).toBe("user: After the night");
+  reads = t.mac.calls.length;
   // A container's transcript is devd's own file, read whole when the chat opens: no docker exec per event.
   t.mirror.poke(VPS.id);
   await Bun.sleep(40);

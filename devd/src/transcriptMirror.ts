@@ -605,7 +605,7 @@ export interface MirrorDeps {
   log?: (msg: string) => void;
   /** How long the last read before an end may take (FINAL_READ_MS); tests shorten it. */
   finalReadMs?: number;
-  /** BACKGROUND_READ_MS, for tests. */
+  /** BACKGROUND_READ_MS and BACKLOG_READ_MS, for tests. */
   backgroundReadMs?: number;
   /** Mac sessions' pane and transcript; unset while Mac sessions are not configured. */
   mac?: MacMirrorOps;
@@ -628,10 +628,14 @@ interface CodexWatch { proc: string; known: string[]; waitAfter: number | null }
 /** Chunks of a Codex backlog read per refresh. */
 export const CODEX_TICK_CHUNKS = 4;
 
-/** A Mac session nobody watches is read this long after a hook event of it, and again while a read stops short of the
- *  transcript's end. Its transcript comes through the listener a few chunks per read, so one left unread until the
- *  chat opens takes minutes to get through (a night's work: hundreds of MB), with the chat replaying it meanwhile. */
+/** A Mac session nobody watches is read this long after a hook event of it. Its transcript comes through the listener
+ *  a few chunks per read, so one left unread until the chat opens takes minutes to get through (a night's work:
+ *  hundreds of MB), with the chat replaying it meanwhile. */
 export const BACKGROUND_READ_MS = 10_000;
+
+/** A Mac session's read that stopped short of the transcript's end is followed by the next this soon, watched or not:
+ *  a backlog is read to its end once anything started on it, also after the chat that did closes. */
+export const BACKLOG_READ_MS = 250;
 
 /** Questions still open in a conversation Claude no longer asks in (it is idle, or the mirror left it): expired, so
  *  the chat stops offering an answer nothing would take. */
@@ -663,7 +667,7 @@ function restartClaude(cur: Cursor, pre: BridgeEvent[]): Cursor {
 export class TranscriptMirror {
   private stores = new Map<string, ThreadStore>();
   private watchers = new Map<string, { count: number; timer: ReturnType<typeof setInterval> }>();
-  /** The read due for a session nobody watches (poke). */
+  /** The read due for a Mac session without a watcher's tick: after a hook event, or to go on with a backlog. */
   private background = new Map<string, ReturnType<typeof setTimeout>>();
   /** Sessions whose refresh stopped short of the transcript's end (chunkLimit). */
   private behind = new Set<string>();
@@ -762,16 +766,20 @@ export class TranscriptMirror {
    *  too (BACKGROUND_READ_MS). A container's transcript is devd's own file, read whole when the chat opens. */
   poke(id: string): void {
     if (this.watchers.has(id)) { void this.refresh(id); return; }
-    const s = getSession(this.d.db, id);
-    if (s && isMacSession(s)) this.readLater(id);
+    if (!this.background.has(id) && this.onMac(id)) this.readLater(id, this.d.backgroundReadMs ?? BACKGROUND_READ_MS);
   }
 
-  private readLater(id: string): void {
-    if (this.background.has(id)) return;
+  private onMac(id: string): boolean {
+    const s = getSession(this.d.db, id);
+    return s !== null && isMacSession(s);
+  }
+
+  private readLater(id: string, ms: number): void {
+    clearTimeout(this.background.get(id));
     this.background.set(id, setTimeout(() => {
       this.background.delete(id);
-      void this.refresh(id).then(() => { if (this.behind.has(id)) this.readLater(id); });
-    }, this.d.backgroundReadMs ?? BACKGROUND_READ_MS));
+      void this.refresh(id);
+    }, ms));
   }
 
   /** Reads the pane and its transcript once; concurrent calls share the run in progress. Never throws. */
@@ -780,7 +788,10 @@ export class TranscriptMirror {
     if (cur) return cur;
     this.behind.delete(id);
     const run = this.tick(id).catch((e) => this.log(`mirror ${id}: refresh failed: ${(e as Error).message}`))
-      .finally(() => this.running.delete(id));
+      .finally(() => {
+        this.running.delete(id);
+        if (this.behind.has(id) && this.onMac(id)) this.readLater(id, Math.min(BACKLOG_READ_MS, this.d.backgroundReadMs ?? BACKLOG_READ_MS));
+      });
     this.running.set(id, run);
     return run;
   }
