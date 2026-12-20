@@ -4,7 +4,7 @@ import {
   getAgentLiveState, insertMetrics, insertSession, listNotifyLog, listWorkIntervals, openDb, updateSession, type SessionRow,
 } from "../src/db";
 import { SHELL_HOLD_MAX_MS } from "../../image/agent-bridge/src/longRunningShell";
-import { AgentEventHub, blockedText, doneText, sessionTitle, stuckText, type NotifyExtra } from "../src/agentEvents";
+import { AgentEventHub, STUCK_MS, blockedText, doneText, sessionTitle, stuckText, type NotifyExtra } from "../src/agentEvents";
 
 function fixture(quietMs = 20_000, coalesceMs = 30_000, muted?: () => string | null) {
   const db = openDb(":memory:");
@@ -451,6 +451,87 @@ test("backgroundTasks: 2 defers the notification even when inflight is 0", () =>
   const [last] = listNotifyLog(db, { limit: 1 });
   expect(last.decision).toBe("deferred");
   expect(last.reason).toBe("busy-background-tasks");
+});
+
+test("a stop held by a background task that gives no sign of life for STUCK_MS finishes the turn", () => {
+  const { row, hub, notified, tick, now, db } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "subagent_start", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 1 });
+  const stopAt = now();
+  tick(60_000);
+  hub.handle(row, "notification", { ...MAIN, notificationType: "idle_prompt" }); // Claude Code's own idle notice is a hook too
+  tick(STUCK_MS);
+  hub.sweep();
+  expect(hub.turnInProgress(row.id)).toBe(true);
+  expect(hub.liveSnapshot(row.id)?.finishedAt).toBeUndefined();
+  tick(1);
+  expect(hub.turnInProgress(row.id)).toBe(false); // the stuck alert reads this: a turn that stopped is not stuck
+  hub.sweep();
+  expect(hub.liveSnapshot(row.id)).toMatchObject({ status: "working", finishedAt: now() });
+  const [last] = listNotifyLog(db, { limit: 1 });
+  expect(last).toMatchObject({ event: "sweep_stale_background", decision: "armed" });
+  expect(JSON.parse(last.detail!)).toEqual({ backgroundTasks: 1, inflight: 1 });
+  expect(listWorkIntervals(db, 0, 10_000_000).map((iv) => iv.ended_at)).toEqual([stopAt]); // the work ended at the stop
+  tick(20_000);
+  expect(hub.sweep()).toEqual([row.id]);
+  expect(notified.map((n) => n.message)).toEqual(["Claude finished working"]);
+  expect(hub.liveSnapshot(row.id)?.status).toBe("done");
+  expect(hub.finishedOnSilence(row.id)).toBe(true); // index.ts keeps such a session out of auto-end
+  tick(STUCK_MS + 1);
+  hub.sweep();
+  expect(notified).toHaveLength(1); // one-shot
+});
+
+test("a background task that shows life keeps holding the stop: a subagent's hook, a metric, the agent woken", () => {
+  const { row, hub, notified, tick, now, db } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 1 });
+  tick(STUCK_MS - 1_000);
+  hub.handle(row, "tool_start", { agentSessionId: "sub-1", toolName: "Bash", toolCallId: "c1" });
+  hub.handle(row, "tool_complete", { agentSessionId: "sub-1", toolName: "Bash", toolCallId: "c1" });
+  tick(STUCK_MS - 1_000);
+  hub.sweep();
+  expect(hub.turnInProgress(row.id)).toBe(true);
+  insertMetrics(db, [{ ts: now(), session_id: row.id, name: "claude_code.token.usage", value: 1, attrs: "{}" }]);
+  tick(STUCK_MS - 1_000);
+  hub.sweep();
+  expect(hub.turnInProgress(row.id)).toBe(true);
+  hub.handle(row, "user_prompt_submit", MAIN); // the task ended and woke the agent: a turn runs again
+  tick(STUCK_MS + 1);
+  hub.sweep();
+  expect(hub.turnInProgress(row.id)).toBe(true);
+  expect(notified).toHaveLength(0);
+  expect(listNotifyLog(db).some((r) => r.event === "sweep_stale_background")).toBe(false);
+});
+
+test("a stop held by a background task while the agent waits for an answer is not finished by silence", () => {
+  const { row, hub, notified, tick } = fixture();
+  hub.handle(row, "user_prompt_submit", MAIN);
+  hub.handle(row, "stop", { ...MAIN, backgroundTasks: 1 });
+  hub.handle(row, "permission_request", { agentSessionId: "sub-1", toolName: "Bash", toolCallId: "c1" });
+  const before = notified.length;
+  tick(STUCK_MS + 1);
+  hub.sweep();
+  tick(20_000);
+  hub.sweep();
+  expect(hub.liveSnapshot(row.id)?.status).toBe("waiting");
+  expect(notified).toHaveLength(before);
+});
+
+test("a chat session's held stop is not finished by silence (the bridge counts what it really holds); a stop that reports calm is no guess", () => {
+  const { row, hub, notified, tick } = fixture();
+  const chat: SessionRow = { ...row, runtime: "chat" };
+  hub.handle(chat, "user_prompt_submit", MAIN);
+  hub.handle(chat, "stop", { ...MAIN, backgroundTasks: 1 });
+  tick(STUCK_MS + 1);
+  hub.sweep();
+  expect(hub.turnInProgress(row.id)).toBe(true);
+  hub.handle(chat, "stop", { ...MAIN, backgroundTasks: 0 });
+  tick(20_000);
+  hub.sweep();
+  expect(notified).toHaveLength(1);
+  expect(hub.finishedOnSilence(row.id)).toBe(false);
 });
 
 // The missing cell of the truth table: BOTH signals busy and they AGREE. Pins two things that

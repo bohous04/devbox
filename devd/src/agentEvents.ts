@@ -200,6 +200,7 @@ interface SessionState {
   prHeldSince: number | null;    // the armed "finished" waits for the PR's pending CI checks since then
   shellsSeen: Map<string, number>; // background shell id → the stop that first saw it running
   shellHoldUntil: number | null; // the last stop is deferred for a background shell until then
+  silentFinish: boolean;         // the last "finished" was armed by backgroundStale, not by a stop that reported calm
 }
 
 export interface HubDeps {
@@ -274,7 +275,7 @@ export class AgentEventHub {
     return {
       live, waits: new Map(), openCalls: new Set(), promptId: null, completionAllowed: true,
       session, important, pendingDoneAt: null, finishedAt: null, lastBlockedAt: 0, lastHookAt: 0, lastStopAt: 0, lastPromptAt: 0,
-      inflight: 0, lastSubagentAt: 0, stalled: false, deferredStopAt: null, teammates: 0, mainAgentSessionId: null, lastBackgroundTasks: undefined,
+      inflight: 0, lastSubagentAt: 0, stalled: false, deferredStopAt: null, teammates: 0, mainAgentSessionId: null, lastBackgroundTasks: undefined, silentFinish: false,
       prHeldSince: null, shellsSeen: new Map(), shellHoldUntil: null,
     };
   }
@@ -394,8 +395,26 @@ export class AgentEventHub {
   turnInProgress(sessionId: string): boolean {
     const st = this.state.get(sessionId);
     if (!st) return false;
+    if (this.backgroundStale(st, this.now())) return false;
     const bgBusy = st.lastBackgroundTasks !== undefined && st.lastBackgroundTasks > 0;
     return st.lastPromptAt > st.lastStopAt || bgBusy || st.shellHoldUntil !== null || st.inflight > 0;
+  }
+
+  /** The last stop of a tmux session is held by a background task Claude Code listed, and for STUCK_MS neither a hook
+   *  nor a metric came: no subagent works and nothing woke the agent. Claude Code can go on listing a subagent that
+   *  ended (2.1.353, DEVBOX-382), and such a turn stayed "working" until the next prompt. The cost: a monitor or a
+   *  cloud session that really runs this silently gets "finished" early; the prompt that wakes the agent takes it
+   *  back. A chat session's count comes from the bridge, which knows what it holds (a wakeup may be an hour away). */
+  private backgroundStale(st: SessionState, now: number): boolean {
+    if ((st.lastBackgroundTasks ?? 0) === 0 || st.session.runtime === "chat") return false;
+    if (st.live.status !== "working" || st.pendingDoneAt !== null || now - st.lastHookAt <= STUCK_MS) return false;
+    return now - (lastMetricTs(this.d.db, st.session.id) ?? 0) > STUCK_MS;
+  }
+
+  /** The session's last "finished" came from backgroundStale: a guess from silence, which must not end a session
+   *  (auto_end) that may only be waiting. */
+  finishedOnSilence(sessionId: string): boolean {
+    return this.state.get(sessionId)?.silentFinish ?? false;
   }
 
   handle(s: SessionRow, event: AgentEvent, meta: HookMeta = {}): void {
@@ -720,6 +739,17 @@ export class AgentEventHub {
           inflight: st.inflight, teammates: st.teammates, agent_session_id: null, detail: null,
         });
       }
+      if (this.backgroundStale(st, now)) {
+        const detail = JSON.stringify({ backgroundTasks: st.lastBackgroundTasks, inflight: st.inflight });
+        st.lastBackgroundTasks = 0;
+        st.inflight = 0;
+        this.finishTurn(st, st.lastStopAt, now);
+        st.silentFinish = true;
+        insertNotifyLog(this.d.db, {
+          ts: now, session_id: id, event: "sweep_stale_background", decision: "armed", reason: null,
+          inflight: st.inflight, teammates: st.teammates, agent_session_id: null, detail,
+        });
+      }
       if (st.pendingDoneAt === null || now < st.pendingDoneAt) continue;
       const checks = this.d.prChecks?.(id) ?? null;
       if (checks === "pending") {
@@ -799,6 +829,7 @@ export class AgentEventHub {
   private finishTurn(st: SessionState, endedAt: number, now: number): void {
     st.deferredStopAt = null;
     st.prHeldSince = null;
+    st.silentFinish = false;
     this.recordInterval(st, endedAt);
     st.pendingDoneAt = now + (this.d.quietMs ?? 20_000);
     // Now, not endedAt: a stop deferred for a subagent finishes when that one did (the inbox shows it from here).
