@@ -1524,6 +1524,8 @@ export class TranscriptMirror {
           // Unknown whether anything was typed: say so, never retry.
           throw new MirrorSendRefused("pane-changed", SEND_UNKNOWN);
         }
+        // What the script saw when it stopped (never the message): the client only gets the refusal's code.
+        if (out.ok !== true && sent.stderr.trim()) this.log(`mirror ${id}: send stopped (${String(out.error)}): ${sent.stderr.trim().slice(0, 300)}`);
       }
       if (out.ok !== true) {
         const code = typeof out.error === "string" && out.error in SEND_MESSAGES ? out.error as MirrorSendError : "pane-changed";

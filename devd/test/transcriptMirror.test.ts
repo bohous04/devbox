@@ -281,7 +281,7 @@ const CHAT: SessionRow = { ...TMUX, id: "dev-a-chat", container: "dev-a-chat", r
  *  the read script runs for real against it), `homes` maps further reported homes; `codexOpen`: the threads whose
  *  rollouts the codex process has open; `pid`/`start`: the agent process (20, "777"). */
 interface Pane {
-  sid: string | null; status?: string; agent?: string; inMode?: boolean; sendResult?: string; answerResult?: string; noPane?: boolean;
+  sid: string | null; status?: string; agent?: string; inMode?: boolean; sendResult?: string; sendErr?: string; answerResult?: string; noPane?: boolean;
   /** The locate exec itself fails (a timeout, docker gone). */
   locateFails?: boolean;
   /** The container is stopped (the backup stopped it): every exec fails with exit 1, docker reports it exited. */
@@ -329,7 +329,7 @@ function setup(pane: Pane, isEnding: (id: string) => boolean = () => false, o: {
       const r = Bun.spawnSync(["python3", ...cmd.slice(1, 4), ...cmd.slice(4).map(local)]);
       return { code: r.exitCode ?? 1, stdout: r.stdout.toString(), stderr: r.stderr.toString(), timedOut: false };
     }
-    if (cmd[3] === MIRROR_SEND) return ok(pane.sendResult ?? '{"ok": true}');
+    if (cmd[3] === MIRROR_SEND) return { ...ok(pane.sendResult ?? '{"ok": true}'), stderr: pane.sendErr ?? "" };
     if (cmd[3] === MIRROR_ANSWER) return ok(pane.answerResult ?? '{"ok": true}');
     throw new Error(`unexpected exec ${cmd.join(" ")}`);
   };
@@ -662,7 +662,9 @@ test("send types the text through the send script's stdin and maps its refusals"
   pane.sendResult = '{"error": "terminal-has-draft"}';
   expect(await refusal(t.mirror.send(TMUX.id, "again"))).toBe("terminal-has-draft");
   pane.sendResult = '{"error": "not-submitted"}';
+  pane.sendErr = "no Enter after the paste: the screen reads unknown\n";
   expect(await refusal(t.mirror.send(TMUX.id, "again"))).toBe("not-submitted");
+  expect(t.logs.at(-1)).toBe(`mirror ${TMUX.id}: send stopped (not-submitted): no Enter after the paste: the screen reads unknown`);
   pane.sendResult = "garbage";
   expect(await refusal(t.mirror.send(TMUX.id, "again"))).toBe("pane-changed");
 });
@@ -1274,6 +1276,8 @@ test.skipIf(!Bun.which("python3"))("MIRROR_SEND reads the screen: a draft, a dia
     [`${RULE}\n❯ hello draft\n${RULE}\n`, '{"error": "terminal-has-draft"}'],
     [`${RULE}\n❯ \n  second line\n${RULE}\n`, '{"error": "terminal-has-draft"}'],
     [`${RULE}\n Which file?\n❯ 1. A\n  2. B\nEnter to select · ↑/↓ to navigate · Esc to cancel\n`, '{"error": "agent-waiting-in-terminal"}'],
+    // Claude Code 2.1.353 writes the footer in lower case.
+    [`${RULE}\n Which file?\n❯ 1. A\n  2. B\n↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n`, '{"error": "agent-waiting-in-terminal"}'],
     ["dev@box:/workspace$ ", '{"error": "terminal-not-ready"}'],
     [`${RULE}\n❯ unterminated box`, '{"error": "terminal-not-ready"}'],
   ] as [string, string][]) {
@@ -1283,15 +1287,19 @@ test.skipIf(!Bun.which("python3"))("MIRROR_SEND reads the screen: a draft, a dia
   }
   // A dialog that opens while the paste lands: Enter is not pressed.
   const late = fakeContainer({ status: "idle", screenAfterPaste: "Enter to confirm · Esc to cancel\n" });
-  expect(late.run(MIRROR_SEND, ["main", "20", "claude", "777", "claude", ""], "x").out.trim()).toBe('{"error": "not-submitted"}');
+  const lateRun = late.run(MIRROR_SEND, ["main", "20", "claude", "777", "claude", ""], "x");
+  expect(lateRun.out.trim()).toBe('{"error": "not-submitted"}');
+  expect(lateRun.err.trim()).toBe("no Enter after the paste: the screen reads dialog"); // for devd's log
   expect(late.tmuxLog()).not.toContain("send-keys");
   // Enter taken by something else (an @-file suggestion completing the path): the prompt still holds the text, so
   // the message was not submitted, and devd says so instead of "sent" (review H1).
   const kept = fakeContainer({ status: "idle", screenAfterPaste: `${RULE}\n❯ see @src/ap\n${RULE}\n  src/app.ts\n`,
     screenAfterEnter: `${RULE}\n❯ see @src/app.ts \n${RULE}\n` });
-  expect(kept.run(MIRROR_SEND, ["main", "20", "claude", "777", "claude", ""], "x").out.trim()).toBe('{"error": "not-submitted"}');
+  const keptRun = kept.run(MIRROR_SEND, ["main", "20", "claude", "777", "claude", ""], "x");
+  expect(keptRun.out.trim()).toBe('{"error": "not-submitted"}');
+  expect(keptRun.err.trim()).toBe("the prompt still held the text 3 s after Enter");
   expect(kept.tmuxLog().trim().split("\n").filter((l) => !l.startsWith("capture-pane")).at(-1)).toBe("send-keys -t =main: Enter");
-}, 20_000); // eight sends, each sleeping 0.3 s before Enter; one waits out the submit check
+}, 20_000); // nine sends, each sleeping 0.3 s before Enter; one waits out the submit check
 
 test.skipIf(!Bun.which("python3"))("MIRROR_SEND: an agent that exits during the send gets no paste or no Enter, so nothing reaches the shell", () => {
   // Exits while the buffer loads: the check before the paste stops it, and the buffer is dropped.
