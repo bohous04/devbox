@@ -19,6 +19,7 @@ import { FOCUS_LOOK_GAP_MS } from "../inboxSettle";
 import { useEventStream } from "../useEventStream";
 import { useTmuxSeen } from "../useSettler";
 import { autoOpen, browserStorage, tabKey, type TabState, type TmuxTab, UNSETTLED, userChoose } from "../tmuxTab";
+import { GoalLine } from "../components/chat/GoalLine";
 import { mirrorComposerProps, mirrorMacOffline, mirrorMessageText, mirrorNotice, mirrorUnsupported, sendToMirror, type MirrorLock } from "../mirrorView";
 
 // Same lazy import as TerminalPage: xterm stays in its own chunk.
@@ -343,10 +344,11 @@ function ChatPage({ id }: { id: string }) {
                       setSendLock(offline);
                       return false;
                     }
-                    return sendToMirror(() => api.sendMirrorMessage(id, mirrorMessageText(text, paths)), setSendLock);
+                    return sendToMirror(() => api.sendMirrorMessage(id, mirrorMessageText(text, paths)), setSendLock, () => choose("terminal"));
                   }}
                   {...mirrorComposerProps(mirror)}
                   notices={<>
+                    {mirror.goal && <div className={mirrorLine ? "mb-1.5" : undefined}><GoalLine goal={mirror.goal} /></div>}
                     {/* Always mounted, only its text changes, so screen readers hear each new line once. */}
                     <p role="status" className="sr-only">{mirrorLine ? `${mirrorLine.kind === "prompt" ? "Waiting for you in the terminal: " : ""}${mirrorLine.text}` : ""}</p>
                     {mirrorLine && (

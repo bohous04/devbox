@@ -1188,6 +1188,11 @@ struct MirrorInfo: Decodable, Equatable {
         let code: String
         let message: String
     }
+    /// The goal Claude works toward (`/goal`): `since` is when it was set (ms).
+    struct Goal: Decodable, Equatable {
+        let condition: String
+        let since: Int
+    }
 
     /// `live`, `agent-exited`, `no-pane`, `unresolved`, `unsupported`.
     let state: String
@@ -1206,6 +1211,8 @@ struct MirrorInfo: Decodable, Equatable {
     /// A live Claude's `/` commands (its own and the skills its transcript lists); nil for any other pane and from a
     /// devd that predates them.
     var commands: [AgentCommand]? = nil
+    /// A live Claude's goal still to be met; nil when it has none, for any other pane, and from a devd that predates it.
+    var goal: Goal? = nil
 }
 
 /// `GET /api/sessions/:id/mirror`: the mirror's thread, in the chat thread's shape, and the pane's info.

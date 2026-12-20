@@ -77,6 +77,15 @@ struct MacWindowContent: View {
     @State private var diagnostics = MacSidebarDiagnostics()
     /// A chat image opened over the window (MacImageLightbox).
     @State private var lightbox: NSImage?
+    /// Asks the shown session's composer to take the keyboard (\.composerFocus): a new value for each session picked
+    /// with the pointer, so what he types next is its prompt. nil after ↑/↓, which stay in the sidebar.
+    @State private var composerFocus: Int?
+
+    /// The event that changed the selection is ↑ or ↓ in the sidebar.
+    private static func byArrowKey(_ event: NSEvent?) -> Bool {
+        guard let event, event.type == .keyDown else { return false }
+        return event.specialKey == .upArrow || event.specialKey == .downArrow
+    }
 
     var body: some View {
         if let client = appModel.client, let inbox = state.inbox, let live = state.live, let usage = state.usage {
@@ -122,6 +131,7 @@ struct MacWindowContent: View {
             .environmentObject(live)
             .environment(\.macSidebarDiagnostics, diagnostics)
             .environment(\.showImage) { image in withAnimation(.easeOut(duration: 0.15)) { lightbox = image } }
+            .environment(\.composerFocus, composerFocus)
             .overlay {
                 if let lightbox {
                     MacImageLightbox(image: lightbox) { withAnimation(.easeOut(duration: 0.15)) { self.lightbox = nil } }
@@ -129,6 +139,7 @@ struct MacWindowContent: View {
             }
             // The image belongs to the thread it was opened from.
             .onChange(of: thread) { lightbox = nil }
+            .onChange(of: thread) { composerFocus = Self.byArrowKey(NSApp.currentEvent) ? nil : (composerFocus ?? 0) + 1 }
             .onChange(of: page) { lightbox = nil }
             .sheet(isPresented: $newSession) {
                 // The iPhone's cascade with the Mac's own layout and devd's progress; the new session opens in this window.

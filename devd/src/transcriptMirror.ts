@@ -18,7 +18,7 @@ import { closeSync, constants as C, existsSync, fstatSync, lstatSync, openSync, 
 import { join } from "node:path";
 import type { AgentCommand } from "../../shared/commands";
 import { MAX_AGENT_IMAGE_BYTES, sniffImage, THREAD_IMAGE_TYPES, type MacTranscriptRequest, type MacTypeRequest, type MacTypeResult } from "../../shared/macHost";
-import type { MirrorInfo, MirrorSendError } from "../../shared/mirror";
+import type { MirrorGoal, MirrorInfo, MirrorSendError } from "../../shared/mirror";
 import { MIRROR_ANSWER, MIRROR_LOCATE, MIRROR_SEND } from "../../shared/mirrorProbes";
 import { codexTitleThread, locateFrom as locateAmong, type PaneAgent } from "../../shared/paneAgent";
 import type { BridgeEvent, LoggedEvent, PendingRequest } from "../../shared/thread";
@@ -102,19 +102,47 @@ export interface MapState {
   /** The skills Claude listed to itself (`skill_listing` attachments), for the composer's `/` menu. Missing in cursors
    *  saved before it. */
   skills?: AgentCommand[];
+  /** The goal Claude works toward (`/goal`), as its `goal_status` attachments leave it; null once met, given up or
+   *  cleared. Missing in cursors saved before it: a goal set earlier shows from Claude's next check of it. */
+  goal?: MirrorGoal | null;
 }
 
+/** One of Claude Code's own commands. `terminal`: what it answers shows only in the terminal (a panel, a chart) —
+ *  "always", or "bare" when it is sent without arguments; the chat then opens the terminal (send()'s answer). */
+export interface BuiltinCommand extends AgentCommand { terminal?: "always" | "bare" }
+
 /** Claude Code's own commands for the `/` menu of a terminal's Claude (2.1.x): a fixed list, as the transcript names
- *  only skills. Only the ones that run without opening a dialog in the terminal (/model, /config, /resume, /cost (now
- *  /usage), … do, and the chat would then wait on the terminal). send() takes no other name (see there). */
-export const CLAUDE_BUILTIN_COMMANDS: AgentCommand[] = [
+ *  only skills. Each was run on a live pane (2.1.325): what it does with and without arguments decides `terminal`.
+ *  send() takes no other name (see there). */
+export const CLAUDE_BUILTIN_COMMANDS: BuiltinCommand[] = [
   { name: "clear", description: "Clear the conversation and start a new one" },
-  { name: "compact", description: "Clear the conversation but keep a summary in context" },
-  { name: "context", description: "Show the context usage" },
+  { name: "compact", description: "Clear the conversation but keep a summary in context", hint: "[instructions]" },
+  { name: "goal", description: "Keep working until a condition is met", hint: "<condition> | clear", terminal: "bare" },
+  { name: "plan", description: "Turn plan mode on" },
+  { name: "effort", description: "Set the effort level", hint: "<low|medium|high|xhigh|max>", terminal: "bare" },
+  { name: "rename", description: "Rename the conversation", hint: "[name]" },
+  { name: "model", description: "Set the model", hint: "<model>", terminal: "bare" },
+  { name: "recap", description: "Recap the session in one line" },
   { name: "init", description: "Write a CLAUDE.md for the codebase" },
   { name: "review", description: "Review a pull request" },
   { name: "security-review", description: "Security review of the pending changes" },
+  ...([
+    ["context", "Show the context usage"],
+    ["status", "Show the version, model, account and connections"],
+    ["usage", "Show the plan usage and the session's cost"],
+    ["mcp", "Manage the MCP servers"],
+    ["config", "Open the settings"],
+    ["memory", "Edit the CLAUDE.md files and the memory settings"],
+    ["permissions", "Manage the tool permission rules"],
+    ["tasks", "Show what runs in the background"],
+    ["resume", "Resume another conversation"],
+    ["export", "Export the conversation"],
+    ["help", "Show the help"],
+  ] as const).map(([name, description]): BuiltinCommand => ({ name, description: `${description} (opens the terminal)`, terminal: "always" })),
 ];
+
+/** The same as the `/` menu gets them (MirrorInfo.commands). */
+export const CLAUDE_MENU_COMMANDS: AgentCommand[] = CLAUDE_BUILTIN_COMMANDS.map(({ terminal: _, ...c }) => c);
 
 /** The skills of a `skill_listing` attachment: its `names`, each described by its "- name: description" line. */
 function listedSkills(a: { names?: unknown; content?: unknown }): AgentCommand[] {
@@ -167,7 +195,28 @@ export interface Mapped {
 /** Content Claude wraps in these tags is its own bookkeeping, not something the user typed (older versions mark
  *  prompts only this way; newer ones also set `origin.kind`). */
 const BOOKKEEPING = /^<(command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|bash-input|bash-stdout|bash-stderr|task-notification|system-reminder|user-prompt-submit-hook)>/;
-const COMMAND = /^<command-name>\s*([^<\s]{1,80})\s*<\/command-name>/;
+// A skill's entry names its message first.
+const COMMAND = /^(?:<command-message>[^<]*<\/command-message>\s*)?<command-name>\s*([^<\s]{1,80})\s*<\/command-name>/;
+const COMMAND_OUTPUT = /^<local-command-stdout>([\s\S]*?)<\/local-command-stdout>\s*$/;
+// Colors and the like (CSI), and a link's wrapping (OSC).
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+/** Characters of a command's answer or of the reason a goal was given up that a notice shows. */
+const NOTICE_CHARS = 300;
+
+const clipNotice = (text: string) => (text.length > NOTICE_CHARS ? `${text.slice(0, NOTICE_CHARS - 1)}…` : text);
+
+/** What a command's entry shows (Claude records one as a user entry or as a `local_command` system entry, by the
+ *  command): "Ran /name" for the command, and what it answered when that is one line ("Session renamed to: x"). A
+ *  longer answer (/context's chart, a goal's whole condition) is the terminal's, and null; so is none, which Claude
+ *  writes as "(no content)". undefined: no command's entry. */
+function commandNotice(text: string): string | null | undefined {
+  const command = COMMAND.exec(text);
+  if (command) return `Ran ${command[1]}`;
+  const output = COMMAND_OUTPUT.exec(text);
+  if (!output) return undefined;
+  const answer = output[1]!.replace(ANSI, "").trim();
+  return answer === "" || answer === "(no content)" || answer.includes("\n") ? null : clipNotice(answer);
+}
 const INTERRUPTED = /^\[Request interrupted by user/;
 const PASTED = /<pasted_content id="[^"\n]*">\n?|\n?<\/pasted_content id="[^"\n]*">/g;
 
@@ -275,6 +324,21 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
       st.skills = [...kept, ...listed];
       continue;
     }
+    // `/goal`: set and cleared by a `sentinel` entry (cleared: `met`), then one per check Claude makes before stopping.
+    // Claude repeats the set entry after a compaction: the same condition keeps when it was set. A check sets a goal
+    // only for a cursor that never read one (MapState.goal): one still under way when the goal was cleared would bring
+    // it back.
+    if (j.type === "attachment" && (j.attachment as { type?: unknown } | undefined)?.type === "goal_status") {
+      const g = j.attachment as { met?: unknown; failed?: unknown; sentinel?: unknown; condition?: unknown; reason?: unknown };
+      if (g.met === true || g.failed === true) {
+        const reason = typeof g.reason === "string" && g.reason.trim() !== "" ? `: ${g.reason.trim()}` : "";
+        if (g.sentinel !== true) push({ type: "bridge.notice", text: g.failed === true ? clipNotice(`Goal given up${reason}`) : "Goal achieved" });
+        st.goal = null;
+      } else if (typeof g.condition === "string" && g.condition !== "" && (g.sentinel === true || st.goal === undefined)) {
+        if (st.goal?.condition !== g.condition) st.goal = { condition: g.condition, since: ts };
+      }
+      continue;
+    }
     // A message typed while Claude worked and taken into the running turn ("absorbed mid-turn"): the user's prompt,
     // which a run holds one of, so what follows it is a run of its own (codexMirror's steer). With a pasted image its
     // prompt is content blocks, as a user entry's.
@@ -295,6 +359,10 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
       if (j.subtype === "compact_boundary") push({ type: "bridge.notice", text: "Conversation compacted" });
       else if (j.subtype === "away_summary" && typeof j.content === "string" && j.content.trim() !== "") {
         push({ type: "bridge.notice", text: j.content.trim(), tone: "recap" });
+      }
+      else if (j.subtype === "local_command" && typeof j.content === "string") {
+        const notice = commandNotice(j.content);
+        if (notice) push({ type: "bridge.notice", text: notice });
       }
       else if (j.subtype === "stop_hook_summary" || j.subtype === "turn_duration") endRun();
       continue;
@@ -325,9 +393,9 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
       }
       const origin = j.origin as { kind?: unknown } | undefined;
       if (origin !== undefined && origin?.kind !== "human") continue;
-      const command = COMMAND.exec(text);
-      if (command) { push({ type: "bridge.notice", text: `Ran ${command[1]}` }); continue; }
-      if (BOOKKEEPING.test(text)) continue;
+      const notice = commandNotice(text);
+      if (notice) push({ type: "bridge.notice", text: notice });
+      if (notice !== undefined || BOOKKEEPING.test(text)) continue;
       if (text.trim() === "" && images === 0) continue;
       const runId = `mirror:${uuid}`;
       startRun(runId, "user");
@@ -537,6 +605,8 @@ export interface MirrorDeps {
   log?: (msg: string) => void;
   /** How long the last read before an end may take (FINAL_READ_MS); tests shorten it. */
   finalReadMs?: number;
+  /** BACKGROUND_READ_MS, for tests. */
+  backgroundReadMs?: number;
   /** Mac sessions' pane and transcript; unset while Mac sessions are not configured. */
   mac?: MacMirrorOps;
 }
@@ -557,6 +627,11 @@ interface CodexWatch { proc: string; known: string[]; waitAfter: number | null }
 
 /** Chunks of a Codex backlog read per refresh. */
 export const CODEX_TICK_CHUNKS = 4;
+
+/** A Mac session nobody watches is read this long after a hook event of it, and again while a read stops short of the
+ *  transcript's end. Its transcript comes through the listener a few chunks per read, so one left unread until the
+ *  chat opens takes minutes to get through (a night's work: hundreds of MB), with the chat replaying it meanwhile. */
+export const BACKGROUND_READ_MS = 10_000;
 
 /** Questions still open in a conversation Claude no longer asks in (it is idle, or the mirror left it): expired, so
  *  the chat stops offering an answer nothing would take. */
@@ -588,6 +663,10 @@ function restartClaude(cur: Cursor, pre: BridgeEvent[]): Cursor {
 export class TranscriptMirror {
   private stores = new Map<string, ThreadStore>();
   private watchers = new Map<string, { count: number; timer: ReturnType<typeof setInterval> }>();
+  /** The read due for a session nobody watches (poke). */
+  private background = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Sessions whose refresh stopped short of the transcript's end (chunkLimit). */
+  private behind = new Set<string>();
   private running = new Map<string, Promise<void>>();
   private infos = new Map<string, MirrorInfo>();
   private pending = new Map<string, Pending[]>();
@@ -595,6 +674,8 @@ export class TranscriptMirror {
   private queues = new Map<string, string[]>();
   /** The skills Claude listed in the transcript (MapState.skills), for MirrorInfo.commands. */
   private skills = new Map<string, AgentCommand[]>();
+  /** The goal Claude works toward (MapState.goal), for MirrorInfo.goal. */
+  private goals = new Map<string, MirrorGoal>();
   private sending = new Set<string>();
   /** Per session, the questions (request ids) answer() typed whose call the transcript has not finished yet. */
   private answered = new Map<string, Set<string>>();
@@ -649,7 +730,7 @@ export class TranscriptMirror {
   }
 
   info(id: string): MirrorInfo {
-    return this.infos.get(id) ?? { state: "no-pane", agent: null, conversationId: null, activity: null, terminalPrompt: null, sendBlock: null, queued: [], commands: null };
+    return this.infos.get(id) ?? { state: "no-pane", agent: null, conversationId: null, activity: null, terminalPrompt: null, sendBlock: null, queued: [], commands: null, goal: null };
   }
 
   /** A read of the pane got as far as its info since devd started (or since release): `info` is what it found. */
@@ -677,15 +758,27 @@ export class TranscriptMirror {
     return this.d.bus.subscribe([`mirror:${id}`], (_topic, data) => cb(data));
   }
 
-  /** A hook event of the session arrived: read now when someone watches. */
+  /** A hook event of the session arrived: read now when someone watches. A Mac session is read without a watcher
+   *  too (BACKGROUND_READ_MS). A container's transcript is devd's own file, read whole when the chat opens. */
   poke(id: string): void {
-    if (this.watchers.has(id)) void this.refresh(id);
+    if (this.watchers.has(id)) { void this.refresh(id); return; }
+    const s = getSession(this.d.db, id);
+    if (s && isMacSession(s)) this.readLater(id);
+  }
+
+  private readLater(id: string): void {
+    if (this.background.has(id)) return;
+    this.background.set(id, setTimeout(() => {
+      this.background.delete(id);
+      void this.refresh(id).then(() => { if (this.behind.has(id)) this.readLater(id); });
+    }, this.d.backgroundReadMs ?? BACKGROUND_READ_MS));
   }
 
   /** Reads the pane and its transcript once; concurrent calls share the run in progress. Never throws. */
   refresh(id: string): Promise<void> {
     const cur = this.running.get(id);
     if (cur) return cur;
+    this.behind.delete(id);
     const run = this.tick(id).catch((e) => this.log(`mirror ${id}: refresh failed: ${(e as Error).message}`))
       .finally(() => this.running.delete(id));
     this.running.set(id, run);
@@ -833,6 +926,9 @@ export class TranscriptMirror {
     if (w) { clearInterval(w.timer); this.watchers.delete(id); }
     for (const t of this.timers.get(id) ?? []) clearTimeout(t);
     this.timers.delete(id);
+    clearTimeout(this.background.get(id));
+    this.background.delete(id);
+    this.behind.delete(id);
     this.d.bus.publish(`mirror:${id}`, { released: true });
     this.stores.get(id)?.close();
     this.stores.delete(id);
@@ -844,6 +940,7 @@ export class TranscriptMirror {
     this.answered.delete(id);
     this.queues.delete(id);
     this.skills.delete(id);
+    this.goals.delete(id);
   }
 
   private async locate(s: SessionRow): Promise<PaneAgent | null> {
@@ -866,10 +963,10 @@ export class TranscriptMirror {
     return pane;
   }
 
-  private setInfo(id: string, base: Omit<MirrorInfo, "queued" | "commands">) {
-    // Only Claude takes a command from the chat (send()).
+  private setInfo(id: string, base: Omit<MirrorInfo, "queued" | "commands" | "goal">) {
+    // Only Claude takes a command from the chat (send()), and only its transcript tells a goal.
     const claude = base.state === "live" && base.agent === runtimeLabel("claude");
-    const info: MirrorInfo = { ...base, queued: this.queued(id, base), commands: claude ? this.commandsFor(id) : null };
+    const info: MirrorInfo = { ...base, queued: this.queued(id, base), commands: claude ? this.commandsFor(id) : null, goal: claude ? this.goals.get(id) ?? null : null };
     if (JSON.stringify(this.infos.get(id)) === JSON.stringify(info)) return;
     this.infos.set(id, info);
     this.d.bus.publish(`mirror:${id}`, { mirror: info });
@@ -877,7 +974,7 @@ export class TranscriptMirror {
 
   /** The `/` commands a live Claude takes from the chat: its own and the skills its transcript lists. */
   private commandsFor(id: string): AgentCommand[] {
-    return [...CLAUDE_BUILTIN_COMMANDS, ...(this.skills.get(id) ?? [])];
+    return [...CLAUDE_MENU_COMMANDS, ...(this.skills.get(id) ?? [])];
   }
 
   /** MirrorInfo.queued: Claude's queue, then what devd typed that the transcript has not recorded yet. Only while an
@@ -896,21 +993,30 @@ export class TranscriptMirror {
     if (info) this.setInfo(id, info);
   }
 
-  /** What a read left in the cursor's map that the info shows: Claude's queue and its skills. */
+  /** What a read left in the cursor's map that the info shows: Claude's queue, its skills and its goal. */
   private setFromMap(id: string, map: MapState) {
     const q = queuedTexts(map);
     const was = this.queues.get(id) ?? [];
     const skills = map.skills ?? [];
+    const goal = map.goal ?? null;
     const queueChanged = q.length !== was.length || q.some((t, i) => t !== was[i]);
     const skillsChanged = JSON.stringify(skills) !== JSON.stringify(this.skills.get(id) ?? []);
-    if (!queueChanged && !skillsChanged) return;
+    const goalChanged = JSON.stringify(goal) !== JSON.stringify(this.goals.get(id) ?? null);
+    if (!queueChanged && !skillsChanged && !goalChanged) return;
     if (q.length) this.queues.set(id, q); else this.queues.delete(id);
     if (skills.length) this.skills.set(id, skills); else this.skills.delete(id);
+    if (goal) this.goals.set(id, goal); else this.goals.delete(id);
     this.requeue(id);
   }
 
+  /** A conversation without a transcript yet (a new one, after /clear): the goal of the one before it does not stand
+   *  over it. Its skills do: the `/` menu keeps them until the new transcript lists its own. */
+  private noGoal(id: string) {
+    if (this.goals.delete(id)) this.requeue(id);
+  }
+
   /** `codex`: what reading the rollout found (null: it could not be read). */
-  private infoFor(id: string, pane: PaneAgent | null, codex: CodexState | null = null): Omit<MirrorInfo, "queued" | "commands"> {
+  private infoFor(id: string, pane: PaneAgent | null, codex: CodexState | null = null): Omit<MirrorInfo, "queued" | "commands" | "goal"> {
     const base = { conversationId: null, activity: null, terminalPrompt: null } as const;
     const block = (code: MirrorSendError, message = SEND_MESSAGES[code]) => ({ code, message });
     if (pane === null || pane.kind === "no-pane") {
@@ -955,7 +1061,7 @@ export class TranscriptMirror {
 
   /** A Codex pane's info apart from the agent and the send lock. Codex reports no status of its own: waiting comes
    *  from its hook events, a running turn from the rollout. */
-  private codexLive(id: string, thread: string, busy: boolean): Omit<MirrorInfo, "agent" | "sendBlock" | "queued" | "commands"> {
+  private codexLive(id: string, thread: string, busy: boolean): Omit<MirrorInfo, "agent" | "sendBlock" | "queued" | "commands" | "goal"> {
     const live = this.d.live(id);
     const waiting = live?.status === "waiting";
     return {
@@ -1192,7 +1298,7 @@ export class TranscriptMirror {
       const out = codexReadFrom(answer);
       if (out === null) throw new Error("the listener's answer is not a transcript chunk");
       // Claude writes the file with the first prompt: a new conversation has none yet.
-      if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); return "no-file"; }
+      if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); this.noGoal(id); return "no-file"; }
       if (out.id !== sid) throw new Error(`the listener answered conversation ${out.id} for ${sid}`);
       if (out.rewritten) cur = restartClaude(cur, pre);
       if (out.skipped > 0) this.log(`mirror ${id}: skipped ${out.skipped} transcript line(s) over ${LINE_CAP} bytes`);
@@ -1221,7 +1327,7 @@ export class TranscriptMirror {
       fd = withDir(this.d.root, ["_claude-projects", id], false, (dir) => openSync(join(dir.path, `${sid}.jsonl`), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK));
     } catch (e) {
       // Claude writes the file with the first prompt: a new conversation has none yet.
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") { if (pre.length) this.commit(id, store, pre, [], cur); return; }
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") { if (pre.length) this.commit(id, store, pre, [], cur); this.noGoal(id); return; }
       throw e;
     }
     try {
@@ -1288,7 +1394,11 @@ export class TranscriptMirror {
     const final = this.finalizing.has(id);
     const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
     const more = (chunk: number, at: { next: number; size: number }): boolean => {
-      if (!final) return chunk < CODEX_TICK_CHUNKS;
+      if (!final) {
+        if (chunk < CODEX_TICK_CHUNKS) return true;
+        this.behind.add(id);
+        return false;
+      }
       if (Date.now() < deadline) return true;
       this.cutShort.add(id);
       this.log(`mirror ${id}: the last read stopped after ${chunk} chunks (${at.next} of ${at.size} bytes): the transcript is cut short`);
@@ -1343,8 +1453,9 @@ export class TranscriptMirror {
   }
 
   /** Types `text` into the pane's agent prompt and submits it, or refuses with the reason. Never types into anything
-   *  but a verified, ready Claude prompt or Codex composer (and Codex only while its title names the mirrored thread). */
-  async send(id: string, text: string): Promise<void> {
+   *  but a verified, ready Claude prompt or Codex composer (and Codex only while its title names the mirrored thread).
+   *  `terminal`: it was a command whose answer shows only in the terminal (BuiltinCommand.terminal). */
+  async send(id: string, text: string): Promise<{ terminal: boolean }> {
     // Leading blank lines would leave an agent's prompt looking empty after the paste, so Enter would not be pressed.
     text = text.replace(/\r\n/g, "\n").replace(/^(?:[ \t]*\n)+/, "");
     if (text.trim() === "") throw new MirrorSendRefused("bad-request", "text must be a non-empty string");
@@ -1353,13 +1464,17 @@ export class TranscriptMirror {
     if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(text)) {
       throw new MirrorSendRefused("bad-request", "The message contains invisible control characters (from a paste?); remove them and send again.");
     }
-    // A `/` command alone on one line goes to Claude (checked below, with the pane). Any other line starting with
-    // `/`, `!` (a shell command) or `#` (memory) stays the terminal's: without bracketed paste it would run on its own.
-    // A path (`/tmp/x.log fails`) is no command: a name has no `/` in it.
-    const command = /^\/[\w:-]+(?:\s|$)/.test(text) && !text.includes("\n");
-    if (!command && text.split("\n").some((line) => /^[/!#]/.test(line.trimStart()))) {
-      throw new MirrorSendRefused("bad-request", "Only a `/` command on a line of its own can be sent from the chat; type `!` and `#` lines, or a command among other lines, in the terminal.");
+    // A message starting with a `/` command goes to Claude as that command, the rest (further lines too) as its
+    // arguments (checked below, with the pane). Any other line starting with `/`, `!` (a shell command) or `#` (memory)
+    // stays the terminal's: without bracketed paste it would run on its own. A path (`/tmp/x.log fails`) is no command:
+    // a name has no `/` in it.
+    const command = /^\/([\w:-]+)(?:\s|$)/.exec(text);
+    if (text.split("\n").slice(command ? 1 : 0).some((line) => /^[/!#]/.test(line.trimStart()))) {
+      throw new MirrorSendRefused("bad-request", "Only a message that starts with a `/` command can hold one; type `!` and `#` lines, or a command among other lines, in the terminal.");
     }
+    // One space after the name: the send script pastes the name up to it and the arguments apart (PY_SEND_TAIL).
+    const args = command ? text.slice(command[0].length).trim() : "";
+    if (command) text = args === "" ? `/${command[1]}` : `/${command[1]} ${args}`;
     const r = this.session(id);
     if ("error" in r) throw new MirrorSendRefused(r.error, r.error);
     const { s } = r;
@@ -1382,7 +1497,7 @@ export class TranscriptMirror {
       if (command && pane.kind !== "claude") throw new MirrorSendRefused("bad-request", "Commands can be sent from the chat only to Claude; type it in the terminal.");
       // Enter runs the suggestion Claude highlights, so a partial or unknown name (`/cont`) would run another command
       // (/context): only a name of the menu goes, which Claude highlights itself.
-      const name = command ? text.slice(1).split(/\s/, 1)[0]! : null;
+      const name = command ? command[1]! : null;
       if (name !== null && !this.commandsFor(id).some((c) => c.name === name)) {
         throw new MirrorSendRefused("bad-request", `/${name} is not one of the commands the chat offers; type it in the terminal.`);
       }
@@ -1420,6 +1535,8 @@ export class TranscriptMirror {
     const set = this.timers.get(id) ?? new Set();
     set.add(timer);
     this.timers.set(id, set);
+    const shows = command ? CLAUDE_BUILTIN_COMMANDS.find((c) => c.name === command[1])?.terminal : undefined;
+    return { terminal: shows === "always" || (shows === "bare" && args === "") };
   }
 
   /** An image the session's agent names by path (a SendUserFile file, a path in its answer), for the chat's preview.

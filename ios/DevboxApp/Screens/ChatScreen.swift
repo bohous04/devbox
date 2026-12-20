@@ -424,15 +424,19 @@ struct ChatScreen: View {
     }
 
     /// The terminal's agent: what is typed here goes into its pane. No model or effort chip and no `@` files; a live
-    /// Claude's `/` commands (devd takes one alone on its line); images go as files (ThreadStore.sendToPane).
+    /// Claude's `/` commands (devd takes a message that starts with one; a command whose answer is a panel opens the
+    /// terminal); images go as files (ThreadStore.sendToPane). Claude's goal, while it has one, stands above.
     private func mirrorComposer(_ mirror: MirrorInfo, history: [String]) -> some View {
         let notice = MirrorView.notice(mirror, lock: store.sendLock)
         return VStack(alignment: .leading, spacing: 6) {
+            if let goal = mirror.goal {
+                MirrorGoalBar(goal: goal)
+            }
             if let notice {
                 MirrorNoticeBar(notice: notice, openTerminal: toTerminal, dismiss: { store.sendLock = nil })
             }
             ComposerView(running: false, chip: nil,
-                         onSend: { try await store.sendToPane(text: $0, images: $1) },
+                         onSend: { try await store.sendToPane(text: $0, images: $1, answersInTerminal: toTerminal) },
                          onStop: {},
                          commands: mirror.commands,
                          placeholder: MirrorView.placeholder, fieldOff: MirrorView.fieldOff(mirror),

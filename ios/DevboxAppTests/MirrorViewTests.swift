@@ -115,6 +115,17 @@ final class MirrorViewTests: XCTestCase {
         XCTAssertEqual(n?.announcement, "Waiting for you in the terminal: Which file?")
     }
 
+    func testAGoalDecodesWithTheInfoAndShowsOnOneLine() throws {
+        let json = #"{"state":"live","agent":"Claude Code","conversationId":"c","activity":"busy","terminalPrompt":null,"sendBlock":null,"queued":[],"commands":[],"goal":{"condition":"green CI\n  on main","since":1797731552000}}"#
+        let info = try JSONDecoder().decode(MirrorInfo.self, from: Data(json.utf8))
+        XCTAssertEqual(info.goal, MirrorInfo.Goal(condition: "green CI\n  on main", since: 1_797_731_552_000))
+        XCTAssertEqual(MirrorView.goalLine(info.goal!.condition), "green CI on main")
+        // No goal, and a devd that predates goals.
+        let none = #"{"state":"live","agent":"Claude Code","conversationId":"c","activity":"idle","terminalPrompt":null,"sendBlock":null,"goal":null}"#
+        XCTAssertNil(try JSONDecoder().decode(MirrorInfo.self, from: Data(none.utf8)).goal)
+        XCTAssertNil(try JSONDecoder().decode(MirrorInfo.self, from: Data(none.replacingOccurrences(of: #","goal":null"#, with: "").utf8)).goal)
+    }
+
     func testOnlyDevdsStandingReasonTurnsTheFieldOff() {
         XCTAssertNil(MirrorView.fieldOff(live))
         XCTAssertEqual(MirrorView.fieldOff(with(live, block: .init(code: "agent-not-running", message: "No agent runs."))), "No agent runs.")

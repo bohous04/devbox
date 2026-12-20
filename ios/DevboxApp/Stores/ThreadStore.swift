@@ -886,7 +886,8 @@ final class ThreadStore: ObservableObject {
     }
 
     private struct MirrorMessage: Encodable { let text: String }
-    private struct Sent: Decodable { let sent: Bool }
+    /// `terminal`: it was a command whose answer shows only in the terminal (a panel); nil from a devd that predates it.
+    private struct Sent: Decodable { let sent: Bool; let terminal: Bool? }
 
     /// The images into the session's own inbox dir (`/inbox/<id>` in its container); their container paths.
     private func upload(_ images: [Data]) async throws -> [String] {
@@ -900,8 +901,9 @@ final class ThreadStore: ObservableObject {
 
     /// A tmux session: types the text into its pane's agent, the images uploaded first and typed as their paths
     /// (MirrorView.messageText). A refusal devd explains (409, 404, a Mac session's 503 mac-offline) becomes `sendLock`
-    /// and returns false, so the composer keeps the text; other failures throw.
-    func sendToPane(text: String, images: [Data] = []) async throws -> Bool {
+    /// and returns false, so the composer keeps the text; other failures throw. `answersInTerminal`: called for a sent
+    /// command whose answer shows only in the terminal (a panel), for the screen to open it.
+    func sendToPane(text: String, images: [Data] = [], answersInTerminal: () -> Void = {}) async throws -> Bool {
         let entry = (text: text.trimmingCharacters(in: .whitespacesAndNewlines), afterSeq: thread?.lastSeq ?? 0)
         sending.append(entry)
         defer { if let i = sending.firstIndex(where: { $0 == entry }) { sending.remove(at: i) } }
@@ -914,8 +916,9 @@ final class ThreadStore: ObservableObject {
             return false
         }
         do {
-            let _: Sent = try await client.post("\(base)/mirror/messages", body: MirrorMessage(text: MirrorView.messageText(text, imagePaths: paths)))
+            let sent: Sent = try await client.post("\(base)/mirror/messages", body: MirrorMessage(text: MirrorView.messageText(text, imagePaths: paths)))
             sendLock = nil
+            if sent.terminal == true { answersInTerminal() }
             return true
         } catch {
             if let lock = MirrorView.sendLock(error) {

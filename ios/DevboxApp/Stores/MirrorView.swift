@@ -148,6 +148,11 @@ enum MirrorView {
         return info.sendBlock.map { Notice(kind: .lock, text: $0.message, dismissible: false) }
     }
 
+    /// A goal's condition on one line: it is often a whole brief, with line breaks a one-line label would stop at.
+    static func goalLine(_ condition: String) -> String {
+        condition.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
     /// Why the composer's field is off while empty: only devd's standing reason. A refused send leaves the text in the
     /// field, so it can be sent again once the terminal is sorted out.
     static func fieldOff(_ info: MirrorInfo) -> String? { info.sendBlock?.message }

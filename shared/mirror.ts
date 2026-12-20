@@ -8,6 +8,13 @@ export type MirrorSendError =
   | "agent-not-running" | "agent-waiting-in-terminal" | "codex-send-unsupported" | "terminal-has-draft" | "terminal-not-ready" | "terminal-scrolled"
   | "conversation-unknown" | "unsupported-agent" | "pane-changed" | "not-submitted";
 
+/** The goal a terminal's Claude works toward (`/goal`): it keeps going until the condition holds. */
+export interface MirrorGoal {
+  condition: string;
+  /** When it was set (ms). */
+  since: number;
+}
+
 /** What the mirror of a tmux session's `main` pane knows (devd/src/transcriptMirror.ts).
  *  - `live`: the pane runs Claude Code or Codex and its transcript (Codex: rollout) is being read;
  *  - `agent-exited`: the pane is there, but no agent runs in it (a shell);
@@ -35,6 +42,8 @@ export interface MirrorInfo {
   /** The `/` commands a message to a live Claude may start with: Claude Code's own and the skills its transcript lists.
    *  null for any other pane (Codex takes no command from the chat). */
   commands: AgentCommand[] | null;
+  /** A live Claude's goal still to be met; null when it has none, and for any other pane. */
+  goal: MirrorGoal | null;
 }
 
 /** `GET /api/sessions/:id/mirror`. The snapshot has the chat thread's shape, so clients render it unchanged. */

@@ -718,9 +718,16 @@ final class ThreadStoreLiveTests: XCTestCase {
         _ = try await store.sendToPane(text: "hi")
         XCTAssertEqual(store.sendLock?.code, "codex-send-unsupported")
         post = (202, #"{"sent":true}"#)
-        let sent = try await store.sendToPane(text: "hi")
+        var opened = 0
+        let sent = try await store.sendToPane(text: "hi", answersInTerminal: { opened += 1 })
         XCTAssertTrue(sent)
         XCTAssertNil(store.sendLock)
+        XCTAssertEqual(opened, 0)
+        // A command whose answer is a panel in the terminal (/status): devd says so, and the screen opens it.
+        post = (202, #"{"sent":true,"terminal":true}"#)
+        let panel = try await store.sendToPane(text: "/status", answersInTerminal: { opened += 1 })
+        XCTAssertTrue(panel)
+        XCTAssertEqual(opened, 1)
         post = (400, #"{"error":"Commands (a line starting with /, ! or #) can't be sent from the chat; type them in the terminal."}"#)
         do {
             _ = try await store.sendToPane(text: "/clear")

@@ -2,6 +2,19 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct ComposerFocusKey: EnvironmentKey {
+    static let defaultValue: Int? = nil
+}
+
+extension EnvironmentValues {
+    /// A value asks the composer's field to take the keyboard, when it appears and each time the value changes: the
+    /// Mac's window sets one for a session picked with the pointer (MacWindowContent). nil: nobody asks.
+    var composerFocus: Int? {
+        get { self[ComposerFocusKey.self] }
+        set { self[ComposerFocusKey.self] = newValue }
+    }
+}
+
 /// Message input (dashboard/src/components/chat/Composer.tsx). A message sent while a run is active is queued by the
 /// bridge and shows as queued. The field empties on send; on a failed one the text and images come back and nothing is retried. Images picked
 /// from Photos or Files, pasted (the paperclip's menu; ⌘V on the Mac) or dropped on the box (at most 10) are scaled
@@ -51,6 +64,7 @@ struct ComposerView: View {
     @State private var images: [Attached] = []
     /// An attached image opened large: over the Mac's window (`showImage`), else full screen.
     @Environment(\.showImage) private var showImage
+    @Environment(\.composerFocus) private var focusRequest
     @State private var enlarged: PlatformImage?
     @State private var picks: [PhotosPickerItem] = []
     @State private var choosingFiles = false
@@ -290,6 +304,9 @@ struct ComposerView: View {
             .background(WindowConfigurator { w in fieldWindow.window = w })
             .onAppear { links.text = text; links.install() }
             .onDisappear { links.remove() }
+            // After the click that asked for it: the sidebar's list takes the keyboard on that click.
+            .onAppear { if focusRequest != nil { DispatchQueue.main.async { focused = true } } }
+            .onChange(of: focusRequest) { _, asked in if asked != nil { DispatchQueue.main.async { focused = true } } }
             .onChange(of: text) { _, t in
                 links.text = t
                 // After the field has taken the new text.
