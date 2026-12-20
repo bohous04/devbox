@@ -55,3 +55,39 @@ struct MirrorNoticeBar: View {
         .overlay(RoundedRectangle(cornerRadius: Theme.R.md).strokeBorder(prompt ? Theme.C.warn.opacity(0.4) : Theme.C.border))
     }
 }
+
+/// The goal a terminal's Claude works toward (`/goal`, MirrorInfo.goal), above the composer for as long as it stands:
+/// its condition on one line and how long it has been going. A click or tap shows more of it; the whole text is in
+/// the pointer's help and for VoiceOver.
+struct MirrorGoalBar: View {
+    let goal: MirrorInfo.Goal
+    @State private var expanded = false
+
+    static let expandedLines = 8
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "target").accessibilityHidden(true)
+            Text("Goal").fontWeight(.medium).foregroundStyle(Theme.C.foreground)
+            Text(expanded ? goal.condition : MirrorView.goalLine(goal.condition))
+                .lineLimit(expanded ? Self.expandedLines : 1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                Text(Format.durationLabel(Double(InboxView.ms(context.date) - goal.since)))
+                    .font(Theme.F.meta).monospacedDigit()
+            }
+        }
+        .font(Theme.F.body)
+        .foregroundStyle(Theme.C.mutedForeground)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Theme.C.muted.opacity(0.5), in: RoundedRectangle(cornerRadius: Theme.R.md))
+        .overlay(RoundedRectangle(cornerRadius: Theme.R.md).strokeBorder(Theme.C.border))
+        .contentShape(Rectangle())
+        .onTapGesture { expanded.toggle() }
+        .help(goal.condition)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Goal: \(goal.condition)")
+    }
+}

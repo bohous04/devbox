@@ -11,7 +11,7 @@ import { ListenerError } from "../src/listener";
 import { MacOfflineError } from "../src/macHost";
 import { registerMirrorRoutes } from "../src/mirrorApi";
 import { AGENT_RUNTIMES } from "../src/agents";
-import { CLAUDE_BUILTIN_COMMANDS, CODEX_TICK_CHUNKS, LINE_CAP, SEEN_TIMEOUT_MS, SEND_MESSAGES, TranscriptMirror } from "../src/transcriptMirror";
+import { CLAUDE_MENU_COMMANDS, CODEX_TICK_CHUNKS, LINE_CAP, SEEN_TIMEOUT_MS, SEND_MESSAGES, TranscriptMirror } from "../src/transcriptMirror";
 import { ACCOUNT, cleanupMacs, MAC, setupMac, VPS } from "./helpers/fakeMac";
 
 afterEach(cleanupMacs);
@@ -37,9 +37,9 @@ test("a Mac session's Claude transcript is mirrored through the listener and giv
   t.write(SID, fixtureLines());
   await t.mirror.refresh(MAC.id);
   expect(t.mirror.info(MAC.id)).toEqual({ state: "live", agent: "Claude Code", conversationId: SID, activity: "idle", terminalPrompt: null, sendBlock: null, queued: [],
-    commands: CLAUDE_BUILTIN_COMMANDS });
+    commands: CLAUDE_MENU_COMMANDS, goal: null });
   const shown = items(t);
-  expect(shown.slice(0, 3)).toEqual(["notice: Ran /model", "user: List the files in the repository", "assistant: I'll list them."]);
+  expect(shown.slice(0, 4)).toEqual(["notice: Ran /model", "notice: Set model to test", "user: List the files in the repository", "assistant: I'll list them."]);
   expect(shown).toContain("user: What is in this screenshot?\n[image]"); // previews stay "[image]"
   expect(t.mac.calls[0]).toEqual(["pane", MAC.id]);
   expect(t.mac.calls[1]).toMatchObject(["transcript", { agent: "claude", conversationId: SID, budget: CODEX_CHUNK_BYTES, lineCap: LINE_CAP }]);
@@ -103,7 +103,7 @@ test("a Mac that does not answer keeps the stored transcript and locks the compo
   t.mac.fail = new MacOfflineError("connect timed out");
   await t.mirror.refresh(MAC.id);
   expect(t.mirror.info(MAC.id)).toEqual({ state: "no-pane", agent: null, conversationId: null, activity: null, terminalPrompt: null,
-    sendBlock: { code: "agent-not-running", message: "the Mac is offline: connect timed out" }, queued: [], commands: null });
+    sendBlock: { code: "agent-not-running", message: "the Mac is offline: connect timed out" }, queued: [], commands: null, goal: null });
   expect(t.mirror.store(MAC.id).snapshot().items.length).toBe(before);
   t.mac.fail = null;
   t.write(SID, [userLine("n1", "Back online")]);
@@ -240,7 +240,7 @@ test("a transcript the Mac keeps failing to give is no live chat: the composer i
   await t.mirror.refresh(MAC.id);
   await t.mirror.refresh(MAC.id);
   const failed: MirrorInfo = { state: "unresolved", agent: "Claude Code", conversationId: null, activity: "idle", terminalPrompt: null,
-    sendBlock: { code: "conversation-unknown", message: "devd could not read the conversation from the Mac: the listener's answer is not a transcript chunk. Use the terminal." }, queued: [], commands: null };
+    sendBlock: { code: "conversation-unknown", message: "devd could not read the conversation from the Mac: the listener's answer is not a transcript chunk. Use the terminal." }, queued: [], commands: null, goal: null };
   expect(t.mirror.info(MAC.id)).toEqual(failed);
   // Each failed refresh says it once, never live in between.
   expect(infos).toEqual([failed]);
@@ -434,7 +434,7 @@ test("a session the Mac no longer knows locks the composer as not running", asyn
 
 test("commands, control characters and an over-long text are refused before the Mac is asked", async () => {
   const t = setupMac({ sid: SID, status: "idle" });
-  for (const text of ["!ls", "/clear\nmore", "a\u001bb", "x".repeat(100_001)]) expect((await sendTo(t.mirror, text)).status).toBe(400);
+  for (const text of ["!ls", "more\n/clear", "/clear\n!ls", "a\u001bb", "x".repeat(100_001)]) expect((await sendTo(t.mirror, text)).status).toBe(400);
   expect(t.mac.calls).toEqual([]);
 });
 

@@ -21,7 +21,9 @@ function nonNegInt(raw: string): number | null {
  *  - `GET /api/sessions/:id/mirror` (afterSeq, beforeSeq, limit as for `/thread`) → MirrorResponse;
  *  - `GET /api/sessions/:id/mirror/stream`: the `/api/stream?session=` contract for the mirror's store (`thread-snapshot`
  *    on Last-Event-ID/afterSeq, then `thread` and `thread-notice`), plus `mirror` events with the MirrorInfo;
- *  - `POST /api/sessions/:id/mirror/messages` {text} → 202, 400 (a command, an empty text), 409 {error, message};
+ *  - `POST /api/sessions/:id/mirror/messages` {text} → 202 {sent, terminal?: true} (`terminal`: a command whose answer
+ *    shows only in the terminal, for the client to open it), 400 (a command the chat does not offer, an empty text),
+ *    409 {error, message};
  *    a Mac session also 503 {error, code: "mac-offline" | "mac-unavailable"} before anything is typed;
  *  - `POST /api/sessions/:id/mirror/requests/:requestId` {answer} → 202 once typed into Claude's question dialog
  *    (the chat thread's answer, for a question the mirror opened), 400, 409 {error, message}.
@@ -86,13 +88,14 @@ export function registerMirrorRoutes(app: Hono, mirror: TranscriptMirror, o: { m
     if (!isRecord(body) || Object.keys(body).some((k) => k !== "text") || typeof body.text !== "string") {
       return c.json({ error: "body must be {text}" }, 400);
     }
-    try { await mirror.send(id, body.text); }
+    let terminal: boolean;
+    try { ({ terminal } = await mirror.send(id, body.text)); }
     catch (e) {
       if (e instanceof MacOfflineError || e instanceof MacUnavailableError) return c.json({ error: e.message, code: e.code }, 503);
       if (!(e instanceof MirrorSendRefused)) throw e;
       return e.status === 400 ? c.json({ error: e.message }, 400) : c.json({ error: e.code, message: e.message }, e.status);
     }
-    return c.json({ sent: true }, 202);
+    return c.json({ sent: true, ...(terminal ? { terminal: true } : {}) }, 202);
   });
 
   app.post("/api/sessions/:id/mirror/requests/:requestId", async (c) => {

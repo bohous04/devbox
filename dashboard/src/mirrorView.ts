@@ -33,7 +33,7 @@ export function mirrorMacOffline(e: unknown): MirrorLock | null {
 }
 
 /** The mirror composer's props. What is typed goes into the pane: a live Claude's `/` commands (MirrorInfo.commands;
- *  devd takes one alone on its line), no `@` files; images go as files (mirrorMessageText). devd's standing reason turns
+ *  devd takes a message that starts with one), no `@` files; images go as files (mirrorMessageText). devd's standing reason turns
  *  the empty field off and says it. */
 export function mirrorComposerProps(info: MirrorInfo) {
   const fieldOff = mirrorFieldOff(info);
@@ -94,12 +94,14 @@ export function mirrorMessageText(text: string, imagePaths: string[]): string {
 /** A mirror send devd never answered (the network failed or dropped): it may have been typed into the pane. */
 export const MIRROR_SEND_UNCONFIRMED = "The message may have reached the terminal — check it before sending again.";
 
-/** The mirror composer's onSend: a refusal becomes the lock and keeps the text (`false`); a sent message clears it.
- *  No answer at all is said as possibly sent, never retried. */
-export async function sendToMirror(send: () => Promise<unknown>, setLock: (lock: MirrorLock | null) => void): Promise<void | false> {
+/** The mirror composer's onSend: a refusal becomes the lock and keeps the text (`false`); a sent message clears it,
+ *  and a command whose answer shows only in the terminal (devd's `terminal`) opens it. No answer at all is said as
+ *  possibly sent, never retried. */
+export async function sendToMirror(send: () => Promise<{ sent: boolean; terminal?: boolean }>, setLock: (lock: MirrorLock | null) => void, openTerminal: () => void): Promise<void | false> {
   try {
-    await send();
+    const sent = await send();
     setLock(null);
+    if (sent.terminal) openTerminal();
   } catch (e) {
     if (!(e instanceof ApiError)) throw new Error(MIRROR_SEND_UNCONFIRMED, { cause: e });
     const lock = mirrorSendLock(e);

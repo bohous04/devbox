@@ -5,7 +5,7 @@ import { activeTrigger, offeredTrigger } from "./composerTrigger";
 import { AGENT_IMAGE_LIMIT, agentImages, agentImageUrl, MIRROR_SEND_UNCONFIRMED, mirrorAttachmentUrl, mirrorComposerProps, mirrorImages, mirrorFieldOff, mirrorMacOffline, mirrorMessageText, mirrorNotice, mirrorSendLock, mirrorUnsupported, sendToMirror, type MirrorLock } from "./mirrorView";
 import { streamUrl } from "./useEventStream";
 
-const live: MirrorInfo = { state: "live", agent: "Claude Code", conversationId: "c", activity: "idle", terminalPrompt: null, sendBlock: null, queued: [], commands: null };
+const live: MirrorInfo = { state: "live", agent: "Claude Code", conversationId: "c", activity: "idle", terminalPrompt: null, sendBlock: null, queued: [], commands: null, goal: null };
 
 test("a refused send becomes the composer's lock; other failures stay errors", () => {
   const draft = new ApiError("terminal-has-draft", 409, { error: "terminal-has-draft", message: "Text is already typed." });
@@ -59,11 +59,17 @@ test("an agent the mirror cannot read says so by name", () => {
 test("a refused send locks the composer and keeps the text; a sent one clears the lock; other failures throw", async () => {
   const locks: (MirrorLock | null)[] = [];
   const draft = new ApiError("terminal-has-draft", 409, { error: "terminal-has-draft", message: "Text is already typed." });
-  expect(await sendToMirror(() => Promise.reject(draft), (l) => locks.push(l))).toBe(false);
-  expect(await sendToMirror(() => Promise.resolve({ sent: true }), (l) => locks.push(l))).toBeUndefined();
+  let opened = 0;
+  const open = () => { opened += 1; };
+  expect(await sendToMirror(() => Promise.reject(draft), (l) => locks.push(l), open)).toBe(false);
+  expect(await sendToMirror(() => Promise.resolve({ sent: true }), (l) => locks.push(l), open)).toBeUndefined();
   expect(locks).toEqual([{ code: "terminal-has-draft", message: "Text is already typed." }, null]);
+  // A command whose answer shows only in the terminal (/status) opens it; nothing else does.
+  expect(opened).toBe(0);
+  expect(await sendToMirror(() => Promise.resolve({ sent: true, terminal: true }), () => {}, open)).toBeUndefined();
+  expect(opened).toBe(1);
   const bad = new ApiError("Commands can't be sent", 400, { error: "Commands can't be sent" });
-  await expect(sendToMirror(() => Promise.reject(bad), (l) => locks.push(l))).rejects.toBe(bad);
+  await expect(sendToMirror(() => Promise.reject(bad), (l) => locks.push(l), open)).rejects.toBe(bad);
   expect(locks).toHaveLength(2);
 });
 
@@ -103,7 +109,7 @@ test("images reach the terminal's agent as their container paths after the text,
 
 test("a mirror send with no answer (network failure) may have reached the terminal: said so, no lock", async () => {
   const locks: (MirrorLock | null)[] = [];
-  await expect(sendToMirror(() => Promise.reject(new TypeError("Failed to fetch")), (l) => locks.push(l))).rejects.toThrow(MIRROR_SEND_UNCONFIRMED);
+  await expect(sendToMirror(() => Promise.reject(new TypeError("Failed to fetch")), (l) => locks.push(l), () => {})).rejects.toThrow(MIRROR_SEND_UNCONFIRMED);
   expect(locks).toEqual([]);
 });
 

@@ -626,7 +626,8 @@ export const api = {
   /** The Chat view of a tmux session (devd/src/mirrorApi.ts): its Claude transcript as a thread, plus what devd knows
    *  about the pane. A refused message is a 409 {error, message} (mirrorSendLock in mirrorView.ts). */
   mirror: (id: string, opts?: ThreadPage) => j<MirrorResponse>(`/api/sessions/${encodeURIComponent(id)}/mirror${pageQuery(opts)}`),
-  sendMirrorMessage: (id: string, text: string) => j<{ sent: true }>(`/api/sessions/${encodeURIComponent(id)}/mirror/messages`, post({ text })),
+  /** `terminal`: a command whose answer shows only in the terminal (a panel), for the page to open it. */
+  sendMirrorMessage: (id: string, text: string) => j<{ sent: true; terminal?: true }>(`/api/sessions/${encodeURIComponent(id)}/mirror/messages`, post({ text })),
   interrupt: (id: string) => j<void>(`/api/sessions/${encodeURIComponent(id)}/thread/interrupt`, { method: "POST" }),
   answerRequest: (id: string, requestId: string, answer: string) =>
     j<void>(`/api/sessions/${encodeURIComponent(id)}/thread/requests/${encodeURIComponent(requestId)}`, post({ answer })),
