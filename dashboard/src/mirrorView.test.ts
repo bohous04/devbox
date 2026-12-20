@@ -94,6 +94,7 @@ test("the mirror composer opens a live Claude's / menu, no @ menu, takes images;
     expect(offeredTrigger(found, { commands: [{ name: "review" }], searchFiles: async () => ({ files: [] }) })).toEqual(found);
   }
   expect("imagesOff" in props).toBe(false);
+  expect(props.imagesAlone).toBe(true);
   expect(props.placeholder).toBe("Message the agent in the terminal");
   const codex = mirrorComposerProps({ ...live, agent: "Codex", sendBlock: { code: "codex-send-unsupported", message: "Read-only." } });
   expect([codex.fieldOff, codex.placeholder]).toEqual(["Read-only.", "Read-only."]);
@@ -105,6 +106,9 @@ test("images reach the terminal's agent as their container paths after the text,
   expect(text).toBe("look\nhere\n\nAttached image: /inbox/s/a.png\nAttached image: /inbox/s/b.jpg");
   // devd refuses a command at the start of any line.
   expect(text.split("\n").some((l) => l.startsWith("/"))).toBe(false);
+  // Images alone are a message: their paths, with no blank lines in front.
+  expect(mirrorMessageText("", ["/inbox/s/a.png", "/inbox/s/b.jpg"])).toBe("Attached image: /inbox/s/a.png\nAttached image: /inbox/s/b.jpg");
+  expect(mirrorMessageText(" \n", ["/inbox/s/a.png"])).toBe("Attached image: /inbox/s/a.png");
 });
 
 test("a mirror send with no answer (network failure) may have reached the terminal: said so, no lock", async () => {

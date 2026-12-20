@@ -38,6 +38,9 @@ struct ComposerView: View {
     var placeholder: String? = nil
     /// Why nothing can be sent now: the empty field is off and says it (text already typed stays editable).
     var fieldOff: String? = nil
+    /// Images with nothing typed are a message (a tmux session: the agent reads their paths). A chat session's message
+    /// needs text: devd's thread route refuses one without.
+    var imagesAlone = false
     /// The session's earlier prompts, newest last (PromptHistory.prompts): ↑/↓ walk them.
     var history: [String] = []
     /// Whose draft this is (the session id): what is typed and attached stays while another thread is open.
@@ -105,7 +108,9 @@ struct ComposerView: View {
     /// Clamped here, not only reset on change: a shorter list arrives before the reset.
     private func clamped(_ m: TriggerMenuModel) -> Int { m.options.isEmpty ? 0 : min(activeOption, m.options.count - 1) }
 
-    private var canSend: Bool { !busy && preparing == 0 && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canSend: Bool {
+        !busy && preparing == 0 && ImagePrep.isMessage(text: text, images: images.count, imagesAlone: imagesAlone)
+    }
     private var fieldDisabled: Bool { fieldOff != nil && text.isEmpty }
 
     var body: some View {

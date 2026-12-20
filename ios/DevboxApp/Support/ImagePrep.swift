@@ -101,6 +101,11 @@ enum ImagePrep {
         return (take, left == 0 ? nil : "At most \(maxImagesPerMessage) images per message; \(left) \(left == 1 ? "was" : "were") left out")
     }
 
+    /// Whether there is a message to send: text, or images where they are one on their own (`imagesAlone`).
+    static func isMessage(text: String, images: Int, imagesAlone: Bool) -> Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (imagesAlone && images > 0)
+    }
+
     /// Where a thread image (container path `/inbox/<id>/<name>`) is read for its thumbnail (devd/src/threadApi.ts).
     static func attachmentPath(sessionId: String, path: String) -> String {
         let name = path.split(separator: "/").last.map(String.init) ?? path

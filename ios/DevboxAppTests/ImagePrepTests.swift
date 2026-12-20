@@ -84,6 +84,15 @@ final class ImagePrepTests: XCTestCase {
         XCTAssertNil(ImagePrep.take(attached: 0, adding: 10).message)
     }
 
+    /// Text is a message anywhere; images alone only where they are one (a terminal session).
+    func testImagesAloneAreAMessageOnlyWhereTheyCanBe() {
+        XCTAssertTrue(ImagePrep.isMessage(text: "hi", images: 0, imagesAlone: false))
+        XCTAssertTrue(ImagePrep.isMessage(text: "", images: 1, imagesAlone: true))
+        XCTAssertTrue(ImagePrep.isMessage(text: " \n", images: 2, imagesAlone: true))
+        XCTAssertFalse(ImagePrep.isMessage(text: " \n", images: 2, imagesAlone: false))
+        XCTAssertFalse(ImagePrep.isMessage(text: "", images: 0, imagesAlone: true))
+    }
+
     /// What a drop, a paste or the file picker hands over: image data, an image file (Finder's drag is a file URL), or
     /// something else, which is refused by its name instead of being dropped silently.
     func testLoadImageTakesImageDataAndImageFilesAndNamesTheRest() async throws {

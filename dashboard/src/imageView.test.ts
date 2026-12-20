@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { attachmentUrl, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, MAX_IMAGES_PER_MESSAGE, planImage, takeImages } from "./imageView";
+import { attachmentUrl, isMessage, MAX_IMAGE_BYTES, MAX_IMAGE_SIDE, MAX_IMAGES_PER_MESSAGE, planImage, takeImages } from "./imageView";
 
 const MB = 1024 * 1024;
 
@@ -49,6 +49,14 @@ test("at most 10 images per message: the rest are left out with a message", () =
   expect(takeImages(0, 3)).toEqual({ take: 3, message: null });
   expect(takeImages(8, 3)).toEqual({ take: 2, message: "At most 10 images per message; 1 was left out" });
   expect(takeImages(10, 2)).toEqual({ take: 0, message: "At most 10 images per message; 2 were left out" });
+});
+
+test("text is a message anywhere; images alone only where they are one (a terminal session)", () => {
+  expect(isMessage("hi", 0, false)).toBe(true);
+  expect(isMessage("", 1, true)).toBe(true);
+  expect(isMessage(" \n", 2, true)).toBe(true);
+  expect(isMessage(" \n", 2, false)).toBe(false);
+  expect(isMessage("", 0, true)).toBe(false);
 });
 
 test("attachmentUrl points at the session's thread attachment route", () => {

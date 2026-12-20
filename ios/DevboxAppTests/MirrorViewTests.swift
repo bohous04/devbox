@@ -22,6 +22,13 @@ final class MirrorViewTests: XCTestCase {
         XCTAssertFalse(text.split(separator: "\n").contains { $0.hasPrefix("/") })
     }
 
+    /// Images alone are a message: their paths, with no blank lines in front (an agent's prompt would look empty).
+    func testImagesAloneAreTheirPaths() {
+        XCTAssertEqual(MirrorView.messageText("", imagePaths: ["/inbox/s/a.png", "/inbox/s/b.jpg"]),
+                       "Attached image: /inbox/s/a.png\nAttached image: /inbox/s/b.jpg")
+        XCTAssertEqual(MirrorView.messageText(" \n", imagePaths: ["/inbox/s/a.png"]), "Attached image: /inbox/s/a.png")
+    }
+
     /// A message's images are its "Attached image" lines that name an upload, wherever they are (Claude may record a
     /// pasted message with lines after them); any other such line stays text.
     func testImagesAreTheLinesNamingAnUpload() {

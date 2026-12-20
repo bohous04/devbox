@@ -193,6 +193,28 @@ final class ComposerKeysTests: XCTestCase {
         XCTAssertEqual(editor.string, "")
     }
 
+    /// An image alone is a message for a terminal session: its path is what the agent reads.
+    func testReturnSendsAnImageAloneInATerminalSession() throws {
+        XCTAssertEqual(try returnWithAnImageAlone(), [""])
+    }
+
+    /// A chat session's message needs text (devd's thread route refuses one without): the image stays attached.
+    func testReturnKeepsAnImageAloneInAChatSession() throws {
+        XCTAssertEqual(try returnWithAnImageAlone(), [])
+    }
+
+    /// What Return sent with one image attached and nothing typed.
+    private func returnWithAnImageAlone() throws -> [String] {
+        let attached = try pressCommandV(clipboard: { $0.setData(try Self.png(), forType: .png) })
+        XCTAssertEqual(attached.count, 1)
+        XCTAssertEqual(attached.editor.string, "")
+        var sent: [String] = []
+        ComposerView.debugSent = { sent.append($0) }
+        defer { ComposerView.debugSent = nil }
+        try press("\r", 36)
+        return sent
+    }
+
     func testReturnPicksTheHighlightedCommand() throws {
         let editor = try type("/rev")
         try press("\r", 36)

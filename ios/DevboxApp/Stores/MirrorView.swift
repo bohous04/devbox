@@ -22,8 +22,11 @@ enum MirrorView {
 
     /// The text typed into the pane: the images, uploaded as a chat's are (a container path `/inbox/<id>/…` on the VPS, a path on the Mac for a Mac session),
     /// follow as their paths, one per line, for the agent to read. devd refuses a `/` command among other lines.
+    /// Images alone are their paths, with no blank lines in front.
     static func messageText(_ text: String, imagePaths: [String]) -> String {
-        imagePaths.isEmpty ? text : text + "\n\n" + imagePaths.map { "Attached image: \($0)" }.joined(separator: "\n")
+        if imagePaths.isEmpty { return text }
+        let lines = imagePaths.map { "Attached image: \($0)" }.joined(separator: "\n")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? lines : text + "\n\n" + lines
     }
 
     /// The images a terminal message names (messageText's "Attached image: …" lines, wherever the agent's transcript

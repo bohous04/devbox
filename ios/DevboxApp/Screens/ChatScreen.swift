@@ -439,7 +439,7 @@ struct ChatScreen: View {
                          onSend: { try await store.sendToPane(text: $0, images: $1, answersInTerminal: toTerminal) },
                          onStop: {},
                          commands: mirror.commands,
-                         placeholder: MirrorView.placeholder, fieldOff: MirrorView.fieldOff(mirror),
+                         placeholder: MirrorView.placeholder, fieldOff: MirrorView.fieldOff(mirror), imagesAlone: true,
                          history: history, draftKey: sessionId)
         }
         // VoiceOver hears each new line once, as the web's live region says it: the one there on opening too.
