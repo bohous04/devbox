@@ -35,6 +35,10 @@ struct ChatScreen: View {
     @State private var viewportHeight: CGFloat = 0
     /// The thread's height without that room: a change (a card that loaded, a row that grew) measures the edge again.
     @State private var contentHeight = 0
+    /// The thread has not rested at its end since it was shown. A lazy stack places a long thread by estimated row
+    /// heights, and it rested thousands of points short of its end. Until the height holds still, every change of it
+    /// goes to the end again (Mac, where the height is measured).
+    @State private var opening = true
     private let sessionId: String
     private let client: DevdClient
 
@@ -340,20 +344,28 @@ struct ChatScreen: View {
             .onChange(of: [t.lastSeq, t.items.count, MirrorView.working(store.mirror, thread: t) ? 1 : 0, store.waitingRows.count]) { _, _ in
                 if atEnd { proxy.scrollTo("end", anchor: .bottom) }
             }
+            .onChange(of: contentHeight) { _, _ in
+                if opening { proxy.scrollTo("end", anchor: .bottom) }
+            }
             .onChange(of: revealChanges + ownReveal) { _, _ in
                 // The card sits in its answer's ForEach row: a lazy stack scrolls to that row's identity even when it
                 // is not built yet, and to the card itself only once it is.
                 guard let anchor = store.changesAnchor else { return }
+                opening = false
                 changesOpen = true
                 proxy.scrollTo(ThreadDisplayRow.itemId(anchor.rowId), anchor: .top)
                 DispatchQueue.main.async { withAnimation(.snappy) { proxy.scrollTo(Self.changesId, anchor: .top) } }
             }
             // Once the thread settles at its end, push a cut row's sliver up past the edge.
             .task(id: [t.lastSeq, t.items.count, contentHeight]) {
-                // Only at the end: resetting the pad while the user reads further up would shift what they read.
-                guard ChatLayout.trimTopEdge, atEnd else { return }
+                // Only at the end: resetting the pad while the user reads further up would shift what they read. A
+                // thread still opening has no pad yet (it is set below, once `opening` is over).
+                guard ChatLayout.trimTopEdge, atEnd || opening else { return }
                 edgePad = 0
                 try? await Task.sleep(for: .milliseconds(400))
+                // A scroll that builds rows changes the height and starts this task again: the height that held still
+                // with the end in view is the thread at its real end.
+                if !Task.isCancelled, atEnd { opening = false }
                 // At its end the thread's last `viewportHeight` points show. Measured in the thread's own space: in
                 // the window's, the rows' frames lagged the toolbar's inset (52 pt off) at the first rest.
                 let top = CGFloat(contentHeight) - viewportHeight
@@ -363,6 +375,11 @@ struct ChatScreen: View {
                 #endif
                 edgePad = pad
                 proxy.scrollTo("end", anchor: .bottom)
+            }
+            .task {
+                // A thread whose height never holds still (an answer streaming in) is let go too.
+                try? await Task.sleep(for: .seconds(3))
+                if !Task.isCancelled { opening = false }
             }
             .safeAreaInset(edge: .bottom) {
                 Group {

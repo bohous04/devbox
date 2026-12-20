@@ -14,12 +14,15 @@ enum MirrorFixtures {
     /// An agent waiting in the terminal with a very long question (a plan to approve): the notice above the composer
     /// must not grow the window. Served, but not in the live list.
     static let waitingId = "dev-orchard-plan"
+    /// A night of unattended work: fourteen turns whose answers run from one line to several screens. A thread this
+    /// uneven is placed by estimated row heights (ThreadEdgeRestTests); served, but not in the live list.
+    static let nightId = "dev-orchard-archive"
     /// Every session's here.
     static let createdAt = 1790000000000
 
     static let routes: [String: FixtureMode.Responder] = {
         var r: [String: FixtureMode.Responder] = [:]
-        for (id, body) in [(claudeId, claude), (codexId, codex), (unreadableId, grok), (longId, long), (waitingId, waiting)] {
+        for (id, body) in [(claudeId, claude), (codexId, codex), (unreadableId, grok), (longId, long), (nightId, night), (waitingId, waiting)] {
             let base = "/api/sessions/\(id)"
             r["GET \(base)/thread"] = { _ in FixtureResponse(status: 409, body: Data(#"{"error":"not-a-chat-session"}"#.utf8)) }
             r["GET \(base)/mirror"] = { _ in FixtureResponse(body: Data(body.utf8)) }
@@ -95,6 +98,29 @@ enum MirrorFixtures {
         return #"""
         {"mirror":{"state":"live","agent":"Claude Code","conversationId":"c-9","activity":"idle","terminalPrompt":null,"sendBlock":null},
          "snapshot":{"lastSeq":\#(seq),"seenSeq":0,"pending":[],"background":[],"native":{"harness":"claude","nativeThreadId":"c-9","account":null,"model":null},
+          "runs":[\#(runs.joined(separator: ","))],"items":[\#(items.joined(separator: ","))]}}
+        """#
+    }()
+
+    private static let night: String = {
+        let para = "The archive job reads a month of exports, checks each file against its checksum and files it under its month, so a rerun finds what is already there. "
+        let section = "## Week\\n\\n" + String(repeating: para, count: 3) + "\\n\\n- **Filed:** 93 files.\\n- **Skipped:** none.\\n\\n```\\nbun run archive --check\\n93 ok\\n```\\n\\n"
+        var items: [String] = [], runs: [String] = [], seq = 0
+        func next() -> Int { seq += 2; return seq }
+        // Answers from one line to several screens: the rows' heights differ by two orders of magnitude.
+        for (month, sections) in [0, 11, 0, 5, 0, 12, 0, 8, 0, 4, 0, 10, 0, 12].enumerated() {
+            let run = "mirror:night-\(month)"
+            items.append(#"{"seq":\#(next()),"runId":"\#(run)","itemId":"u\#(month)","kind":"user","text":"Archive month \#(month + 1)","ts":1790000001000,"status":"done"}"#)
+            for call in 1...3 {
+                items.append(#"{"seq":\#(next()),"runId":"\#(run)","itemId":"c\#(month)-\#(call)","kind":"tool","text":"","tool":"Bash","input":{"command":"bun run archive --part \#(call)"},"output":"filed 31","isError":false,"status":"done","ts":1790000002000}"#)
+            }
+            let answer = sections == 0 ? "Month \(month + 1) is filed." : String(repeating: section, count: sections)
+            items.append(#"{"seq":\#(next()),"runId":"\#(run)","itemId":"a\#(month)","kind":"assistant","text":"\#(answer)","ts":1790000003000,"status":"done"}"#)
+            runs.append(#"{"runId":"\#(run)","origin":"user","status":"completed","harness":"claude","nativeThreadId":"c-11","model":null,"queuedAt":null,"startedAt":1790000000000,"endedAt":1790000004000,"endedSeq":\#(seq),"usage":null,"error":null}"#)
+        }
+        return #"""
+        {"mirror":{"state":"live","agent":"Claude Code","conversationId":"c-11","activity":"idle","terminalPrompt":null,"sendBlock":null},
+         "snapshot":{"lastSeq":\#(seq),"seenSeq":0,"pending":[],"background":[],"native":{"harness":"claude","nativeThreadId":"c-11","account":null,"model":null},
           "runs":[\#(runs.joined(separator: ","))],"items":[\#(items.joined(separator: ","))]}}
         """#
     }()
