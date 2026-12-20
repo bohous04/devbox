@@ -50,8 +50,8 @@ export function Composer({ running, onSend, onStop, controls, notices, placehold
   card?: boolean;
   /** Why this message cannot take images: attaching is disabled, a paste or drop says why. */
   imagesOff?: string;
-  /** Images with nothing typed are a message (a terminal session: the agent reads their paths). A chat session's
-   *  message needs text: devd's thread route refuses one without. */
+  /** Images with nothing typed are a message (a terminal session: the agent reads their paths), unless `fieldOff` says
+   *  nothing can be sent now. A chat session's message needs text: devd's thread route refuses one without. */
   imagesAlone?: boolean;
   /** Inside the box, bottom right: the session's agent, model and account switchers. */
   controls?: ReactNode;
@@ -258,7 +258,7 @@ export function Composer({ running, onSend, onStop, controls, notices, placehold
   }
 
   const empty = text.trim() === "";
-  const canSend = start ? start.ready : isMessage(text, images.length, imagesAlone);
+  const canSend = start ? start.ready : isMessage(text, images.length, imagesAlone && fieldOff === undefined);
   // Enter sends only with a mouse or trackpad (see onKeyDown), so only then is the keyboard hint shown.
   const finePointer = window.matchMedia("(pointer: fine)").matches;
   const placeholder = placeholderText ?? composerPlaceholder({ running, commands: hasCommands, files: searchFiles !== undefined });

@@ -198,7 +198,7 @@ final class ComposerKeysTests: XCTestCase {
         XCTAssertEqual(try returnWithAnImageAlone(), [""])
     }
 
-    /// A chat session's message needs text (devd's thread route refuses one without): the image stays attached.
+    /// A chat session's message needs text (devd's thread route refuses one without): Return sends nothing.
     func testReturnKeepsAnImageAloneInAChatSession() throws {
         XCTAssertEqual(try returnWithAnImageAlone(), [])
     }
