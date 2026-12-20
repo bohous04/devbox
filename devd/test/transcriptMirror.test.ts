@@ -171,6 +171,8 @@ test("a goal follows Claude's goal_status entries: set, kept by a check that fai
   expect(notices([set, goalStatus("g3", { met: true, sentinel: true, condition: "green CI" }), repeated]).goal).toEqual({ condition: "green CI", since: Date.parse(again) });
   expect(notices([set, goalStatus("g4", { met: false, sentinel: true, condition: "a release" }, again)]).goal).toEqual({ condition: "a release", since: Date.parse(again) });
   expect(notices([check]).goal).toEqual({ condition: "green CI", since: Date.parse("2026-12-20T02:10:00.000Z") });
+  // A check still under way when the goal was cleared does not bring it back.
+  expect(notices([set, goalStatus("g3", { met: true, sentinel: true, condition: "green CI" }), check]).goal).toBeNull();
   expect(notices([goalStatus("g1", { met: false, sentinel: true, condition: "" })]).goal).toBeUndefined();
 });
 
@@ -185,13 +187,15 @@ test("a command leaves \"Ran /name\" and its one-line answer, recorded as a user
     user("c5", ran("effort", "medium")), user("c6", out("\u001b[1mSet effort level to medium\u001b[22m")),
     user("c7", ran("goal", "green CI")), user("c8", out("Goal set: green CI\nand a second line")),
     user("c9", out("")), local("c10", out(`${"x".repeat(400)}`)),
+    // No answer, as Claude writes it; and a link in one.
+    local("c12", out("(no content)")), local("c13", out("See \u001b]8;;https://example.com\u0007the docs\u001b]8;;\u0007")),
     // A skill names its message first.
     user("c11", "<command-message>doctor</command-message>\n<command-name>/doctor</command-name>\n<command-args>now</command-args>", { origin: { kind: "human" } }),
   ]);
   expect(snapshot.items.map(brief)).toEqual([
     "notice: Ran /rename", "notice: Session renamed to: pane test", "notice: Ran /context",
     "notice: Ran /effort", "notice: Set effort level to medium", "notice: Ran /goal",
-    `notice: ${"x".repeat(299)}…`, "notice: Ran /doctor",
+    `notice: ${"x".repeat(299)}…`, "notice: See the docs", "notice: Ran /doctor",
   ]);
 });
 
@@ -694,9 +698,17 @@ const goalStatus = (uuid: string, a: Record<string, unknown>, timestamp = "2026-
   JSON.stringify({ type: "attachment", uuid, timestamp, attachment: { type: "goal_status", ...a } });
 
 test("a command takes its arguments over several lines, and says when only the terminal shows its answer; the info tells Claude's goal", async () => {
-  const t = setup({ sid: SID });
+  const pane: Pane = { sid: SID };
+  const t = setup(pane);
   t.write(SID, [JSON.stringify({ type: "user", uuid: "u1", origin: { kind: "human" }, message: { content: "start" } }),
     goalStatus("g1", { met: false, sentinel: true, condition: "green CI" })]);
+  await t.mirror.refresh(TMUX.id);
+  expect(t.mirror.info(TMUX.id).goal).toEqual({ condition: "green CI", since: Date.parse("2026-12-20T01:52:32.000Z") });
+  // /clear: the new conversation has no transcript before its first prompt, and no goal.
+  pane.sid = SID2;
+  await t.mirror.refresh(TMUX.id);
+  expect([t.mirror.info(TMUX.id).conversationId, t.mirror.info(TMUX.id).goal]).toEqual([SID2, null]);
+  pane.sid = SID;
   await t.mirror.refresh(TMUX.id);
   expect(t.mirror.info(TMUX.id).goal).toEqual({ condition: "green CI", since: Date.parse("2026-12-20T01:52:32.000Z") });
   t.write(SID, [goalStatus("g2", { met: true, condition: "green CI", reason: "CI is green.", iterations: 3, durationMs: 9000, tokens: 1200 })]);
@@ -1214,23 +1226,39 @@ test.skipIf(!Bun.which("python3"))("MIRROR_SEND pastes stdin bracketed and press
   expect(scrolled.tmuxLog()).not.toContain("paste-buffer");
 });
 
-test.skipIf(!Bun.which("python3"))("MIRROR_SEND pastes a Claude command's name apart from its arguments; a message and a Codex line go whole", () => {
+test.skipIf(!Bun.which("python3"))("MIRROR_SEND pastes a Claude command's name apart from its arguments", () => {
   const args = ["main", "20", "claude,codex", "777", "claude", ""];
   // Claude folds a long or multi-line paste into "[Pasted text #1]": pasted after the name, it is the command's argument.
   const goal = fakeContainer({ status: "idle" });
   expect(goal.run(MIRROR_SEND, args, "/goal ship it\nand verify").out.trim()).toBe('{"ok": true}');
   expect(goal.pastes()).toEqual(["/goal ", "ship it\nand verify"]);
   expect(goal.tmuxLog().trim().split("\n").filter((l) => /^(paste-buffer|send-keys)/.test(l)).map((l) => l.split(" ")[0])).toEqual(["paste-buffer", "paste-buffer", "send-keys"]);
-  for (const whole of ["/status", "a message /goal x", "/tmp/x.log fails", "/goal\nx"]) {
-    const c = fakeContainer({ status: "idle" });
-    expect(c.run(MIRROR_SEND, args, whole).out.trim()).toBe('{"ok": true}');
-    expect(c.pastes()).toEqual([whole]);
-  }
   // The agent exits after the name went in: the arguments are not pasted, and no Enter.
   const gone = fakeContainer({ status: "idle", onPaste: 'rm -rf "$PROC/20" "$PROC/30"' });
   expect(gone.run(MIRROR_SEND, args, "/goal ship it").out.trim()).toBe('{"error": "pane-changed"}');
   expect(gone.tmuxLog()).not.toContain("send-keys");
   expect(gone.tmuxLog().match(/^paste-buffer/gm)).toHaveLength(1);
+});
+
+test.skipIf(!Bun.which("python3"))("MIRROR_SEND pastes a command's arguments only into the prompt that holds its name; Codex gets the line whole", () => {
+  const args = ["main", "20", "claude,codex", "777", "claude", ""];
+  // A dialog opens once the name is in: it does not get the arguments.
+  const asked = fakeContainer({ status: "idle", screenAfterPaste: "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEnter to confirm · Esc to cancel\n" });
+  expect(asked.run(MIRROR_SEND, args, "/goal ship it").out.trim()).toBe('{"error": "not-submitted"}');
+  expect(asked.pastes()).toEqual(["/goal ", "ship it"]);
+  expect(asked.tmuxLog().match(/^paste-buffer/gm)).toHaveLength(1);
+  expect(asked.tmuxLog()).not.toContain("send-keys");
+  const codex = fakeContainer({ status: "idle", agent: "codex", title: CODEX_TITLE, screen: CODEX_READY, screenAfterPaste: "\x1b[1m›\x1b[0m x\n\n  gpt-5.4 default\n", screenAfterEnter: CODEX_READY });
+  expect(codex.run(MIRROR_SEND, ["main", "20", "claude,codex", "777", "codex", "01aaaaaa-0000-7000-8000-000000000001"], "/goal ship it").out.trim()).toBe('{"ok": true}');
+  expect(codex.pastes()).toEqual(["/goal ship it"]);
+});
+
+test.skipIf(!Bun.which("python3"))("MIRROR_SEND pastes a bare command, a message and a path whole", () => {
+  for (const whole of ["/status", "a message /goal x", "/tmp/x.log fails", "/goal\nx"]) {
+    const c = fakeContainer({ status: "idle" });
+    expect(c.run(MIRROR_SEND, ["main", "20", "claude,codex", "777", "claude", ""], whole).out.trim()).toBe('{"ok": true}');
+    expect(c.pastes()).toEqual([whole]);
+  }
 });
 
 test.skipIf(!Bun.which("python3"))("MIRROR_SEND reads the screen: a draft, a dialog or an unknown screen is never typed into", () => {

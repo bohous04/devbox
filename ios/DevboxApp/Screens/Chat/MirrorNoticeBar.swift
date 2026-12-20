@@ -74,7 +74,7 @@ struct MirrorGoalBar: View {
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-            TimelineView(.periodic(from: .now, by: 60)) { context in
+            TimelineView(.periodic(from: .now, by: 1)) { context in
                 Text(Format.durationLabel(Double(InboxView.ms(context.date) - goal.since)))
                     .font(Theme.F.meta).monospacedDigit()
             }

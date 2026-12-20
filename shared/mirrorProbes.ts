@@ -349,15 +349,18 @@ parts = [text]
 named = re.match(rb"(/[\w:-]+ )(.+)$", text, re.S) if kind == "claude" else None
 if named:
     parts = [named.group(1), named.group(2)]
-for part in parts:
+for n, part in enumerate(parts):
     buf = "devd-mirror-" + uuid.uuid4().hex
     # A named buffer outlives this script and holds the message text: every way out before the paste deletes it
     # (paste-buffer -d deletes it once it pasted).
     pasted = False
     try:
         subprocess.run(TMUX + ["load-buffer", "-b", buf, "-"], input=part, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # The last check before the paste: the agent may have exited while the buffer loaded.
+        # The last check before the paste: the agent may have exited while the buffer loaded. A command's arguments go
+        # only into the prompt that still holds its name: a dialog that opened meanwhile would take them.
         refused = check(session, expected, agents)
+        if not refused and n and screen(target) != "draft":
+            refused = "not-submitted"
         if refused:
             fail(refused)
         subprocess.run(TMUX + ["paste-buffer", "-p", "-d", "-b", buf, "-t", target], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

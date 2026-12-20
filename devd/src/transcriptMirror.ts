@@ -198,7 +198,8 @@ const BOOKKEEPING = /^<(command-message|command-args|local-command-stdout|local-
 // A skill's entry names its message first.
 const COMMAND = /^(?:<command-message>[^<]*<\/command-message>\s*)?<command-name>\s*([^<\s]{1,80})\s*<\/command-name>/;
 const COMMAND_OUTPUT = /^<local-command-stdout>([\s\S]*?)<\/local-command-stdout>\s*$/;
-const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+// Colors and the like (CSI), and a link's wrapping (OSC).
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 /** Characters of a command's answer or of the reason a goal was given up that a notice shows. */
 const NOTICE_CHARS = 300;
 
@@ -206,15 +207,15 @@ const clipNotice = (text: string) => (text.length > NOTICE_CHARS ? `${text.slice
 
 /** What a command's entry shows (Claude records one as a user entry or as a `local_command` system entry, by the
  *  command): "Ran /name" for the command, and what it answered when that is one line ("Session renamed to: x"). A
- *  longer answer (/context's chart, a goal's whole condition) is the terminal's, and null. undefined: no command's
- *  entry. */
+ *  longer answer (/context's chart, a goal's whole condition) is the terminal's, and null; so is none, which Claude
+ *  writes as "(no content)". undefined: no command's entry. */
 function commandNotice(text: string): string | null | undefined {
   const command = COMMAND.exec(text);
   if (command) return `Ran ${command[1]}`;
   const output = COMMAND_OUTPUT.exec(text);
   if (!output) return undefined;
   const answer = output[1]!.replace(ANSI, "").trim();
-  return answer === "" || answer.includes("\n") ? null : clipNotice(answer);
+  return answer === "" || answer === "(no content)" || answer.includes("\n") ? null : clipNotice(answer);
 }
 const INTERRUPTED = /^\[Request interrupted by user/;
 const PASTED = /<pasted_content id="[^"\n]*">\n?|\n?<\/pasted_content id="[^"\n]*">/g;
@@ -324,14 +325,16 @@ export function mapClaudeLines(lines: string[], st: MapState, now: number): Mapp
       continue;
     }
     // `/goal`: set and cleared by a `sentinel` entry (cleared: `met`), then one per check Claude makes before stopping.
-    // Claude repeats the set entry after a compaction: the same condition keeps when it was set.
+    // Claude repeats the set entry after a compaction: the same condition keeps when it was set. A check sets a goal
+    // only for a cursor that never read one (MapState.goal): one still under way when the goal was cleared would bring
+    // it back.
     if (j.type === "attachment" && (j.attachment as { type?: unknown } | undefined)?.type === "goal_status") {
       const g = j.attachment as { met?: unknown; failed?: unknown; sentinel?: unknown; condition?: unknown; reason?: unknown };
       if (g.met === true || g.failed === true) {
         const reason = typeof g.reason === "string" && g.reason.trim() !== "" ? `: ${g.reason.trim()}` : "";
         if (g.sentinel !== true) push({ type: "bridge.notice", text: g.failed === true ? clipNotice(`Goal given up${reason}`) : "Goal achieved" });
         st.goal = null;
-      } else if (typeof g.condition === "string" && g.condition !== "") {
+      } else if (typeof g.condition === "string" && g.condition !== "" && (g.sentinel === true || st.goal === undefined)) {
         if (st.goal?.condition !== g.condition) st.goal = { condition: g.condition, since: ts };
       }
       continue;
@@ -980,6 +983,12 @@ export class TranscriptMirror {
     this.requeue(id);
   }
 
+  /** A conversation without a transcript yet (a new one, after /clear): the goal of the one before it does not stand
+   *  over it. Its skills do: the `/` menu keeps them until the new transcript lists its own. */
+  private noGoal(id: string) {
+    if (this.goals.delete(id)) this.requeue(id);
+  }
+
   /** `codex`: what reading the rollout found (null: it could not be read). */
   private infoFor(id: string, pane: PaneAgent | null, codex: CodexState | null = null): Omit<MirrorInfo, "queued" | "commands" | "goal"> {
     const base = { conversationId: null, activity: null, terminalPrompt: null } as const;
@@ -1263,7 +1272,7 @@ export class TranscriptMirror {
       const out = codexReadFrom(answer);
       if (out === null) throw new Error("the listener's answer is not a transcript chunk");
       // Claude writes the file with the first prompt: a new conversation has none yet.
-      if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); return "no-file"; }
+      if (out.id === null) { if (pre.length) this.commit(id, store, pre, [], cur); this.noGoal(id); return "no-file"; }
       if (out.id !== sid) throw new Error(`the listener answered conversation ${out.id} for ${sid}`);
       if (out.rewritten) cur = restartClaude(cur, pre);
       if (out.skipped > 0) this.log(`mirror ${id}: skipped ${out.skipped} transcript line(s) over ${LINE_CAP} bytes`);
@@ -1292,7 +1301,7 @@ export class TranscriptMirror {
       fd = withDir(this.d.root, ["_claude-projects", id], false, (dir) => openSync(join(dir.path, `${sid}.jsonl`), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK));
     } catch (e) {
       // Claude writes the file with the first prompt: a new conversation has none yet.
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") { if (pre.length) this.commit(id, store, pre, [], cur); return; }
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") { if (pre.length) this.commit(id, store, pre, [], cur); this.noGoal(id); return; }
       throw e;
     }
     try {
