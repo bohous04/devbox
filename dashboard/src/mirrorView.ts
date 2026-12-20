@@ -33,12 +33,12 @@ export function mirrorMacOffline(e: unknown): MirrorLock | null {
 }
 
 /** The mirror composer's props. What is typed goes into the pane: a live Claude's `/` commands (MirrorInfo.commands;
- *  devd takes a message that starts with one), no `@` files; images go as files (mirrorMessageText). devd's standing reason turns
- *  the empty field off and says it. */
+ *  devd takes a message that starts with one), no `@` files; images go as files (mirrorMessageText), also with nothing
+ *  typed. devd's standing reason turns the empty field off and says it. */
 export function mirrorComposerProps(info: MirrorInfo) {
   const fieldOff = mirrorFieldOff(info);
   // An older devd sends no commands.
-  return { commands: info.commands ?? undefined, searchFiles: undefined, fieldOff, placeholder: fieldOff ?? "Message the agent in the terminal" } as const;
+  return { commands: info.commands ?? undefined, searchFiles: undefined, fieldOff, imagesAlone: true, placeholder: fieldOff ?? "Message the agent in the terminal" } as const;
 }
 
 const IMAGE_LEAD = "Attached image: ";
@@ -86,9 +86,12 @@ export function agentImageUrl(sessionId: string, path: string): string {
 }
 
 /** The text typed into the pane: the images, uploaded as a chat's are (a container path `/inbox/<id>/…` on the VPS, a path on the Mac for a Mac session),
- *  follow as their paths, one per line, for the agent to read. devd refuses a `/` command among other lines. */
+ *  follow as their paths, one per line, for the agent to read. devd refuses a `/` command among other lines.
+ *  Images alone are their paths, with no blank lines in front. */
 export function mirrorMessageText(text: string, imagePaths: string[]): string {
-  return imagePaths.length === 0 ? text : `${text}\n\n${imagePaths.map((p) => `Attached image: ${p}`).join("\n")}`;
+  if (imagePaths.length === 0) return text;
+  const lines = imagePaths.map((p) => `Attached image: ${p}`).join("\n");
+  return text.trim() === "" ? lines : `${text}\n\n${lines}`;
 }
 
 /** A mirror send devd never answered (the network failed or dropped): it may have been typed into the pane. */

@@ -43,6 +43,11 @@ export function takeImages(attached: number, adding: number): { take: number; me
   return { take, message: left === 0 ? null : `At most ${MAX_IMAGES_PER_MESSAGE} images per message; ${left} ${left === 1 ? "was" : "were"} left out` };
 }
 
+/** Whether there is a message to send: text, or images where they are one on their own (`imagesAlone`). */
+export function isMessage(text: string, images: number, imagesAlone: boolean): boolean {
+  return text.trim() !== "" || (imagesAlone && images > 0);
+}
+
 /** Where the dashboard loads a thread image (devd/src/threadApi.ts) from its container path `/inbox/<id>/<name>`. */
 export function attachmentUrl(sessionId: string, path: string): string {
   return `/api/sessions/${encodeURIComponent(sessionId)}/thread/attachments/${encodeURIComponent(path.slice(path.lastIndexOf("/") + 1))}`;

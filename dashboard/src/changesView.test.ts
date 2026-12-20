@@ -37,6 +37,8 @@ test("changesAnchor: the latest finished run's last answer, none while a run is 
 
 test("changesError: the error's message; a repository without commits (code no_commits) is no card, not an error", () => {
   expect(changesError(new ApiError("repository has no commits yet", 409, { error: "repository has no commits yet", code: "no_commits" }))).toBeNull();
+  // devd reads no changes of a Mac session's worktree: no card, and nothing a retry would change.
+  expect(changesError(new ApiError("Changed files is not available for Mac sessions", 409, { error: "Changed files is not available for Mac sessions", code: "mac-session" }))).toBeNull();
   // The code decides, not the wording.
   expect(changesError(new ApiError("reworded: nothing committed", 409, { error: "reworded: nothing committed", code: "no_commits" }))).toBeNull();
   expect(changesError(new ApiError("repository has no commits yet", 409, { error: "repository has no commits yet" }))).toBe("repository has no commits yet");

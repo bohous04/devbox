@@ -38,6 +38,9 @@ struct ComposerView: View {
     var placeholder: String? = nil
     /// Why nothing can be sent now: the empty field is off and says it (text already typed stays editable).
     var fieldOff: String? = nil
+    /// Images with nothing typed are a message (a tmux session: the agent reads their paths), unless `fieldOff` says
+    /// nothing can be sent now. A chat session's message needs text: devd's thread route refuses one without.
+    var imagesAlone = false
     /// The session's earlier prompts, newest last (PromptHistory.prompts): ↑/↓ walk them.
     var history: [String] = []
     /// Whose draft this is (the session id): what is typed and attached stays while another thread is open.
@@ -105,7 +108,9 @@ struct ComposerView: View {
     /// Clamped here, not only reset on change: a shorter list arrives before the reset.
     private func clamped(_ m: TriggerMenuModel) -> Int { m.options.isEmpty ? 0 : min(activeOption, m.options.count - 1) }
 
-    private var canSend: Bool { !busy && preparing == 0 && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canSend: Bool {
+        !busy && preparing == 0 && ImagePrep.isMessage(text: text, images: images.count, imagesAlone: imagesAlone && fieldOff == nil)
+    }
     private var fieldDisabled: Bool { fieldOff != nil && text.isEmpty }
 
     var body: some View {
@@ -469,16 +474,16 @@ struct ComposerView: View {
         #if DEBUG
         Self.debugSent?(sent)
         #endif
-        // The field empties at once (the thread shows the message as on its way); a send that fails puts the text
-        // and images back in front of anything typed or added meanwhile, within the image limit (the newest added
-        // ones go).
+        // The field empties at once (the thread shows the message's text as on its way; images alone show once the
+        // agent has them); a send that fails puts the text and images back in front of anything typed or added
+        // meanwhile, within the image limit (the newest added ones go).
         text = ""
         images.removeAll { a in sentImages.contains { $0.id == a.id } }
         walk = nil
         // The sent text is no draft any more: a crash or quit before the composer goes must not bring it back.
         saveDraft(draftKey)
         func restore() {
-            text = text.isEmpty ? sent : sent + "\n" + text
+            text = [sent, text].filter { !$0.isEmpty }.joined(separator: "\n")
             images = Array((sentImages + images).prefix(ImagePrep.maxImagesPerMessage))
         }
         Task {

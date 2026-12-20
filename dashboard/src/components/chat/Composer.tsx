@@ -3,7 +3,7 @@ import { ArrowUp, LoaderCircle, Paperclip, Square, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { ApiError } from "../../api";
-import { MAX_IMAGES_PER_MESSAGE, prepareImage, takeImages } from "../../imageView";
+import { isMessage, MAX_IMAGES_PER_MESSAGE, prepareImage, takeImages } from "../../imageView";
 import { composerErrorText } from "../../threadView";
 import { activeTrigger, applyPick, offeredTrigger, composerPlaceholder, filterCommands, keyAction, type Trigger } from "../../composerTrigger";
 import type { AgentCommand } from "../../../../shared/thread";
@@ -31,7 +31,7 @@ function textWidth(text: string, css: CSSStyleDeclaration): number {
  *  Images pasted, dropped or picked (at most 10) are scaled down (imageView.ts), previewed and go with the next message.
  *  While a run is active and nothing is typed, the round primary button stops the run; with text typed it sends
  *  (queues) and a separate stop button sits next to it. */
-export function Composer({ running, onSend, onStop, controls, notices, placeholder: placeholderText, start, onDraft, fieldOff, imagesOff, card = false, commands, searchFiles }: {
+export function Composer({ running, onSend, onStop, controls, notices, placeholder: placeholderText, start, onDraft, fieldOff, imagesOff, imagesAlone = false, card = false, commands, searchFiles }: {
   running: boolean;
   /** The agent's slash commands: typing `/` at the start opens them. Absent: the agent runs none (Codex) or has not said
    *  which (an older bridge), and `/` opens nothing. */
@@ -50,6 +50,9 @@ export function Composer({ running, onSend, onStop, controls, notices, placehold
   card?: boolean;
   /** Why this message cannot take images: attaching is disabled, a paste or drop says why. */
   imagesOff?: string;
+  /** Images with nothing typed are a message (a terminal session: the agent reads their paths), unless `fieldOff` says
+   *  nothing can be sent now. A chat session's message needs text: devd's thread route refuses one without. */
+  imagesAlone?: boolean;
   /** Inside the box, bottom right: the session's agent, model and account switchers. */
   controls?: ReactNode;
   /** Above the box: the switchers' status and error lines. */
@@ -255,7 +258,7 @@ export function Composer({ running, onSend, onStop, controls, notices, placehold
   }
 
   const empty = text.trim() === "";
-  const canSend = start ? start.ready : !empty;
+  const canSend = start ? start.ready : isMessage(text, images.length, imagesAlone && fieldOff === undefined);
   // Enter sends only with a mouse or trackpad (see onKeyDown), so only then is the keyboard hint shown.
   const finePointer = window.matchMedia("(pointer: fine)").matches;
   const placeholder = placeholderText ?? composerPlaceholder({ running, commands: hasCommands, files: searchFiles !== undefined });

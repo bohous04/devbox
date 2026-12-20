@@ -1,5 +1,5 @@
 import type { RunRow, ThreadItem } from "../../shared/thread";
-import type { ChangedFile, ChangesErrorBody, ChangeStatus, SessionChanges } from "../../shared/changes";
+import type { ChangedFile, ChangeStatus, SessionChanges } from "../../shared/changes";
 import { ApiError } from "./api";
 
 // The changed-files card under the thread's latest answer: what it says and when it refetches. It shows the
@@ -39,10 +39,12 @@ export function changesAnchor(items: ThreadItem[], runs: RunRow[]): { item: Thre
   return item ? { item, endedSeq: last.endedSeq } : null;
 }
 
-/** The error line's text, or null for no card at all: a repository without commits has nothing to compare, which
- *  is not a failure (devd's `no_commits` code, shared/changes.ts). */
+/** The error line's text, or null for no card at all, for a refusal that is no failure and that a retry would not
+ *  change: a repository without commits has nothing to compare (devd's `no_commits` code, shared/changes.ts), and devd
+ *  reads no changes of a Mac session's worktree (`mac-session`, the code of every container-only route). */
 export function changesError(e: unknown): string | null {
-  if (e instanceof ApiError && (e.body as Partial<ChangesErrorBody> | null)?.code === "no_commits") return null;
+  const code = e instanceof ApiError ? (e.body as { code?: unknown } | null)?.code : undefined;
+  if (code === "no_commits" || code === "mac-session") return null;
   return (e as Error).message;
 }
 

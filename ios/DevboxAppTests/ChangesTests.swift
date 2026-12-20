@@ -198,7 +198,7 @@ final class ChangesTests: XCTestCase {
         super.tearDown()
     }
 
-    func testNoCommitsAndCleanWorktreeShowNoCard() async {
+    func testNoCommitsAMacSessionAndCleanWorktreeShowNoCard() async {
         let store = makeStore { _ in .init(statusCode: 409, data: Data(#"{"error":"the repository has no commits","code":"no_commits"}"#.utf8)) }
         await store.load()
         XCTAssertEqual(store.state, .none)
@@ -207,10 +207,15 @@ final class ChangesTests: XCTestCase {
         await clean.load()
         XCTAssertEqual(clean.state, .none)
 
+        // devd reads no changes of a Mac session's worktree: nothing to show, and nothing a retry would change.
+        let mac = makeStore { _ in .init(statusCode: 409, data: Data(#"{"error":"Changed files is not available for Mac sessions","code":"mac-session"}"#.utf8)) }
+        await mac.load()
+        XCTAssertEqual(mac.state, .none)
+
         // The same 409 with another code is an error the card shows.
         let other = makeStore { _ in .init(statusCode: 409, data: Data(#"{"error":"repository has no commits yet","code":"root_owned"}"#.utf8)) }
         await other.load()
-        guard case .failed = other.state else { return XCTFail("only no_commits hides the card, got \(other.state)") }
+        guard case .failed = other.state else { return XCTFail("only no_commits and mac-session hide the card, got \(other.state)") }
 
         let failing = makeStore { _ in .init(statusCode: 500, data: Data(#"{"error":"boom"}"#.utf8)) }
         await failing.load()
