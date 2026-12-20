@@ -105,10 +105,11 @@ enum ChangesView {
         return ChangesAnchor(rowId: row.id, endedSeq: last.endedSeq)
     }
 
-    /// A repository without commits has nothing to compare: devd refuses with code `no_commits`, and the card is left
-    /// out rather than shown as an error.
-    static func isNoCommits(_ error: Error) -> Bool {
-        (error as? DevdHTTPError)?.serverCode == "no_commits"
+    /// A refusal that is no failure, so the card is left out rather than shown as an error with a retry: a repository
+    /// without commits has nothing to compare (code `no_commits`), and devd reads no changes of a Mac session's
+    /// worktree (`mac-session`).
+    static func isNoCard(_ error: Error) -> Bool {
+        ["no_commits", "mac-session"].contains((error as? DevdHTTPError)?.serverCode)
     }
 
     /// "Open diffs" is offered up to this many files.
@@ -250,7 +251,7 @@ final class ChangesStore: ObservableObject {
             return
         } catch {
             cancelDiffs()
-            state = ChangesView.isNoCommits(error) ? .none : .failed(errorText(error))
+            state = ChangesView.isNoCard(error) ? .none : .failed(errorText(error))
         }
     }
 
