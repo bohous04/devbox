@@ -529,7 +529,8 @@ export interface AnswerPlan {
   picks: number[];
   /** Typed into "Type something" instead of picking; null when an option is picked. */
   text: string | null;
-  /** After this answer Claude shows "Review your answers": the script confirms it. */
+  /** After this answer Claude shows its review of the answers: the script confirms it. (Claude Code 2.1.353 shows none
+   *  for a multi-select question asked alone; the script submits that one from its own "Submit" row.) */
   review: boolean;
 }
 

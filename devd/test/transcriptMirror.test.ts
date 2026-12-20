@@ -1341,6 +1341,98 @@ test.skipIf(!Bun.which("python3"))("MIRROR_ANSWER picks the option, or types tex
   expect(keysSent(busy)).toEqual([]);
 }, 20_000);
 
+// Claude Code 2.1.353's AskUserQuestion dialog, as the pane showed it: one rule, an "Ask" header (the tab bar with
+// several questions), the question (behind a "│" bar when it is long), the options, a blank row and the footer.
+const ask353 = (head: string, body: string[], footer = "↑/↓ to navigate · enter to select · esc to cancel") =>
+  `❯ ask me\n${RULE}\n  ${head}\n\n${body.join("\n")}\n\n  ${footer}\n` + "\n".repeat(12);
+const GONE = `⏺ ok\n${RULE}\n❯ \n${RULE}\n`;
+const GIT_Q = "Pod jakou identitou mám commitnout tuto změnu do repozitáře? Git tu nemá nastavené jméno ani e-mail.";
+const GIT_LABELS = ["Ada <ada@example.com>", "Bob <bob@example.com>", "Eve <eve@example.com>"];
+const GIT = (cursor: number, other = "Type something else") => ask353("Ask · Git autor", [`  │ ${GIT_Q}`,
+  ...[...GIT_LABELS, other].flatMap((l, i) => [`  ${cursor === i + 1 ? "❯" : " "} ${i + 1}. ${l}`, ...(i < 3 ? ["       Kdo to je"] : [])])],
+  cursor === 4 ? "↑/↓ to navigate · enter to submit · esc to cancel" : undefined);
+const GIT_PLAN = (o: Record<string, unknown>) => JSON.stringify({ question: GIT_Q, labels: GIT_LABELS, multi: false, picks: [], text: null, review: false, ...o });
+const TABS = "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel";
+const LOKI = (first = "Zjisti sám") => ask353("Ask  Kód projektu ✔   Loki   Submit", ["  Na jaké adrese běží Loki?", `  ❯ 1. ${first}`, "       Najdu v kódu",
+  "    2. Stejný jako 1.0", "       Stačí povolit IP", "    3. Type something else"], TABS);
+const LOKI_PLAN = (o: Record<string, unknown>) => JSON.stringify({ question: "Na jaké adrese běží Loki?", labels: ["Zjisti sám", "Stejný jako 1.0"], multi: false, picks: [], text: null, review: false, ...o });
+const REVIEW353 = (rows: string[]) => ask353("Ask  Kód projektu ✔   Loki ✔   Submit", [...rows, "", "  ❯ 1. Submit answers", "    2. Cancel"], TABS);
+const PARTS = (ticks: string, cursor: "1" | "end", end = "Submit", head = "Ask · Části") => ask353(head, ["  Které části mám do přehledu zahrnout?",
+  ...["Databáze", "Logy", "Kód", "Type something else"].flatMap((l, i) => [`  ${cursor === "1" && i === 0 ? "❯" : " "} ${i + 1}. [${ticks[i]}] ${l}`, ...(i < 3 ? ["           K čemu"] : [])]),
+  `  ${cursor === "end" ? "❯" : " "}    ${end}`], cursor === "end" ? "↑/↓ to navigate · enter to confirm · esc to cancel" : "↑/↓ to navigate · space to toggle · esc to cancel");
+const PARTS_PLAN = JSON.stringify({ question: "Které části mám do přehledu zahrnout?", labels: ["Databáze", "Logy", "Kód"], multi: true, picks: [1, 3], text: null, review: true });
+
+test.skipIf(!Bun.which("python3"))("MIRROR_ANSWER on Claude Code 2.1.353: picks the option or types the text into its redrawn dialog", () => {
+  const picked = fakeContainer({ status: "waiting", screen: GIT(1), screensAfterKeys: [GONE] });
+  expect(picked.run(MIRROR_ANSWER, ARGS, GIT_PLAN({ picks: [1] })).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(picked)).toEqual(["1"]);
+  const typed = fakeContainer({ status: "waiting", screen: GIT(1), screensAfterKeys: [GIT(4), GIT(4, "vlastni odpoved"), GONE] });
+  expect(typed.run(MIRROR_ANSWER, ARGS, GIT_PLAN({ text: "vlastni odpoved" })).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(typed)).toEqual(["4", "-l -- vlastni odpoved", "Enter"]);
+  // A long question wraps behind its bar; with several questions the header is the tab bar and a digit moves on.
+  const wrapped = ask353("Ask  Kód projektu   Loki   Submit", ["  │ Kód projektu je pro mě zatím nedostupný. Produkční DB mám (read-only, živá", "  │ data z dneška). Jak mám ke kódu",
+    "  │ přistoupit?", "  ❯ 1. Zpřístupním repo a přidám aktuální origin do git proxy, ať si ho", "       můžeš naklonovat (Doporučeno)", "       Do git proxy přidáš aktuální origin.",
+    "    2. Jen DB + Loki", "       Kód vynechám.", "    3. Type something else"], TABS);
+  const first = fakeContainer({ status: "waiting", screen: wrapped, screensAfterKeys: [LOKI()] });
+  expect(first.run(MIRROR_ANSWER, ARGS, JSON.stringify({ question: "Kód projektu je pro mě zatím nedostupný. Produkční DB mám (read-only, živá data z dneška). Jak mám ke kódu přistoupit?",
+    labels: ["Zpřístupním repo a přidám aktuální origin do git proxy, ať si ho můžeš naklonovat (Doporučeno)", "Jen DB + Loki"], multi: false, picks: [2], text: null, review: false })).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(first)).toEqual(["2"]);
+  // Another question on screen, or this one already answered (its option carries a tick): nothing typed.
+  for (const screen of [LOKI(), GIT(1).replace("1. Ada <ada@example.com>", "1. Ada <ada@example.com> ✔")]) {
+    const not = fakeContainer({ status: "waiting", screen });
+    expect(not.run(MIRROR_ANSWER, ARGS, GIT_PLAN({ picks: [1] })).out.trim()).toBe('{"error": "question-not-shown"}');
+    expect(keysSent(not)).toEqual([]);
+  }
+}, 20_000);
+
+test.skipIf(!Bun.which("python3"))("MIRROR_ANSWER on Claude Code 2.1.353: confirms the review that lists the answer, and a lone multi-select question's Submit row", () => {
+  // The last of several questions ends on the review ("header:  answer" rows, a long answer wrapped under its start).
+  const rows = ["  Kód projektu:  moje dlouha vlastni odpoved ktera se asi zalomi na dalsi", "                 radek protoze je fakt dlouha", "  Loki:          Stejný jako 1.0"];
+  const last = fakeContainer({ status: "waiting", screen: LOKI(), screensAfterKeys: [REVIEW353(rows), GONE] });
+  expect(last.run(MIRROR_ANSWER, ARGS, LOKI_PLAN({ picks: [2], review: true })).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(last)).toEqual(["2", "1"]);
+  const other = fakeContainer({ status: "waiting", screen: LOKI(), screensAfterKeys: [REVIEW353([rows[0]!, rows[1]!, "  Loki:          Zjisti sám"])] });
+  expect(other.run(MIRROR_ANSWER, ARGS, LOKI_PLAN({ picks: [2], review: true })).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(keysSent(other)).toEqual(["2"]);
+  const text = fakeContainer({ status: "waiting", screen: LOKI(), screensAfterKeys: [LOKI().replace("  ❯ 1.", "    1.").replace("    3. Type something else", "  ❯ 3. Type something else"),
+    LOKI().replace("  ❯ 1.", "    1.").replace("    3. Type something else", "  ❯ 3. na adrese loki.example"), REVIEW353([rows[0]!, rows[1]!, "  Loki:          na adrese loki.example"]), GONE] });
+  expect(text.run(MIRROR_ANSWER, ARGS, LOKI_PLAN({ text: "na adrese loki.example", review: true })).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(text)).toEqual(["3", "-l -- na adrese loki.example", "Enter", "1"]);
+  // A multi-select question asked alone: → goes to its "Submit" row, Enter submits, and no review follows.
+  const alone = fakeContainer({ status: "waiting", screen: PARTS("    ", "1"), screensAfterKeys: [PARTS("✔   ", "1"), PARTS("✔ ✔ ", "1"), PARTS("✔ ✔ ", "end"), GONE] });
+  expect(alone.run(MIRROR_ANSWER, ARGS, PARTS_PLAN).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(alone)).toEqual(["1", "3", "Right", "Enter"]);
+  // As the last of several it has a "Next" row, and → goes to the review.
+  const tabs = "Ask  Kód ✔   Části   Submit";
+  const many = fakeContainer({ status: "waiting", screen: PARTS("    ", "1", "Next", tabs), screensAfterKeys: [PARTS("✔   ", "1", "Next", tabs), PARTS("✔ ✔ ", "1", "Next", tabs),
+    REVIEW353(["  Kód:    Jen DB", "  Části:  Databáze, Kód"]), GONE] });
+  expect(many.run(MIRROR_ANSWER, ARGS, PARTS_PLAN).out.trim()).toBe('{"ok": true}');
+  expect(keysSent(many)).toEqual(["1", "3", "Right", "1"]);
+  // Already ticked there: nothing typed.
+  const pre = fakeContainer({ status: "waiting", screen: PARTS(" ✔  ", "1") });
+  expect(pre.run(MIRROR_ANSWER, ARGS, PARTS_PLAN).out.trim()).toBe('{"error": "question-not-shown"}');
+  expect(keysSent(pre)).toEqual([]);
+}, 40_000);
+
+test.skipIf(!Bun.which("python3"))("MIRROR_ANSWER on Claude Code 2.1.353: no confirming key onto a screen that changed under it", () => {
+  // The review's last row is this question's: the same answer on another question's row does not confirm it.
+  const elsewhere = fakeContainer({ status: "waiting", screen: LOKI(), screensAfterKeys: [REVIEW353(["  Kód projektu:  Stejný jako 1.0", "  Loki:          Zjisti sám"])] });
+  expect(elsewhere.run(MIRROR_ANSWER, ARGS, LOKI_PLAN({ picks: [2], review: true })).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(keysSent(elsewhere)).toEqual(["2"]);
+  // A tick changed in the terminal before → reached "Submit": no Enter.
+  const changed = fakeContainer({ status: "waiting", screen: PARTS("    ", "1"), screensAfterKeys: [PARTS("✔   ", "1"), PARTS("✔ ✔ ", "1"), PARTS("✔✔✔ ", "end")] });
+  expect(changed.run(MIRROR_ANSWER, ARGS, PARTS_PLAN).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(keysSent(changed)).toEqual(["1", "3", "Right"]);
+  // → that did not move the cursor: no Enter either.
+  const stuck = fakeContainer({ status: "waiting", screen: PARTS("    ", "1"), screensAfterKeys: [PARTS("✔   ", "1"), PARTS("✔ ✔ ", "1")] });
+  expect(stuck.run(MIRROR_ANSWER, ARGS, PARTS_PLAN).out.trim()).toBe('{"error": "not-submitted"}');
+  expect(keysSent(stuck)).toEqual(["1", "3", "Right"]);
+  // The cursor already on "Type something else": a digit would be typed into it.
+  const onOther = fakeContainer({ status: "waiting", screen: GIT(4) });
+  expect(onOther.run(MIRROR_ANSWER, ARGS, GIT_PLAN({ picks: [2] })).out.trim()).toBe('{"error": "question-not-shown"}');
+  expect(keysSent(onOther)).toEqual([]);
+}, 40_000);
+
 // Codex 0.172's composer, as `tmux capture-pane -e` shows it (verified against the real TUI in tmux): a bold `›`, then
 // the dim placeholder when empty. Past prompts in the history carry a dim bold `›` on a background; a selection
 // popup's row a reverse one; popups end with an "enter select · esc back" hint.
