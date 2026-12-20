@@ -104,7 +104,7 @@ export function cleanupMacs(): void { while (cleanups.length) cleanups.pop()!();
 
 /** A TranscriptMirror over a tmp root with the MAC row (and the stopped VPS row), whose `exec` and `containerState`
  *  throw: a Mac session never reaches docker. The listener's directories are tmp ones under `home`. */
-export function setupMac(pane: MacPane, o: { finalReadMs?: number; isEnding?: (id: string) => boolean } = {}) {
+export function setupMac(pane: MacPane, o: { finalReadMs?: number; backgroundReadMs?: number; isEnding?: (id: string) => boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "mac-mirror-root-"));
   // Real path: the Codex read script walks from / without following symlinks (macOS's tmpdir is below one).
   const home = realpathSync(mkdtempSync(join(tmpdir(), "mac-mirror-home-")));
@@ -123,7 +123,7 @@ export function setupMac(pane: MacPane, o: { finalReadMs?: number; isEnding?: (i
   let now = Date.now();
   const mirror = new TranscriptMirror({
     db, root, bus: new EventBus(), mac, exec: never("docker exec"), containerState: never("docker"),
-    isEnding: o.isEnding ?? (() => false), live: () => null, now: () => now, log: (m) => logs.push(m), finalReadMs: o.finalReadMs,
+    isEnding: o.isEnding ?? (() => false), live: () => null, now: () => now, log: (m) => logs.push(m), finalReadMs: o.finalReadMs, backgroundReadMs: o.backgroundReadMs,
   });
   cleanups.push(() => { mirror.release(MAC.id); mirror.release(VPS.id); });
   // Claude's folder for the worktree under the shared projects dir (every pool profile's `projects` links to it).

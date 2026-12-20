@@ -266,6 +266,39 @@ test("a prompt waiting in the terminal stays shown while the Mac fails to give t
     terminalPrompt: { text: "The agent is waiting for an answer in the terminal." }, sendBlock: { code: "conversation-unknown" } });
 });
 
+const until = async (done: () => boolean) => { for (let i = 0; i < 400 && !done(); i++) await Bun.sleep(5); };
+
+test("a hook event reads a Mac session's transcript with nobody watching, and a backlog to its end; a VPS session waits for a watcher", async () => {
+  const t = setupMac({ sid: SID, status: "busy" }, { backgroundReadMs: 5 });
+  t.write(SID, [userLine("u1", "Work through the night")]);
+  // Several events before the read is due are one read.
+  for (let i = 0; i < 3; i++) t.mirror.poke(MAC.id);
+  expect(t.mac.calls).toEqual([]);
+  await until(() => items(t).length > 0);
+  expect(items(t)).toEqual(["user: Work through the night"]);
+  expect(transcriptCalls(t)).toHaveLength(1);
+  // More than a read takes: the reads go on to the end without another event.
+  const pad = (i: number) => JSON.stringify({ type: "progress", uuid: `b${i}`, data: "x".repeat(1000) });
+  t.write(SID, [...Array.from({ length: Math.ceil(((CODEX_TICK_CHUNKS + 1.5) * CODEX_CHUNK_BYTES) / 1050) }, (_, i) => pad(i)), userLine("end", "The last prompt")]);
+  t.mirror.poke(MAC.id);
+  await until(() => items(t).at(-1) === "user: The last prompt");
+  expect(items(t).at(-1)).toBe("user: The last prompt");
+  // At the end the reads stop until the next event.
+  const reads = t.mac.calls.length;
+  await Bun.sleep(40);
+  expect(t.mac.calls).toHaveLength(reads);
+  // A container's transcript is devd's own file, read whole when the chat opens: no docker exec per event.
+  t.mirror.poke(VPS.id);
+  await Bun.sleep(40);
+  expect(t.docker).toEqual([]);
+  // A released session's read is not due any more.
+  t.write(SID, [userLine("late", "After the release")]);
+  t.mirror.poke(MAC.id);
+  t.mirror.release(MAC.id);
+  await Bun.sleep(40);
+  expect(t.mac.calls).toHaveLength(reads);
+});
+
 test("a long backlog is read a few chunks per refresh; the last read before an end reads it all, within its time", async () => {
   const pad = (i: number) => JSON.stringify({ type: "progress", uuid: `p${i}`, data: "x".repeat(1000) });
   const backlog = Array.from({ length: Math.ceil(((CODEX_TICK_CHUNKS + 1.5) * CODEX_CHUNK_BYTES) / 1050) }, (_, i) => pad(i));

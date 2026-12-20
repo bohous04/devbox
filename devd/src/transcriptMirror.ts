@@ -605,6 +605,8 @@ export interface MirrorDeps {
   log?: (msg: string) => void;
   /** How long the last read before an end may take (FINAL_READ_MS); tests shorten it. */
   finalReadMs?: number;
+  /** BACKGROUND_READ_MS, for tests. */
+  backgroundReadMs?: number;
   /** Mac sessions' pane and transcript; unset while Mac sessions are not configured. */
   mac?: MacMirrorOps;
 }
@@ -625,6 +627,11 @@ interface CodexWatch { proc: string; known: string[]; waitAfter: number | null }
 
 /** Chunks of a Codex backlog read per refresh. */
 export const CODEX_TICK_CHUNKS = 4;
+
+/** A Mac session nobody watches is read this long after a hook event of it, and again while a read stops short of the
+ *  transcript's end. Its transcript comes through the listener a few chunks per read, so one left unread until the
+ *  chat opens takes minutes to get through (a night's work: hundreds of MB), with the chat replaying it meanwhile. */
+export const BACKGROUND_READ_MS = 10_000;
 
 /** Questions still open in a conversation Claude no longer asks in (it is idle, or the mirror left it): expired, so
  *  the chat stops offering an answer nothing would take. */
@@ -656,6 +663,10 @@ function restartClaude(cur: Cursor, pre: BridgeEvent[]): Cursor {
 export class TranscriptMirror {
   private stores = new Map<string, ThreadStore>();
   private watchers = new Map<string, { count: number; timer: ReturnType<typeof setInterval> }>();
+  /** The read due for a session nobody watches (poke). */
+  private background = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Sessions whose refresh stopped short of the transcript's end (chunkLimit). */
+  private behind = new Set<string>();
   private running = new Map<string, Promise<void>>();
   private infos = new Map<string, MirrorInfo>();
   private pending = new Map<string, Pending[]>();
@@ -747,15 +758,27 @@ export class TranscriptMirror {
     return this.d.bus.subscribe([`mirror:${id}`], (_topic, data) => cb(data));
   }
 
-  /** A hook event of the session arrived: read now when someone watches. */
+  /** A hook event of the session arrived: read now when someone watches. A Mac session is read without a watcher
+   *  too (BACKGROUND_READ_MS). A container's transcript is devd's own file, read whole when the chat opens. */
   poke(id: string): void {
-    if (this.watchers.has(id)) void this.refresh(id);
+    if (this.watchers.has(id)) { void this.refresh(id); return; }
+    const s = getSession(this.d.db, id);
+    if (s && isMacSession(s)) this.readLater(id);
+  }
+
+  private readLater(id: string): void {
+    if (this.background.has(id)) return;
+    this.background.set(id, setTimeout(() => {
+      this.background.delete(id);
+      void this.refresh(id).then(() => { if (this.behind.has(id)) this.readLater(id); });
+    }, this.d.backgroundReadMs ?? BACKGROUND_READ_MS));
   }
 
   /** Reads the pane and its transcript once; concurrent calls share the run in progress. Never throws. */
   refresh(id: string): Promise<void> {
     const cur = this.running.get(id);
     if (cur) return cur;
+    this.behind.delete(id);
     const run = this.tick(id).catch((e) => this.log(`mirror ${id}: refresh failed: ${(e as Error).message}`))
       .finally(() => this.running.delete(id));
     this.running.set(id, run);
@@ -903,6 +926,9 @@ export class TranscriptMirror {
     if (w) { clearInterval(w.timer); this.watchers.delete(id); }
     for (const t of this.timers.get(id) ?? []) clearTimeout(t);
     this.timers.delete(id);
+    clearTimeout(this.background.get(id));
+    this.background.delete(id);
+    this.behind.delete(id);
     this.d.bus.publish(`mirror:${id}`, { released: true });
     this.stores.get(id)?.close();
     this.stores.delete(id);
@@ -1368,7 +1394,11 @@ export class TranscriptMirror {
     const final = this.finalizing.has(id);
     const deadline = Date.now() + (this.d.finalReadMs ?? FINAL_READ_MS);
     const more = (chunk: number, at: { next: number; size: number }): boolean => {
-      if (!final) return chunk < CODEX_TICK_CHUNKS;
+      if (!final) {
+        if (chunk < CODEX_TICK_CHUNKS) return true;
+        this.behind.add(id);
+        return false;
+      }
       if (Date.now() < deadline) return true;
       this.cutShort.add(id);
       this.log(`mirror ${id}: the last read stopped after ${chunk} chunks (${at.next} of ${at.size} bytes): the transcript is cut short`);
