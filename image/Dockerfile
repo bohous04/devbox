@@ -116,6 +116,16 @@ RUN curl -fsSL -o /tmp/luals.tgz "https://github.com/LuaLS/lua-language-server/r
     && chmod 755 /usr/local/bin/lua-language-server \
     && su -s /bin/sh -c 'XDG_CACHE_HOME=/tmp/luals-check lua-language-server --version' nobody && rm -rf /tmp/luals-check
 
+# Secret scanner the agents run before a commit and a push (DEVBOX-405). Without it they only read
+# the diff, and miss a key added in one unpushed commit and deleted in the next. Same version as CI.
+ARG GITLEAKS_VERSION=8.30.1
+ARG GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+RUN curl -fsSL -o /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+    && echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c - \
+    && tar xzf /tmp/gitleaks.tgz --no-same-owner -C /usr/local/bin gitleaks && rm /tmp/gitleaks.tgz \
+    && chmod 755 /usr/local/bin/gitleaks \
+    && su -s /bin/sh -c 'gitleaks version' nobody
+
 # Claude Code in its own layer only AFTER playwright: the devd job (ccUpkeep) rebuilds the
 # image with `--build-arg CC_VERSION=<version>`, which invalidates this layer and everything
 # below it — if it were higher, every cc bump would re-download chromium (hundreds of MB).
