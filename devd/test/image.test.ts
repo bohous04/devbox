@@ -80,7 +80,7 @@ test("Dockerfile installs a checksummed lua-language-server (the lua-lsp plugin 
 test("Dockerfile installs a pinned gitleaks, the version CI runs", async () => {
   const df = await Bun.file(new URL("../../image/Dockerfile", import.meta.url).pathname).text();
   const ci = await Bun.file(new URL("../../.github/workflows/ci.yml", import.meta.url).pathname).text();
-  const version = df.match(/ARG GITLEAKS_VERSION=(\d+\.\d+\.\d+)/)?.[1];
+  const version = df.match(/ARG GITLEAKS_VERSION=(\d+\.\d+\.\d+)/)?.[1] ?? "missing in the Dockerfile";
   const ciVersions = [...ci.matchAll(/gitleaks\/gitleaks:v([\d.]+)/g)].map((m) => m[1]);
   expect(ciVersions.length).toBeGreaterThan(0);
   expect(new Set(ciVersions)).toEqual(new Set([version]));
