@@ -77,6 +77,18 @@ test("Dockerfile installs a checksummed lua-language-server (the lua-lsp plugin 
   expect(df).toMatch(/su -s \/bin\/sh -c 'XDG_CACHE_HOME=\/tmp\/luals-check lua-language-server --version' nobody/);
 });
 
+test("Dockerfile installs a pinned gitleaks, the version CI runs", async () => {
+  const df = await Bun.file(new URL("../../image/Dockerfile", import.meta.url).pathname).text();
+  const ci = await Bun.file(new URL("../../.github/workflows/ci.yml", import.meta.url).pathname).text();
+  const version = df.match(/ARG GITLEAKS_VERSION=(\d+\.\d+\.\d+)/)?.[1];
+  const ciVersions = [...ci.matchAll(/gitleaks\/gitleaks:v([\d.]+)/g)].map((m) => m[1]);
+  expect(ciVersions.length).toBeGreaterThan(0);
+  expect(new Set(ciVersions)).toEqual(new Set([version]));
+  expect(df).toMatch(/ARG GITLEAKS_SHA256=[0-9a-f]{64}/);
+  expect(df).toContain('echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -');
+  expect(df).toMatch(/su -s \/bin\/sh -c 'gitleaks version' nobody/);
+});
+
 test("Dockerfile installs agy root-owned outside dev's home and copies ag + agy-trust", async () => {
   const df = await Bun.file(new URL("../../image/Dockerfile", import.meta.url).pathname).text();
   expect(df).toContain("https://antigravity.google/cli/install.sh");
