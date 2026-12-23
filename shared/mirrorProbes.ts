@@ -421,9 +421,26 @@ export const MAC_MIRROR_READY = `# MAC_MIRROR_READY${PY_LOCATE_MAC}${PY_PANE_CHE
 //   tab bar, "❯ 1. Submit answers" and "2. Cancel" last), confirmed with 1 once it lists this answer.
 // Then the dialog has to move off the question (or off the review after its 1): else not-submitted. The text goes in
 // after `--`, so one starting with "-" is not read as send-keys flags.
+//
+// Claude Code 2.1.353 draws the dialog anew (verified there), the keys above still hold:
+// - one rule above it, then an "Ask" header ("Ask · header", or the tab bar "Ask  A ✔   B   Submit"), the question
+//   (each line behind "│ " when it is long), the options ("Type something else" last), a blank row and the footer;
+//   no rule and no "Chat about this" below;
+// - an answered single-select option carries a "✔" after its label;
+// - a multi-select question asked alone has a "Submit" row: → puts the cursor there, Enter submits, no review follows;
+// - the review of several questions has no heading: "header:  answer" rows (a long answer wraps under its start),
+//   then "❯ 1. Submit answers", "2. Cancel" and the footer. It names a question by its header, which the plan does
+//   not carry: the rows follow the questions' order and the review follows the last question, so the last row is
+//   the one that has to hold this answer.
 const PY_ANSWER_TAIL = String.raw`
 OPTION = re.compile(r"^\s*(?:❯\s*)?(\d)\.\s+(?:\[(.)\]\s+)?(.*?)\s*$")
 SPACES = re.compile(r"\s+")
+# 2.1.353: the dialog's first line, the bar before a long question's lines, the cursor on a lone multi-select
+# question's "Submit" row, and a review row.
+ASK = re.compile(r"^\s*Ask(\s|$)")
+BAR = re.compile(r"^\s*│ ?")
+ON_SUBMIT = re.compile(r"^\s*❯\s+Submit\s*$")
+ANSWER_ROW = re.compile(r"^.*?:\s{2,}(.*)$")
 flat = lambda s: SPACES.sub(" ", s).strip()
 
 def shown(plain):
@@ -434,26 +451,33 @@ def shown(plain):
     return plain[:end]
 
 def dialog(plain):
-    """The question dialog's lines (from the rule above it to the rule over "Chat about this"); None when no
-    selection dialog is the last thing on screen."""
+    """The question dialog's lines: from the rule above it to the rule over "Chat about this", or (2.1.353) from below
+    its "Ask" header to the footer. None when no selection dialog is the last thing on screen."""
     plain = shown(plain)
     foot = next((i for i in range(len(plain) - 1, max(-1, len(plain) - 6), -1) if DIALOG.search(plain[i])), None)
     if foot is None:
         return None
     rules = [i for i in range(foot) if RULE.match(plain[i])]
+    if not rules:
+        return None
+    below = plain[rules[-1] + 1:foot]
+    head = next((i for i, l in enumerate(below) if l.strip()), None)
+    if head is not None and ASK.match(below[head]):
+        return below[head + 1:]
     if len(rules) < 2:
         return None
     return plain[rules[-2] + 1:rules[-1]]
 
 def question(lines):
     """The question the dialog's lines ask: what stands between its tab bar (several questions: "← ☐ A ☐ B ✔ Submit →",
-    one: "☐ A") and its first option, flattened."""
+    one: "☐ A"; 2.1.353 has its header there, which dialog() leaves out) and its first option, flattened, without the
+    bar 2.1.353 puts before a long question's lines."""
     asked = []
     for l in lines:
         if OPTION.match(l):
             break
         if l.strip() and not (not asked and l.strip()[:1] in ("←", "☐", "☒")):
-            asked.append(l)
+            asked.append(BAR.sub("", l))
     return flat(" ".join(asked))
 
 def shows(plain, plan):
@@ -465,15 +489,16 @@ def shows(plain, plan):
     for l in lines:
         m = OPTION.match(l)
         if m and m.group(1) not in found:
-            found[m.group(1)] = (m.group(2), m.group(3))
+            found[m.group(1)] = (m.group(2), m.group(3), l.lstrip().startswith("❯"))
     labels = plan["labels"]
     for n, label in enumerate(labels, 1):
-        box, text = found.get(str(n), (None, ""))
+        box, text, _ = found.get(str(n), (None, "", False))
         # A long label wraps: its first line starts it.
         if not text or not label.startswith(text) or (plan["multi"] and box != " "):
             return "question-not-shown"
-    other = found.get(str(len(labels) + 1), (None, ""))[1]
-    if not other.startswith("Type something"):
+    _, other, cursor = found.get(str(len(labels) + 1), (None, "", False))
+    # With the cursor on it a digit would be typed into it as text.
+    if not other.startswith("Type something") or cursor:
         return "question-not-shown"
     return None
 
@@ -482,11 +507,13 @@ def capture_plain():
     return None if got is None else got[1]
 
 def wait_for(test, seconds):
+    """What test makes of the screen once that is truthy; False when it never is in time."""
     deadline = time.time() + seconds
     while True:
         plain = capture_plain()
-        if plain is not None and test(plain):
-            return True
+        got = plain is not None and test(plain)
+        if got:
+            return got
         if time.time() >= deadline:
             return False
         time.sleep(0.1)
@@ -528,30 +555,53 @@ def ticked(plain):
     return bool(rows) and {int(n) for n, r in rows.items() if r[0] not in (None, " ")} == set(plan["picks"])
 
 def review(plain):
-    """Claude's "Review your answers" screen: below the last rule, the tab bar, the heading, and the two choices last."""
+    """The answer Claude's review screen lists for plan's question, as a list ([] when it lists none); None when the
+    screen is not the review. Below the last rule: the tab bar, "Review your answers", each question with "→ answer"
+    under it, and the two choices last. 2.1.353: the "Ask" tab bar, one "header:  answer" row per question in their
+    order (a long answer wraps under its start), the two choices and the footer; the review follows the last question,
+    so the last row is plan's."""
     plain = shown(plain)
     rules = [i for i in range(len(plain)) if RULE.match(plain[i])]
     if not rules:
         return None
-    rest = [l.strip() for l in plain[rules[-1] + 1:] if l.strip()]
-    if len(rest) < 4 or not rest[0].startswith("←") or "Review your answers" not in rest[1:3]:
+    rest = [l.rstrip() for l in plain[rules[-1] + 1:] if l.strip()]
+    redrawn = len(rest) > 3 and ASK.match(rest[0]) and DIALOG.search(rest[-1])
+    if redrawn:
+        rest = rest[:-1]
+    elif len(rest) < 4 or not rest[0].strip().startswith("←") or "Review your answers" not in [l.strip() for l in rest[1:3]]:
         return None
-    if not re.match(r"^❯\s*1\.\s+Submit answers$", rest[-2]) or not re.match(r"^2\.\s+Cancel$", rest[-1]):
+    if not re.match(r"^\s*❯\s*1\.\s+Submit answers$", rest[-2]) or not re.match(r"^\s*2\.\s+Cancel$", rest[-1]):
         return None
-    return rest
+    rows = rest[1:-2]
+    if not redrawn:
+        for i, l in enumerate(rows[:-1]):
+            if flat(l.strip().lstrip("●")) == flat(plan["question"]) and rows[i + 1].strip().startswith("→"):
+                return [rows[i + 1].strip()[1:]]
+        return []
+    answers, base = [], None
+    for l in rows:
+        indent = len(l) - len(l.lstrip())
+        row = ANSWER_ROW.match(l.strip())
+        if answers and indent > base:
+            answers[-1] += " " + l.strip()
+        elif row:
+            base = indent
+            answers.append(row.group(1))
+    return answers[-1:]
 
 def reviewed(plain):
-    """The review lists plan's question with this answer."""
-    rest = review(plain)
-    if rest is None:
+    """The review lists this answer for plan's question (a typed one by its start, however the screen wraps it)."""
+    got = flat(" ".join(review(plain) or []))
+    if not got:
         return False
-    for i, l in enumerate(rest[:-1]):
-        if flat(l.lstrip("●").strip()) == flat(plan["question"]) and rest[i + 1].startswith("→"):
-            got = flat(rest[i + 1][1:])
-            if plan["text"] is not None:
-                return flat(plan["text"]).startswith(got) and bool(got)
-            return all(plan["labels"][n - 1] in got for n in plan["picks"])
-    return False
+    if plan["text"] is not None:
+        return SPACES.sub("", plan["text"]).startswith(SPACES.sub("", got))
+    return all(plan["labels"][n - 1] in got for n in plan["picks"])
+
+def on_submit(plain):
+    """The cursor sits on the question's own "Submit" row, exactly the planned options still ticked (2.1.353, a
+    multi-select question asked alone: Enter there submits with no review)."""
+    return ticked(plain) and any(ON_SUBMIT.match(l) for l in dialog(plain))
 
 class AlarmFired(BaseException):
     pass
@@ -572,6 +622,8 @@ if refused:
     fail(refused)
 # Each key waits for the screen it is meant for: one that lands after the dialog closed (answered in the terminal
 # meanwhile) would type into Claude's prompt instead.
+# A multi-select question asked alone was submitted from its own row: no review follows (2.1.353).
+alone = False
 if plan["text"] is not None:
     key(str(len(plan["labels"]) + 1))
     if not wait_for(on_other, 2):
@@ -587,9 +639,12 @@ elif plan["multi"]:
     if not wait_for(ticked, 2):
         fail("not-submitted")
     key("Right")
+    if wait_for(lambda p: "submit" if on_submit(p) else not asks(p), 2) == "submit":
+        key("Enter")
+        alone = True
 else:
     key(str(plan["picks"][0]))
-if plan["review"]:
+if plan["review"] and not alone:
     # More than one question, or a multi-select one: Claude shows the answers for a last confirmation.
     if not wait_for(reviewed, 3):
         fail("not-submitted")
