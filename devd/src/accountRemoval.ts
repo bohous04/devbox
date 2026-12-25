@@ -12,7 +12,7 @@ import { profilePath } from "./accountProfiles";
 import type { SwitchAccountResult } from "./accountSwitch";
 import { specFor } from "./agents";
 import {
-  claudeProcsUnder, paneConfigDir, parsePanes, parseProcTree, PANES_CMD, PS_TREE_CMD, type RestartDeps,
+  claudeProcsUnder, distinctPanes, paneConfigDir, parsePanes, parseProcTree, PANES_CMD, PS_TREE_CMD, type RestartDeps,
 } from "./ccUpkeep";
 import { getAccount, leaseHistory, listSessions, setAccountDisabled, type SessionRow } from "./db";
 import { isMacSession } from "./macGate";
@@ -45,7 +45,7 @@ async function claudePanes(d: VacateDeps, s: SessionRow): Promise<ClaudePane[]> 
   if (list.code !== 0 || list.timedOut || ps.code !== 0 || ps.timedOut) throw new Error("its terminal could not be read");
   const procs = parseProcTree(ps.stdout);
   const out: ClaudePane[] = [];
-  for (const p of parsePanes(list.stdout)) {
+  for (const p of distinctPanes(parsePanes(list.stdout))) {
     const claude = claudeProcsUnder(p.pid, procs)[0];
     if (!claude) continue;
     const current = await paneConfigDir(d, s.container, claude.pid);
@@ -64,10 +64,12 @@ const START_GRACE_MS = 2 * 60_000;
 async function occupants(d: VacateDeps, id: string): Promise<{ on: Occupant[]; unknown: BlockedSession[] }> {
   const on: Occupant[] = [], unknown: BlockedSession[] = [];
   // A Mac session runs on the Mac's own copy of the profile, which the removal does not touch.
-  const running = listSessions(d.db).filter((s) => s.status === "running" && !isMacSession(s) && specFor(s.agent).anthropicAccount);
+  const running = listSessions(d.db).filter((s) => s.status === "running" && !isMacSession(s));
   await Promise.all(running.map(async (s) => {
     try {
+      // Before the agent: a switch to Claude writes the new agent only once it is done.
       if (d.changing(s)) throw new Error("it is being switched or restarted, try again in a moment");
+      if (!specFor(s.agent).anthropicAccount) return;
       if (s.runtime === "chat") { if (d.chatAccount(s.id) === id) on.push({ s, panes: [] }); return; }
       const panes = await claudePanes(d, s);
       // Again after the read: a switch that began meanwhile has no Claude between its /exit and the new start.
@@ -86,7 +88,7 @@ const SCREEN_REASON: Record<Exclude<PaneScreen, "ready">, string> = {
   busy: "it is working, or a command runs in its background",
   scrolled: "its terminal is scrolled back",
   dialog: "it waits for an answer in the terminal",
-  unknown: "its terminal does not show an empty prompt",
+  unknown: "its state could not be read from the terminal",
 };
 
 /** Why the session must not be restarted now, or null. */

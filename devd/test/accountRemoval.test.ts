@@ -101,6 +101,11 @@ test("a session being switched blocks, at the first look and after the switches"
   expect((await vacateAccount(late.d, "gone")).ok).toBe(false);
 });
 
+test("a session whose agent is being switched to Claude blocks although its row still names the old agent", async () => {
+  const w = world([{ id: "dev-a", agent: "codex" }], {}, { changing: () => true });
+  expect((await vacateAccount(w.d, "gone")).ok).toBe(false);
+});
+
 test("a session that just leased the account and runs no Claude yet blocks; an old lease does not", async () => {
   for (const [age, free] of [[10_000, false], [10 * 60_000, true]] as const) {
     const w = world([{ id: "dev-a" }], { "dev-a": "other" });

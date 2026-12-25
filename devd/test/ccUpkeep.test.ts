@@ -103,7 +103,7 @@ test("isQuiet: an unreachable container is considered not quiet", async () => {
   expect(await isQuiet(deps({ exec: async () => fail() }), session("a"))).toBe(false);
 });
 
-import { CLAUDE_LIVE_SESSION, hasClaudeUnder, parsePanes, parseProcTree, restartClaudePane, stalePanes } from "../src/ccUpkeep";
+import { CLAUDE_LIVE_SESSION, distinctPanes, hasClaudeUnder, parsePanes, parseProcTree, restartClaudePane, stalePanes } from "../src/ccUpkeep";
 
 test("parsePanes reads `session:window.pane<TAB>pid` and skips garbage", () => {
   const raw = "main:0.0\t62\nmain-2:0.0\t120\n\nbroken-line\nmain-3:0.0\tnotanumber\n";
@@ -924,6 +924,8 @@ test("the resume and exit dialogs are recognized with a lower-case footer (cc 2.
 });
 
 // The web terminal's grouped session shows the same pane twice; restarting it twice reported "unknown-session".
-test("parsePanes: a pane seen through a grouped session counts once", () => {
-  expect(parsePanes("main:0.0\t62\nweb-1:0.0\t62\nmain-2:0.0\t72\n")).toEqual([{ target: "main:0.0", pid: 62 }, { target: "main-2:0.0", pid: 72 }]);
+test("distinctPanes: a pane seen through a grouped session counts once; parsePanes keeps every line", () => {
+  const all = parsePanes("main:0.0\t62\nweb-1:0.0\t62\nmain-2:0.0\t72\n");
+  expect(all.length).toBe(3);
+  expect(distinctPanes(all)).toEqual([{ target: "main:0.0", pid: 62 }, { target: "main-2:0.0", pid: 72 }]);
 });

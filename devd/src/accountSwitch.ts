@@ -14,7 +14,7 @@ import { chooseAccount, isExhausted, type PolicyDecision } from "./accountPolicy
 import { toCandidates } from "./accounts";
 import { specFor } from "./agents";
 import {
-  claudeProcsUnder, paneConfigDir, parsePanes, parseProcTree, restartPane,
+  claudeProcsUnder, distinctPanes, paneConfigDir, parsePanes, parseProcTree, restartPane,
   PANES_CMD, PS_TREE_CMD, type RestartDeps, type RestartOutcome,
 } from "./ccUpkeep";
 import type { AccountPoolSettings } from "./config";
@@ -160,7 +160,7 @@ async function restartPanes(deps: RestartDeps, container: string, configDir: str
   if (list.code !== 0 || list.timedOut || ps.code !== 0 || ps.timedOut) return [];   // unreachable container
   const procs = parseProcTree(ps.stdout);
   const out: PaneSwitchResult[] = [];
-  for (const p of parsePanes(list.stdout)) {
+  for (const p of distinctPanes(parsePanes(list.stdout))) {
     // The pane's nearest live claude (BFS from the pane root, see claudeProcsUnder) —
     // the one claude-launch.sh started, not a possible nested `claude` started by
     // the agent itself (bash tool). A pane without any is skipped.

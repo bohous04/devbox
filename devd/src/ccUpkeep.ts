@@ -174,15 +174,18 @@ export const PS_TREE_CMD = ["ps", "-eo", "pid=,ppid=,etimes=,comm="];
 export const BIN_AGE_CMD = ["sh", "-c",
   `echo $(( $(date +%s) - $(stat -c %Y "$(npm root -g)/@anthropic-ai/claude-code/package.json") ))`];
 
+// An open web terminal is a second tmux session grouped with the first (pty.ts), so `-a` lists its panes again. Not
+// part of parsePanes: codexSessionAccounts.ts compares its count with the raw lines to spot an unreadable list.
+export function distinctPanes(panes: Pane[]): Pane[] {
+  return panes.filter((p, i) => panes.findIndex((q) => q.pid === p.pid) === i);
+}
+
 export function parsePanes(raw: string): Pane[] {
   const out: Pane[] = [];
-  // An open web terminal is a second tmux session grouped with the first (pty.ts), so `-a` lists its panes again.
-  const seen = new Set<number>();
   for (const line of raw.split("\n")) {
     const [target, pid] = line.split("\t");
     const n = Number.parseInt((pid ?? "").trim(), 10);
-    if (!target?.trim() || !Number.isInteger(n) || seen.has(n)) continue;
-    seen.add(n);
+    if (!target?.trim() || !Number.isInteger(n) ) continue;
     out.push({ target: target.trim(), pid: n });
   }
   return out;
