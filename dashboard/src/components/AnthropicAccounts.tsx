@@ -126,9 +126,11 @@ export function AnthropicAccounts() {
   // know about it and it would stay there forever.
   async function removeAccount(a: AccountView) {
     const r = await api.deleteAccount(a.id);
-    setNotice(r.removal === "purged" && r.leftoverVolume
+    const moved = r.moved.length ? `Switched to another account: ${r.moved.map((m) => `${m.sessionId} → ${m.accountId}`).join(", ")}. ` : "";
+    const wiped = r.removal === "purged" && r.leftoverVolume
       ? `Account removed and its profile wiped, but the volume is still mounted by running sessions. After they are recreated, run: docker volume rm ${r.leftoverVolume}`
-      : null);
+      : "";
+    setNotice(moved + wiped || null);
     await refreshAccounts();
   }
 

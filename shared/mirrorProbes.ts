@@ -394,6 +394,12 @@ while screen(target) == "draft":
 print(json.dumps({"ok": True}))
 `;
 
+/** What a Claude pane shows, printed as one word (argv as for MIRROR_SEND; only the target and the kind are read). */
+export type PaneScreen = "ready" | "draft" | "dialog" | "unknown";
+export const PANE_SCREEN = `# PANE_SCREEN${PY_LOCATE_LINUX}${PY_PANE_CHECK}
+print(screen(session))
+`;
+
 export const MIRROR_SEND = `# MIRROR_SEND${PY_LOCATE_LINUX}${PY_PANE_CHECK}${PY_SEND_TAIL}`;
 export const MAC_MIRROR_SEND = `# MAC_MIRROR_SEND${PY_LOCATE_MAC}${PY_PANE_CHECK}${PY_SEND_TAIL}`;
 

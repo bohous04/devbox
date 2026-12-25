@@ -34,6 +34,7 @@ import { accountsBySession, leaseAccount } from "./accountLease";
 import { MacHost } from "./macHost";
 import { macPtyFor } from "./macPty";
 import { buildAccountViews } from "./accounts";
+import { vacateAccount } from "./accountRemoval";
 import { switchAccount } from "./accountSwitch";
 import { ensureLiveAccountProfile } from "./liveAccountProfile";
 import { switchAgent, type SwitchAgentDeps } from "./agentSwitch";
@@ -1205,6 +1206,13 @@ const apiDeps: ApiDeps = {
     settings: () => resolveAccountPool(freshCfg().settings),
     switchAccount: (id, accountId) => switchAccount(accountSwitchDeps(), id, accountId),
     refresh: refreshAccount,
+    vacate: (id) => vacateAccount({
+      db, exec: dockerExec,
+      turnInProgress: (s) => agentEvents.turnInProgress(s),
+      switchAccount: (s) => switchAccount(accountSwitchDeps(), s),
+      chatAccount: (s) => { const t = chatSwitch.target(s); return t.harness === "claude" ? t.account : null; },
+      switchChat: async (s) => { await chatSwitch.switch(s, { kind: "account" }); },
+    }, id),
   },
   switchAgent: (id, agent) => switchAgent(agentSwitchDeps(), id, agent),
   sshAgents,

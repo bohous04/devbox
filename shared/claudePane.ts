@@ -14,6 +14,8 @@
 // a summary would irreversibly compress the context.
 export const RESUME_DIALOG_MARK = "Resuming the full session will consume";
 export const RESUME_CONFIRM_MARK = "Enter to confirm";
+// 2.1.353 writes dialog footers in lower case ("enter to confirm · esc to exit").
+const confirms = (line: string): boolean => line.toLowerCase().includes("enter to confirm");
 export const RESUME_FULL_LABEL = "Resume full session as-is";
 
 export type ResumeDialogState =
@@ -32,7 +34,7 @@ export function resumeDialogState(paneText: string): ResumeDialogState {
   const lines = paneText.split("\n");
   const mark = lines.findLastIndex((l) => l.includes(RESUME_DIALOG_MARK));
   if (mark < 0) return { kind: "absent" };
-  const confirm = lines.findIndex((l, i) => i > mark && l.includes(RESUME_CONFIRM_MARK));
+  const confirm = lines.findIndex((l, i) => i > mark && confirms(l));
   if (confirm < 0) return { kind: "absent" };
 
   const options = lines.slice(mark + 1, confirm)
@@ -44,6 +46,38 @@ export function resumeDialogState(paneText: string): ResumeDialogState {
   const full = options.findIndex((o) => o.full);
   if (cursor < 0 || full < 0) return { kind: "unparsed" };
   return { kind: "ready", steps: full - cursor };
+}
+
+// cc 2.1.358 asks before it resumes a conversation started under another claude.ai account, in two steps:
+//   This session belongs to another account          Copy this session to b@example.com?
+//   Started as    another account                    Continuing this conversation in a new account shares its history, …
+//   Logged in as  b@example.com                        Continue
+//   ❯ Exit Claude Code                               ❯ Go Back
+//     Change login                                   enter to confirm · esc to cancel
+//     Copy to b@example.com and continue
+//   enter to confirm · esc to exit
+// The original stays with the account that started it. The options carry no numbers, so only these known labels count.
+const ACCOUNT_DIALOGS = [
+  { mark: /^\s*This session belongs to another account\s*$/, options: [/^Exit Claude Code$/, /^Change login$/, /^Copy to .+ and continue$/], pick: 2 },
+  { mark: /^\s*Copy this session to .+\?\s*$/, options: [/^Continue$/, /^Go Back$/], pick: 0 },
+];
+
+/** `steps` leads to copying the conversation to the account Claude runs on now. */
+export function accountDialogState(paneText: string): ResumeDialogState {
+  const lines = paneText.split("\n");
+  for (const d of ACCOUNT_DIALOGS) {
+    const mark = lines.findLastIndex((l) => d.mark.test(l));
+    if (mark < 0) continue;
+    const confirm = lines.findIndex((l, i) => i > mark && confirms(l));
+    // Below a live dialog's footer the screen is empty; anything there means the text is part of the conversation.
+    if (confirm < 0 || lines.slice(confirm + 1).some((l) => l.trim() !== "")) continue;
+    const shown = lines.slice(mark + 1, confirm).map((l) => ({ cursor: /^\s*❯/.test(l), label: l.replace(/^\s*❯?\s*/, "").trimEnd() }));
+    const options = shown.filter((o) => d.options.some((re) => re.test(o.label)));
+    const cursor = options.findIndex((o) => o.cursor);
+    if (cursor < 0 || options.length !== d.options.length) return { kind: "unparsed" };
+    return { kind: "ready", steps: d.pick - cursor };
+  }
+  return { kind: "absent" };
 }
 
 // cc 2.1.260 added a dialog when leaving a pane that has unfinished background work
@@ -68,7 +102,7 @@ export function exitDialogShown(paneText: string): boolean {
   const optionLines = EXIT_DIALOG_OPTIONS.map((mark) => lines.findLastIndex((l) => l.includes(mark)));
   if (optionLines.some((i) => i < 0)) return false;
   const lastOption = Math.max(...optionLines);
-  return lines.some((l, i) => i > lastOption && l.includes(EXIT_DIALOG_CONFIRM_MARK));
+  return lines.some((l, i) => i > lastOption && confirms(l));
 }
 
 export const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";

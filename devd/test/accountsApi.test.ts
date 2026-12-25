@@ -7,6 +7,7 @@ import { createApp, type ApiDeps } from "../src/api";
 import { CloneQueue } from "../src/clone";
 import { DEFAULT_CONFIG, resolveAccountPool } from "../src/config";
 import type { ConfigRepo } from "../src/configrepo";
+import type { VacateResult } from "../src/accountRemoval";
 import type { ProfileDeps } from "../src/accountProfiles";
 import {
   getAccount, insertAccount, insertLease, insertSession, leaseHistory, openDb, setAccountDisabled, upsertAccountUsage, type AccountUsageRow,
@@ -17,7 +18,8 @@ const HOUR = 3600_000;
 
 // `poolOver` overrides the pool settings — without it we could only verify that the API
 // returns defaults, not that it actually reads the config.
-function app(profileRun?: ProfileDeps["run"], poolOver: Partial<ReturnType<typeof resolveAccountPool>> = {}) {
+function app(profileRun?: ProfileDeps["run"], poolOver: Partial<ReturnType<typeof resolveAccountPool>> = {},
+  vacate: (id: string) => Promise<VacateResult> = async () => ({ ok: true, moved: [] })) {
   const db = openDb(":memory:");
   const root = mkdtempSync(join(tmpdir(), "devd-acct-"));
   const mgr = new SessionManager({ db, cfg: DEFAULT_CONFIG, root, image: "alpine:3", extraMounts: [], cmd: ["sleep", "infinity"] });
@@ -48,6 +50,7 @@ function app(profileRun?: ProfileDeps["run"], poolOver: Partial<ReturnType<typeo
       settings: () => ({ ...resolveAccountPool(DEFAULT_CONFIG.settings), ...poolOver }),
       switchAccount: async () => ({ status: "unknown-session" }),
       refresh: async (id) => { refreshed.push(id); },
+      vacate,
     },
   };
   return { a: createApp(deps), db, calls, refreshed };
@@ -267,7 +270,7 @@ test("POST /api/accounts/:id/disable and DELETE /api/accounts/:id", async () => 
 
   const del = await a.request("/api/accounts/backup", { method: "DELETE" });
   expect(del.status).toBe(200);
-  expect(await del.json()).toEqual({ removal: "removed", leftoverVolume: null });
+  expect(await del.json()).toEqual({ removal: "removed", leftoverVolume: null, moved: [] });
   expect(getAccount(db, "backup")).toBe(null);
   expect((await a.request("/api/accounts/unknown", { method: "DELETE" })).status).toBe(404);
   expect((await a.request("/api/accounts/unknown/disable", {
@@ -300,7 +303,7 @@ test("DELETE /api/accounts/:id succeeds even when running sessions hold the volu
   seed(db);
   const r = await a.request("/api/accounts/backup", { method: "DELETE" });
   expect(r.status).toBe(200);
-  expect(await r.json()).toEqual({ removal: "purged", leftoverVolume: "claude-acct-backup" });
+  expect(await r.json()).toEqual({ removal: "purged", leftoverVolume: "claude-acct-backup", moved: [] });
   expect(getAccount(db, "backup")).toBe(null);
   expect(cmds.at(-1)).toContain("-delete");
 });
@@ -377,7 +380,7 @@ test("GET /api/accounts: leaseMaxAgeMs is re-read on every request, not just onc
       leaseMaxAgeMs: () => maxAgeMs,
       settings: () => resolveAccountPool(DEFAULT_CONFIG.settings),
       switchAccount: async () => ({ status: "unknown-session" }),
-      refresh: async () => {},
+      refresh: async () => {}, vacate: async () => ({ ok: true, moved: [] }),
     },
   });
 
@@ -417,7 +420,7 @@ test("GET /api/accounts/lease: decides by the FRESH thresholdPct from acc.settin
       leaseMaxAgeMs: () => 4 * HOUR,
       settings: () => ({ ...resolveAccountPool(DEFAULT_CONFIG.settings), thresholdPct: 90 }),
       switchAccount: async () => ({ status: "unknown-session" }),
-      refresh: async () => {},
+      refresh: async () => {}, vacate: async () => ({ ok: true, moved: [] }),
     },
   });
 
@@ -580,4 +583,24 @@ test("replacing credentials: unknown account 404, nonsense blob 400, the profile
   expect((await post("primary", { credentials: "this is not JSON" })).status).toBe(400);
   expect((await post("primary", {})).status).toBe(400);
   expect(written).toEqual([]);
+});
+
+// 2026-12-25: an account was removed under five running sessions; the wiped profile signed them all out.
+test("DELETE /api/accounts/:id: a session that cannot be switched keeps the account and its profile", async () => {
+  const { a, db, calls } = app(undefined, {}, async () => ({ ok: false, moved: [{ sessionId: "dev-a-b", accountId: "primary" }], blocked: [{ sessionId: "dev-x-y", reason: "it is working" }] }));
+  seed(db);
+  const r = await a.request("/api/accounts/backup", { method: "DELETE" });
+  expect(r.status).toBe(409);
+  const body = await r.json() as { error: string };
+  expect(body.error).toContain("dev-x-y (it is working)");
+  expect(body.error).toContain("Already switched: dev-a-b");
+  expect(getAccount(db, "backup")).not.toBe(null);
+  expect(calls).toEqual([]);
+});
+
+test("DELETE /api/accounts/:id: the switched sessions are in the response", async () => {
+  const moved = [{ sessionId: "dev-x-y", accountId: "primary" }];
+  const { a, db } = app(undefined, {}, async () => ({ ok: true, moved }));
+  seed(db);
+  expect(await (await a.request("/api/accounts/backup", { method: "DELETE" })).json()).toEqual({ removal: "removed", leftoverVolume: null, moved });
 });

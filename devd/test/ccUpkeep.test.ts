@@ -850,3 +850,75 @@ test.skipIf(GNU_FIND === null)("transcriptFreshCmd finds a fresh transcript even
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Captured on 2026-12-25 from cc 2.1.358, resuming a conversation of another account. After the switch devd reported
+// these panes as "restarted" while they waited here.
+import { accountDialogState } from "../../shared/claudePane";
+const OTHER_ACCOUNT = `✻ Cogitated for 14s · done Sunday 10:03 PM
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  This session belongs to another account
+
+  Started as    another account
+  Logged in as  b@example.com
+
+  ❯ Exit Claude Code
+    Change login
+    Copy to b@example.com and continue
+
+  enter to confirm · esc to exit
+`;
+const COPY_CONFIRM = `▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Copy this session to b@example.com?
+  Continuing this conversation in a new account shares its history, including the files that Claude read, with that account.
+
+    Continue
+  ❯ Go Back
+
+  enter to confirm · esc to cancel
+`;
+
+test("accountDialogState: both steps lead to the copy; text about them is no dialog", () => {
+  expect(accountDialogState(OTHER_ACCOUNT)).toEqual({ kind: "ready", steps: 2 });
+  expect(accountDialogState(COPY_CONFIRM)).toEqual({ kind: "ready", steps: -1 });
+  expect(accountDialogState(PROMPT)).toEqual({ kind: "absent" });
+  expect(accountDialogState(OTHER_ACCOUNT + PROMPT)).toEqual({ kind: "absent" });
+  expect(accountDialogState(OTHER_ACCOUNT.replace("Change login", "Something new"))).toEqual({ kind: "unparsed" });
+});
+
+function accountPane(): { d: RestartDeps; sent: string[] } {
+  const sent: string[] = [];
+  let screen = 0, row = 0;
+  const move = (text: string, labels: string[]) => labels.reduce((t, l, i) => t.replace(new RegExp(`^ {2}[❯ ] ${l}`, "m"), `  ${i === row ? "❯" : " "} ${l}`), text);
+  const d = deps({
+    exec: async (_c, cmd) => {
+      if (cmd[1] === "send-keys") {
+        const key = cmd[4]!;
+        sent.push(key);
+        if (key === "Down") row++;
+        if (key === "Up") row--;
+        if (key === "Enter") { screen++; row = 1; }
+        return ok();
+      }
+      if (cmd[1] === "capture-pane") return ok(screen === 0 ? move(OTHER_ACCOUNT, ["Exit Claude Code", "Change login", "Copy to"]) : screen === 1 ? move(COPY_CONFIRM, ["Continue", "Go Back"]) : PROMPT);
+      return ok();
+    },
+  });
+  return { d, sent };
+}
+
+test("answerResumeDialog: an account switch copies the conversation to the new account", async () => {
+  const { d, sent } = accountPane();
+  expect(await answerResumeDialog(d, "dev-a", PANE, true)).toBe(true);
+  expect(sent).toEqual(["Down", "Down", "Enter", "Up", "Enter"]);
+});
+
+test("answerResumeDialog: without an account switch nothing is copied and the pane is reported as stuck", async () => {
+  const { d, sent } = accountPane();
+  expect(await answerResumeDialog(d, "dev-a", PANE)).toBe(false);
+  expect(sent).toEqual([]);
+});
+
+test("the resume and exit dialogs are recognized with a lower-case footer (cc 2.1.353)", () => {
+  expect(resumeDialogState(RESUME_DIALOG.replace("Enter to confirm", "enter to confirm"))).toEqual({ kind: "ready", steps: 1 });
+  expect(exitDialogShown("❯ 1. Exit and stop tasks\n  2. Move to background and exit\n  3. Stay\nenter to confirm · esc to cancel")).toBe(true);
+});

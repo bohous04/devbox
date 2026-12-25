@@ -51,7 +51,7 @@ function makeServer(switchAccount: (id: string) => Promise<SwitchAccountResult>)
       profiles: {} as never, leaseMaxAgeMs: () => 4 * 3600_000,
       settings: () => resolveAccountPool(DEFAULT_CONFIG.settings),
       switchAccount: (id) => { calls.push(id); return switchAccount(id); },
-      refresh: async () => {},
+      refresh: async () => {}, vacate: async () => ({ ok: true, moved: [] }),
     },
   });
   const server = Bun.serve({ port: 0, fetch: app.fetch });

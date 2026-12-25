@@ -561,9 +561,9 @@ export const api = {
     j<void>(`/api/proxy-context/${encodeURIComponent(key)}`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ tokens }) }),
   // `removal: "purged"` = the volume holds mounts of running sessions, so it could not be deleted;
   // the profile is emptied (no live token on disk) and `leftoverVolume` remains
-  // to be deleted after a recreate. See removeProfile in devd/src/accountProfiles.ts.
+  // to be deleted after a recreate. `moved`: the running sessions switched to another account first. See removeProfile in devd/src/accountProfiles.ts.
   deleteAccount: (id: string) =>
-    j<{ removal: "removed" | "purged"; leftoverVolume: string | null }>(
+    j<{ removal: "removed" | "purged"; leftoverVolume: string | null; moved: { sessionId: string; accountId: string }[] }>(
       `/api/accounts/${encodeURIComponent(id)}`, { method: "DELETE" }),
   saveConfig: (config: unknown) => j<{ ok: true }>("/api/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ config }) }),
   githubOwners: () => j<{ owners: GithubOwner[] }>("/api/github/owners"),
