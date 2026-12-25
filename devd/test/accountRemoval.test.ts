@@ -1,13 +1,14 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PANE_SCREEN } from "../../shared/mirrorProbes";
 import { vacateAccount, type VacateDeps } from "../src/accountRemoval";
 import type { SwitchAccountResult } from "../src/accountSwitch";
 import type { ExecResult } from "../src/ccUpkeep";
-import { getAccount, insertAccount, insertSession, openDb, type SessionRow } from "../src/db";
+import { getAccount, insertAccount, insertLease, insertSession, openDb, type SessionRow } from "../src/db";
 
+const NOW = 1_800_000_000_000;
 const ok = (stdout = ""): ExecResult => ({ code: 0, stdout, stderr: "", timedOut: false });
 const ROW: SessionRow = {
   id: "dev-shop-cms", folder: "acme", project: "shop", repo: "cms", container: "dev-shop-cms",
@@ -30,7 +31,9 @@ function world(rows: Partial<SessionRow>[], on: Record<string, string>, over: Pa
       if (cmd[0] === "python3") return ok(`${screens[c] ?? "ready"}\n`);
       throw new Error(`unexpected ${cmd.join(" ")}`);
     },
+    now: () => NOW,
     turnInProgress: () => false,
+    changing: () => false,
     switchAccount: async (id) => {
       // The policy must no longer be able to pick the account being removed.
       expect(getAccount(db, "gone")!.disabled).toBe(1);
@@ -60,7 +63,7 @@ test("one working session: nothing is switched and the account returns to the po
   expect(getAccount(w.db, "gone")!.disabled).toBe(0);
 });
 
-for (const screen of ["draft", "dialog", "unknown", ""]) {
+for (const screen of ["draft", "dialog", "busy", "scrolled", "unknown", ""]) {
   test(`a terminal showing "${screen}" is not touched`, async () => {
     const w = world([{ id: "dev-a" }], { "dev-a": "gone" });
     w.screens["dev-a"] = screen;
@@ -89,17 +92,57 @@ test("an unreadable container blocks: nobody on the account must not be a guess"
   expect((await vacateAccount(w.d, "gone")).ok).toBe(false);
 });
 
-// The real probe against a fake tmux: it must tell typed text from the dim suggestion.
-test("PANE_SCREEN: a dim suggestion is an empty prompt, typed text is a draft", async () => {
-  const bin = mkdtempSync(join(tmpdir(), "devd-screen-"));
-  const rule = "─".repeat(40);
-  const show = async (prompt: string, tail = "") => {
-    writeFileSync(join(bin, "screen"), `${rule}\n❯ ${prompt}\n${rule}\n  status\n${tail}`);
-    writeFileSync(join(bin, "tmux"), `#!/bin/sh\ncat ${bin}/screen\n`); chmodSync(join(bin, "tmux"), 0o755);
-    const p = Bun.spawn(["python3", "-I", "-c", PANE_SCREEN, "main:0.0", "0", "claude", "0", "claude", ""], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe" });
-    return (await new Response(p.stdout).text()).trim();
+// A devd switch that started before the removal may be on its way to this very account, with no Claude running yet.
+test("a session being switched blocks, at the first look and after the switches", async () => {
+  const w = world([{ id: "dev-a" }], { "dev-a": "other" }, { changing: () => true });
+  expect((await vacateAccount(w.d, "gone")).ok).toBe(false);
+  let looks = 0;
+  const late = world([{ id: "dev-a" }], { "dev-a": "other" }, { changing: () => ++looks > 2 });
+  expect((await vacateAccount(late.d, "gone")).ok).toBe(false);
+});
+
+test("a session that just leased the account and runs no Claude yet blocks; an old lease does not", async () => {
+  for (const [age, free] of [[10_000, false], [10 * 60_000, true]] as const) {
+    const w = world([{ id: "dev-a" }], { "dev-a": "other" });
+    insertLease(w.db, { account_id: "gone", client: "devbox", session_id: "dev-a", label: null, created_at: NOW - age, released_at: null });
+    expect((await vacateAccount(w.d, "gone")).ok).toBe(free);
+  }
+});
+
+test("text typed into a pane on a third account blocks too: the switch restarts every pane", async () => {
+  const w = world([{ id: "dev-a" }], {});
+  const exec: VacateDeps["exec"] = async (_c, cmd) => {
+    if (cmd[1] === "list-panes") return ok("main:0.0\t62\nmain-2:0.0\t72\n");
+    if (cmd[0] === "ps") return ok("   62    61 900 bash\n   64    62 300 claude\n   72    61 900 bash\n   74    72 300 claude\n");
+    if (cmd[0] === "cat") return ok(`CLAUDE_CONFIG_DIR=/home/dev/.claude-accounts/${cmd[1] === "/proc/64/environ" ? "gone" : "third"}\0`);
+    return ok(cmd.includes("main-2:0.0") ? "draft" : "ready");
   };
-  expect(await show("\x1b[2mwrite a test\x1b[0m")).toBe("ready");
-  expect(await show("half a sentence")).toBe("draft");
-  expect(await show("", "enter to confirm · esc to cancel")).toBe("dialog");
+  expect(await vacateAccount({ ...w.d, exec }, "gone")).toMatchObject({ ok: false, blocked: [{ sessionId: "dev-a" }] });
+  expect(w.switched).toEqual([]);
+});
+
+// The real probe against a fake tmux: it must tell typed text from the dim suggestion. Claude's status comes from /proc.
+test.skipIf(process.platform !== "linux")("PANE_SCREEN: a dim suggestion is an empty prompt, typed text is a draft, work is busy", async () => {
+  const bin = mkdtempSync(join(tmpdir(), "devd-screen-"));
+  mkdirSync(join(bin, "sessions"));
+  // A process named "claude" with its own status file, as locate() verifies it.
+  copyFileSync("/bin/sleep", join(bin, "claude")); chmodSync(join(bin, "claude"), 0o755);
+  const claude = Bun.spawn([join(bin, "claude"), "60"], { env: { CLAUDE_CONFIG_DIR: bin, HOME: bin } });
+  try {
+    await Bun.sleep(200);
+    const start = readFileSync(`/proc/${claude.pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19];
+    const rule = "─".repeat(40);
+    writeFileSync(join(bin, "tmux"), `#!/bin/sh\ncase "$*" in *pane_in_mode*) echo 0;; *) cat ${bin}/screen;; esac\n`); chmodSync(join(bin, "tmux"), 0o755);
+    const show = async (prompt: string, status = "idle", tail = "") => {
+      writeFileSync(join(bin, "sessions", `${claude.pid}.json`), JSON.stringify({ pid: claude.pid, procStart: start, sessionId: "x", status }));
+      writeFileSync(join(bin, "screen"), `${rule}\n❯ ${prompt}\n${rule}\n  status\n${tail}`);
+      const p = Bun.spawn(["python3", "-I", "-c", PANE_SCREEN, "main:0.0", String(claude.pid), "claude", "0", "claude", ""], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe" });
+      return (await new Response(p.stdout).text()).trim();
+    };
+    expect(await show("\x1b[2mwrite a test\x1b[0m")).toBe("ready");
+    expect(await show("half a sentence")).toBe("draft");
+    expect(await show("", "idle", "enter to confirm · esc to cancel")).toBe("dialog");
+    expect(await show("", "busy")).toBe("busy");
+    expect(await show("", "shell")).toBe("busy");
+  } finally { claude.kill(); }
 });

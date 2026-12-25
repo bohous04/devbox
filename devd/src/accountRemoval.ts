@@ -14,7 +14,7 @@ import { specFor } from "./agents";
 import {
   claudeProcsUnder, paneConfigDir, parsePanes, parseProcTree, PANES_CMD, PS_TREE_CMD, type RestartDeps,
 } from "./ccUpkeep";
-import { getAccount, listSessions, setAccountDisabled, type SessionRow } from "./db";
+import { getAccount, leaseHistory, listSessions, setAccountDisabled, type SessionRow } from "./db";
 import { isMacSession } from "./macGate";
 
 export interface MovedSession { sessionId: string; accountId: string }
@@ -24,7 +24,10 @@ export type VacateResult = { ok: true; moved: MovedSession[] } | { ok: false; mo
 export interface VacateDeps {
   db: Database;
   exec: RestartDeps["exec"];
+  now: () => number;
   turnInProgress: (sessionId: string) => boolean;
+  /** A switch, start or restart of the session is under way: it may be about to run on any account. */
+  changing: (session: SessionRow) => boolean;
   switchAccount: (sessionId: string) => Promise<SwitchAccountResult>;
   /** Chat sessions: the Claude account the bridge is on (null = none or another harness), and the switch between turns. */
   chatAccount: (sessionId: string) => string | null;
@@ -33,24 +36,30 @@ export interface VacateDeps {
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** The panes of a terminal session whose Claude runs on `dir`. Read from the processes: a lease is only a record (see
+interface ClaudePane { target: string; pid: number; dir: string }
+
+/** The panes of a terminal session that run Claude, and the profile each runs on. Read from the processes: a lease is only a record (see
  *  accountSwitch.ts). Throws when it cannot tell: "nobody is on it" must never be a guess. */
-async function panesOn(d: VacateDeps, s: SessionRow, dir: string): Promise<string[]> {
+async function claudePanes(d: VacateDeps, s: SessionRow): Promise<ClaudePane[]> {
   const [list, ps] = await Promise.all([d.exec(s.container, PANES_CMD, 15_000), d.exec(s.container, PS_TREE_CMD, 15_000)]);
   if (list.code !== 0 || list.timedOut || ps.code !== 0 || ps.timedOut) throw new Error("its terminal could not be read");
   const procs = parseProcTree(ps.stdout);
-  const on: string[] = [];
+  const out: ClaudePane[] = [];
   for (const p of parsePanes(list.stdout)) {
     const claude = claudeProcsUnder(p.pid, procs)[0];
     if (!claude) continue;
     const current = await paneConfigDir(d, s.container, claude.pid);
     if (current === null) throw new Error("the account its Claude runs on could not be read");
-    if (current === dir) on.push(p.target);
+    out.push({ target: p.target, pid: claude.pid, dir: current });
   }
-  return on;
+  return out;
 }
 
-interface Occupant { s: SessionRow; panes: string[] }
+/** `panes`: every Claude pane of the session, not only those on the account: a switch restarts them all. */
+interface Occupant { s: SessionRow; panes: ClaudePane[] }
+
+// A starting session takes its lease seconds before its Claude runs.
+const START_GRACE_MS = 2 * 60_000;
 
 async function occupants(d: VacateDeps, id: string): Promise<{ on: Occupant[]; unknown: BlockedSession[] }> {
   const on: Occupant[] = [], unknown: BlockedSession[] = [];
@@ -58,9 +67,15 @@ async function occupants(d: VacateDeps, id: string): Promise<{ on: Occupant[]; u
   const running = listSessions(d.db).filter((s) => s.status === "running" && !isMacSession(s) && specFor(s.agent).anthropicAccount);
   await Promise.all(running.map(async (s) => {
     try {
+      if (d.changing(s)) throw new Error("it is being switched or restarted, try again in a moment");
       if (s.runtime === "chat") { if (d.chatAccount(s.id) === id) on.push({ s, panes: [] }); return; }
-      const panes = await panesOn(d, s, profilePath(id));
-      if (panes.length) on.push({ s, panes });
+      const panes = await claudePanes(d, s);
+      // Again after the read: a switch that began meanwhile has no Claude between its /exit and the new start.
+      if (d.changing(s)) throw new Error("it is being switched or restarted, try again in a moment");
+      if (panes.some((p) => p.dir === profilePath(id))) on.push({ s, panes });
+      else if (leaseHistory(d.db, "devbox", s.id).some((l) => l.account_id === id && l.released_at === null && d.now() - l.created_at < START_GRACE_MS)) {
+        throw new Error("it is just starting on the account, try again in two minutes");
+      }
     } catch (e) { unknown.push({ sessionId: s.id, reason: message(e) }); }
   }));
   return { on, unknown };
@@ -68,6 +83,8 @@ async function occupants(d: VacateDeps, id: string): Promise<{ on: Occupant[]; u
 
 const SCREEN_REASON: Record<Exclude<PaneScreen, "ready">, string> = {
   draft: "text is typed into its prompt",
+  busy: "it is working, or a command runs in its background",
+  scrolled: "its terminal is scrolled back",
   dialog: "it waits for an answer in the terminal",
   unknown: "its terminal does not show an empty prompt",
 };
@@ -75,8 +92,8 @@ const SCREEN_REASON: Record<Exclude<PaneScreen, "ready">, string> = {
 /** Why the session must not be restarted now, or null. */
 async function busy(d: VacateDeps, { s, panes }: Occupant): Promise<string | null> {
   if (d.turnInProgress(s.id)) return "it is working";
-  for (const target of panes) {
-    const r = await d.exec(s.container, ["python3", "-I", "-c", PANE_SCREEN, target, "0", "claude", "0", "claude", ""], 15_000);
+  for (const { target, pid } of panes) {
+    const r = await d.exec(s.container, ["python3", "-I", "-c", PANE_SCREEN, target, String(pid), "claude", "0", "claude", ""], 15_000);
     const screen = r.stdout.trim();
     if (r.code !== 0 || r.timedOut || screen !== "ready") {
       return SCREEN_REASON[screen as keyof typeof SCREEN_REASON] ?? "its terminal could not be read";
@@ -86,8 +103,12 @@ async function busy(d: VacateDeps, { s, panes }: Occupant): Promise<string | nul
 }
 
 /** Switches one session; the reason it failed, or the account it went to. */
-async function move(d: VacateDeps, s: SessionRow): Promise<{ to: string } | { reason: string }> {
+async function move(d: VacateDeps, o: Occupant): Promise<{ to: string } | { reason: string }> {
+  const { s } = o;
   try {
+    // Once more right before it is restarted: the user may have typed since the first look.
+    const reason = await busy(d, o);
+    if (reason !== null) return { reason };
     if (s.runtime === "chat") {
       await d.switchChat(s.id);
       const to = d.chatAccount(s.id);
@@ -118,10 +139,10 @@ export async function vacateAccount(d: VacateDeps, id: string): Promise<VacateRe
     }));
     if (blocked.length) return { ok: false, moved, blocked };
 
-    await Promise.all(on.map(async ({ s }) => {
-      const r = await move(d, s);
-      if ("to" in r) moved.push({ sessionId: s.id, accountId: r.to });
-      else blocked.push({ sessionId: s.id, reason: r.reason });
+    await Promise.all(on.map(async (o) => {
+      const r = await move(d, o);
+      if ("to" in r) moved.push({ sessionId: o.s.id, accountId: r.to });
+      else blocked.push({ sessionId: o.s.id, reason: r.reason });
     }));
     if (blocked.length) return { ok: false, moved, blocked };
 

@@ -922,3 +922,8 @@ test("the resume and exit dialogs are recognized with a lower-case footer (cc 2.
   expect(resumeDialogState(RESUME_DIALOG.replace("Enter to confirm", "enter to confirm"))).toEqual({ kind: "ready", steps: 1 });
   expect(exitDialogShown("❯ 1. Exit and stop tasks\n  2. Move to background and exit\n  3. Stay\nenter to confirm · esc to cancel")).toBe(true);
 });
+
+// The web terminal's grouped session shows the same pane twice; restarting it twice reported "unknown-session".
+test("parsePanes: a pane seen through a grouped session counts once", () => {
+  expect(parsePanes("main:0.0\t62\nweb-1:0.0\t62\nmain-2:0.0\t72\n")).toEqual([{ target: "main:0.0", pid: 62 }, { target: "main-2:0.0", pid: 72 }]);
+});

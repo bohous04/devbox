@@ -1207,7 +1207,8 @@ const apiDeps: ApiDeps = {
     switchAccount: (id, accountId) => switchAccount(accountSwitchDeps(), id, accountId),
     refresh: refreshAccount,
     vacate: (id) => vacateAccount({
-      db, exec: dockerExec,
+      db, exec: dockerExec, now: () => Date.now(),
+      changing: (s) => accountSwitchInFlight.has(s.id) || (storedRuntime(s) === "chat" && chatSwitch.switchPending(s.id)),
       turnInProgress: (s) => agentEvents.turnInProgress(s),
       switchAccount: (s) => switchAccount(accountSwitchDeps(), s),
       chatAccount: (s) => { const t = chatSwitch.target(s); return t.harness === "claude" ? t.account : null; },

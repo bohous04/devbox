@@ -176,10 +176,13 @@ export const BIN_AGE_CMD = ["sh", "-c",
 
 export function parsePanes(raw: string): Pane[] {
   const out: Pane[] = [];
+  // An open web terminal is a second tmux session grouped with the first (pty.ts), so `-a` lists its panes again.
+  const seen = new Set<number>();
   for (const line of raw.split("\n")) {
     const [target, pid] = line.split("\t");
     const n = Number.parseInt((pid ?? "").trim(), 10);
-    if (!target?.trim() || !Number.isInteger(n)) continue;
+    if (!target?.trim() || !Number.isInteger(n) || seen.has(n)) continue;
+    seen.add(n);
     out.push({ target: target.trim(), pid: n });
   }
   return out;

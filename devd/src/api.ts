@@ -3461,7 +3461,8 @@ export function createApp(d: ApiDeps): Hono {
     return c.body(null, 204);
   });
 
-  const removing = new Set<string>();
+  // One removal at a time: another one's switches may be moving sessions onto the account this one would wipe.
+  let removing = false;
   // Profile first, row after it: if the profile could be neither deleted nor
   // emptied, the row stays and it can be retried — an account never disappears from the UI
   // before its refresh token dies on disk (see removeProfile).
@@ -3477,8 +3478,8 @@ export function createApp(d: ApiDeps): Hono {
     const id = c.req.param("id");
     const row = getAccount(d.db, id);
     if (!row) return c.json({ error: "unknown account" }, 404);
-    if (removing.has(id)) return c.json({ error: "this account is already being removed" }, 409);
-    removing.add(id);
+    if (removing) return c.json({ error: "another account is being removed, try again when it is done" }, 409);
+    removing = true;
     try {
       const v = await acc.vacate(id);
       if (!v.ok) {
@@ -3497,7 +3498,7 @@ export function createApp(d: ApiDeps): Hono {
       deleteAccount(d.db, id);
       logEvent(d.db, null, "account_removed", { id, removal, moved: v.moved });
       return c.json({ removal, leftoverVolume: removal === "purged" ? profileVolume(id) : null, moved: v.moved });
-    } finally { removing.delete(id); }
+    } finally { removing = false; }
   });
 
   // Static dashboard serving. MUST stay last so it never shadows /api or /v1 routes.
