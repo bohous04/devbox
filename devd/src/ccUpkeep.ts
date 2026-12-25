@@ -185,7 +185,7 @@ export function parsePanes(raw: string): Pane[] {
   for (const line of raw.split("\n")) {
     const [target, pid] = line.split("\t");
     const n = Number.parseInt((pid ?? "").trim(), 10);
-    if (!target?.trim() || !Number.isInteger(n) ) continue;
+    if (!target?.trim() || !Number.isInteger(n)) continue;
     out.push({ target: target.trim(), pid: n });
   }
   return out;
