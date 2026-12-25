@@ -130,9 +130,10 @@ test("text typed into a pane on a third account blocks too: the switch restarts 
 test.skipIf(process.platform !== "linux")("PANE_SCREEN: a dim suggestion is an empty prompt, typed text is a draft, work is busy", async () => {
   const bin = mkdtempSync(join(tmpdir(), "devd-screen-"));
   mkdirSync(join(bin, "sessions"));
-  // A process named "claude" with its own status file, as locate() verifies it.
-  copyFileSync("/bin/sleep", join(bin, "claude")); chmodSync(join(bin, "claude"), 0o755);
-  const claude = Bun.spawn([join(bin, "claude"), "60"], { env: { CLAUDE_CONFIG_DIR: bin, HOME: bin } });
+  // A process named "claude" with its own status file, as locate() verifies it. A copy of bash: sleep can be one
+  // multi-call coreutils binary that refuses an unknown name.
+  copyFileSync("/bin/bash", join(bin, "claude")); chmodSync(join(bin, "claude"), 0o755);
+  const claude = Bun.spawn([join(bin, "claude"), "-c", "read"], { env: { CLAUDE_CONFIG_DIR: bin, HOME: bin }, stdin: "pipe" });
   try {
     await Bun.sleep(200);
     const start = readFileSync(`/proc/${claude.pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19];
