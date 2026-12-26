@@ -394,6 +394,25 @@ while screen(target) == "draft":
 print(json.dumps({"ok": True}))
 `;
 
+/** Whether a Claude pane can be typed into, printed as one word (argv as for MIRROR_SEND: the tmux target, Claude's pid;
+ *  the rest is not read). "busy" is Claude's own status, a background shell included: its prompt is empty while it works. */
+export type PaneScreen = "ready" | "draft" | "dialog" | "busy" | "scrolled" | "unknown";
+export const PANE_SCREEN = `# PANE_SCREEN${PY_LOCATE_LINUX}${PY_PANE_CHECK}
+def pane_screen():
+    mode = subprocess.run(TMUX + ["display-message", "-p", "-t", session, "#{pane_in_mode}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if mode.returncode != 0:
+        return "unknown"
+    if mode.stdout.strip() != "0":
+        return "scrolled"
+    status = (locate(session)["claude"].get(str(expected)) or {}).get("status")
+    if status == "waiting":
+        return "dialog"
+    if status is None:
+        return "unknown"
+    return screen(session) if status == "idle" else "busy"
+print(pane_screen())
+`;
+
 export const MIRROR_SEND = `# MIRROR_SEND${PY_LOCATE_LINUX}${PY_PANE_CHECK}${PY_SEND_TAIL}`;
 export const MAC_MIRROR_SEND = `# MAC_MIRROR_SEND${PY_LOCATE_MAC}${PY_PANE_CHECK}${PY_SEND_TAIL}`;
 

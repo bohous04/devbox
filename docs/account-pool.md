@@ -168,6 +168,11 @@ Instead of a file, the blob may live in the Keychain — see below.
 
 Dashboard → account card → **Remove**, or `DELETE /api/accounts/<id>`.
 
+Running sessions on the account are switched to another one first (the pool chooses it, as for `dev switch`); the
+response lists them in `moved`. A session that is working, has text typed into its prompt or waits in a dialog is not
+interrupted: the answer is then `409`, names it, and the account stays as it was. The same happens when no other
+account is available to a session. Sessions on the Mac keep the Mac's own copy of the profile and are not touched.
+
 `docker volume rm` **refuses** the account's volume while a single session is running — each one
 mounts all profiles (`accountMountList`). That is the normal state, not an error, so
 removal does not stop there: instead of being deleted, the profile is **emptied**

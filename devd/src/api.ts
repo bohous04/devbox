@@ -40,6 +40,7 @@ import { buildAccountViews } from "./accounts";
 import { leaseAccount } from "./accountLease";
 import type { SwitchAccountResult } from "./accountSwitch";
 import type { SwitchAgentResult } from "./agentSwitch";
+import type { VacateResult } from "./accountRemoval";
 import { isValidAccountId, profileIdentity, profileVolume, provisionProfile, removeProfile, writeProfileCredentials, type ProfileDeps, type ProfileRemoval } from "./accountProfiles";
 import { credentialsInputError, normalizeCredentialsInput, parseTierWeight, withTierLabel } from "./accountTokens";
 import type { CloneQueue } from "./clone";
@@ -238,6 +239,8 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
     // concurrent calls and re-entrance against the regular poller is handled by index.ts —
     // the handler just waits for the result.
     refresh: (id: string) => Promise<void>;
+    /** Moves every running session off the account (accountRemoval.ts), before its profile is wiped. */
+    vacate: (id: string) => Promise<VacateResult>;
   };
   /** Live swap of the agent (harness) of a running session — logic in agentSwitch.ts,
    *  the handler only validates input and maps the status to an HTTP code (like switchAccount).
@@ -3458,6 +3461,8 @@ export function createApp(d: ApiDeps): Hono {
     return c.body(null, 204);
   });
 
+  // One removal at a time: another one's switches may be moving sessions onto the account this one would wipe.
+  let removing = false;
   // Profile first, row after it: if the profile could be neither deleted nor
   // emptied, the row stays and it can be retried — an account never disappears from the UI
   // before its refresh token dies on disk (see removeProfile).
@@ -3465,16 +3470,35 @@ export function createApp(d: ApiDeps): Hono {
   // The response is 200 with `removal`, not a bare 204: the usual result on a full devbox is
   // `purged` (the volume is held by the mounts of all sessions) and the operator MUST read that —
   // the empty `claude-acct-<id>` shell remains to be deleted after recreating sessions.
+  //
+  // Running sessions are switched to another account first. When one cannot be, 409 names it and the account stays.
   app.delete("/api/accounts/:id", async (c) => {
+    noIdleTimeout(c); // the switched sessions restart, which may take minutes
     const acc = needAccounts(); if (!acc) return c.json({ error: "account pool is not configured" }, 503);
     const id = c.req.param("id");
-    if (!getAccount(d.db, id)) return c.json({ error: "unknown account" }, 404);
-    let removal: ProfileRemoval;
-    try { removal = await removeProfile(acc.profiles, id); }
-    catch (e) { return c.json({ error: (e as Error).message }, 502); }
-    deleteAccount(d.db, id);
-    logEvent(d.db, null, "account_removed", { id, removal });
-    return c.json({ removal, leftoverVolume: removal === "purged" ? profileVolume(id) : null });
+    const row = getAccount(d.db, id);
+    if (!row) return c.json({ error: "unknown account" }, 404);
+    if (removing) return c.json({ error: "another account is being removed, try again when it is done" }, 409);
+    removing = true;
+    try {
+      const v = await acc.vacate(id);
+      if (!v.ok) {
+        const moved = v.moved.length ? ` Already switched: ${v.moved.map((m) => m.sessionId).join(", ")}.` : "";
+        return c.json({
+          error: `The account was not removed, sessions run on it: ${v.blocked.map((b) => `${b.sessionId} (${b.reason})`).join("; ")}.${moved}`,
+          blocked: v.blocked, moved: v.moved,
+        }, 409);
+      }
+      let removal: ProfileRemoval;
+      try { removal = await removeProfile(acc.profiles, id); }
+      catch (e) {
+        setAccountDisabled(d.db, id, row.disabled);   // vacate took it out of the pool; the account stays
+        return c.json({ error: (e as Error).message }, 502);
+      }
+      deleteAccount(d.db, id);
+      logEvent(d.db, null, "account_removed", { id, removal, moved: v.moved });
+      return c.json({ removal, leftoverVolume: removal === "purged" ? profileVolume(id) : null, moved: v.moved });
+    } finally { removing = false; }
   });
 
   // Static dashboard serving. MUST stay last so it never shadows /api or /v1 routes.

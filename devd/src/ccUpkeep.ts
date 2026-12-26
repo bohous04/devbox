@@ -12,7 +12,7 @@ import type { Settings } from "./config";
 import { specFor } from "./agents";
 import { listSessions, logEvent, type SessionRow } from "./db";
 import { vpsOnly } from "./macGate";
-import { CLAUDE_RESUME_COMMAND, exactExitBannerId, exitDialogShown, resumeDialogState, UUID } from "../../shared/claudePane";
+import { accountDialogState, CLAUDE_RESUME_COMMAND, exactExitBannerId, exitDialogShown, resumeDialogState, UUID, type ResumeDialogState } from "../../shared/claudePane";
 
 // The pane-text readers live in shared/, where the Mac listener's account switch reads Claude's pane with them too.
 // The process-tree walk lives in shared/ with the pane probe's parser (locateFrom), which the Mac listener uses too.
@@ -174,6 +174,12 @@ export const PS_TREE_CMD = ["ps", "-eo", "pid=,ppid=,etimes=,comm="];
 export const BIN_AGE_CMD = ["sh", "-c",
   `echo $(( $(date +%s) - $(stat -c %Y "$(npm root -g)/@anthropic-ai/claude-code/package.json") ))`];
 
+// An open web terminal is a second tmux session grouped with the first (pty.ts), so `-a` lists its panes again. Not
+// part of parsePanes: codexSessionAccounts.ts compares its count with the raw lines to spot an unreadable list.
+export function distinctPanes(panes: Pane[]): Pane[] {
+  return panes.filter((p, i) => panes.findIndex((q) => q.pid === p.pid) === i);
+}
+
 export function parsePanes(raw: string): Pane[] {
   const out: Pane[] = [];
   for (const line of raw.split("\n")) {
@@ -303,34 +309,52 @@ async function paneText(deps: RestartDeps, container: string, target: string, hi
   return r.code === 0 && !r.timedOut ? r.stdout : null;
 }
 
-// true = the pane is usable: either the dialog did not appear, or we answered it.
+// Moves the cursor of an open dialog and confirms it. The cursor is read again before Enter: confirming blindly after an
+// undelivered arrow would pick another option (for the resume dialog "Resume from summary", which irreversibly
+// compresses the conversation).
+async function confirmDialog(
+  deps: RestartDeps, container: string, pane: Pane, steps: number, read: (text: string) => ResumeDialogState,
+): Promise<boolean> {
+  const key = steps >= 0 ? "Down" : "Up";
+  for (let i = 0; i < Math.abs(steps); i++) {
+    const r = await deps.exec(container, ["tmux", "send-keys", "-t", pane.target, key], 10_000);
+    if (r.code !== 0 || r.timedOut) return false;
+  }
+  const after = await paneText(deps, container, pane.target);
+  const check = after === null ? { kind: "unparsed" as const } : read(after);
+  if (check.kind !== "ready" || check.steps !== 0) return false;
+  const enter = await deps.exec(container, ["tmux", "send-keys", "-t", pane.target, "Enter"], 10_000);
+  return enter.code === 0 && !enter.timedOut;
+}
+
+// The account dialog's two steps; a third one means the answers do not get through.
+const ACCOUNT_DIALOG_STEPS = 2;
+
+// true = the pane is usable: either no dialog appeared, or we answered it.
 // false means "stuck pane" — the caller reports it as `stuck-on-dialog` instead of
 // letting the freeze hide under restarted:1.
+// `copyToAccount`: the restart is an account switch someone asked for, so cc may copy the conversation to the new
+// account. The nightly upkeep never agrees to that on its own; its pane is reported as stuck.
 export async function answerResumeDialog(
-  deps: RestartDeps, container: string, pane: Pane,
+  deps: RestartDeps, container: string, pane: Pane, copyToAccount = false,
 ): Promise<boolean> {
   const step = 1000;
+  let copies = 0;
   for (let waited = 0; waited < RESUME_DIALOG_WAIT_MS; waited += step) {
     await deps.sleep(step);
     const text = await paneText(deps, container, pane.target);
     if (text === null) continue;
+    const account = accountDialogState(text);
+    if (account.kind !== "absent") {
+      if (account.kind === "unparsed" || !copyToAccount || copies++ === ACCOUNT_DIALOG_STEPS) return false;
+      if (!await confirmDialog(deps, container, pane, account.steps, accountDialogState)) return false;
+      waited = 0;   // the next step, or the resume dialog, gets its own window
+      continue;
+    }
     const state = resumeDialogState(text);
     if (state.kind === "absent") continue;      // not rendered yet, or never will be
     if (state.kind === "unparsed") return false;
-
-    const key = state.steps >= 0 ? "Down" : "Up";
-    for (let i = 0; i < Math.abs(state.steps); i++) {
-      const r = await deps.exec(container, ["tmux", "send-keys", "-t", pane.target, key], 10_000);
-      if (r.code !== 0 || r.timedOut) return false;
-    }
-    // The cursor is read again before Enter. Confirming blindly after an undelivered arrow
-    // would hit "Resume from summary" and irreversibly compress the conversation.
-    const after = await paneText(deps, container, pane.target);
-    const check = after === null ? { kind: "unparsed" as const } : resumeDialogState(after);
-    if (check.kind !== "ready" || check.steps !== 0) return false;
-
-    const enter = await deps.exec(container, ["tmux", "send-keys", "-t", pane.target, "Enter"], 10_000);
-    if (enter.code !== 0 || enter.timedOut) return false;
+    if (!await confirmDialog(deps, container, pane, state.steps, resumeDialogState)) return false;
     return waitForDialogGone(deps, container, pane.target, RESUME_GONE_WAIT_MS);
   }
   return true;   // the dialog did not show during the whole window → `--continue` attached directly
@@ -446,7 +470,7 @@ export const ccResumeCmd = (id: string | null): string => (id === null ? "cc" : 
 //
 // `null` = could not be read (the process vanished meanwhile, /proc unavailable, empty output)
 // — the caller MUST treat it as "don't know", never as "different account" (see restartPanes).
-export async function paneConfigDir(deps: RestartDeps, container: string, claudePid: number): Promise<string | null> {
+export async function paneConfigDir(deps: Pick<RestartDeps, "exec">, container: string, claudePid: number): Promise<string | null> {
   const r = await deps.exec(container, ["cat", `/proc/${claudePid}/environ`], 10_000);
   if (r.code !== 0 || r.timedOut || !r.stdout) return null;
   return envVarFromProcEnviron(r.stdout, "CLAUDE_CONFIG_DIR");
@@ -707,7 +731,7 @@ export async function restartPane(
   // clean start without harvest (swap from another runtime) cannot trigger the dialog
   // and does not wait for the dialog window.
   if (returnComm === "claude" && (harvest || id !== null)) {
-    if (!await answerResumeDialog(deps, container, pane)) return "stuck-on-dialog";
+    if (!await answerResumeDialog(deps, container, pane, exact !== undefined)) return "stuck-on-dialog";
     if (exact) {
       try {
         const returnedPid = await paneClaudePid(deps, container, pane);

@@ -51,7 +51,7 @@ function setup(addr: string) {
     accounts: {
       profiles: { run: async (cmd, input) => { profileCalls.push({ cmd, input }); return { code: 0, stdout: '{"loggedIn":true}', stderr: "" }; } },
       leaseMaxAgeMs: () => 3600000, settings: () => resolveAccountPool(DEFAULT_CONFIG.settings),
-      switchAccount: async () => ({ status: "unknown-session" }), refresh: async () => {},
+      switchAccount: async () => ({ status: "unknown-session" }), refresh: async () => {}, vacate: async () => ({ ok: true, moved: [] }),
     },
   });
   return { a, calls, profileCalls, finishPool: () => { poolExit = true; }, resetPool: () => { poolExit = false; } };
