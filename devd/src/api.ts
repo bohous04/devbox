@@ -575,7 +575,7 @@ export function createApp(d: ApiDeps): Hono {
     logEvent(d.db, session, "operation_proposed", { op: body.op, id });
     if (isOrcaSession(session)) {
       d.notify(sharedTitle("Deployment awaiting approval", session), `#${id}: ${v.params.instance}/${v.params.application}${v.params.commit ? ` at ${v.params.commit.slice(0, 12)}` : ""}`,
-        { target: { kind: "prodWrites" }, blocked: true });
+        { target: { kind: "operations", id: String(id) }, blocked: true });
     } else if (!OPERATIONS[body.op!]!.needsApproval &&
         d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) {
       logEvent(d.db, session, "operation_approved", { id, op: body.op, automatic: true });
@@ -650,7 +650,7 @@ export function createApp(d: ApiDeps): Hono {
         : p.status === "approved" && !entitledDbs(d.prodDbAccess ?? {}, prodDbKey(session!), scope === "read" ? "read" : "write").includes(name) } : {}) });
     if (before?.id !== id) {
       logEvent(d.db, session, "db_request", { id, wanted: name });
-      d.notify(sharedTitle("Database access requested", session), `#${id}: ${name} — ${why.slice(0, 100)}`, { target: { kind: "prodWrites" }, blocked: true });
+      d.notify(sharedTitle("Database access requested", session), `#${id}: ${name} — ${why.slice(0, 100)}`, { target: { kind: "operations" }, blocked: true });
       void d.listener.dbRequest({ id, wanted: name, why, project: session ? prodDbKey(session) : null, session, ...(fromShared(session) ? { shared: true } : {}) }, () => { try { onboarding.reject(id); } catch {} });
     }
     const result = onboarding.view(id)!;
@@ -659,7 +659,7 @@ export function createApp(d: ApiDeps): Hono {
     }
     if (before?.id === id && before.requested_scope !== result.requested_scope) {
       logEvent(d.db, session, "db_request_scope_changed", { id, from: before.requested_scope, to: result.requested_scope });
-      d.notify(sharedTitle("Database access scope updated", session), `#${id}: ${name} — ${result.requested_scope}. Review the updated setup plan.`, { target: { kind: "prodWrites" }, blocked: true });
+      d.notify(sharedTitle("Database access scope updated", session), `#${id}: ${name} — ${result.requested_scope}. Review the updated setup plan.`, { target: { kind: "operations" }, blocked: true });
     }
     return result;
   };

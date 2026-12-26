@@ -36,7 +36,7 @@ async function harness(over: Partial<ApiDeps> = {}) {
   writeFileSync(catalogPath, JSON.stringify(catalogJson));
   const catalog = loadCatalog(catalogPath);
   const servers = [...allServers], access = (over.prodDbAccess ?? {});
-  const activated: string[] = [], killed: string[] = [], notes: string[] = [], executed: string[] = [], deployed: string[] = [], onboarded: string[] = [];
+  const activated: string[] = [], killed: string[] = [], notes: string[] = [], notified: (string | undefined)[] = [], executed: string[] = [], deployed: string[] = [], onboarded: string[] = [];
   const targets = createDbTargets({ entries: () => catalog.databases });
   const deps = fakeDeps({
     remoteAddr: (c) => (c.env as { from?: string } | undefined)?.from,
@@ -47,7 +47,7 @@ async function harness(over: Partial<ApiDeps> = {}) {
       kill: async (s, t) => { killed.push(`${s}:${t ?? "*"}`); }, sockPathFor: () => "",
     },
     orcaProject: (name) => { try { return readOrcaProjects(file).get(name); } catch { return undefined; } },
-    notify: (title) => { notes.push(title); },
+    notify: (title, _message, extra) => { notes.push(title); notified.push(extra?.target?.kind); },
     prodCatalog: catalog, prodCatalogPath: catalogPath, prodAccessPath: accessPath, prodDbAccess: access, dbTargets: targets, dbProxyHost: "172.17.0.1:5433",
     dbOnboardingHost: { preflight: async () => [], execute: async (p) => { onboarded.push(p.entry.name); }, verify: async () => {} },
     execProdWrite: async ({ sql }) => { executed.push(sql); return { rows: 1, note: "1 rows written" }; },
@@ -82,7 +82,7 @@ async function harness(over: Partial<ApiDeps> = {}) {
     return { status: r.status, json };
   };
   return { root, file, save, servers, access, deps, app, gate, targets, accessPath, alpha: as("alpha"), beta: as("beta"), owner: from("127.0.0.1"), container: from("172.18.0.5"),
-    activated, killed, notes, executed, deployed, onboarded };
+    activated, killed, notes, notified, executed, deployed, onboarded };
 }
 function startupPacket(user: string): Buffer {
   const body = Buffer.from(`user\0${user}\0\0`), head = Buffer.alloc(8);
@@ -254,6 +254,7 @@ test("deploy: waits for approval and only the project's own application can be a
   expect(op.json.status).toBe("pending");
   expect(JSON.parse(JSON.parse(op.json.params).changes)[0]).toBe("Requested by Orca project orca-alpha.");
   expect(h.notes).toEqual(["Deployment awaiting approval (orca-alpha)"]);
+  expect(h.notified).toEqual(["operations"]); // the screen where it can be approved
   await Bun.sleep(80);
   expect(h.deployed).toEqual([]);
   expect((await h.beta("GET", `/api/operations/${op.json.id}`)).status).toBe(403);

@@ -23,6 +23,7 @@ export function notifyMutedReason(db: Database, extra: NotifyExtra | undefined, 
  *  dashboard's vault gate, which covers every page while the vault is locked, so the home page "/" will do. */
 const TARGET_PATHS: Record<NotifyTargetKind, string> = {
   prodWrites: "/prod-writes",
+  operations: "/operations",
   sshApprovals: "/ssh-approvals",
   schedules: "/cron",
   subscriptions: "/subscriptions",
