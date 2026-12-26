@@ -98,6 +98,13 @@ export function grantAccess(path: string, project: string, name: string, write: 
   writeJsonAtomic(path, acc);
 }
 
+/** Removes every claim of the given projects from the overlay file. */
+export function dropAccess(path: string, projects: string[]): void {
+  const acc = readAccessFile(path);
+  for (const p of projects) delete acc[p];
+  writeJsonAtomic(path, acc);
+}
+
 /** Reloads the in-memory catalog from disk and KEEPS the reference — the same object is held by api.ts,
  *  SessionManager and dbTargets, so a newly approved database is visible everywhere immediately, without
  *  a devd restart (a restart also locks the vault). */

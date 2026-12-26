@@ -2,7 +2,7 @@ import { launchAgentStatus, updateLaunchAgent } from "./agentUpkeep";
 import { preserveForEnd, STORAGE_GUARD } from "./storageGuard";
 import { endingIds, resumeEnds } from "./endsInFlight";
 import type { UpkeepProvider, AgentUpkeepResult } from "../../shared/agentUpkeep";
-import { startMysqlProxy } from "./mysqlProxy";
+import { startMysqlProxy, type MysqlProxyDeps } from "./mysqlProxy";
 import { effectiveServer } from "./prodDb";
 import { createDbOnboardingHost } from "./dbOnboardingHost";
 import { resolveDbAdminTarget } from "./dbAdminTarget";
@@ -13,7 +13,8 @@ import { createGitProxy } from "./gitProxy";
 import { createPlaceholderStore } from "./placeholders";
 import { createOperationExec, prepareCoolifyDeployment } from "./operationExec";
 import { createDbTargets } from "./dbTargets";
-import { startDbProxy } from "./dbProxy";
+import { startDbProxy, type DbProxyDeps } from "./dbProxy";
+import { createOrcaGate, forgetOtherProjects, isOrcaSession, orcaAgentDir, readOrcaProjects } from "./orcaGate";
 import { createTunnelPool } from "./tunnelPool";
 import { coolifyInstancesFromMcp } from "./coolify";
 import { createPgConnect } from "./pgConnect";
@@ -436,6 +437,9 @@ const credentialsForUrl = async (url: string): Promise<Record<string, string>> =
 // Shared with sshAgents below: the ssh-agent socket lives in the same per-session
 // directory that SessionManager mounts into the container as /run/devd.
 const controlRoot = env("DEVD_CONTROL_ROOT", DEFAULT_CONTROL_ROOT);
+// Orca projects (orcaGate.ts): their sockets, and what each may ask for. Written by infra/orca/orca-project.
+const orcaRoot = env("DEVD_ORCA_ROOT", "/run/devd-orca");
+const orcaProjectsPath = env("DEVD_ORCA_PROJECTS", "/etc/devd/orca-projects.json");
 // Chat sessions: ONE thread store per session, opened lazily and shared by the bridge link and its readers,
 // and a link to the session's agent bridge (<controlDir>/agent.sock). SessionManager calls
 // releaseThread at the start of stop() and right before end() archives the store, so nobody holds it open then.
@@ -689,7 +693,7 @@ void macHost.poll((id) => mgr.busy(id)).catch((e) => console.error(`mac poll fai
 // activation, not at devd startup. `sshAgents` is both here and in ApiDeps: the interval
 // below (cleanup of expired grants) needs it too.
 const sshAgents = createSshAgents({
-  controlDir: (s) => join(controlRoot, s),
+  controlDir: (s) => isOrcaSession(s) ? orcaAgentDir(orcaRoot, s) : join(controlRoot, s),
   readKey: (title) => readSshKey(needOpToken(), title),
 });
 const listers = { github: ghLister, gitea: giteaLister(getGiteaInstances, giteaTokens) };
@@ -1221,6 +1225,7 @@ const apiDeps: ApiDeps = {
   sshKeyLister,
   // Fresh on every request, like the other getters over freshCfg().
   sshServers: () => freshCfg().sshServers ?? [],
+  orcaProject: (name) => { try { return readOrcaProjects(orcaProjectsPath).get(name); } catch { return undefined; } },
   // Path to the catalog, so a new database can be written into it after a request is approved,
   // and to the claims overlay, where it records WHICH project may use it.
   prodCatalogPath, prodAccessPath,
@@ -1256,8 +1261,10 @@ const apiDeps: ApiDeps = {
   macAddresses: macAddrs,
   listenerToken: () => secrets.listenerToken,
 };
+// The same proxies on an Orca project's own sockets (createOrcaGate below).
+let mysqlProxyDeps: MysqlProxyDeps | undefined, dbProxyDeps: DbProxyDeps | undefined;
 if (dbTargets && readProdSecret && prodCatalog && mysqlProxyPort) {
-  startMysqlProxy({ port: mysqlProxyPort, hostname: DB_PROXY_BIND, targets: dbTargets,
+  mysqlProxyDeps = { port: mysqlProxyPort, hostname: DB_PROXY_BIND, targets: dbTargets,
     vault: vault ?? { isLocked: () => false }, readSecret: readProdSecret,
     ensureTunnel: async target => {
       const server = prodCatalog.servers[target.entry.server];
@@ -1265,7 +1272,8 @@ if (dbTargets && readProdSecret && prodCatalog && mysqlProxyPort) {
       await prodTunnels.ensure(effectiveServer(target.entry, server), target.entry.hostPort);
     },
     audit: e => logEvent(db, e.session, "db_proxy", { db: e.db, engine: "mariadb" }),
-  }).then(() => { mysqlProxyReady = true; console.log(`MariaDB proxy listening on ${DB_PROXY_BIND}:${mysqlProxyPort}`); })
+  };
+  startMysqlProxy(mysqlProxyDeps).then(() => { mysqlProxyReady = true; console.log(`MariaDB proxy listening on ${DB_PROXY_BIND}:${mysqlProxyPort}`); })
     .catch(() => console.error("MariaDB proxy could not start"));
 }
 if (dbTargets && readProdSecret && prodCatalog) {
@@ -1273,7 +1281,7 @@ if (dbTargets && readProdSecret && prodCatalog) {
   // `withTunnel` (a tunnel for the duration of one operation) would not suffice here.
   const tunnels = prodTunnels;
   const pg = createPgConnect();
-  startDbProxy({
+  dbProxyDeps = {
     port: dbProxyPort, hostname: DB_PROXY_BIND, targets: dbTargets, vault: vault ?? { isLocked: () => false } as never,
     readSecret: readProdSecret,
     connect: async (target, password, onData, onEnd) => {
@@ -1283,7 +1291,8 @@ if (dbTargets && readProdSecret && prodCatalog) {
       return pg(target, password, onData, onEnd);
     },
     audit: (e) => logEvent(db, e.session, "db_proxy", { db: e.db }),
-  }).then((p) => { dbProxyReady = true; console.log(`db proxy on port ${p.port}`); })
+  };
+  startDbProxy(dbProxyDeps).then((p) => { dbProxyReady = true; console.log(`db proxy on port ${p.port}`); })
     .catch((e) => console.error("db proxy failed to start:", (e as Error).message));
 }
 
@@ -1301,6 +1310,20 @@ const stopDockerEvents = watchDockerEvents(firewallOnDockerEvent(() => container
 
 // Git proxy: the container sends a placeholder, the real token is filled in only by this process from the vault.
 // The inner leg runs plain HTTP over the docker bridge, so there is no custom CA here.
+
+const orcaGate = createOrcaGate({
+  root: orcaRoot, projects: () => readOrcaProjects(orcaProjectsPath), fetch: (req, e) => app.fetch(req, e),
+  database: (kind, path, session) => {
+    const unix = { path, session };
+    return kind === "db" ? dbProxyDeps && startDbProxy({ ...dbProxyDeps, unix }) : mysqlProxyDeps && startMysqlProxy({ ...mysqlProxyDeps, unix });
+  },
+  sshServers: () => freshCfg().sshServers ?? [],
+  killAgent: (session) => sshAgents.kill(session),
+  forgetOthers: (names) => forgetOtherProjects({ db, access: apiDeps.prodDbAccess, accessPath: prodAccessPath, targets: dbTargets }, names),
+});
+// A new or removed project takes effect without a restart, which would lock the vault.
+setInterval(() => void orcaGate.sync(), 5_000).unref?.();
+void orcaGate.sync();
 
 // idleTimeout: the default 10 s used to be masked by blocking spawnSync (the event loop stalled,
 // so Bun's idle timer never ticked) — since PR #75–#78 long

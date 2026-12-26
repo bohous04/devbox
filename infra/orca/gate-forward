@@ -1,0 +1,7 @@
+#!/bin/sh
+# Runs in the -net container: the tools expect TCP, devd's gate for this project is three unix sockets.
+# The ports are on loopback only, so nothing outside the project can use them.
+for pair in 14300:api 15433:db 15434:mysql; do
+  socat "TCP-LISTEN:${pair%:*},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:/run/devd/${pair#*:}.sock" 2>/dev/null &
+done
+exec sleep infinity

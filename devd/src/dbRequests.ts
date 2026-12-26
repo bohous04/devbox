@@ -18,16 +18,19 @@ export interface DbRequestRow {
 }
 
 export function createDbRequest(
-  db: Database, p: { session: string | null; project: string | null; wanted: string; why: string; scope?: DbRequestScope },
+  db: Database, p: { session: string | null; project: string | null; wanted: string; why: string; scope?: DbRequestScope;
+    /** Whether the previous request no longer counts and a new one is made. Without it a rejection is final. */
+    outdated?: (previous: { status: string; decided_at: number | null }) => boolean },
 ): number {
   // An agent may easily run into the same database ten times a minute. An open request is therefore
   // recycled so that the approval queue does not fill with duplicates of the same thing.
   p = { ...p, wanted: p.wanted.trim(), why: p.why.trim() };
-  const open = db.query(
-    `SELECT r.id,r.status,r.requested_scope,o.operation_id,o.plan FROM db_requests r
+  let open = db.query(
+    `SELECT r.id,r.status,r.decided_at,r.requested_scope,o.operation_id,o.plan FROM db_requests r
      LEFT JOIN db_onboarding o ON o.request_id=r.id
      WHERE r.session_id IS ?1 AND r.wanted = ?2 ORDER BY r.id DESC LIMIT 1`,
-  ).get(p.session, p.wanted) as { id: number; status: string; requested_scope: DbRequestScope; operation_id: number | null; plan: string | null } | null;
+  ).get(p.session, p.wanted) as { id: number; status: string; decided_at: number | null; requested_scope: DbRequestScope; operation_id: number | null; plan: string | null } | null;
+  if (open && p.outdated?.(open)) open = null;
   const scope = p.scope ?? "read";
   const rank = { read: 0, dml: 1, migration: 2 };
   if (open) {

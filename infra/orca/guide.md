@@ -11,5 +11,16 @@ You run in an isolated container that belongs to one project. Several workspaces
   take a free one). Port 3000 is `$PREVIEW_BASE_URL:$PREVIEW_BASE_PORT` for the user, 3001 the next one.
 - **Checking a page yourself:** Playwright's Chromium is in `/opt/ms-playwright`. Orca's built-in
   browser does not work here.
-- **Production is out of reach:** `srv`, `prod-db`, `db-request`, `preview` and `open` from devbox do not
-  work here, nor do private networks. Say so and leave the step to the user.
+- **Production goes through the owner's approval.** Each request below shows a prompt in their devbox app;
+  tell them what you are asking for and why, then wait. Never look for a way around a refusal.
+  - SSH: `srv` lists the keys and servers of this project, `srv "<key>" --why "<reason>" <server> [command]`
+    connects. The key never enters the container and works for one minute after an approval (or as long as
+    the owner chose), so put related commands into one call.
+  - Database: `db-request DB --why "<purpose>"` asks for read access, `db-request wait ID` waits. Then
+    `prod-db connect DB -c "SELECT …"` or `prod-db url DB`. The URL works only inside this container, not in
+    Docker containers on their own network.
+  - Changing data: `prod-db write DB --sql "…"` (`--scope migration` for schema). The owner approves that
+    exact statement. To run the same statement again, add a new `--idempotency-key`.
+  - Deploying: `coolify-deploy INSTANCE APP_UUID --commit SHA`. The commit stays pinned in Coolify.
+  - "Not allowed for this project" means the owner has to add the server or application on the host.
+- `preview` and `open` from devbox do not work here, nor do private networks.
