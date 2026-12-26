@@ -49,6 +49,7 @@ cp orca@.service orca-check.service orca-check.timer /etc/systemd/system/
 cat > /etc/orca-projects.env <<EOF
 BIND_IP=$(tailscale ip -4)
 RULES_DIR=/var/lib/docker/volumes/claude-home/_data
+SKILLS_GLOB=/var/lib/docker/volumes/claude-home/_data/plugins/cache/*/MY-SKILLS/*/skills
 BACKUP_DIR=/var/lib/devd/orca-backup
 GH_HOSTS=/root/.config/gh/hosts.yml
 MCP_SERVERS="context7 playwright"
@@ -61,7 +62,7 @@ orca-project update VERSION SHA256   # from the release's orca-server-sha256sums
 orca-project create NAME
 ```
 
-`up` copies the rules and skills from `RULES_DIR`, so a restart picks up changes. `check` runs every
+`up` copies the rules from `RULES_DIR` and the newest skills matching `SKILLS_GLOB`, so a restart picks up changes. `check` runs every
 minute, puts the network isolation back if something flushed the host's nftables rules, and reports a change
 of state through Pushover (`/etc/devd/watch.env`).
 

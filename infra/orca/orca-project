@@ -9,7 +9,7 @@
 #   orca-project list | check | backup   all projects
 #   orca-project update VERSION SHA256   new Orca image for all projects; rolls back a project that does not come up
 #
-# Host settings live in /etc/orca-projects.env (BIND_IP, RULES_DIR, BACKUP_DIR,
+# Host settings live in /etc/orca-projects.env (BIND_IP, RULES_DIR, SKILLS_GLOB, BACKUP_DIR,
 # GH_HOSTS, MCP_SERVERS), a project's in
 # /var/lib/orca-NAME/config. See infra/orca/README.md.
 set -euo pipefail
@@ -71,9 +71,9 @@ stage_rules() {
   [ -r "$RULES_DIR/CLAUDE.md" ] || die "$RULES_DIR/CLAUDE.md is missing"
   mkdir -p "$STAGE/.claude/skills" "$STAGE/.codex" "$STAGE/.agents"
   { sed '/<!-- BEGIN devbox-guide -->/,/<!-- END devbox-guide -->/d' "$RULES_DIR/CLAUDE.md"; echo; cat "$LIB/guide.md"; } > "$STAGE/.claude/CLAUDE.md"
-  skills=$(ls -d "$RULES_DIR"/plugins/cache/*/lnrt-skills/*/skills 2>/dev/null | sort -V | tail -1 || true)
+  skills=$(compgen -G "${SKILLS_GLOB:-}" | sort -V | tail -1 || true)
   if [ -n "$skills" ]; then cp -r "$skills/." "$STAGE/.claude/skills/"
-  else echo "orca-project: no skills found in $RULES_DIR, keeping the ones already there" >&2; fi
+  else echo "orca-project: no skills found (SKILLS_GLOB), keeping the ones already there" >&2; fi
   # Codex reads the same rules from its own places.
   cp "$STAGE/.claude/CLAUDE.md" "$STAGE/.codex/AGENTS.md"; cp -r "$STAGE/.claude/skills" "$STAGE/.agents/skills"
   chmod -R a+rX "$STAGE"
