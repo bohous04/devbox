@@ -109,6 +109,7 @@ import { createShare, extendShare, isShared, lastShareId, listActiveShares, list
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
 import { createRateLimiter } from "./rateLimit";
+import { isOrcaSession, ORCA_MYSQL_HOST, ORCA_PG_HOST, orcaCaller, orcaGuard, orcaKeyAllowed, orcaAccessKey, type OrcaProject } from "./orcaGate";
 import type { PushResult, UnpushedReport } from "./unpushed";
 import { codexAccountsRoutes, type CodexAccounts } from "./codexAccounts";
 import { CodexSessionAccountError, type CodexSessionAccounts } from "./codexSessionAccounts";
@@ -263,6 +264,11 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
    *  fresh on every request (index.ts: `freshCfg().sshServers`), so a new server
    *  from the dashboard applies immediately. Not wired = no servers. */
   sshServers?: () => SshServer[];
+  /** What an Orca project may ask for, read fresh on every request; undefined = not a project, or the file is
+   *  unreadable (index.ts), and then it gets nothing. */
+  orcaProject?: (name: string) => OrcaProject | undefined;
+  /** How long a one-time SSH approval of an Orca project stays usable (tests shorten it). */
+  orcaOneTimeKeyMs?: number;
   /** Source address of the request, injected (not a direct `getConnInfo(c)` call in the
    *  handler) — tests call the app via `app.request(...)`, where `c.env` does not carry a
    *  real Bun server and `getConnInfo` would crash on it (verified by a smoke test).
@@ -397,7 +403,7 @@ export function createApp(d: ApiDeps): Hono {
   // Live Activity: an unapproved SSH key = the session is waiting. State is read from the DB (newest
   // open request), so deciding one request does not clear the wait for another.
   const syncSshWaiting = (session: string | null | undefined) => {
-    if (!session || !d.agentEvents) return;
+    if (!session || !d.agentEvents || isOrcaSession(session)) return; // no session row, no card to update
     d.agentEvents.setSshWaiting(session, pendingSshLabel(d.db, session));
     d.liveActivities?.request();
     d.inbox?.changedSafe(session);
@@ -427,6 +433,8 @@ export function createApp(d: ApiDeps): Hono {
   const sharedSessions = new SharedSessions(d.db, Date.now, identity);
   // A shared-inbox file may not take a session's id: `_inbox/<id>` is that session's chat images.
   const isSessionId = (name: string) => getSession(d.db, name) !== null;
+  const orcaProject = (c: Context): OrcaProject | undefined => { const name = orcaCaller(c); return name === null ? undefined : d.orcaProject?.(name); };
+  app.use("*", orcaGuard({ db: d.db, project: (name) => d.orcaProject?.(name) }));
   app.use("*", sharedContainerGuard({ db: d.db, remoteAddr: d.remoteAddr, identity, shared: sharedSessions, approvalAllowExtra: d.sshApprovalAllowExtra }));
   /** The owner's devices (dashboard, phone, Mac app), never a container: the one trust boundary of everything that acts on
    *  the owner's Mac (start, projects, terminal, forced end), since a Mac session runs with the owner's accounts and disk. */
@@ -447,7 +455,8 @@ export function createApp(d: ApiDeps): Hono {
    *  not their agent (final review I4). */
   const SHARED_LABEL = "from a shared session";
   const fromShared = (sessionId: string | null | undefined) => !!sessionId && restricted(sessionId);
-  const sharedTitle = (title: string, sessionId: string | null | undefined) => fromShared(sessionId) ? `${title} (${SHARED_LABEL})` : title;
+  const sharedTitle = (title: string, sessionId: string | null | undefined) =>
+    fromShared(sessionId) ? `${title} (${SHARED_LABEL})` : isOrcaSession(sessionId) ? `${title} (${sessionId})` : title;
   const lockdown: ShareLockdown = d.shareLockdown ?? {
     containerId: (container) => dockerContainerId(container),
     stopDind: (session) => stopDindSidecar(session),
@@ -544,6 +553,10 @@ export function createApp(d: ApiDeps): Hono {
       if (JSON.parse(earlier.params).intent !== intent) return c.json({ error: "Idempotency key belongs to a different operation scope.", code: "idempotency_conflict" }, 409);
       return c.json(earlier);
     }
+    const orca = orcaProject(c);
+    if (orcaCaller(c) !== null && (body.op !== "deploy" || !orca?.apps.includes(`${v.params.instance}/${v.params.application}`))) {
+      return c.json({ error: "this project may deploy only its own Coolify applications (instance + application)", code: "application_not_allowed" }, 403);
+    }
     if (body.op === "deploy") {
       if (v.params.afterWrite) {
         const w = getProposal(d.db, Number(v.params.afterWrite));
@@ -553,14 +566,17 @@ export function createApp(d: ApiDeps): Hono {
         try {
           const p = await d.prepareDeployment(v.params);
           for (const [k, value] of Object.entries(p)) if (typeof value === "string") v.params[k] = value;
-          v.params.changes = JSON.stringify(p.changes);
+          v.params.changes = JSON.stringify(isOrcaSession(session) ? [`Requested by Orca project ${session}.`, ...p.changes] : p.changes);
         } catch (e) { const detail = safeOperationError(e); return c.json({ ...detail, error: detail.message }, 409); }
       } else if (v.params.application || v.params.commit || !v.params.project) return c.json({ error: "deployment preflight unavailable" }, 503);
     }
     v.params.intent = intent;
     const id = proposeOperation(d.db, { session, op: body.op!, params: v.params });
     logEvent(d.db, session, "operation_proposed", { op: body.op, id });
-    if (!OPERATIONS[body.op!]!.needsApproval &&
+    if (isOrcaSession(session)) {
+      d.notify(sharedTitle("Deployment awaiting approval", session), `#${id}: ${v.params.instance}/${v.params.application}${v.params.commit ? ` at ${v.params.commit.slice(0, 12)}` : ""}`,
+        { target: { kind: "prodWrites" }, blocked: true });
+    } else if (!OPERATIONS[body.op!]!.needsApproval &&
         d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) {
       logEvent(d.db, session, "operation_approved", { id, op: body.op, automatic: true });
       await executeQueuedOperation(id);
@@ -587,6 +603,7 @@ export function createApp(d: ApiDeps): Hono {
     // Onboarding can only install isolated tunnels and scoped roles after full
     // preflight. Concrete DML/DDL stays in the separate human approval queue.
     autoApprove: d.dbOnboardingAutoApprove ?? true,
+    needsHuman: (row) => isOrcaSession(row.session_id),
     serverForRequest: row => {
       const project = row.session_id ? getSession(d.db, row.session_id)?.project : undefined;
       return project && d.prodCatalog?.servers[project] ? project : undefined;
@@ -627,7 +644,10 @@ export function createApp(d: ApiDeps): Hono {
   };
   const requestAccess = (session: string | null, name: string, why: string, scope: "read" | "dml" | "migration" = "read") => {
     const before = d.db.query("SELECT id,requested_scope FROM db_requests WHERE session_id IS ? AND wanted=? ORDER BY id DESC LIMIT 1").get(session, name) as { id: number; requested_scope: string } | null;
-    const id = createDbRequest(d.db, { session, project: session ? prodDbKey(session) : null, wanted: name, why, scope });
+    const id = createDbRequest(d.db, { session, project: session ? prodDbKey(session) : null, wanted: name, why, scope,
+      // A devbox session ends, an Orca project stays: a refusal holds for a day, and access taken back can be asked for again.
+      ...(isOrcaSession(session) ? { outdated: (p) => p.status === "rejected" ? (p.decided_at ?? 0) + 24 * 60 * 60_000 <= Date.now()
+        : p.status === "approved" && !entitledDbs(d.prodDbAccess ?? {}, prodDbKey(session!), scope === "read" ? "read" : "write").includes(name) } : {}) });
     if (before?.id !== id) {
       logEvent(d.db, session, "db_request", { id, wanted: name });
       d.notify(sharedTitle("Database access requested", session), `#${id}: ${name} — ${why.slice(0, 100)}`, { target: { kind: "prodWrites" }, blocked: true });
@@ -671,7 +691,8 @@ export function createApp(d: ApiDeps): Hono {
   app.post("/api/prod-db/requests/:id/prepare", async (c) => {
     const id = Number(c.req.param("id")), denied = requestGate(c, id); if (denied) return denied;
     if (!getDbRequest(d.db, id)) return c.json({ error: "unknown request" }, 404);
-    return c.json(await onboarding.prepare(id, await c.req.json().catch(() => ({}))));
+    // Choosing another target or account name is the owner's decision, made in the dashboard.
+    return c.json(await onboarding.prepare(id, orcaCaller(c) !== null ? {} : await c.req.json().catch(() => ({}))));
   });
   app.post("/api/prod-db/requests/:id/resume", async (c) => {
     const id = Number(c.req.param("id")), denied = requestGate(c, id); if (denied) return denied;
@@ -878,6 +899,7 @@ export function createApp(d: ApiDeps): Hono {
    *  narrows the circle from "anything on the host" to "devbox", which for a key-name listing is the
    *  difference that matters. */
   const sessionGate = (c: Context): Response | null => {
+    if (orcaCaller(c) !== null) return null; // identified by its socket, orcaGuard has checked the header
     if (isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? [])) return null;
     const session = c.req.header("x-devbox-session") ?? "";
     if (session && getSession(d.db, session)) return null;
@@ -892,6 +914,7 @@ export function createApp(d: ApiDeps): Hono {
    *  it falls back to today's derivation from the string, so behavior does not change where
    *  it passes today without a DB row. */
   const prodDbKey = (session: string): string => {
+    if (isOrcaSession(session)) return orcaAccessKey(session);
     const row = getSession(d.db, session);
     if (row) return `${row.project}-${row.repo}`;
     return session.startsWith("dev-") ? session.slice(4) : session;
@@ -937,7 +960,8 @@ export function createApp(d: ApiDeps): Hono {
   };
   app.get("/api/prod-db/catalog", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
-    return c.json({ databases: (d.prodCatalog?.databases ?? []).map(({ name, server, engine }) => ({ name, server, engine })) });
+    const own = orcaCaller(c) === null ? null : entitledDbs(d.prodDbAccess ?? {}, prodDbKey(c.req.header("x-devbox-session")!), "read");
+    return c.json({ databases: (d.prodCatalog?.databases ?? []).filter((e) => !own || own.includes(e.name)).map(({ name, server, engine }) => ({ name, server, engine })) });
   });
   app.get("/api/prod-db/:name/url", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
@@ -946,6 +970,10 @@ export function createApp(d: ApiDeps): Hono {
     if (!/^[a-z_][a-z0-9_]{0,62}$/.test(name)) return c.json({ error: "invalid database identifier" }, 400);
     if (!d.prodCatalog) return c.json({ error: "host database catalog is not configured", code: "catalog_unconfigured" }, 503);
     const entry = dbEntry(d.prodCatalog, name);
+    // Only an explicit db-request prompts the owner of an Orca project, with the agent's reason.
+    if (orcaCaller(c) !== null && !entitledDbs(d.prodDbAccess ?? {}, project, "read").includes(name)) {
+      return c.json({ error: "This project has no approved read access.", code: "read_access_not_granted", nextAction: `db-request ${name} --why "<purpose>"` }, 403);
+    }
     if (!entry) {
       const request = requestUnknown(c, name, "Agent needs a database not yet in the catalog");
       return c.json({ error: `Unknown database '${name}'; I requested access (request #${request.id}).`, code: "database_unknown", requestId: request.id, request, nextAction: `db-request status ${request.id}` }, 404);
@@ -960,7 +988,8 @@ export function createApp(d: ApiDeps): Hono {
     if (!d.dbTargets || !proxyHost || !proxyReady) return c.json({ error: "Host DB proxy is unavailable; real credentials cannot be sent to a session.", code: "proxy_unavailable" }, 503);
     const cred = d.dbTargets.issue(session, name);
     logEvent(d.db, session || null, "prod_db_access", { db: name });
-    const auth = `${cred.user}:${cred.password}@${proxyHost}/${entry.db}`;
+    const host = orcaCaller(c) === null ? proxyHost : entry.engine === "mariadb" ? ORCA_MYSQL_HOST : ORCA_PG_HOST;
+    const auth = `${cred.user}:${cred.password}@${host}/${entry.db}`;
     return c.text(entry.engine === "postgres" ? `postgresql://${auth}?sslmode=disable` : `mysql://${auth}`);
   });
   app.post("/api/prod-db/:name/write", async (c) => {
@@ -2319,8 +2348,8 @@ export function createApp(d: ApiDeps): Hono {
     if (!sshKeyLister) return c.json({ error: "1Password is not configured" }, 503);
     try {
       const keys = await sshKeyLister();
-      const servers = d.sshServers?.() ?? [];
-      return c.json({ keys: keys.map((k) => ({ ...k, servers: servers
+      const servers = d.sshServers?.() ?? [], orca = orcaProject(c);
+      return c.json({ keys: keys.filter((k) => orcaCaller(c) === null || !!orca && orcaKeyAllowed(orca, servers, k.title)).map((k) => ({ ...k, servers: servers
         .filter((s) => s.key === k.title)
         .map(({ name, user, host, port }) => ({ name, user, host, port })) })) });
     }
@@ -2346,6 +2375,8 @@ export function createApp(d: ApiDeps): Hono {
     if (!body.why?.trim()) return c.json({ error: "why required" }, 400);
     const session = c.req.header("x-devbox-session") || body.session || "";
     if (!session) return c.json({ error: "session required" }, 400);
+    // orcaGuard checks the header; here the session can also come from the body.
+    if (isOrcaSession(session) && orcaCaller(c) === null) return c.json({ error: "an Orca project is reachable only through its own socket" }, 403);
     const row = getSession(d.db, session);
     const refused = macSrvRefusal(c, row); if (refused) return refused;
     const since = grantsSince(row);
@@ -2377,7 +2408,7 @@ export function createApp(d: ApiDeps): Hono {
       return c.json({ agentSock, expiresAt: grant?.grant_until ?? null });
       } catch (e) { return opLimited(c, e) ?? c.json({ error: "Loading the SSH key failed" }, 502); }
     };
-    if (d.sshApprovalEnabled === false) {
+    if (d.sshApprovalEnabled === false && orcaCaller(c) === null) {
       logEvent(d.db, session, "ssh_key_bypass", { title: body.title });
       return await issue("bypass");
     }
@@ -2389,6 +2420,12 @@ export function createApp(d: ApiDeps): Hono {
       target: typeof body.target === "string" ? body.target : undefined,
     });
     if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+    if (orcaCaller(c) !== null) {
+      const orca = orcaProject(c);
+      if (!orca || !resolved.server || !orca.servers.includes(resolved.server) || !orcaKeyAllowed(orca, d.sshServers?.() ?? [], body.title)) {
+        return c.json({ error: "this project may not use this key or server; the owner allows servers with `orca-project allow` on the host" }, 403);
+      }
+    }
     // A shared/tainted session must not silently use a grant the owner approved earlier
     // for their agent — it asks the owner again, with a label (final review I4). A grant the owner
     // gave to such a labelled request lasts its chosen duration, but only while that share lives.
@@ -2437,6 +2474,17 @@ export function createApp(d: ApiDeps): Hono {
     syncSshWaiting(session);
     return c.json({ id, expiresAt: Date.now() + APPROVAL_TTL_MS }, 202);
   });
+
+  /** A one-time approval leaves the key in the session's ssh-agent. A devbox session ends and the agent with it;
+   *  an Orca project does not, so the agent goes once `srv` had time to connect. A running connection survives. */
+  const oneTimeKeys = new Map<string, { title: string; timer: ReturnType<typeof setTimeout> }>();
+  const endOneTimeKey = (session: string, title: string) => {
+    clearTimeout(oneTimeKeys.get(session)?.timer);
+    oneTimeKeys.set(session, { title, timer: setTimeout(() => {
+      oneTimeKeys.delete(session);
+      if (!keyCovered(d.db, session, title)) void d.sshAgents?.kill(session, title).catch((e) => console.error(`one-time key of ${session} could not be removed:`, e));
+    }, d.orcaOneTimeKeyMs ?? 60_000) });
+  };
 
   // Cross-session listing — without approvalGate any container would see `why`,
   // `cwd`, `target`, `project` and the approval id of EVERY session, not just its own.
@@ -2499,7 +2547,15 @@ export function createApp(d: ApiDeps): Hono {
     if (!row) return c.json({ error: "unknown request" }, 404);
     const sessionRow = getSession(d.db, session);
     const refused = macSrvRefusal(c, sessionRow); if (refused) return refused;
+    if (orcaCaller(c) !== null) {
+      // The owner may have taken the server away since the approval.
+      const orca = orcaProject(c);
+      if (!orca || !orca.servers.includes(row.server ?? "") || !orcaKeyAllowed(orca, d.sshServers?.() ?? [], row.title)) return c.json({ error: "this project may no longer use this key or server" }, 403);
+    }
     if (!activateApproval(d.db, id, session, Date.now(), grantsSince(sessionRow))) return c.json({ error: "cannot activate" }, 403);
+    // The previous approval's timer must not take the key away while this one loads. Only after a successful
+    // activation: a used approval sent again must not prolong anything.
+    if (oneTimeKeys.get(session)?.title === row.title) endOneTimeKey(session, row.title);
     try {
       const { agentSock } = await d.sshAgents.activate(session, row.title);
       const current = getApproval(d.db, id);
@@ -2510,6 +2566,7 @@ export function createApp(d: ApiDeps): Hono {
         return c.json({ error: "the approval expired or was revoked in the meantime" }, 403);
       }
       logEvent(d.db, session, "ssh_key_access", { title: row.title, via: "approval", id });
+      if (orcaCaller(c) !== null) endOneTimeKey(session, row.title);
       return c.json({ agentSock, expiresAt: row.grant_until });
     } catch (e) { return opLimited(c, e) ?? c.json({ error: (e as Error).message }, 502); }
   });

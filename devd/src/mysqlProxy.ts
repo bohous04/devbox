@@ -2,6 +2,7 @@ import { createServer, connect, type Socket } from "node:net";
 import { randomBytes } from "node:crypto";
 import type { DbTargets, Target } from "./dbTargets";
 import { mysqlResponse } from "./mysqlAuth";
+import { isOrcaSession } from "./orcaGate";
 
 // Protocol 4.1, native auth, transactions, multiple results and prepared statements.
 // No TLS/compression/local infile/session tracking: do not negotiate framing which
@@ -50,6 +51,8 @@ function upstreamHello(body: Buffer) {
 }
 export interface MysqlProxyDeps {
   port: number; hostname: string; targets: DbTargets;
+  /** Listen on this socket instead of the port, and accept only placeholders issued to `session`. */
+  unix?: { path: string; session: string };
   vault: { isLocked(): boolean };
   readSecret(item: string): string | Promise<string>;
   ensureTunnel(target: Target): Promise<void>;
@@ -84,7 +87,7 @@ export async function startMysqlProxy(d: MysqlProxyDeps) {
       void (async () => {
         const hello = clientHello(buffer.subarray(4));
         const target = d.targets.authenticateMysql(hello.user, salt, hello.response);
-        if (!target || d.vault.isLocked() || (hello.database && hello.database !== target.entry.db)) throw Error("denied");
+        if (!target || (d.unix ? target.session !== d.unix.session : isOrcaSession(target.session)) || d.vault.isLocked() || (hello.database && hello.database !== target.entry.db)) throw Error("denied");
         const password = await d.readSecret(target.entry.opItem);
         await d.ensureTunnel(target);
         if (client.destroyed || d.vault.isLocked() || !d.targets.resolve(hello.user)) throw Error("closed");
@@ -125,6 +128,9 @@ export async function startMysqlProxy(d: MysqlProxyDeps) {
     };
     client.on("data", onClient);
   });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(d.port, d.hostname, resolve); });
-  return { port: (server.address() as { port: number }).port, stop: () => { for (const socket of sockets) socket.destroy(); server.close(); } };
+  await new Promise<void>((resolve, reject) => { server.once("error", reject);
+    if (d.unix) server.listen(d.unix.path, resolve); else server.listen(d.port, d.hostname, resolve);
+  });
+  const address = server.address();
+  return { port: address && typeof address === "object" ? address.port : 0, stop: () => { for (const socket of sockets) socket.destroy(); server.close(); } };
 }

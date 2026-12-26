@@ -1,0 +1,90 @@
+# Orca projects
+
+Runs [Orca](https://github.com/stablyai/orca) next to devbox: one isolated Orca server per project, driven
+from Orca's phone and desktop apps. devd keeps the vault, approvals, production access and deploys.
+
+Each project has three containers on a network of its own:
+
+| Container | What it does |
+|---|---|
+| `orca-NAME-net` | owns the network and the published ports |
+| `orca-NAME` | Orca and the agents: no capabilities, read-only system, 8 GB |
+| `orca-NAME-docker` | rootless Docker, 6 GB; its ports are on the agents' `localhost` |
+
+Agents reach the internet but neither the host nor private networks (`isolate()`).
+
+## Production access
+
+The only way to devd is a set of unix sockets of the project's own, mounted read-only from
+`/run/devd-orca/NAME` (`devd/src/orcaGate.ts`). The socket is the project's identity, so a request cannot
+pretend to come from elsewhere, and only the routes listed there exist behind it. Inside the container
+`gate-forward` offers the sockets on loopback ports, which is what `srv`, `prod-db`, `db-request` and
+`coolify-deploy` use.
+
+Everything waits for the owner's approval in the devbox app, including what devd approves by itself for
+devbox sessions (read access to a database, deployments):
+
+| Request | Limited to | After the approval |
+|---|---|---|
+| `srv` | servers from `orca-project allow NAME server SERVER` | the key stays in an ssh-agent on the host, for a minute or as long as the owner chose |
+| `db-request`, `prod-db` | databases the owner approved for this project | reading through devd's proxy; the password stays on the host |
+| `prod-db write` | databases approved for writing | devd runs that exact statement |
+| `coolify-deploy` | applications from `orca-project allow NAME app INSTANCE/UUID` | devd queues the deployment |
+
+- An SSH key opens every server that uses it. devd therefore gives a project a key only when all servers in
+  devd's config with that key are allowed for it.
+- Servers on private networks and on this host stay unreachable, approved or not: `isolate()` blocks them.
+- The lists are in `/etc/devd/orca-projects.json`. A project missing there has no gate; an unreadable file
+  closes the gate for all of them.
+- Revoking database access: remove it from devd's access file, then restart devd.
+- Taking a server away (`orca-project deny`) also unloads its key; removing the project revokes its grants.
+
+## Install
+
+```bash
+install -d /usr/local/lib/orca-project
+cp orca-project orca-rpc.js ws-port coolify-deploy gate-forward guide.md Dockerfile /usr/local/lib/orca-project/
+ln -sf /usr/local/lib/orca-project/orca-project /usr/local/bin/orca-project
+cp orca@.service orca-check.service orca-check.timer /etc/systemd/system/
+cat > /etc/orca-projects.env <<EOF
+BIND_IP=$(tailscale ip -4)
+RULES_DIR=/var/lib/docker/volumes/claude-home/_data
+SKILLS_GLOB=/var/lib/docker/volumes/claude-home/_data/plugins/cache/*/MY-SKILLS/*/skills
+BACKUP_DIR=/var/lib/devd/orca-backup
+GH_HOSTS=/root/.config/gh/hosts.yml
+MCP_SERVERS="context7 playwright"
+EOF
+mkdir -p /etc/systemd/system/devbox-backup.service.d
+printf '[Service]\nExecStartPre=-/usr/local/bin/orca-project backup\n' > /etc/systemd/system/devbox-backup.service.d/orca.conf
+install -D -m 644 nftables.conf /etc/systemd/system/nftables.service.d/orca.conf
+systemctl daemon-reload && systemctl enable --now orca-check.timer
+orca-project update VERSION SHA256   # from the release's orca-server-sha256sums.txt
+orca-project create NAME
+```
+
+`up` copies the rules from `RULES_DIR` and the newest skills matching `SKILLS_GLOB`, so a restart picks up changes. `check` runs every
+minute, puts the network isolation back if something flushed the host's nftables rules, and reports a change
+of state through Pushover (`/etc/devd/watch.env`).
+
+Rebuilding with `update` also refreshes the agent CLIs, which come from `devbox:latest`. A project with a
+working agent is skipped.
+
+`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` from devbox. Agents
+in the project can read those tokens, so leave out servers that control production.
+
+## Limits
+
+- Workspaces of one project share Docker; `ws-port` gives each its own ports.
+- Per-container memory limits and `--privileged` do not work in rootless Docker.
+- The backup has the project's home, not its Docker images and volumes.
+- After a manual `nft flush ruleset`, run `orca-project isolate`; `check` does it only within a minute.
+
+## Remove a project
+
+```bash
+systemctl disable --now orca@NAME
+docker network rm orca-NAME; nft delete table inet orca_NAME   # dashes in NAME become underscores
+umount /var/lib/orca-NAME/data /var/lib/orca-NAME/docker
+rm -r /var/lib/orca-NAME                                       # deletes the project's work
+f=/etc/devd/orca-projects.json; jq 'del(.["NAME"])' $f > $f.new && mv $f.new $f   # closes the gate and takes back all grants
+```

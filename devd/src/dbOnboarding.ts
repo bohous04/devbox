@@ -35,6 +35,8 @@ export interface OnboardingDeps {
   notify?: (title: string, message: string) => void;
   /** Run verified host setup without a second human click. Exact SQL still uses its own approval queue. */
   autoApprove?: boolean;
+  /** Requests that wait for the owner even with autoApprove. */
+  needsHuman?: (row: DbRequestRow) => boolean;
   serverForRequest?: (row: DbRequestRow) => string | undefined;
 }
 const block = (code: string, message: string, action: string, category: Block["category"] = "configuration"): Block => ({ code, message, action, category });
@@ -102,6 +104,20 @@ export function createDbOnboarding(d: OnboardingDeps) {
     working.set(id, promise);
     try { return await promise; } finally { if (working.get(id) === promise) working.delete(id); }
   }
+  const awaitsHuman = (id: number): boolean => {
+    const r = view(id);
+    return !!r && !!d.needsHuman?.(r) && !(r.operationId && getOperation(d.db, r.operationId)?.decided_at);
+  };
+  const catalogMoved = (plan: OnboardingPlan): boolean => {
+    const actual = d.catalog && dbEntry(d.catalog, plan.entry.name);
+    return !!actual && JSON.stringify(actual) !== JSON.stringify(plan.entry) && JSON.stringify(actual) !== JSON.stringify(plan.previousEntry);
+  };
+  /** Someone else set the same database up in the meantime: drop the plan, the next prepare makes one to approve anew. */
+  function discardPlan(id: number, operationId: number): void {
+    setOperationStatus(d.db, operationId, "rejected");
+    d.db.query("UPDATE db_onboarding SET state='blocked',plan=NULL,blocks='[]',operation_id=NULL,step=NULL,updated_at=? WHERE request_id=?").run(Date.now(), id);
+    d.notify?.("Database access needs a new approval", `Request #${id}: the database's setup changed after the plan was made. Review the new plan.`);
+  }
   async function checks(plan: OnboardingPlan): Promise<Block[]> {
     const blocks: Block[] = [];
     if (!d.catalog || !d.catalogPath || !d.access || !d.accessPath) blocks.push(block("catalog_unconfigured", "Database catalog or access persistence is unavailable.", "Configure the host catalog and access overlay."));
@@ -111,10 +127,11 @@ export function createDbOnboarding(d: OnboardingDeps) {
     if (!d.proxyReady(plan.entry.engine)) blocks.push(block("proxy_unavailable", "The host database proxy is unavailable.", "Enable the host DB proxy; real passwords cannot be returned to agent sessions."));
     const clash = d.catalog?.databases.find((e) => e.hostPort === plan.entry.hostPort && e.name !== plan.entry.name);
     if (clash) blocks.push(block("port_reserved", `Local port ${plan.entry.hostPort} belongs to ${clash.name}.`, "Choose a free local port."));
-    const actualEntry = d.catalog && dbEntry(d.catalog, plan.entry.name);
-    if (actualEntry && JSON.stringify(actualEntry) !== JSON.stringify(plan.entry) && JSON.stringify(actualEntry) !== JSON.stringify(plan.previousEntry)) blocks.push(block("catalog_changed", "Another operation changed this catalog target after preparation.", "Prepare a fresh plan against the existing entry before any host changes."));
+    if (catalogMoved(plan)) blocks.push(block("catalog_changed", "Another operation changed this catalog target after preparation.", "Prepare a fresh plan against the existing entry before any host changes."));
     const reserved = d.db.query("SELECT request_id,plan FROM db_onboarding WHERE request_id < ? AND state NOT IN ('rejected','ready') AND plan IS NOT NULL").all(plan.requestId) as { request_id: number; plan: string }[];
     for (const r of reserved) {
+      // A request the owner has not decided yet, maybe for days, must not hold the target against others.
+      if (awaitsHuman(r.request_id)) continue;
       const p = JSON.parse(r.plan) as OnboardingPlan;
       if (p.entry.name === plan.entry.name || (p.entry.server === plan.entry.server && p.input.container === plan.input.container && p.entry.db === plan.entry.db)) blocks.push(block("target_reserved", `Request #${r.request_id} already owns setup of this database.`, `Continue request #${r.request_id}.`));
       else if (p.entry.hostPort === plan.entry.hostPort) blocks.push(block("port_reserved", `Request #${r.request_id} reserved local port ${plan.entry.hostPort}.`, "Choose another free port."));
@@ -152,7 +169,7 @@ export function createDbOnboarding(d: OnboardingDeps) {
     // Automatic prepare and an agent's explicit prepare can await the same work.
     // Re-read after the await so only the first caller approves the operation.
     const prepared = view(id)!;
-    if (d.autoApprove && prepared.state === "awaiting_approval" && prepared.operationId) {
+    if (d.autoApprove && !d.needsHuman?.(prepared) && prepared.state === "awaiting_approval" && prepared.operationId) {
       logEvent(d.db, prepared.session_id, "db_onboarding_auto_approved", {
         requestId: id, operationId: prepared.operationId, fingerprint: prepared.plan?.fingerprint,
       });
@@ -316,6 +333,7 @@ export function createDbOnboarding(d: OnboardingDeps) {
         if (d.catalogPath) reloadCatalog(d.catalog!, d.catalogPath);
         const blocks = await checks(plan);
         if (getDbRequest(d.db, id)?.status === "rejected" || getOperation(d.db, operationId)?.status !== "approved") return;
+        if (d.needsHuman?.(current) && catalogMoved(plan)) { discardPlan(id, operationId); setTimeout(() => void prepare(id).catch(() => {}), 0); return; }
         if (blocks.length) { save(id, "blocked", plan, blocks, operationId); return; }
         save(id, "executing", plan, [], operationId, "Starting approved setup");
         logEvent(d.db, current.session_id, "db_onboarding_started", { requestId: id, operationId });
@@ -365,6 +383,12 @@ export function createDbOnboarding(d: OnboardingDeps) {
     logEvent(d.db, r.session_id, "db_onboarding_rejected", { requestId: id, operationId: r.operationId });
   }
   async function tick() {
+    for (const r of d.db.query("SELECT request_id FROM db_onboarding WHERE state='awaiting_approval'").all() as { request_id: number }[]) {
+      const v = view(r.request_id);
+      if (!v?.plan || !v.operationId || !awaitsHuman(r.request_id) || working.has(r.request_id) || !catalogMoved(v.plan)) continue;
+      discardPlan(r.request_id, v.operationId);
+      await prepare(r.request_id);
+    }
     const rows = d.db.query("SELECT * FROM db_onboarding WHERE state='blocked' ORDER BY request_id").all() as Stored[];
     for (const r of rows) {
       if (working.has(r.request_id)) continue;

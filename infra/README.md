@@ -14,6 +14,7 @@ Server-side setup and systemd units. Start with [docs/install.md](../docs/instal
 | `cliproxy.service`, `cliproxy-config.example.yaml` | local proxy for proxy profiles (`cliproxy` feature) |
 | `codex-plugin-keeper.*` | repairs the shared Codex plugin cache after updates |
 | `codex-remote/` | custom Codex app-server build and remote-session tooling |
+| `orca/` | isolated Orca server per project, next to devbox |
 | `cc-host` | `cc` on the host: throwaway Claude Code container |
 | `devbox-paste`, `hammerspoon-devbox.lua` | Mac clipboard paste helpers |
 | `rehearsal.sh` | rebuild rehearsal in a container or a throwaway VM |

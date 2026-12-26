@@ -1,0 +1,6 @@
+[Unit]
+Description=Check the Orca projects
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/orca-project check

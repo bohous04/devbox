@@ -1,0 +1,426 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createApp, type ApiDeps } from "../src/api";
+import { insertSession } from "../src/db";
+import { startDbProxy } from "../src/dbProxy";
+import { createDbTargets } from "../src/dbTargets";
+import { createOrcaGate, forgetOtherProjects, orcaKeyAllowed, readOrcaProjects, type OrcaProject } from "../src/orcaGate";
+import { loadCatalog, readAccessFile } from "../src/prodDb";
+import { getApproval, liveGrant } from "../src/sshApprovals";
+import { createScopeGrant } from "../src/sshScopeGrants";
+import type { SshServer } from "../src/sshServers";
+import { fakeDeps } from "./helpers/apiHarness";
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => { for (const f of cleanup.splice(0).reverse()) await f(); });
+
+const allServers: SshServer[] = [
+  { name: "alpha-web", key: "alpha-key", user: "app", host: "192.0.2.1", port: 22 },
+  { name: "other-web", key: "other-key", user: "app", host: "192.0.2.2", port: 22 },
+  { name: "alpha-shared", key: "shared-key", user: "app", host: "192.0.2.3", port: 22 },
+  { name: "other-shared", key: "shared-key", user: "app", host: "192.0.2.4", port: 22 },
+];
+const catalogJson = {
+  servers: { acme: { host: "192.0.2.1", port: 22, user: "main", key: "tunnel" } },
+  databases: ["billing", "secret_crm"].map((name, i) => ({ name, server: "acme", container: `db${i}`, engine: "postgres", hostPort: 15500 + i, db: name, roUser: `${name}_ro`, opItem: `ro ${name}`, rwUser: `${name}_rw`, rwOpItem: `rw ${name}` })),
+};
+
+/** devd with two Orca projects behind real sockets. `owner` calls it as the dashboard does (a trusted address). */
+async function harness(over: Partial<ApiDeps> = {}) {
+  const root = mkdtempSync("/tmp/orca-gate-"); // short: a socket path has a length limit
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "projects.json"), catalogPath = join(root, "catalog.json"), accessPath = join(root, "access.json");
+  const save = (p: Record<string, OrcaProject>) => writeFileSync(file, JSON.stringify(p));
+  save({ alpha: { servers: ["alpha-web", "alpha-shared"], apps: ["acme/app1"] }, beta: { servers: [], apps: [] } });
+  writeFileSync(catalogPath, JSON.stringify(catalogJson));
+  const catalog = loadCatalog(catalogPath);
+  const servers = [...allServers], access = (over.prodDbAccess ?? {});
+  const activated: string[] = [], killed: string[] = [], notes: string[] = [], executed: string[] = [], deployed: string[] = [], onboarded: string[] = [];
+  const targets = createDbTargets({ entries: () => catalog.databases });
+  const deps = fakeDeps({
+    remoteAddr: (c) => (c.env as { from?: string } | undefined)?.from,
+    sshApprovalEnabled: true, sshServers: () => servers,
+    sshKeyLister: async () => ["alpha-key", "other-key", "shared-key", "unused-key"].map((title) => ({ title, vault: "V" })),
+    sshAgents: {
+      activate: async (s, t) => { activated.push(`${s}:${t}`); return { agentSock: "/run/devd/ssh-agent.sock" }; },
+      kill: async (s, t) => { killed.push(`${s}:${t ?? "*"}`); }, sockPathFor: () => "",
+    },
+    orcaProject: (name) => { try { return readOrcaProjects(file).get(name); } catch { return undefined; } },
+    notify: (title) => { notes.push(title); },
+    prodCatalog: catalog, prodCatalogPath: catalogPath, prodAccessPath: accessPath, prodDbAccess: access, dbTargets: targets, dbProxyHost: "172.17.0.1:5433",
+    dbOnboardingHost: { preflight: async () => [], execute: async (p) => { onboarded.push(p.entry.name); }, verify: async () => {} },
+    execProdWrite: async ({ sql }) => { executed.push(sql); return { rows: 1, note: "1 rows written" }; },
+    prepareDeployment: async (p) => ({ project: p.application!, application: p.application!, instance: p.instance, changes: ["Queue it."] }),
+    execOperation: async (_, p) => { deployed.push(p.application!); return "queued"; },
+    operationPollMs: 20,
+    ...over,
+  });
+  const app = createApp(deps);
+  const gate = createOrcaGate({
+    root, projects: () => readOrcaProjects(file), fetch: (req, env) => app.fetch(req, env),
+    database: (kind, path, session) => kind === "mysql" ? undefined : startDbProxy({
+      port: 0, hostname: "unused", unix: { path, session }, targets, vault: { isLocked: () => false } as never, readSecret: () => "REAL",
+      connect: async (t, _pw, onData) => { onData(Buffer.from(`hello ${t.entry.name}`)); return { write() {}, end() {} }; },
+    }),
+    sshServers: () => servers, killAgent: async (s) => { killed.push(`${s}:*`); },
+    forgetOthers: (names) => forgetOtherProjects({ db: deps.db, access, accessPath, targets }, names), log: (m) => { notes.push(m); },
+  });
+  await gate.sync();
+  cleanup.push(() => gate.stop());
+  const as = (project: string) => async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const r = await fetch(`http://localhost${path}`, { unix: join(root, project, "api.sock"), method,
+      headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const text = await r.text();
+    let json: any = text; try { json = JSON.parse(text); } catch {}
+    return { status: r.status, json };
+  };
+  const from = (addr: string) => async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const r = await app.request(path, { method, headers: { "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }, { from: addr });
+    const text = await r.text();
+    let json: any = text; try { json = JSON.parse(text); } catch {}
+    return { status: r.status, json };
+  };
+  return { root, file, save, servers, access, deps, app, gate, targets, accessPath, alpha: as("alpha"), beta: as("beta"), owner: from("127.0.0.1"), container: from("172.18.0.5"),
+    activated, killed, notes, executed, deployed, onboarded };
+}
+function startupPacket(user: string): Buffer {
+  const body = Buffer.from(`user\0${user}\0\0`), head = Buffer.alloc(8);
+  head.writeInt32BE(8 + body.length, 0); head.writeInt32BE(196608, 4);
+  return Buffer.concat([head, body]);
+}
+async function until(fn: () => boolean | Promise<boolean>) { for (let i = 0; i < 300; i++) { if (await fn()) return; await Bun.sleep(5); } throw new Error("did not settle"); }
+const wantBilling = async (call: (m: string, p: string, b?: unknown) => Promise<{ json: any }>): Promise<number> =>
+  (await call("POST", "/api/prod-db/requests", { wanted: "billing", why: "check totals" })).json.id;
+const ask = { title: "alpha-key", why: "restart the web", server: "alpha-web" };
+
+test("every route outside the list is closed, whatever the project claims to be", async () => {
+  const h = await harness();
+  insertSession(h.deps.db, { id: "dev-shop-web", folder: "apps", project: "shop", repo: "web", container: "dev-shop-web", port_base: 40100, status: "running", solo: 0, created_at: 1, last_active_at: 1, important: 0 });
+  // The whole route table of the app: a route added later is closed too unless it is listed on purpose.
+  const listed = /^\/api\/(health|op\/ssh-keys|ssh-approvals(\/:id(\/activate)?)?|prod-db\/(catalog|:name\/(url|write)|writes\/:id|requests(\/:id(\/(prepare|resume))?)?)|operations(\/:id)?)$/;
+  let closed = 0;
+  for (const { method, path } of h.app.routes) {
+    if (method === "ALL" || listed.test(path)) continue;
+    const real = path.replace(/:[A-Za-z]+(\{[^}]*\})?/g, "1").replace("*", "x");
+    const r = await h.alpha(method, real, ["GET", "HEAD"].includes(method) ? undefined : {}, { "x-devbox-session": "dev-shop-web" });
+    if (r.status !== 403) throw new Error(`${method} ${real} answered ${r.status}`);
+    closed++;
+  }
+  expect(closed).toBeGreaterThan(100);
+  for (const [m, p] of [["GET", "/"], ["GET", "/api/ssh-approvals"], ["POST", "/api/ssh-approvals/x/approve"], ["POST", "/api/operations/1/approve"], ["POST", "/api/prod-db/writes/1/approve"],
+    ["GET", "/api/operations"], ["GET", "/api/prod-db/requests"], ["POST", "/api/vault/lock"], ["GET", "/api/prod-db/billing%2f..%2fcatalog"], ["GET", "/api/health/../config"]] as const) {
+    expect([p, (await h.alpha(m, p, m === "POST" ? {} : undefined)).status]).toEqual([p, 403]);
+  }
+}, 30_000);
+
+test("nobody else can act as an Orca project", async () => {
+  const h = await harness();
+  for (const call of [h.container, h.owner]) {
+    expect((await call("POST", "/api/ssh-approvals", ask, { "x-devbox-session": "orca-alpha" })).status).toBe(403);
+    expect((await call("POST", "/api/ssh-approvals", { ...ask, session: "orca-alpha" })).status).toBe(403);
+    expect((await call("GET", "/api/prod-db/billing/url", undefined, { "x-devbox-session": "orca-alpha" })).status).toBe(403);
+  }
+  expect(h.notes).toEqual([]);
+});
+
+test("SSH: the key is issued only after the owner's approval and only to the project that asked", async () => {
+  const h = await harness({ orcaOneTimeKeyMs: 80 });
+  // The header names another session; the socket decides.
+  const asked = await h.alpha("POST", "/api/ssh-approvals", { ...ask, session: "dev-shop-web" }, { "x-devbox-session": "orca-beta" });
+  expect(asked.status).toBe(202);
+  const id = asked.json.id as string;
+  expect(getApproval(h.deps.db, id)?.session_id).toBe("orca-alpha");
+  expect(h.notes).toEqual(["SSH key awaiting approval (orca-alpha)"]);
+  expect((await h.alpha("POST", `/api/ssh-approvals/${id}/activate`, {})).status).toBe(403);
+  expect((await h.beta("GET", `/api/ssh-approvals/${id}`)).status).toBe(404);
+  expect((await h.alpha("POST", `/api/ssh-approvals/${id}/approve`, {})).status).toBe(403);
+  expect((await h.container("POST", `/api/ssh-approvals/${id}/approve`, {})).status).toBe(403);
+  expect(h.activated).toEqual([]);
+
+  expect((await h.owner("POST", `/api/ssh-approvals/${id}/approve`, {})).status).toBe(200);
+  expect((await h.beta("POST", `/api/ssh-approvals/${id}/activate`, {})).status).toBe(404);
+  expect((await h.alpha("POST", `/api/ssh-approvals/${id}/activate`, {})).status).toBe(200);
+  expect(h.activated).toEqual(["orca-alpha:alpha-key"]);
+  // Approved once = usable once: the agent goes away on its own and the next request asks again.
+  expect(h.killed).toEqual([]);
+  await until(() => h.killed.length > 0);
+  expect(h.killed).toEqual(["orca-alpha:alpha-key"]);
+  expect((await h.alpha("POST", "/api/ssh-approvals", ask)).status).toBe(202);
+});
+
+test("SSH: a timed approval keeps the key until it runs out, for that server only", async () => {
+  const h = await harness({ orcaOneTimeKeyMs: 20 });
+  const id = (await h.alpha("POST", "/api/ssh-approvals", ask)).json.id;
+  await h.owner("POST", `/api/ssh-approvals/${id}/approve`, { grantMinutes: 10 });
+  expect((await h.alpha("POST", `/api/ssh-approvals/${id}/activate`, {})).status).toBe(200);
+  await Bun.sleep(80);
+  expect(h.killed).toEqual([]);
+  expect((await h.alpha("POST", "/api/ssh-approvals", ask)).status).toBe(200);
+  expect(liveGrant(h.deps.db, "orca-beta", "alpha-key", "app@192.0.2.1:22")).toBeUndefined();
+});
+
+test("SSH: foreign servers, unknown targets and keys shared with a foreign server are refused without a prompt", async () => {
+  const h = await harness();
+  for (const body of [
+    { ...ask, title: "other-key", server: "other-web" }, { ...ask, title: "other-key", server: undefined, target: "app@192.0.2.2" },
+    { ...ask, server: undefined, target: "root@192.0.2.1" }, { ...ask, server: undefined }, { ...ask, title: "unused-key", server: undefined, target: "a@b" },
+    { ...ask, title: "shared-key", server: "alpha-shared" },
+  ]) expect((await h.alpha("POST", "/api/ssh-approvals", body)).status).toBe(403);
+  expect((await h.beta("POST", "/api/ssh-approvals", ask)).status).toBe(403);
+  expect(h.notes).toEqual([]);
+  expect((await h.alpha("GET", "/api/op/ssh-keys")).json.keys).toEqual([{ title: "alpha-key", vault: "V", servers: [{ name: "alpha-web", user: "app", host: "192.0.2.1", port: 22 }] }]);
+  expect((await h.beta("GET", "/api/op/ssh-keys")).json.keys).toEqual([]);
+  expect(orcaKeyAllowed({ servers: ["alpha-shared", "other-shared"], apps: [] }, allServers, "shared-key")).toBe(true);
+});
+
+test("SSH: neither the break-glass switch nor a key granted to all sessions skips the approval", async () => {
+  const h = await harness({ sshApprovalEnabled: false });
+  createScopeGrant(h.deps.db, { title: "alpha-key", by: "dashboard", grantPermanent: true });
+  expect((await h.alpha("POST", "/api/ssh-approvals", ask)).status).toBe(202);
+  expect(h.activated).toEqual([]);
+});
+
+test("database: reading waits for approval, then works for that project only, through its own socket", async () => {
+  const h = await harness();
+  expect((await h.alpha("GET", "/api/prod-db/catalog")).json).toEqual({ databases: [] });
+  // Looking a name up neither prompts the owner nor tells whether it exists.
+  for (const name of ["billing", "no_such_db"]) expect(await h.alpha("GET", `/api/prod-db/${name}/url`)).toMatchObject({ status: 403, json: { code: "read_access_not_granted" } });
+  expect(h.notes).toEqual([]);
+  const request = await wantBilling(h.alpha);
+  await until(async () => (await h.alpha("GET", `/api/prod-db/requests/${request}`)).json.state === "awaiting_approval");
+  const prepared = await h.alpha("POST", `/api/prod-db/requests/${request}/prepare`, {});
+  expect(prepared.json.state).toBe("awaiting_approval");
+  await Bun.sleep(60);
+  expect(h.onboarded).toEqual([]);
+  expect((await h.alpha("GET", "/api/prod-db/billing/url")).status).toBe(403);
+  expect((await h.alpha("POST", `/api/operations/${prepared.json.operationId}/approve`, {})).status).toBe(403);
+  expect((await h.beta("GET", `/api/prod-db/requests/${request}`)).status).toBe(403);
+
+  expect((await h.owner("POST", `/api/operations/${prepared.json.operationId}/approve`, {})).status).toBe(202);
+  await until(() => existsSync(h.accessPath));
+  await until(async () => (await h.alpha("GET", `/api/prod-db/requests/${request}`)).json.state === "ready");
+  expect(readAccessFile(h.accessPath)).toEqual({ "orca:alpha": { read: ["billing"] } });
+  expect((await h.alpha("GET", "/api/prod-db/catalog")).json.databases.map((d: any) => d.name)).toEqual(["billing"]);
+  const url = new URL((await h.alpha("GET", "/api/prod-db/billing/url")).json);
+  expect(url.host).toBe("127.0.0.1:15433");
+  expect((await h.beta("GET", "/api/prod-db/billing/url")).status).toBe(403);
+
+  const reply = (project: string) => new Promise<string>((resolve) => {
+    void Bun.connect({ unix: join(h.root, project, "db.sock"), socket: {
+      open(s) { s.write(startupPacket(url.username)); }, data(s, b) { resolve(b.toString()); s.end(); }, close() { resolve("closed"); }, error() { resolve("closed"); },
+    } });
+  });
+  expect(await reply("alpha")).toBe("hello billing");
+  expect(await reply("beta")).toBe("closed"); // a leaked login is useless in another project
+});
+
+test("database: the agent cannot widen or redirect a plan that is still being prepared", async () => {
+  const block = { code: "preflight_failed", category: "connection" as const, message: "down", action: "retry" };
+  const h = await harness({ dbOnboardingHost: { preflight: async () => [block], execute: async () => {}, verify: async () => {} } });
+  const id = await wantBilling(h.alpha);
+  const r = await h.alpha("POST", `/api/prod-db/requests/${id}/prepare`, { write: true, opItem: "something else" });
+  expect(r.json.state).toBe("blocked");
+  expect([r.json.plan.write, r.json.plan.input.opItem]).toEqual([false, "ro billing"]);
+});
+
+test("database: SQL runs only after the owner approves that exact statement", async () => {
+  const h = await harness({ prodDbAccess: { "orca:alpha": { read: ["billing"], write: ["billing"] } } });
+  const w = await h.alpha("POST", "/api/prod-db/billing/write", { sql: "UPDATE items SET active=1" });
+  expect(w.json.status).toBe("pending");
+  expect((await h.beta("GET", `/api/prod-db/writes/${w.json.id}`)).status).toBe(404);
+  await Bun.sleep(60);
+  expect(h.executed).toEqual([]);
+  expect((await h.owner("POST", `/api/prod-db/writes/${w.json.id}/approve`, {})).status).toBe(200);
+  expect(h.executed).toEqual(["UPDATE items SET active=1"]);
+  const foreign = await h.beta("POST", "/api/prod-db/billing/write", { sql: "DELETE FROM items" });
+  expect(foreign.json.status).toBe("blocked");
+  expect(h.executed).toHaveLength(1);
+});
+
+test("database: a refusal holds for a day, not for good", async () => {
+  const h = await harness();
+  const first = await wantBilling(h.alpha);
+  expect((await h.owner("POST", `/api/prod-db/requests/${first}/reject`, {})).status).toBe(204);
+  expect(await wantBilling(h.alpha)).toBe(first);
+  h.deps.db.query("UPDATE db_requests SET decided_at=decided_at-86400000 WHERE id=?").run(first);
+  expect(await wantBilling(h.alpha)).toBeGreaterThan(first);
+});
+
+test("deploy: waits for approval and only the project's own application can be asked for", async () => {
+  const h = await harness();
+  const params = { instance: "acme", application: "app1" };
+  const op = await h.alpha("POST", "/api/operations", { op: "deploy", params });
+  expect(op.json.status).toBe("pending");
+  expect(JSON.parse(JSON.parse(op.json.params).changes)[0]).toBe("Requested by Orca project orca-alpha.");
+  expect(h.notes).toEqual(["Deployment awaiting approval (orca-alpha)"]);
+  await Bun.sleep(80);
+  expect(h.deployed).toEqual([]);
+  expect((await h.beta("GET", `/api/operations/${op.json.id}`)).status).toBe(403);
+  for (const body of [{ op: "deploy", params: { ...params, application: "app2" } }, { op: "deploy", params: { ...params, instance: "other" } }, { op: "deploy", params: { project: "shop" } }, { op: "restart-app", params: { project: "shop" } }]) {
+    expect((await h.alpha("POST", "/api/operations", body)).status).toBeGreaterThanOrEqual(400);
+  }
+  expect((await h.beta("POST", "/api/operations", { op: "deploy", params })).status).toBe(403);
+  expect((await h.owner("POST", `/api/operations/${op.json.id}/approve`, {})).status).toBe(200);
+  expect(h.deployed).toEqual(["app1"]);
+});
+
+test("one project cannot flood the owner with prompts", async () => {
+  const h = await harness();
+  const codes: number[] = [];
+  for (let i = 0; i < 42; i++) codes.push((await h.alpha("POST", "/api/prod-db/requests", { wanted: "billing", why: "x" })).status);
+  expect(codes.slice(0, 40).every((s) => s === 200)).toBe(true);
+  expect(codes.slice(40)).toEqual([429, 429]);
+  expect((await h.beta("POST", "/api/prod-db/requests", { wanted: "billing", why: "x" })).status).toBe(200);
+});
+
+test("sockets follow the projects file: removed or unreadable means closed, and the key goes too", async () => {
+  const h = await harness();
+  const sock = join(h.root, "alpha", "api.sock");
+  expect(statSync(sock).mode & 0o777).toBe(0o600);
+  h.save({ beta: { servers: [], apps: [] }, gamma: { servers: [], apps: [] } });
+  expect((await h.alpha("GET", "/api/health")).status).toBe(403); // at once, before the next sync
+  await h.gate.sync();
+  expect(h.killed).toEqual(["orca-alpha:*"]);
+  await expect(h.alpha("GET", "/api/health")).rejects.toThrow();
+  expect((await h.beta("GET", "/api/health")).status).toBe(200);
+  expect(existsSync(join(h.root, "gamma", "api.sock"))).toBe(true);
+  writeFileSync(h.file, `{"beta":{"servers":"all"}}`);
+  await h.gate.sync(); await h.gate.sync();
+  await expect(h.beta("GET", "/api/health")).rejects.toThrow();
+  expect(h.notes.filter((n) => n.startsWith("orca gate:"))).toHaveLength(1);
+  h.save({ beta: { servers: [], apps: [] } });
+  await h.gate.sync();
+  expect((await h.beta("GET", "/api/health")).status).toBe(200);
+});
+
+test("the projects file: names cannot leave the socket directory", () => {
+  const root = mkdtempSync("/tmp/orca-gate-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "p.json");
+  expect(readOrcaProjects(file).size).toBe(0);
+  for (const bad of ["[]", "nonsense", `{"../x":{"servers":[],"apps":[]}}`, `{"A":{"servers":[],"apps":[]}}`, `{"a":{}}`, `{"a":{"servers":[1],"apps":[]}}`]) {
+    writeFileSync(file, bad);
+    expect(() => readOrcaProjects(file)).toThrow();
+  }
+});
+
+const devbox = (id: string, project: string, repo: string) => ({ id, folder: "apps", project, repo, container: id, port_base: 40100, status: "running", solo: 0, created_at: 1, last_active_at: 1, important: 0 } as const);
+
+test("a devbox project named like an Orca one shares no database access with it", async () => {
+  const h = await harness({ prodDbAccess: { "orca-alpha": { read: ["billing"] } } });
+  insertSession(h.deps.db, devbox("dev-orca-alpha", "orca", "alpha"));
+  expect((await h.container("GET", "/api/prod-db/billing/url", undefined, { "x-devbox-session": "dev-orca-alpha" })).status).toBe(200);
+  expect((await h.alpha("GET", "/api/prod-db/billing/url")).status).toBe(403);
+});
+
+test("a request waiting for the owner does not hold the database against a devbox session, and is then planned anew", async () => {
+  const h = await harness();
+  const session = { "x-devbox-session": "dev-shop-web" };
+  insertSession(h.deps.db, devbox("dev-shop-web", "shop", "web"));
+  const mine = await wantBilling(h.alpha);
+  await until(async () => (await h.alpha("GET", `/api/prod-db/requests/${mine}`)).json.state === "awaiting_approval");
+  const theirs = (await h.container("POST", "/api/prod-db/requests", { wanted: "billing", why: "x", scope: "migration" }, session)).json.id;
+  await until(async () => (await h.container("GET", `/api/prod-db/requests/${theirs}`, undefined, session)).json.state === "ready");
+  // The catalog entry changed (a migration role was added), so the old plan is approved into a new one, not executed.
+  const old = (await h.alpha("GET", `/api/prod-db/requests/${mine}`)).json.operationId;
+  await h.owner("POST", `/api/operations/${old}/approve`, {});
+  await until(async () => { const r = (await h.alpha("GET", `/api/prod-db/requests/${mine}`)).json; return r.state === "awaiting_approval" && r.operationId !== old; });
+  expect(h.onboarded).toEqual(["billing"]);
+  expect(h.access["orca:alpha"]).toBeUndefined();
+  const fresh = (await h.alpha("GET", `/api/prod-db/requests/${mine}`)).json.operationId;
+  await h.owner("POST", `/api/operations/${fresh}/approve`, {});
+  await until(async () => (await h.alpha("GET", `/api/prod-db/requests/${mine}`)).json.state === "ready");
+  expect(h.access["orca:alpha"]).toEqual({ read: ["billing"] });
+});
+
+test("taking a server away ends a standing approval and unloads the key", async () => {
+  const h = await harness();
+  const id = (await h.alpha("POST", "/api/ssh-approvals", ask)).json.id;
+  await h.owner("POST", `/api/ssh-approvals/${id}/approve`, { grantPermanent: true });
+  h.save({ alpha: { servers: [], apps: [] }, beta: { servers: [], apps: [] } });
+  expect((await h.alpha("POST", `/api/ssh-approvals/${id}/activate`, {})).status).toBe(403);
+  expect((await h.alpha("POST", "/api/ssh-approvals", ask)).status).toBe(403);
+  await h.gate.sync();
+  expect(h.killed).toEqual(["orca-alpha:*"]);
+  // The same when a foreign server starts using the project's key.
+  h.save({ alpha: { servers: ["alpha-web"], apps: [] }, beta: { servers: [], apps: [] } });
+  await h.gate.sync();
+  h.servers.push({ name: "new-foreign", key: "alpha-key", user: "root", host: "192.0.2.9", port: 22 });
+  await h.gate.sync(); await h.gate.sync();
+  expect(h.killed).toHaveLength(3);
+  expect(h.activated).toEqual([]);
+});
+
+test("a project created again under the same name starts with nothing; an unreadable file takes nothing back", async () => {
+  const h = await harness({ prodDbAccess: { "orca:alpha": { read: ["billing"] }, "shop-web": { read: ["billing"] } } });
+  writeFileSync(h.accessPath, JSON.stringify(h.access));
+  const id = (await h.alpha("POST", "/api/ssh-approvals", ask)).json.id;
+  await h.owner("POST", `/api/ssh-approvals/${id}/approve`, { grantPermanent: true });
+  const both = { alpha: { servers: ["alpha-web"], apps: [] }, beta: { servers: [], apps: [] } };
+  writeFileSync(h.file, "broken"); await h.gate.sync(); h.save(both); await h.gate.sync();
+  expect((await h.alpha("POST", "/api/ssh-approvals", ask)).status).toBe(200);
+  expect((await h.alpha("GET", "/api/prod-db/billing/url")).status).toBe(200);
+  h.save({ beta: both.beta }); await h.gate.sync(); h.save(both); await h.gate.sync();
+  expect((await h.alpha("POST", "/api/ssh-approvals", ask)).status).toBe(202);
+  expect((await h.alpha("GET", "/api/prod-db/billing/url")).status).toBe(403);
+  expect(readAccessFile(h.accessPath)).toEqual({ "shop-web": { read: ["billing"] } });
+});
+
+test("database access taken back can be asked for again", async () => {
+  const h = await harness();
+  const first = await wantBilling(h.alpha);
+  await until(async () => (await h.alpha("GET", `/api/prod-db/requests/${first}`)).json.state === "awaiting_approval");
+  await h.owner("POST", `/api/operations/${(await h.alpha("GET", `/api/prod-db/requests/${first}`)).json.operationId}/approve`, {});
+  await until(async () => (await h.alpha("GET", "/api/prod-db/billing/url")).status === 200);
+  expect(await wantBilling(h.alpha)).toBe(first);
+  delete h.access["orca:alpha"];
+  expect(await wantBilling(h.alpha)).toBeGreaterThan(first);
+});
+
+test("a login issued to an Orca project does not work on the devbox proxy", async () => {
+  const h = await harness({ prodDbAccess: { "orca:alpha": { read: ["billing"] } } });
+  const user = new URL((await h.alpha("GET", "/api/prod-db/billing/url")).json).username;
+  let connected = 0;
+  const proxy = await startDbProxy({ port: 0, hostname: "127.0.0.1", targets: h.targets, vault: { isLocked: () => false } as never, readSecret: () => "REAL", connect: async () => { connected++; return { write() {}, end() {} }; } });
+  cleanup.push(() => proxy.stop());
+  await new Promise<void>((resolve) => { void Bun.connect({ hostname: "127.0.0.1", port: proxy.port, socket: { open(s) { s.write(startupPacket(user)); }, data() {}, close() { resolve(); } } }); });
+  expect(connected).toBe(0);
+});
+
+test("the ssh-agent can reach its folder and the sockets' folder is not the container user's", async () => {
+  const h = await harness();
+  expect([h.root, join(h.root, "alpha"), join(h.root, "alpha", "agent")].map((p) => statSync(p).mode & 0o777)).toEqual([0o755, 0o750, 0o700]);
+});
+
+test("a slow answer is not cut off", async () => {
+  const root = mkdtempSync("/tmp/orca-gate-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const gate = createOrcaGate({ root, projects: () => new Map([["slow", { servers: [], apps: [] }]]), fetch: async () => { await Bun.sleep(13_000); return new Response("done"); },
+    database: () => undefined, sshServers: () => [], killAgent: async () => {}, forgetOthers: () => {} });
+  await gate.sync(); cleanup.push(() => gate.stop());
+  expect(await (await fetch("http://localhost/x", { unix: join(root, "slow", "api.sock") })).text()).toBe("done");
+}, 20_000);
+
+test("SSH: sending a used one-time approval again does not keep the key loaded", async () => {
+  const h = await harness({ orcaOneTimeKeyMs: 100 });
+  const id = (await h.alpha("POST", "/api/ssh-approvals", ask)).json.id;
+  await h.owner("POST", `/api/ssh-approvals/${id}/approve`, {});
+  await h.alpha("POST", `/api/ssh-approvals/${id}/activate`, {});
+  for (let i = 0; i < 6; i++) { await Bun.sleep(40); expect((await h.alpha("POST", `/api/ssh-approvals/${id}/activate`, {})).status).toBe(403); }
+  expect(h.killed).toEqual(["orca-alpha:alpha-key"]);
+});
+
+test("a failed setup approved for a removed project cannot be resumed by its successor", async () => {
+  let fail = true;
+  const h = await harness({ dbOnboardingHost: { preflight: async () => [], execute: async () => { if (fail) throw new Error("down"); }, verify: async () => {} } });
+  const id = await wantBilling(h.alpha), state = async () => (await h.alpha("GET", `/api/prod-db/requests/${id}`)).json;
+  await until(async () => (await state()).state === "awaiting_approval");
+  await h.owner("POST", `/api/operations/${(await state()).operationId}/approve`, {});
+  await until(async () => (await state()).state === "failed");
+  fail = false;
+  h.save({ beta: { servers: [], apps: [] } }); await h.gate.sync();
+  h.save({ alpha: { servers: [], apps: [] }, beta: { servers: [], apps: [] } }); await h.gate.sync();
+  expect((await h.alpha("POST", `/api/prod-db/requests/${id}/resume`, {})).status).toBe(409);
+  expect((await h.alpha("POST", `/api/prod-db/requests/${id}/prepare`, {})).json.state).toBe("rejected");
+  expect(await wantBilling(h.alpha)).toBeGreaterThan(id);
+  expect(h.access["orca:alpha"]).toBeUndefined();
+});

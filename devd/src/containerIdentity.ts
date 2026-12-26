@@ -11,6 +11,7 @@ import { listSessions } from "./db";
 import { dindName } from "./dind";
 import { vpsOnly } from "./macGate";
 import { parseOtlpMetrics } from "./metrics";
+import { orcaCaller } from "./orcaGate";
 import { isAddressInCidr, isApprovalAllowed } from "./network";
 import { run, timeoutFor, type RunOpts, type RunResult } from "./proc";
 import { isTainted, sessionsWithTaint } from "./shareTaint";
@@ -381,6 +382,7 @@ function trustedNonContainer(addr: string, extra: readonly string[]): boolean {
  *  only a known container of an UNrestricted session passes. */
 export function sharedContainerGuard(d: SharedGuardDeps): MiddlewareHandler {
   return async (c, next) => {
+    if (orcaCaller(c) !== null) return next(); // not a container on the bridge; orcaGuard ran before this
     const addr = d.remoteAddr?.(c);
     if (addr && isApprovalAllowed(addr)) return next();
     const shared = d.shared.current();

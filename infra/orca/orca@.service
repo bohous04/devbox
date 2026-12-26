@@ -1,0 +1,18 @@
+[Unit]
+Description=Orca project %i
+Requires=docker.service
+After=docker.service network-online.target tailscaled.service
+Wants=network-online.target
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/orca-project up %i
+ExecStop=/usr/local/bin/orca-project down %i
+TimeoutStartSec=300
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target
