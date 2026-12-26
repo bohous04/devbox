@@ -18,19 +18,21 @@ die() { echo "orca-project: $*" >&2; exit 1; }
 . /etc/orca-projects.env
 : "${BIND_IP:?set BIND_IP to the tailnet address}" "${RULES_DIR:?}" "${BACKUP_DIR:?}"
 LIB=$(dirname "$(readlink -f "$0")")
-DOCKER_IMAGE=docker:29-dind-rootless
+DOCKER_TAG=docker:29-dind-rootless
 IMAGE_FILE=/var/lib/orca-image
 
 load() {
   [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "bad project name: $1"
   N=orca-$1; B=/var/lib/$N; H=$B/data/home
   [ -r "$B/config" ] || die "unknown project $1"
-  unset PORT PREVIEW IMAGE; . "$B/config"
-  : "${PORT:?}" "${PREVIEW:?}" "${IMAGE:?}"
+  unset PORT PREVIEW IMAGE DOCKER_IMAGE; . "$B/config"
+  : "${PORT:?}" "${PREVIEW:?}" "${IMAGE:?}" "${DOCKER_IMAGE:?}"
 }
 projects() { local c; for c in /var/lib/orca-*/config; do [ -e "$c" ] || continue; c=${c%/config}; echo "${c#/var/lib/orca-}"; done; }
 remove() { local c; for c in "$@"; do if docker container inspect "$c" >/dev/null 2>&1; then docker stop -t 15 "$c" >/dev/null; docker rm "$c" >/dev/null; fi; done; }
-ready() { timeout 10 docker exec "$N" orca-ide status --json </dev/null 2>/dev/null | jq -e '.result.runtime.state=="ready"' >/dev/null 2>&1; }
+orca_ready() { timeout 10 docker exec "$N" orca-ide status --json </dev/null 2>/dev/null | jq -e '.result.runtime.state=="ready"' >/dev/null 2>&1; }
+docker_ready() { timeout 10 docker exec "$N" docker info </dev/null >/dev/null 2>&1; }
+ready() { orca_ready && docker_ready; }
 wait_ready() { for _ in $(seq 1 40); do ready && return 0; sleep 1; done; return 1; }
 
 # Agents may reach the internet, but not this host nor private networks (devd, database proxy, tailnet).
@@ -59,32 +61,38 @@ NFT
 }
 
 # The user's rules and skills, the same ones devbox sessions have, without devbox's own guide.
+stage_rules() {
+  local skills
+  [ -r "$RULES_DIR/CLAUDE.md" ] || die "$RULES_DIR/CLAUDE.md is missing"
+  mkdir "$STAGE/skills"
+  { sed '/<!-- BEGIN devbox-guide -->/,/<!-- END devbox-guide -->/d' "$RULES_DIR/CLAUDE.md"; echo; cat "$LIB/guide.md"; } > "$STAGE/CLAUDE.md"
+  skills=$(ls -d "$RULES_DIR"/plugins/cache/*/lnrt-skills/*/skills 2>/dev/null | sort -V | tail -1 || true)
+  if [ -n "$skills" ]; then cp -r "$skills/." "$STAGE/skills/"
+  else echo "orca-project: no skills found in $RULES_DIR, keeping the ones already there" >&2; fi
+  chmod -R a+rX "$STAGE"
+}
 # Unpacked in a throwaway container: the home belongs to the agent, and a symlink planted there must not
 # lead a write from the host anywhere else.
-prepare_home() {
-  local stage skills
-  [ -r "$RULES_DIR/CLAUDE.md" ] || die "$RULES_DIR/CLAUDE.md is missing"
-  stage=$(mktemp -d); mkdir "$stage/skills"
-  { sed '/<!-- BEGIN devbox-guide -->/,/<!-- END devbox-guide -->/d' "$RULES_DIR/CLAUDE.md"; echo; cat "$LIB/guide.md"; } > "$stage/CLAUDE.md"
-  skills=$(ls -d "$RULES_DIR"/plugins/cache/*/lnrt-skills/*/skills 2>/dev/null | sort -V | tail -1)
-  if [ -n "$skills" ]; then cp -r "$skills/." "$stage/skills/"
-  else echo "orca-project: no skills found in $RULES_DIR, keeping the ones already there" >&2; fi
-  chmod -R a+rX "$stage"
-  tar -C "$stage" -cf - . | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    -v "$H:/home/dev" "$IMAGE" sh -c 'mkdir -p ~/.claude ~/.docker-run && rm -f ~/.docker-run/docker.sock && tar -C ~/.claude --no-same-owner -xf -'
-  rm -r "$stage"
+install_rules() {
+  tar -C "$STAGE" -cf - . | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -v "$H:/home/dev" "$IMAGE" sh -c 'mkdir -p ~/.docker-run && rm -f ~/.docker-run/docker.sock && mkdir -p ~/.claude && tar -C ~/.claude --no-same-owner -xf -'
 }
 
+lock() { mkdir -p /run/orca-projects; exec 8> "/run/orca-projects/$N.lock"; }
+
 up() {
-  load "$1"
+  load "$1"; lock; flock 8
   mkdir -p "$B/data" "$B/docker"
   mountpoint -q "$B/data" || mount -o loop,nosuid,nodev "$B/home.img" "$B/data"
   mountpoint -q "$B/docker" || mount -o loop "$B/docker.img" "$B/docker"
   install -d -o 1000 -g 1000 "$H" "$B/docker/data"; install -d -m 1777 "$B/data/tmp"
   docker network inspect "$N" >/dev/null 2>&1 || docker network create "$N" >/dev/null
+  STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+  stage_rules
   isolate
   remove "$N-docker" "$N" "$N-net"
-  prepare_home
+  # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
+  install_rules || notify "$1: rules and skills were not updated, the project's home is full or damaged"
   # The -net container owns the network and the ports, so Orca or Docker can restart without cutting
   # the other off. It never starts on its own (--restart no) and the others cannot start without it:
   # nothing runs before isolate() did.
@@ -95,6 +103,8 @@ up() {
     --memory 6g --memory-swap 6g --cpus 4 --pids-limit 4096 \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
     --device /dev/net/tun --log-opt max-size=10m -e DOCKER_TLS_CERTDIR= \
+    --read-only --tmpfs /tmp:size=256m,mode=1777 --tmpfs /run:size=64m,mode=755 --tmpfs /run/user/1000:size=64m,uid=1000,gid=1000,mode=700 \
+    --tmpfs /home/rootless/.docker:size=16m,uid=1000,gid=1000,mode=700 --tmpfs /home/rootless/.config:size=16m,uid=1000,gid=1000,mode=700 \
     -v "$B/docker/data:/home/rootless/.local/share/docker" -v "$H:/home/dev" \
     "$DOCKER_IMAGE" dockerd --host=unix:///home/dev/.docker-run/docker.sock >/dev/null
   docker run -d --name "$N" --init --network "container:$N-net" --label "orca.project=$1" --restart on-failure:3 \
@@ -105,21 +115,24 @@ up() {
     -e ORCA_TELEMETRY_DISABLED=1 -e DO_NOT_TRACK=1 -e "ORCA_INSTANCE_ID=$N" \
     -e DOCKER_HOST=unix:///home/dev/.docker-run/docker.sock -e "PREVIEW_BASE_URL=http://$BIND_IP" -e "PREVIEW_BASE_PORT=$PREVIEW" \
     "$IMAGE" orca-ide serve --supervise --no-pairing --refuse-public --port "$PORT" --pairing-address "$BIND_IP" >/dev/null
-  wait_ready || die "$1: Orca did not become ready, see: docker logs $N"
+  wait_ready && return 0
+  # Printed here, because a rollback removes these containers.
+  { docker logs --tail 30 "$N"; docker logs --tail 15 "$N-docker"; } >&2 || true
+  die "$1: did not become ready"
 }
 
-down() { load "$1"; remove "$N-docker" "$N" "$N-net"; }
+down() { load "$1"; lock; flock 8; remove "$N-docker" "$N" "$N-net"; }
 
 create() {
-  [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "bad project name: $1"
-  local dir=/var/lib/orca-$1 slot=0 image
+  [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ && ! "$1" =~ -(net|docker)$ ]] || die "bad project name: $1"
+  local dir=/var/lib/orca-$1 slot=0 images
   [ ! -e "$dir" ] || die "$dir already exists"
-  image=$(cat "$IMAGE_FILE") || die "no image yet, run: orca-project update VERSION SHA256"
-  while cat /var/lib/orca-*/config 2>/dev/null | grep -qx "PORT=$((6768 + slot))"; do slot=$((slot + 1)); done
+  images=$(cat "$IMAGE_FILE") || die "no image yet, run: orca-project update VERSION SHA256"
+  while grep -qxh "PORT=$((6768 + slot))" /var/lib/orca-*/config 2>/dev/null; do slot=$((slot + 1)); done
   mkdir -p "$dir"
   truncate -s 40G "$dir/home.img"; mkfs.ext4 -q -m 0 "$dir/home.img"
   truncate -s 20G "$dir/docker.img"; mkfs.ext4 -q -m 0 "$dir/docker.img"
-  printf 'PORT=%s\nPREVIEW=%s\nIMAGE=%s\n' $((6768 + slot)) $((46800 + slot * 5)) "$image" > "$dir/config"
+  printf 'PORT=%s\nPREVIEW=%s\n%s\n' $((6768 + slot)) $((46800 + slot * 5)) "$images" > "$dir/config"
   systemctl enable --now "orca@$1.service"
   load "$1"
   # Questions from an agent can be answered on the phone only in a structured chat.
@@ -145,8 +158,8 @@ login() {
     echo "$1: GitHub login copied"
   fi
   have=$(rpc mcpServers.list <<< '{}')
-  add=$(jq -c --arg names "${MCP_SERVERS:-}" --argjson have "$have" \
-    '($names|split(" ")) as $n | ($have|[.. | objects | .name? | strings]) as $h
+  add=$(jq -c --arg names "${MCP_SERVERS:-}" --slurpfile have <(printf '%s' "$have") \
+    '($names|split(" ")) as $n | ($have[0]|[.. | objects | .name? | strings]) as $h
      | {mcpServers: (.mcpServers | with_entries(select(.key as $k | ($n|index($k)) and ($h|index($k)|not))))}
      # The image has Chromium only; without this the server looks for Google Chrome.
      | if .mcpServers.playwright then .mcpServers.playwright.args += ["--browser", "chromium"] else . end' "$RULES_DIR/.claude.json")
@@ -171,8 +184,8 @@ problems() {
   for c in "$N-net" "$N" "$N-docker"; do
     [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || echo "$c is not running"
   done
-  ready || echo "Orca does not answer"
-  nft list table inet "${N//-/_}" >/dev/null 2>&1 || echo "network isolation is missing"
+  orca_ready || echo "Orca does not answer"
+  docker_ready || echo "Docker does not answer"
   for c in data docker; do
     mountpoint -q "$B/$c" || { echo "disk $c is not mounted"; continue; }
     use=$(df --output=pcent "$B/$c" | tail -1 | tr -dc 0-9)
@@ -183,9 +196,16 @@ problems() {
 # Notifies when the state changes, not on every run.
 check() {
   local p now before
-  mkdir -p /run/orca-projects
   for p in $(projects); do
-    load "$p"; now=$(problems | paste -sd ';'); before=$(cat "/run/orca-projects/$p" 2>/dev/null || true)
+    load "$p"; lock
+    flock -n 8 || continue   # being started or stopped right now
+    if ! nft list table inet "${N//-/_}" >/dev/null 2>&1 && docker network inspect "$N" >/dev/null 2>&1; then
+      # Something flushed the host's rules. Close the hole first, report second. A separate process,
+      # because set -e does not work inside `if`.
+      if "$0" isolate "$p"; then notify "$p: network isolation was gone and is back"
+      else remove "$N-docker" "$N" "$N-net"; notify "$p: network isolation cannot be restored, project stopped"; fi
+    fi
+    now=$(problems | paste -sd ';'); before=$(cat "/run/orca-projects/$p" 2>/dev/null || true)
     if [ "$now" != "$before" ]; then notify "$p: ${now:-OK again}"; fi
     printf '%s' "$now" > "/run/orca-projects/$p"
   done
@@ -198,17 +218,19 @@ backup() {
     load "$p"
     mountpoint -q "$B/data" || { echo "orca-project: $p is not mounted, keeping its previous copy" >&2; failed=1; continue; }
     install -d -m 700 "$BACKUP_DIR/$p"; cp "$B/config" "$BACKUP_DIR/$p/"; rc=0
-    tar -C "$B/data" --one-file-system --exclude=node_modules --exclude=.cache --exclude='*.sock' \
-      --warning=no-file-changed -cf "$BACKUP_DIR/$p/home.tar.new" home || rc=$?
+    # --sparse and the size limit (the disk's own 40 GB): a huge empty file must not fill the host.
+    (ulimit -f $((41 * 1024 * 1024)); exec tar -C "$B/data" --sparse --one-file-system --exclude=node_modules --exclude=.cache --exclude='*.sock' \
+      --warning=no-file-changed -cf "$BACKUP_DIR/$p/home.tar.new" home) || rc=$?
     # 1 = a file changed while being read, the archive is fine.
-    if [ $rc -le 1 ]; then mv "$BACKUP_DIR/$p/home.tar.new" "$BACKUP_DIR/$p/home.tar"; else failed=1; fi
+    if [ $rc -le 1 ]; then mv "$BACKUP_DIR/$p/home.tar.new" "$BACKUP_DIR/$p/home.tar"; else rm -f "$BACKUP_DIR/$p/home.tar.new"; failed=1; fi
   done
+  [ $failed = 0 ] || notify "backup of an Orca project failed, the previous copy was kept"
   return $failed
 }
 
 dir=
 update() {
-  local v=$1 sha=$2 image p old failed=0
+  local v=$1 sha=$2 image sidecar state p failed=0
   [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || die "usage: update VERSION SHA256"
   dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
   cp "$LIB/Dockerfile" "$LIB/ws-port" "$dir/"
@@ -217,20 +239,25 @@ update() {
   # The date is in the tag because the agent CLIs come from devbox:latest and change without an Orca release.
   image=orca-project:$v-$(date +%Y%m%d%H%M%S)
   docker build -q -t "$image" "$dir" >/dev/null
-  docker pull -q "$DOCKER_IMAGE" >/dev/null
+  docker pull -q "$DOCKER_TAG" >/dev/null
+  # Pinned by digest, so going back to the previous version covers Docker too.
+  sidecar=$(docker image inspect --format '{{index .RepoDigests 0}}' "$DOCKER_TAG")
   for p in $(projects); do
-    load "$p"; old=$IMAGE
-    if timeout 20 docker exec "$N" orca-ide agent list --json </dev/null 2>/dev/null | jq -e 'any(.result.agents[]; .state=="working")' >/dev/null; then
-      echo "$p: an agent is working, left on $old; run update again later"; failed=1; continue
+    load "$p"
+    if [ "$(docker inspect -f '{{.State.Running}}' "$N" 2>/dev/null)" = true ]; then
+      state=$(timeout 20 docker exec "$N" orca-ide agent list --json </dev/null 2>/dev/null | jq -r '.result.agents | any(.state=="working")' 2>/dev/null || true)
+      if [ "$state" != false ]; then echo "$p: an agent is working or Orca does not answer, left on $IMAGE" >&2; failed=1; continue; fi
     fi
-    sed -i "s|^IMAGE=.*|IMAGE=$image|" "$B/config"
+    cp "$B/config" "$B/config.old"
+    { grep -vE '^(DOCKER_)?IMAGE=' "$B/config.old"; printf 'IMAGE=%s\nDOCKER_IMAGE=%s\n' "$image" "$sidecar"; } > "$B/config"
     # A separate process: inside `if`, bash would ignore set -e and could skip a failed isolate().
     if "$0" up "$p"; then echo "$p: $image"; else
-      echo "$p: failed, going back to $old" >&2
-      sed -i "s|^IMAGE=.*|IMAGE=$old|" "$B/config"; "$0" up "$p" || true; failed=1
+      failed=1; echo "$p: failed, going back to $IMAGE" >&2
+      cp "$B/config.old" "$B/config"
+      "$0" up "$p" || notify "$p: update failed and so did going back, the project is down"
     fi
   done
-  [ $failed = 1 ] || echo "$image" > "$IMAGE_FILE"
+  [ $failed = 1 ] || printf 'IMAGE=%s\nDOCKER_IMAGE=%s\n' "$image" "$sidecar" > "$IMAGE_FILE"
   return $failed
 }
 
@@ -238,6 +265,7 @@ cmd=${1:-}; shift || true
 case "$cmd" in
   create|up|down|login) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
   update) [ $# = 2 ] || die "usage: update VERSION SHA256"; update "$@" ;;
+  isolate) [ $# = 1 ] || die "usage: orca-project isolate NAME"; load "$1"; isolate ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;
   *) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 1 ;;

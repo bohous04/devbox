@@ -1,9 +1,10 @@
 [Unit]
-Description=Check the Orca projects every 5 minutes
+Description=Check the Orca projects every minute
 
 [Timer]
-OnBootSec=5min
-OnUnitActiveSec=5min
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target

@@ -36,7 +36,8 @@ orca-project create NAME
 ```
 
 `up` copies the rules and skills from `RULES_DIR`, so a restart picks up changes. `check` runs every
-5 minutes and reports a change of state through Pushover (`/etc/devd/watch.env`).
+minute, puts the network isolation back if something flushed the host's nftables rules, and reports a change
+of state through Pushover (`/etc/devd/watch.env`).
 
 Rebuilding with `update` also refreshes the agent CLIs, which come from `devbox:latest`. A project with a
 working agent is skipped.
