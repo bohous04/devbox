@@ -2551,10 +2551,11 @@ export function createApp(d: ApiDeps): Hono {
       // The owner may have taken the server away since the approval.
       const orca = orcaProject(c);
       if (!orca || !orca.servers.includes(row.server ?? "") || !orcaKeyAllowed(orca, d.sshServers?.() ?? [], row.title)) return c.json({ error: "this project may no longer use this key or server" }, 403);
-      // The previous approval's timer must not take the key away while this one is being activated.
-      if (oneTimeKeys.get(session)?.title === row.title) endOneTimeKey(session, row.title);
     }
     if (!activateApproval(d.db, id, session, Date.now(), grantsSince(sessionRow))) return c.json({ error: "cannot activate" }, 403);
+    // The previous approval's timer must not take the key away while this one loads. Only after a successful
+    // activation: a used approval sent again must not prolong anything.
+    if (oneTimeKeys.get(session)?.title === row.title) endOneTimeKey(session, row.title);
     try {
       const { agentSock } = await d.sshAgents.activate(session, row.title);
       const current = getApproval(d.db, id);

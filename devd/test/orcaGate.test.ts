@@ -399,3 +399,28 @@ test("a slow answer is not cut off", async () => {
   await gate.sync(); cleanup.push(() => gate.stop());
   expect(await (await fetch("http://localhost/x", { unix: join(root, "slow", "api.sock") })).text()).toBe("done");
 }, 20_000);
+
+test("SSH: sending a used one-time approval again does not keep the key loaded", async () => {
+  const h = await harness({ orcaOneTimeKeyMs: 100 });
+  const id = (await h.alpha("POST", "/api/ssh-approvals", ask)).json.id;
+  await h.owner("POST", `/api/ssh-approvals/${id}/approve`, {});
+  await h.alpha("POST", `/api/ssh-approvals/${id}/activate`, {});
+  for (let i = 0; i < 6; i++) { await Bun.sleep(40); expect((await h.alpha("POST", `/api/ssh-approvals/${id}/activate`, {})).status).toBe(403); }
+  expect(h.killed).toEqual(["orca-alpha:alpha-key"]);
+});
+
+test("a failed setup approved for a removed project cannot be resumed by its successor", async () => {
+  let fail = true;
+  const h = await harness({ dbOnboardingHost: { preflight: async () => [], execute: async () => { if (fail) throw new Error("down"); }, verify: async () => {} } });
+  const id = await wantBilling(h.alpha), state = async () => (await h.alpha("GET", `/api/prod-db/requests/${id}`)).json;
+  await until(async () => (await state()).state === "awaiting_approval");
+  await h.owner("POST", `/api/operations/${(await state()).operationId}/approve`, {});
+  await until(async () => (await state()).state === "failed");
+  fail = false;
+  h.save({ beta: { servers: [], apps: [] } }); await h.gate.sync();
+  h.save({ alpha: { servers: [], apps: [] }, beta: { servers: [], apps: [] } }); await h.gate.sync();
+  expect((await h.alpha("POST", `/api/prod-db/requests/${id}/resume`, {})).status).toBe(409);
+  expect((await h.alpha("POST", `/api/prod-db/requests/${id}/prepare`, {})).json.state).toBe("rejected");
+  expect(await wantBilling(h.alpha)).toBeGreaterThan(id);
+  expect(h.access["orca:alpha"]).toBeUndefined();
+});

@@ -1319,7 +1319,8 @@ const orcaGate = createOrcaGate({
   },
   sshServers: () => freshCfg().sshServers ?? [],
   killAgent: (session) => sshAgents.kill(session),
-  forgetOthers: (names) => forgetOtherProjects({ db, access: apiDeps.prodDbAccess, accessPath: prodAccessPath, targets: dbTargets }, names),
+  // A missing file is more likely a mistake than the removal of every project; it closes the gate, that is enough.
+  forgetOthers: (names) => existsSync(orcaProjectsPath) && forgetOtherProjects({ db, access: apiDeps.prodDbAccess, accessPath: prodAccessPath, targets: dbTargets }, names),
 });
 // A new or removed project takes effect without a restart, which would lock the vault.
 setInterval(() => void orcaGate.sync(), 5_000).unref?.();

@@ -116,6 +116,7 @@ export function createDbOnboarding(d: OnboardingDeps) {
   function discardPlan(id: number, operationId: number): void {
     setOperationStatus(d.db, operationId, "rejected");
     d.db.query("UPDATE db_onboarding SET state='blocked',plan=NULL,blocks='[]',operation_id=NULL,step=NULL,updated_at=? WHERE request_id=?").run(Date.now(), id);
+    d.notify?.("Database access needs a new approval", `Request #${id}: the database's setup changed after the plan was made. Review the new plan.`);
   }
   async function checks(plan: OnboardingPlan): Promise<Block[]> {
     const blocks: Block[] = [];

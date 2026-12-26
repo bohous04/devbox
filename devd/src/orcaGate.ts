@@ -132,6 +132,18 @@ export function forgetOtherProjects(
   const granted = d.db.query(`SELECT id, session_id FROM ssh_approvals WHERE session_id LIKE 'orca-%' AND status IN ('approved','activated')
     AND (grant_permanent = 1 OR grant_until IS NOT NULL)`).all() as { id: string; session_id: string }[];
   for (const g of granted) if (gone(g.session_id)) revokeGrant(d.db, g.id);
+  // A setup approved for the old project but not finished must not be resumed by the new one. Running ones end first.
+  const open = d.db.query(`SELECT r.id, r.session_id, o.operation_id FROM db_requests r LEFT JOIN db_onboarding o ON o.request_id = r.id
+    WHERE r.session_id LIKE 'orca-%' AND r.status = 'pending' AND COALESCE(o.state, '') NOT IN ('executing','verifying')`)
+    .all() as { id: number; session_id: string; operation_id: number | null }[];
+  for (const r of open) {
+    if (!gone(r.session_id)) continue;
+    d.db.transaction(() => {
+      d.db.query("UPDATE db_requests SET status='rejected', decided_at=0 WHERE id=?").run(r.id); // 0: may be asked again at once
+      d.db.query("UPDATE db_onboarding SET state='rejected' WHERE request_id=?").run(r.id);
+      d.db.query("UPDATE operations SET status='rejected' WHERE id=?").run(r.operation_id);
+    })();
+  }
   const keys = Object.keys(d.access ?? {}).filter((k) => k.startsWith("orca:") && !projects.has(k.slice("orca:".length)));
   if (!keys.length || !d.accessPath) return;
   dropAccess(d.accessPath, keys);
