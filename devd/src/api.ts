@@ -575,7 +575,7 @@ export function createApp(d: ApiDeps): Hono {
     logEvent(d.db, session, "operation_proposed", { op: body.op, id });
     if (isOrcaSession(session)) {
       d.notify(sharedTitle("Deployment awaiting approval", session), `#${id}: ${v.params.instance}/${v.params.application}${v.params.commit ? ` at ${v.params.commit.slice(0, 12)}` : ""}`,
-        { target: { kind: "prodWrites" }, blocked: true });
+        { target: { kind: "operations", id: String(id) }, blocked: true });
     } else if (!OPERATIONS[body.op!]!.needsApproval &&
         d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) {
       logEvent(d.db, session, "operation_approved", { id, op: body.op, automatic: true });

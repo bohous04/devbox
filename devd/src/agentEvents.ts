@@ -11,7 +11,7 @@ import {
 export interface NotifySession { id: string; project: string; repo: string; agent?: AgentName; name?: string | null; runtime?: SessionRuntime; host?: SessionHost }
 /** Where a notification leads after a tap when it does not belong to a session: a dashboard
  *  page (Pushover URL) or a screen in the iOS app (APNs `target`/`targetId`). */
-export type NotifyTargetKind = "prodWrites" | "sshApprovals" | "schedules" | "subscriptions" | "vault";
+export type NotifyTargetKind = "prodWrites" | "operations" | "sshApprovals" | "schedules" | "subscriptions" | "vault";
 export interface NotifyTarget { kind: NotifyTargetKind; id?: string }
 /** `blocked`: the alert wants something from a human (approval, unlock) — APNs category
  *  "blocked" regardless of the text (see categoryFor in pushChannel.ts). */
