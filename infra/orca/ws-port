@@ -1,0 +1,19 @@
+#!/bin/bash
+# A port block of this workspace's own. Workspaces of a project share localhost and one Docker daemon,
+# so a port fixed in compose.yml works only for the first of them.
+#   ws-port       first port of the block (10 ports)
+#   ws-port 3     port number 3 of the block (0-9)
+set -euo pipefail
+n=${1:-0}; [[ "$n" =~ ^[0-9]$ ]] || { echo "usage: ws-port [0-9]" >&2; exit 1; }
+top=$(git rev-parse --show-toplevel); reg=$HOME/.ws-ports
+exec 9>>"$reg.lock"; flock 9; touch "$reg"
+i=$(grep -nxF -- "$top" "$reg" | cut -d: -f1 || true)
+if [ -z "$i" ]; then
+  # Reuse the line of a workspace that no longer exists, otherwise the blocks would run out.
+  i=0; found=
+  while IFS= read -r p; do i=$((i + 1)); [ -d "$p" ] || { found=$i; break; }; done < "$reg"
+  if [ -n "$found" ]; then i=$found; TOP=$top awk -v i="$i" 'NR==i{print ENVIRON["TOP"];next}{print}' "$reg" > "$reg.new"; mv "$reg.new" "$reg"
+  else echo "$top" >> "$reg"; i=$(wc -l < "$reg"); fi
+fi
+[ "$i" -le 1000 ] || { echo "ws-port: no free block" >&2; exit 1; }
+echo $((20000 + i * 10 + n))
