@@ -32,8 +32,7 @@ projects() { local c; for c in /var/lib/orca-*/config; do [ -e "$c" ] || continu
 remove() { local c; for c in "$@"; do if docker container inspect "$c" >/dev/null 2>&1; then docker stop -t 15 "$c" >/dev/null; docker rm "$c" >/dev/null; fi; done; }
 orca_ready() { timeout 10 docker exec "$N" orca-ide status --json </dev/null 2>/dev/null | jq -e '.result.runtime.state=="ready"' >/dev/null 2>&1; }
 docker_ready() { timeout 10 docker exec "$N" docker info </dev/null >/dev/null 2>&1; }
-ready() { orca_ready && docker_ready; }
-wait_ready() { for _ in $(seq 1 40); do ready && return 0; sleep 1; done; return 1; }
+wait_for() { for _ in $(seq 1 "$2"); do "$1" && return 0; sleep 1; done; return 1; }
 
 # Agents may reach the internet, but not this host nor private networks (devd, database proxy, tailnet).
 isolate() {
@@ -115,7 +114,11 @@ up() {
     -e ORCA_TELEMETRY_DISABLED=1 -e DO_NOT_TRACK=1 -e "ORCA_INSTANCE_ID=$N" \
     -e DOCKER_HOST=unix:///home/dev/.docker-run/docker.sock -e "PREVIEW_BASE_URL=http://$BIND_IP" -e "PREVIEW_BASE_PORT=$PREVIEW" \
     "$IMAGE" orca-ide serve --supervise --no-pairing --refuse-public --port "$PORT" --pairing-address "$BIND_IP" >/dev/null
-  wait_ready && return 0
+  if wait_for orca_ready 40; then
+    # The agent can break Docker (it owns the socket's folder and can fill its disk). Orca must keep running.
+    wait_for docker_ready 20 || notify "$1: Orca runs, but its Docker does not start"
+    return 0
+  fi
   # Printed here, because a rollback removes these containers.
   { docker logs --tail 30 "$N"; docker logs --tail 15 "$N-docker"; } >&2 || true
   die "$1: did not become ready"
@@ -230,7 +233,7 @@ backup() {
 
 dir=
 update() {
-  local v=$1 sha=$2 image sidecar state p failed=0
+  local v=$1 sha=$2 image sidecar state had_docker p failed=0
   [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || die "usage: update VERSION SHA256"
   dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
   cp "$LIB/Dockerfile" "$LIB/ws-port" "$dir/"
@@ -248,10 +251,11 @@ update() {
       state=$(timeout 20 docker exec "$N" orca-ide agent list --json </dev/null 2>/dev/null | jq -r '.result.agents | any(.state=="working")' 2>/dev/null || true)
       if [ "$state" != false ]; then echo "$p: an agent is working or Orca does not answer, left on $IMAGE" >&2; failed=1; continue; fi
     fi
+    had_docker=no; if docker_ready; then had_docker=yes; fi
     cp "$B/config" "$B/config.old"
     { grep -vE '^(DOCKER_)?IMAGE=' "$B/config.old"; printf 'IMAGE=%s\nDOCKER_IMAGE=%s\n' "$image" "$sidecar"; } > "$B/config"
     # A separate process: inside `if`, bash would ignore set -e and could skip a failed isolate().
-    if "$0" up "$p"; then echo "$p: $image"; else
+    if "$0" up "$p" && { [ $had_docker = no ] || docker_ready; }; then echo "$p: $image"; else
       failed=1; echo "$p: failed, going back to $IMAGE" >&2
       cp "$B/config.old" "$B/config"
       "$0" up "$p" || notify "$p: update failed and so did going back, the project is down"
@@ -265,7 +269,9 @@ cmd=${1:-}; shift || true
 case "$cmd" in
   create|up|down|login) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
   update) [ $# = 2 ] || die "usage: update VERSION SHA256"; update "$@" ;;
-  isolate) [ $# = 1 ] || die "usage: orca-project isolate NAME"; load "$1"; isolate ;;
+  isolate)
+    if [ $# = 1 ]; then load "$1"; isolate
+    else for p in $(projects); do load "$p"; if docker network inspect "$N" >/dev/null 2>&1; then isolate; fi; done; fi ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;
   *) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 1 ;;

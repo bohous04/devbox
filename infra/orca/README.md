@@ -30,6 +30,7 @@ MCP_SERVERS="context7 playwright"
 EOF
 mkdir -p /etc/systemd/system/devbox-backup.service.d
 printf '[Service]\nExecStartPre=-/usr/local/bin/orca-project backup\n' > /etc/systemd/system/devbox-backup.service.d/orca.conf
+install -D -m 644 nftables.conf /etc/systemd/system/nftables.service.d/orca.conf
 systemctl daemon-reload && systemctl enable --now orca-check.timer
 orca-project update VERSION SHA256   # from the release's orca-server-sha256sums.txt
 orca-project create NAME
@@ -50,6 +51,7 @@ in the project can read those tokens, so leave out servers that control producti
 - Workspaces of one project share Docker; `ws-port` gives each its own ports.
 - Per-container memory limits and `--privileged` do not work in rootless Docker.
 - The backup has the project's home, not its Docker images and volumes.
+- After a manual `nft flush ruleset`, run `orca-project isolate`; `check` does it only within a minute.
 
 ## Remove a project
 
