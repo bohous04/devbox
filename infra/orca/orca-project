@@ -88,9 +88,10 @@ stage_rules() {
 }
 # Unpacked in a throwaway container: the home belongs to the agent, and a symlink planted there must not
 # lead a write from the host anywhere else.
+# The lock is a leftover by now, up() has removed the containers. In a home restored from a backup it would keep Orca down.
 install_rules() {
   tar -C "$STAGE" -cf - . | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    -v "$H:/home/dev" "$IMAGE" sh -c 'mkdir -p ~/.docker-run && rm -f ~/.docker-run/docker.sock && tar -C ~ --no-same-owner --no-overwrite-dir -xf -'
+    -v "$H:/home/dev" "$IMAGE" sh -c 'mkdir -p ~/.docker-run && rm -f ~/.docker-run/docker.sock ~/.config/orca/orcad.lock && tar -C ~ --no-same-owner --no-overwrite-dir -xf -'
 }
 
 # Refresh tokens rotate, so workers cannot have copies of the logins: they mount the same folders, with the
@@ -356,6 +357,7 @@ dispatcher() {
 # Changes the gate file in one step; devd picks it up within seconds.
 gate() {
   local filter=$1 p=$2 v=$3 new
+  mkdir -p "$(dirname "$GATE_FILE")"   # devd may be installed later
   ( flock 9
     [ -e "$GATE_FILE" ] || echo '{}' > "$GATE_FILE"
     new=$(jq --arg p "$p" --arg v "$v" "$filter" "$GATE_FILE")
@@ -393,6 +395,7 @@ login() {
     done
     echo "$1: GitHub login copied"
   fi
+  [ -n "${MCP_SERVERS:-}" ] || return 0
   have=$(rpc mcpServers.list <<< '{}')
   add=$(jq -c --arg names "${MCP_SERVERS:-}" --slurpfile have <(printf '%s' "$have") \
     '($names|split(" ")) as $n | ($have[0]|[.. | objects | .name? | strings]) as $h

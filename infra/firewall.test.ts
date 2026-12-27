@@ -30,10 +30,10 @@ test("setup preserves operator rules and denies both default-route NICs before a
     const calls = readFileSync(f.log, "utf8");
     expect(calls).not.toContain("reset");
     for (const nic of ["ens3", "enp7s0"]) for (const port of [4300, 15432, 15433]) {
-      expect(calls).toContain(`ufw insert 1 deny in on ${nic} to any port ${port} proto tcp`);
+      expect(calls).toContain(`ufw prepend deny in on ${nic} to any port ${port} proto tcp`);
     }
     expect(calls).toContain("ufw allow 2222/tcp");
-    expect(calls.indexOf("ufw insert 1")).toBeLessThan(calls.indexOf("ufw allow"));
+    expect(calls.indexOf("ufw prepend")).toBeLessThan(calls.indexOf("ufw allow"));
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
