@@ -97,10 +97,10 @@ configure_ufw() {
   local public_ifaces iface port
   public_ifaces=$(public_interfaces) || return 1
   PUBLIC_IFACE="$public_ifaces"  # reuse the same validated selection for the Docker service
-  # Preserve operator rules. Public denies must precede even existing allow rules.
+  # Preserve operator rules. Public denies must precede even existing allow rules (`insert 1` fails while there are none).
   for iface in $public_ifaces; do
     for port in 4300 15432 15433; do
-      ufw insert 1 deny in on "$iface" to any port "$port" proto tcp comment 'devbox: never from internet'
+      ufw prepend deny in on "$iface" to any port "$port" proto tcp comment 'devbox: never from internet'
     done
   done
   ufw default deny incoming

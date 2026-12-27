@@ -8,12 +8,13 @@
 #   orca-project allow|deny NAME app INSTANCE/UUID      a Coolify application
 #   orca-project dispatcher NAME         rules for a chat or bot that splits the owner's work and starts agents for it
 #   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
+#   orca-project share NAME              the project's files in SHARE_DIR (a network share); `up` does it too
 #   orca-project sleep|wake|remove NAME-wN              such a worker; remove refuses unpushed work
 #   orca-project list | check | backup   all projects
 #   orca-project update VERSION SHA256   new Orca image for all projects; rolls back a project that does not come up
 #
 # Host settings live in /etc/orca-projects.env (BIND_IP, RULES_DIR, SKILLS_GLOB, BACKUP_DIR,
-# GH_HOSTS, MCP_SERVERS), a project's in
+# GH_HOSTS, MCP_SERVERS, SHARE_DIR), a project's in
 # /var/lib/orca-NAME/config. See infra/orca/README.md.
 set -euo pipefail
 
@@ -87,9 +88,10 @@ stage_rules() {
 }
 # Unpacked in a throwaway container: the home belongs to the agent, and a symlink planted there must not
 # lead a write from the host anywhere else.
+# The lock is a leftover by now, up() has removed the containers. In a home restored from a backup it would keep Orca down.
 install_rules() {
   tar -C "$STAGE" -cf - . | docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    -v "$H:/home/dev" "$IMAGE" sh -c 'mkdir -p ~/.docker-run && rm -f ~/.docker-run/docker.sock && tar -C ~ --no-same-owner --no-overwrite-dir -xf -'
+    -v "$H:/home/dev" "$IMAGE" sh -c 'mkdir -p ~/.docker-run && rm -f ~/.docker-run/docker.sock ~/.config/orca/orcad.lock && tar -C ~ --no-same-owner --no-overwrite-dir -xf -'
 }
 
 # Refresh tokens rotate, so workers cannot have copies of the logins: they mount the same folders, with the
@@ -122,6 +124,22 @@ worker_logins() {
 
 lock() { mkdir -p /run/orca-projects; exec 8> "/run/orca-projects/$N.lock"; }
 
+# The folder that holds the home is root's, so an agent cannot point the mount elsewhere. Links that the
+# agent makes inside are Samba's business: it does not follow them out of the share.
+share() {
+  load "$1"
+  [ -n "${SHARE_DIR:-}" ] || return 0
+  mountpoint -q "$B/data" || { echo "$1 is not mounted" >&2; return 1; }
+  mountpoint -q "$SHARE_DIR/$1" || { mkdir -p "$SHARE_DIR/$1" && mount --bind "$H" "$SHARE_DIR/$1"; }
+}
+unshare_files() {
+  if [ -z "${SHARE_DIR:-}" ] || [ ! -d "$SHARE_DIR/$1" ]; then return 0; fi
+  # An open Finder window would keep the disk busy; the client connects again on its own.
+  smbcontrol smbd close-share "$(basename "$SHARE_DIR")" 2>/dev/null || true
+  if mountpoint -q "$SHARE_DIR/$1"; then umount "$SHARE_DIR/$1"; fi
+  rmdir "$SHARE_DIR/$1"
+}
+
 up() {
   local net RUN_ARGS=()
   load "$1"; lock; flock 8
@@ -131,6 +149,7 @@ up() {
   mountpoint -q "$B/data" || mount -o loop,nosuid,nodev "$B/home.img" "$B/data"
   mountpoint -q "$B/docker" || mount -o loop "$B/docker.img" "$B/docker"
   install -d -o 1000 -g 1000 "$H" "$B/docker/data"; install -d -m 1777 "$B/data/tmp"
+  share "$1" || notify "$1: its files are not in the shared folder"
   install -d -m 755 "$GATE_DIR"; install -d -m 750 -g 1000 "$GATE_DIR/$AREA"
   if [ -n "$WORKER_OF" ]; then
     ( N=$net; wait_for orca_ready 60 ) || die "$WORKER_OF does not run"
@@ -278,6 +297,7 @@ wake() {
 wipe() {
   local d
   remove "$N-docker" "$N" "$N-net"
+  unshare_files "${N#orca-}"
   for d in data docker; do if mountpoint -q "$B/$d"; then umount "$B/$d"; fi; done
   rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
 }
@@ -337,6 +357,7 @@ dispatcher() {
 # Changes the gate file in one step; devd picks it up within seconds.
 gate() {
   local filter=$1 p=$2 v=$3 new
+  mkdir -p "$(dirname "$GATE_FILE")"   # devd may be installed later
   ( flock 9
     [ -e "$GATE_FILE" ] || echo '{}' > "$GATE_FILE"
     new=$(jq --arg p "$p" --arg v "$v" "$filter" "$GATE_FILE")
@@ -374,6 +395,7 @@ login() {
     done
     echo "$1: GitHub login copied"
   fi
+  [ -n "${MCP_SERVERS:-}" ] || return 0
   have=$(rpc mcpServers.list <<< '{}')
   add=$(jq -c --arg names "${MCP_SERVERS:-}" --slurpfile have <(printf '%s' "$have") \
     '($names|split(" ")) as $n | ($have[0]|[.. | objects | .name? | strings]) as $h
@@ -494,7 +516,7 @@ update() {
 
 cmd=${1:-}; shift || true
 case "$cmd" in
-  create|up|down|login) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
+  create|up|down|login|share) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
   allow|deny) [ $# = 3 ] || die "usage: orca-project $cmd NAME server|app VALUE"; "$cmd" "$@" ;;
   update) [ $# = 2 ] || die "usage: update VERSION SHA256"; update "$@" ;;
   isolate)
@@ -507,5 +529,5 @@ case "$cmd" in
   wake|requests|request|dispatcher) "$cmd" "${1:?}" ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;
-  *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 1 ;;
+  *) sed -n '2,16s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

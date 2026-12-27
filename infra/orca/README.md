@@ -62,26 +62,34 @@ devbox sessions (read access to a database, deployments):
 
 ## Install
 
+On a clean Debian 13 with Tailscale up, as root in a checkout of this repository:
+
 ```bash
-install -d /usr/local/lib/orca-project
-cp orca-project orca-rpc.js ws-port coolify-deploy gate-forward worker-docker unsaved-work guide.md dispatcher.md Dockerfile /usr/local/lib/orca-project/
-ln -sf /usr/local/lib/orca-project/orca-project /usr/local/bin/orca-project
-apt-get install -y socat
-cp orca@.service orca-requests@.service orca-check.service orca-check.timer /etc/systemd/system/
-cat > /etc/orca-projects.env <<EOF
-BIND_IP=$(tailscale ip -4)
-RULES_DIR=/var/lib/docker/volumes/claude-home/_data
-SKILLS_GLOB=/var/lib/docker/volumes/claude-home/_data/plugins/cache/*/MY-SKILLS/*/skills
-BACKUP_DIR=/var/lib/devd/orca-backup
+infra/orca/install.sh "$(tailscale ip -4)"       # Docker, tools, units, /etc/orca-projects.env, the devbox image
+orca-project update VERSION SHA256               # from the release's orca-server-sha256sums.txt
+orca-project create NAME
+```
+
+The script can run again, for example after `git pull`: it keeps your settings and restarts nothing. Settings in
+`/etc/orca-projects.env`:
+
+```bash
+BIND_IP=...                       # the tailnet address the projects listen on
+RULES_DIR=/etc/orca-rules         # CLAUDE.md for the agents; with MCP_SERVERS also .claude.json that defines them
+SKILLS_GLOB=/etc/orca-rules/skills
+BACKUP_DIR=/var/backups/orca      # must be part of your backup
 GH_HOSTS=/root/.config/gh/hosts.yml
-MCP_SERVERS="context7 playwright"
-EOF
+MCP_SERVERS=                      # names from RULES_DIR/.claude.json, e.g. "context7 playwright"
+SHARE_DIR=/srv/orca               # optional, see Shared folder
+```
+
+Next to devbox, point `RULES_DIR` and `SKILLS_GLOB` at its `claude-home` volume and `BACKUP_DIR` at `/var/lib/devd/orca-backup`,
+and let its nightly backup start with a fresh copy:
+
+```bash
 mkdir -p /etc/systemd/system/devbox-backup.service.d
 printf '[Service]\nExecStartPre=-/usr/local/bin/orca-project backup\n' > /etc/systemd/system/devbox-backup.service.d/orca.conf
-install -D -m 644 nftables.conf /etc/systemd/system/nftables.service.d/orca.conf
-systemctl daemon-reload && systemctl enable --now orca-check.timer
-orca-project update VERSION SHA256   # from the release's orca-server-sha256sums.txt
-orca-project create NAME
+systemctl daemon-reload
 ```
 
 `up` copies the rules from `RULES_DIR` and the newest skills matching `SKILLS_GLOB`, so a restart picks up changes. `check` runs every
@@ -94,12 +102,44 @@ working agent is skipped.
 `login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` from devbox. Agents
 in the project can read those tokens, so leave out servers that control production.
 
+## Shared folder
+
+With `SHARE_DIR` set, the home of every project and worker appears in `SHARE_DIR/NAME`. To open it from a computer, add this to
+`/etc/samba/smb.conf` and run `smbcontrol all reload-config`:
+
+```ini
+[orca]
+   path = /srv/orca
+   read only = no
+   valid users = root
+   force user = USER_WITH_UID_1000
+   force group = GROUP_WITH_GID_1000
+   wide links = no
+```
+
+`force user` keeps new files writable for the agents. Without `wide links` an agent's link cannot lead out of the share.
+Only the tailnet may reach port 445. The homes hold logins, so share them with nobody else.
+
 ## Limits
 
 - Workspaces of one project share Docker; `ws-port` gives each its own ports.
 - Per-container memory limits and `--privileged` do not work in rootless Docker.
 - The backup has the project's home, not its Docker images and volumes.
 - After a manual `nft flush ruleset`, run `orca-project isolate`; `check` does it only within a minute.
+
+## Restore a project
+
+From `BACKUP_DIR/NAME/home.tar`, on the same or a new server. The logins to Claude and Codex are not in the backup, log in again.
+Several projects: create them in the order of `PORT` in their backed-up `config`, so they get the same ports and paired apps find them.
+Workers cannot be restored this way, remove them before you move to another server.
+
+```bash
+orca-project create NAME                          # skip when the project still exists
+systemctl stop orca-requests@NAME orca@NAME
+mountpoint /var/lib/orca-NAME/data && find /var/lib/orca-NAME/data/home -mindepth 1 -delete   # deletes what is there now
+tar -C /var/lib/orca-NAME/data --numeric-owner -xpf BACKUP_DIR/NAME/home.tar
+systemctl start orca@NAME orca-requests@NAME
+```
 
 ## Remove a project
 
@@ -108,6 +148,7 @@ Remove its workers first (`orca-project list`, `orca-project remove NAME-wN`); t
 ```bash
 systemctl disable --now orca-requests@NAME orca@NAME
 docker network rm orca-NAME; nft delete table inet orca_NAME   # dashes in NAME become underscores
+umount /srv/orca/NAME && rmdir /srv/orca/NAME                  # with SHARE_DIR
 umount /var/lib/orca-NAME/data /var/lib/orca-NAME/docker
 rm -r /var/lib/orca-NAME                                       # deletes the project's work
 f=/etc/devd/orca-projects.json; jq 'del(.["NAME"])' $f > $f.new && mv $f.new $f   # closes the gate and takes back all grants
