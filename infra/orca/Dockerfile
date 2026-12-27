@@ -7,7 +7,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends socat >
 # Nobody can confirm a new server's fingerprint for an agent, so `srv` would always fail on the first connection.
 # A new fingerprint is stored, a changed one is still refused.
 RUN printf 'Host *\n  StrictHostKeyChecking accept-new\n' > /etc/ssh/ssh_config.d/orca.conf
-COPY --chmod=755 ws-port coolify-deploy gate-forward /usr/local/bin/
+COPY --chmod=755 ws-port coolify-deploy gate-forward worker-docker /usr/local/bin/
 ADD orca-server.tar.gz /opt/orca-unpack/
 RUN mv /opt/orca-unpack/* /opt/orca-server && rmdir /opt/orca-unpack \
  && ln -s /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide

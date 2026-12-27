@@ -1,0 +1,12 @@
+[Unit]
+Description=Requests of Orca project %i for more workers
+Requires=orca@%i.service
+After=orca@%i.service
+
+[Service]
+ExecStart=/usr/local/bin/orca-project requests %i
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

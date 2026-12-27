@@ -6,6 +6,9 @@
 #   orca-project login NAME              copy the GitHub login and MCP servers from devbox
 #   orca-project allow|deny NAME server SERVER          a server from devd's config
 #   orca-project allow|deny NAME app INSTANCE/UUID      a Coolify application
+#   orca-project dispatcher NAME         rules for a chat or bot that splits the owner's work and starts agents for it
+#   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
+#   orca-project sleep|wake|remove NAME-wN              such a worker; remove refuses unpushed work
 #   orca-project list | check | backup   all projects
 #   orca-project update VERSION SHA256   new Orca image for all projects; rolls back a project that does not come up
 #
@@ -25,15 +28,19 @@ IMAGE_FILE=/var/lib/orca-image
 # Read by devd (devd/src/orcaGate.ts): which projects have a gate to production, and to what.
 GATE_FILE=/etc/devd/orca-projects.json
 GATE_DIR=/run/devd-orca
+REQUEST_DIR=/run/orca-requests
 DEVD_CONFIG=/etc/devd/config/config.json
 
 load() {
   [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "bad project name: $1"
   N=orca-$1; B=/var/lib/$N; H=$B/data/home
   [ -r "$B/config" ] || die "unknown project $1"
-  unset PORT PREVIEW IMAGE DOCKER_IMAGE; . "$B/config"
+  unset PORT PREVIEW IMAGE DOCKER_IMAGE WORKER_OF REPO; . "$B/config"
   : "${PORT:?}" "${PREVIEW:?}" "${IMAGE:?}" "${DOCKER_IMAGE:?}"
+  # A worker shares its project's network, logins and gate to production, never its files or Docker.
+  WORKER_OF=${WORKER_OF:-}; AREA=${WORKER_OF:-$1}; LOGINS=/var/lib/orca-$AREA/data/logins
 }
+asleep() { [ -e "$B/asleep" ]; }
 projects() { local c; for c in /var/lib/orca-*/config; do [ -e "$c" ] || continue; c=${c%/config}; echo "${c#/var/lib/orca-}"; done; }
 remove() { local c; for c in "$@"; do if docker container inspect "$c" >/dev/null 2>&1; then docker stop -t 15 "$c" >/dev/null; docker rm "$c" >/dev/null; fi; done; }
 orca_ready() { timeout 10 docker exec "$N" orca-ide status --json </dev/null 2>/dev/null | jq -e '.result.runtime.state=="ready"' >/dev/null 2>&1; }
@@ -85,28 +92,68 @@ install_rules() {
     -v "$H:/home/dev" "$IMAGE" sh -c 'mkdir -p ~/.docker-run && rm -f ~/.docker-run/docker.sock && tar -C ~ --no-same-owner --no-overwrite-dir -xf -'
 }
 
+# Refresh tokens rotate, so workers cannot have copies of the logins: they mount the same folders, with the
+# locks the agents' own CLIs keep there. These lie outside the home, because the agent could swap a folder
+# in its home for a symlink and get any directory of the host mounted that way.
+share_logins() {
+  local d
+  install -d "$LOGINS"
+  for d in claude-profiles codex-accounts; do
+    [ -d "$LOGINS/$d" ] || {
+      install -d -o 1000 -g 1000 -m 700 "$LOGINS/$d.new"
+      docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v "$H:/home/dev" -v "$LOGINS/$d.new:/new" \
+        "$IMAGE" sh -c 'mkdir -p ~/.config/orca && [ ! -d ~/.config/orca/'$d' ] || cp -a ~/.config/orca/'$d'/. /new/'
+      mv "$LOGINS/$d.new" "$LOGINS/$d"
+    }
+  done
+}
+# The accounts selected in the project, as environment for a worker. The ids come from the agent's container.
+worker_logins() {
+  local json claude codex
+  json=$(timeout 20 docker exec "orca-$AREA" orca-ide account list --json </dev/null) || die "$AREA does not answer, its logins are unknown"
+  claude=$(jq -r '.claude.activeAccountId // .result.claude.activeAccountId // empty' <<< "$json")
+  codex=$(jq -r '.codex.activeAccountId // .result.codex.activeAccountId // empty' <<< "$json")
+  [[ "$claude$codex" =~ ^[0-9a-f-]*$ ]] || die "bad account id"
+  [ -n "$claude$codex" ] || die "$AREA has no selected account"
+  RUN_ARGS+=(-v "$LOGINS:/logins")
+  [ -z "$claude" ] || RUN_ARGS+=(-e "CLAUDE_CONFIG_DIR=/logins/claude-profiles/$claude/home")
+  [ -z "$codex" ] || RUN_ARGS+=(-e "CODEX_HOME=/logins/codex-accounts/$codex/home")
+}
+
 lock() { mkdir -p /run/orca-projects; exec 8> "/run/orca-projects/$N.lock"; }
 
 up() {
+  local net RUN_ARGS=()
   load "$1"; lock; flock 8
+  if asleep; then echo "$1 is asleep"; return 0; fi
+  net=orca-$AREA
   mkdir -p "$B/data" "$B/docker"
   mountpoint -q "$B/data" || mount -o loop,nosuid,nodev "$B/home.img" "$B/data"
   mountpoint -q "$B/docker" || mount -o loop "$B/docker.img" "$B/docker"
   install -d -o 1000 -g 1000 "$H" "$B/docker/data"; install -d -m 1777 "$B/data/tmp"
-  install -d -m 755 "$GATE_DIR"; install -d -m 750 -g 1000 "$GATE_DIR/$1"
-  docker network inspect "$N" >/dev/null 2>&1 || docker network create "$N" >/dev/null
+  install -d -m 755 "$GATE_DIR"; install -d -m 750 -g 1000 "$GATE_DIR/$AREA"
+  if [ -n "$WORKER_OF" ]; then
+    ( N=$net; wait_for orca_ready 60 ) || die "$WORKER_OF does not run"
+    worker_logins
+  else
+    docker network inspect "$N" >/dev/null 2>&1 || docker network create "$N" >/dev/null
+    share_logins
+    # Only the project itself may ask for workers, so workers cannot multiply.
+    install -d -m 755 "$REQUEST_DIR"; install -d -m 750 -g 1000 "$REQUEST_DIR/$1"
+    RUN_ARGS=(-v "$REQUEST_DIR/$1:/run/orca-host:ro" -v "$LOGINS/claude-profiles:/home/dev/.config/orca/claude-profiles" -v "$LOGINS/codex-accounts:/home/dev/.config/orca/codex-accounts")
+  fi
   STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
   stage_rules
-  isolate
+  [ -n "$WORKER_OF" ] || isolate
   remove "$N-docker" "$N" "$N-net"
   # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
   install_rules || notify "$1: rules and skills were not updated, the project's home is full or damaged"
   # The -net container owns the network and the ports, so Orca or Docker can restart without cutting
   # the other off. It never starts on its own (--restart no) and the others cannot start without it:
   # nothing runs before isolate() did.
-  docker run -d --name "$N-net" --hostname "$N" --init --network "$N" --label "orca.project=$1" --restart no \
+  docker run -d --name "$N-net" --hostname "$N" --init --network "$net" --label "orca.project=$1" --restart no \
     --memory 128m --pids-limit 512 --read-only --cap-drop ALL --security-opt no-new-privileges \
-    -p "$BIND_IP:$PORT:$PORT" -p "$BIND_IP:$PREVIEW-$((PREVIEW + 4)):3000-3004" -v "$GATE_DIR/$1:/run/devd:ro" "$IMAGE" gate-forward >/dev/null
+    -p "$BIND_IP:$PORT:$PORT" -p "$BIND_IP:$PREVIEW-$((PREVIEW + 4)):3000-3004" -v "$GATE_DIR/$AREA:/run/devd:ro" "$IMAGE" gate-forward >/dev/null
   docker run -d --name "$N-docker" --network "container:$N-net" --label "orca.project=$1" --restart on-failure:3 \
     --memory 6g --memory-swap 6g --cpus 4 --pids-limit 4096 \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
@@ -119,11 +166,11 @@ up() {
     --memory 8g --memory-swap 8g --cpus 6 --pids-limit 4096 \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
     --tmpfs /run:size=64m --log-opt max-size=10m --log-opt max-file=2 \
-    -v "$H:/home/dev" -v "$B/data/tmp:/tmp" -v "$GATE_DIR/$1:/run/devd:ro" -w /home/dev \
-    -e DEVD_URL=http://127.0.0.1:14300 -e "DEVD_SESSION_ID=$N" -e SRV_AGENT_SOCK=/run/devd/agent/ssh-agent.sock \
+    -v "$H:/home/dev" -v "$B/data/tmp:/tmp" -v "$GATE_DIR/$AREA:/run/devd:ro" -w /home/dev \
+    -e DEVD_URL=http://127.0.0.1:14300 -e "DEVD_SESSION_ID=orca-$AREA" -e SRV_AGENT_SOCK=/run/devd/agent/ssh-agent.sock \
     -e ORCA_TELEMETRY_DISABLED=1 -e DO_NOT_TRACK=1 -e "ORCA_INSTANCE_ID=$N" \
     -e DOCKER_HOST=unix:///home/dev/.docker-run/docker.sock -e "PREVIEW_BASE_URL=http://$BIND_IP" -e "PREVIEW_BASE_PORT=$PREVIEW" \
-    "$IMAGE" orca-ide serve --supervise --no-pairing --refuse-public --port "$PORT" --pairing-address "$BIND_IP" >/dev/null
+    "${RUN_ARGS[@]}" "$IMAGE" orca-ide serve --supervise --no-pairing --refuse-public --port "$PORT" --pairing-address "$BIND_IP" >/dev/null
   if wait_for orca_ready 40; then
     # The agent can break Docker (it owns the socket's folder and can fill its disk). Orca must keep running.
     wait_for docker_ready 20 || notify "$1: Orca runs, but its Docker does not start"
@@ -137,17 +184,10 @@ up() {
 down() { load "$1"; lock; flock 8; remove "$N-docker" "$N" "$N-net"; }
 
 create() {
-  [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ && ! "$1" =~ -(net|docker)$ ]] || die "bad project name: $1"
-  local dir=/var/lib/orca-$1 slot=0 images
-  [ ! -e "$dir" ] || die "$dir already exists"
-  images=$(cat "$IMAGE_FILE") || die "no image yet, run: orca-project update VERSION SHA256"
-  while grep -qxh "PORT=$((6768 + slot))" /var/lib/orca-*/config 2>/dev/null; do slot=$((slot + 1)); done
-  mkdir -p "$dir"
-  truncate -s 40G "$dir/home.img"; mkfs.ext4 -q -m 0 "$dir/home.img"
-  truncate -s 20G "$dir/docker.img"; mkfs.ext4 -q -m 0 "$dir/docker.img"
-  printf 'PORT=%s\nPREVIEW=%s\n%s\n' $((6768 + slot)) $((46800 + slot * 5)) "$images" > "$dir/config"
+  [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ && ! "$1" =~ -(net|docker|w[0-9]+)$ ]] || die "bad project name: $1"
+  new_project "$1"
   gate '.[$p] //= {servers: [], apps: []}' "$1" ""
-  systemctl enable --now "orca@$1.service"
+  systemctl enable --now "orca@$1.service" "orca-requests@$1.service"
   load "$1"
   # Questions from an agent can be answered on the phone only in a structured chat.
   rpc settings.update <<< '{"agentDefaultSurface":"chat"}' >/dev/null
@@ -155,6 +195,119 @@ create() {
   echo "$1 runs on $BIND_IP:$PORT, previews on $PREVIEW-$((PREVIEW + 4))."
   echo "Next: docker exec -it $N orca-ide account add --agent claude   (then: orca-ide account select)"
   echo "      docker exec -it $N orca-ide pair"
+}
+# Disks, ports and config. Further arguments are more lines of the config.
+new_project() {
+  local dir=/var/lib/orca-$1 slot=0 images; shift
+  [ ! -e "$dir" ] || die "$dir already exists"
+  images=$(cat "$IMAGE_FILE") || die "no image yet, run: orca-project update VERSION SHA256"
+  while grep -qxh "PORT=$((6768 + slot))" /var/lib/orca-*/config 2>/dev/null; do slot=$((slot + 1)); done
+  mkdir -p "$dir"
+  truncate -s 40G "$dir/home.img"; mkfs.ext4 -q -m 0 "$dir/home.img"
+  truncate -s 20G "$dir/docker.img"; mkfs.ext4 -q -m 0 "$dir/docker.img"
+  printf 'PORT=%s\nPREVIEW=%s\n%s\n' $((6768 + slot)) $((46800 + slot * 5)) "$images" > "$dir/config"
+  if [ $# -gt 0 ]; then printf '%s\n' "$@" >> "$dir/config"; fi
+}
+
+MAX_WORKERS=3      # awake, per project
+MIN_FREE_GB=16     # a worker may use up to 14 GB
+room() {
+  local p free awake=0
+  for p in $(projects); do if [[ "$p" =~ ^$1-w[0-9]+$ ]] && [ ! -e "/var/lib/orca-$p/asleep" ]; then awake=$((awake + 1)); fi; done
+  [ $awake -lt $MAX_WORKERS ] || die "$awake workers of $1 already run, put one to sleep or wait"
+  free=$(awk '/MemAvailable/{print int($2 / 1048576)}' /proc/meminfo)
+  [ "$free" -ge $MIN_FREE_GB ] || die "only $free GB of memory is free, wait for running work to finish"
+}
+worker() {
+  local area=$1 url=$2 i=1 w
+  load "$area"; [ -z "$WORKER_OF" ] || die "$area is a worker itself"
+  [[ "$url" =~ ^https?://[A-Za-z0-9.:-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "bad repository address"
+  exec 7> "/run/orca-projects/$N.workers"; flock 7
+  room "$area"
+  while [ -e "/var/lib/orca-$area-w$i" ]; do i=$((i + 1)); done
+  w=$area-w$i
+  new_project "$w" "WORKER_OF=$area" "REPO=$url"
+  if ! "$0" worker-setup "$w" 7>&-; then
+    systemctl disable --now "orca@$w.service" 2>/dev/null || true
+    load "$w"; wipe
+    die "the worker did not start"
+  fi
+  echo "$w is ready: orca-ide orchestration worker-start --on $w ..."
+}
+# A separate process: inside `if`, bash would ignore set -e.
+worker_setup() {
+  local dir url
+  systemctl enable --now "orca@$1.service"
+  load "$1"; dir=$(basename "$REPO" .git)
+  rpc settings.update <<< '{"agentDefaultSurface":"chat"}' >/dev/null
+  login "$1"
+  # The shared logins link to the agents' folders in the home, which are empty links in a new one.
+  docker exec "$N" sh -c 'for l in "$CLAUDE_CONFIG_DIR"/* "$CODEX_HOME"/*; do [ ! -L "$l" ] || [ -e "$l" ] || case "$l" in *.*) ;; *) mkdir -p "$(readlink "$l")" ;; esac; done'
+  docker exec "$N" git clone -q -- "$REPO" "/home/dev/projects/$dir" </dev/null
+  docker exec "$N" orca-ide repo add --path "/home/dev/projects/$dir" --json </dev/null >/dev/null
+  url=$(docker exec "$N" orca-ide pair --json --address "$N-net" </dev/null | jq -r .result.pairingUrl)
+  docker exec "orca-$WORKER_OF" orca-ide environment add --name "$1" --pairing-code "$url" --json </dev/null >/dev/null
+}
+need_worker() { load "$1"; [ -n "$WORKER_OF" ] || die "$1 is not a worker"; }
+sleep_worker() {
+  local busy
+  need_worker "$1"; if asleep; then echo "$1 sleeps"; return 0; fi
+  busy=$(timeout 20 docker exec "$N" orca-ide agent list --json </dev/null | jq '[.result.agents[] | select(.state != "done" and .state != "idle")] | length') || die "$1 does not answer, left running"
+  [ "$busy" = 0 ] || die "an agent in $1 is still working or waits for an answer"
+  touch "$B/asleep"; systemctl disable -q --now "orca@$1.service"; echo "$1 sleeps"
+}
+wake() {
+  need_worker "$1"
+  if ! asleep; then echo "$1 is awake"; return 0; fi
+  room "$WORKER_OF"; rm "$B/asleep"; systemctl enable -q --now "orca@$1.service"; echo "$1 is awake"
+}
+# Everything of a worker is gone after this. Only for one that never worked or that remove() has checked.
+wipe() {
+  local d
+  remove "$N-docker" "$N" "$N-net"
+  for d in data docker; do if mountpoint -q "$B/$d"; then umount "$B/$d"; fi; done
+  rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
+}
+remove_worker() {
+  local left
+  need_worker "$1"; if asleep; then die "wake $1 first, its work has to be checked"; fi
+  left=$(docker exec -i "$N" bash -s < "$LIB/unsaved-work") || die "cannot check the work in $1, kept"
+  [ "$(tail -1 <<< "$left")" = "all checked" ] || die "cannot check the work in $1, kept"
+  [ "$left" = "all checked" ] || die "kept, there is work only here: $(sed '$d' <<< "$left" | paste -sd ';')"
+  # The conversations outlive the worker.
+  install -d -m 700 "$BACKUP_DIR/transcripts"
+  docker exec "$N" sh -c 'cd ~ && mkdir -p .claude/projects .codex/sessions && tar -czf - .claude/projects .codex/sessions' </dev/null \
+    > "$BACKUP_DIR/transcripts/$1-$(date +%Y%m%d%H%M%S).tar.gz"
+  systemctl disable -q --now "orca@$1.service"
+  timeout 20 docker exec "orca-$WORKER_OF" orca-ide environment rm --environment "$1" --json </dev/null >/dev/null || echo "$WORKER_OF still lists $1"
+  wipe
+  echo "$1 removed"
+}
+
+# What agents of a project may ask the host for. The socket is the project's identity, so they reach only
+# their own workers. One line in, text out; see worker-docker.
+requests() {
+  load "$1"
+  # -t: the client closes its side right after the request, the answer can take minutes.
+  exec socat -t 600 "UNIX-LISTEN:$REQUEST_DIR/$1/worker.sock,fork,unlink-early,user=1000,mode=600,max-children=4" "EXEC:$0 request $1,stderr"
+}
+request() {
+  local area=$1 cmd arg p; load "$area"
+  read -r -t 10 -n 300 cmd arg || true
+  case "$cmd" in
+    new) exec "$0" worker "$area" "$arg" </dev/null ;;
+    list) for p in $(projects); do [[ "$p" =~ ^$area-w[0-9]+$ ]] || continue; load "$p"; printf '%s\t%s\t%s\n' "$p" "$(if asleep; then echo asleep; else echo awake; fi)" "$REPO"; done ;;
+    sleep|wake|remove) [[ "$arg" =~ ^$area-w[0-9]+$ ]] || die "not a worker of this project"; exec "$0" "$cmd" "$arg" </dev/null ;;
+    *) die "unknown request" ;;
+  esac
+}
+
+# A folder with the dispatcher's rules. Only the owner can create a bot, so the app does that part.
+dispatcher() {
+  load "$1"; [ -z "$WORKER_OF" ] || die "$1 is a worker"
+  docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md' < "$LIB/dispatcher.md"
+  docker exec "$N" orca-ide repo add --path /home/dev/dispatcher --kind folder --json </dev/null >/dev/null
+  echo "$1: open a chat in the project \"dispatcher\", or create a bot for that project in the app"
 }
 
 # Changes the gate file in one step; devd picks it up within seconds.
@@ -221,6 +374,7 @@ notify() {
 
 problems() {
   local c use
+  if asleep; then return; fi
   for c in "$N-net" "$N" "$N-docker"; do
     [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || echo "$c is not running"
   done
@@ -235,15 +389,19 @@ problems() {
 
 # Notifies when the state changes, not on every run.
 check() {
-  local p now before
+  local p c now before
   for p in $(projects); do
     load "$p"; lock
     flock -n 8 || continue   # being started or stopped right now
-    if ! nft list table inet "${N//-/_}" >/dev/null 2>&1 && docker network inspect "$N" >/dev/null 2>&1; then
+    if ! nft list table inet "${N//-/_}" >/dev/null 2>&1 && [ -z "$WORKER_OF" ] && docker network inspect "$N" >/dev/null 2>&1; then
       # Something flushed the host's rules. Close the hole first, report second. A separate process,
       # because set -e does not work inside `if`.
       if "$0" isolate "$p"; then notify "$p: network isolation was gone and is back"
-      else remove "$N-docker" "$N" "$N-net"; notify "$p: network isolation cannot be restored, project stopped"; fi
+      else
+        # Its workers are on the same network.
+        for c in $(docker ps -q --filter "network=$N"); do docker stop -t 15 "$c" >/dev/null; done
+        remove "$N-docker" "$N" "$N-net"; notify "$p: network isolation cannot be restored, project stopped"
+      fi
     fi
     now=$(problems | paste -sd ';'); before=$(cat "/run/orca-projects/$p" 2>/dev/null || true)
     if [ "$now" != "$before" ]; then notify "$p: ${now:-OK again}"; fi
@@ -256,6 +414,7 @@ backup() {
   local p rc failed=0
   for p in $(projects); do
     load "$p"
+    if asleep && ! mountpoint -q "$B/data"; then continue; fi
     mountpoint -q "$B/data" || { echo "orca-project: $p is not mounted, keeping its previous copy" >&2; failed=1; continue; }
     install -d -m 700 "$BACKUP_DIR/$p"; cp "$B/config" "$BACKUP_DIR/$p/"; rc=0
     # --sparse and the size limit (the disk's own 40 GB): a huge empty file must not fill the host.
@@ -273,7 +432,7 @@ update() {
   local v=$1 sha=$2 image sidecar state had_docker p failed=0
   [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || die "usage: update VERSION SHA256"
   dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
-  cp "$LIB/Dockerfile" "$LIB/ws-port" "$LIB/coolify-deploy" "$LIB/gate-forward" "$dir/"
+  cp "$LIB/Dockerfile" "$LIB/ws-port" "$LIB/coolify-deploy" "$LIB/gate-forward" "$LIB/worker-docker" "$dir/"
   curl -fsSL -o "$dir/orca-server.tar.gz" "https://github.com/stablyai/orca/releases/download/v$v/orca-server-linux-x64.tar.gz"
   echo "$sha  $dir/orca-server.tar.gz" | sha256sum -c --quiet || die "checksum does not match"
   # The date is in the tag because the agent CLIs come from devbox:latest and change without an Orca release.
@@ -310,7 +469,12 @@ case "$cmd" in
   isolate)
     if [ $# = 1 ]; then load "$1"; isolate
     else for p in $(projects); do load "$p"; if docker network inspect "$N" >/dev/null 2>&1; then isolate; fi; done; fi ;;
+  worker) [ $# = 2 ] || die "usage: orca-project worker NAME REPO_URL"; worker "$@" ;;
+  worker-setup) worker_setup "$1" ;;
+  sleep) sleep_worker "${1:?}" ;;
+  remove) remove_worker "${1:?}" ;;
+  wake|requests|request|dispatcher) "$cmd" "${1:?}" ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;
-  *) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 1 ;;
+  *) sed -n '2,15s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac
