@@ -31,7 +31,8 @@ repository and one more when two big tasks would touch each other's files.
 - `remove` refuses while a repository in the worker has uncommitted, stashed or unpushed work. Then it stops the
   worker and archives its home and `/tmp` into `BACKUP_DIR/removed` for 30 days, without `node_modules`, caches and
   the worker's Docker volumes. Its conversations stay in `BACKUP_DIR/transcripts`.
-- A worker that sleeps keeps its disks. A project can have 6 workers in all, and a new one needs 120 GB of free disk.
+- A worker that sleeps keeps its disks. A project can have 6 workers in all, and a new one needs 120 GB of disk
+  that is free even if all existing ones fill up.
 
 ## Production access
 

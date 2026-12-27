@@ -12,8 +12,6 @@ ExecStart=/usr/local/bin/orca-project up %i
 ExecStop=/usr/local/bin/orca-project down %i
 TimeoutStartSec=300
 Restart=on-failure
-# Units that need this one keep waiting through a retry, instead of failing with the first try.
-RestartMode=direct
 RestartSec=20
 
 [Install]

@@ -1,6 +1,8 @@
 [Unit]
 Description=Requests of Orca project %i for more workers
-Requires=orca@%i.service
+# Not Requires=: a first failed start of the project would keep this one down after its retry succeeds.
+Wants=orca@%i.service
+PartOf=orca@%i.service
 After=orca@%i.service
 
 [Service]

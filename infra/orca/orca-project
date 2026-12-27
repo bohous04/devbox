@@ -231,8 +231,10 @@ worker() {
   room "$area"
   for p in $(projects); do if [[ "$p" =~ ^$area-w[0-9]+$ ]]; then all=$((all + 1)); fi; done
   [ $all -lt $MAX_ALL_WORKERS ] || die "$area already has $all workers, remove one that is finished"
-  free=$(df --output=avail -BG /var/lib | tail -1 | tr -dc 0-9)
-  [ "$free" -ge $MIN_FREE_DISK_GB ] || die "only $free GB of disk is free"
+  # Disk images are sparse: what the existing ones may still grow by is not free.
+  free=$(($(df --output=avail -B1 /var/lib | tail -1) - $(stat -c '%s %b %B' /var/lib/orca-*/*.img | awk '{n += $1 - $2 * $3} END {printf "%.0f", n}')))
+  free=$((free / 1073741824))
+  [ "$free" -ge $MIN_FREE_DISK_GB ] || die "only $free GB of disk is free after what existing projects may still use"
   while [ -e "/var/lib/orca-$area-w$i" ]; do i=$((i + 1)); done
   w=$area-w$i
   [ ${#w} -le 31 ] || die "the name $w is too long"
@@ -290,6 +292,7 @@ remove_worker() {
   (ulimit -f $((2 * 1024 * 1024)); docker exec "$N" sh -c 'cd ~ && mkdir -p .claude/projects .codex/sessions && tar -czf - .claude/projects .codex/sessions' </dev/null \
     > "$BACKUP_DIR/transcripts/$1-$stamp.tar.gz")
   systemctl disable -q --now "orca@$1.service"
+  remove "$N-docker" "$N" "$N-net"   # the unit does not stop them when it is not active itself
   # The check above cannot see everything: files outside a repository, ignored ones, work begun a second ago.
   # Now nothing runs any more, so this copy has it all.
   archive "$BACKUP_DIR/removed/$1-$stamp.tar" home tmp || { systemctl enable -q --now "orca@$1.service"; die "$1 could not be archived, kept"; }
@@ -450,7 +453,7 @@ backup() {
     archive "$BACKUP_DIR/$p/home.tar" home || failed=1
   done
   # Copies of removed workers; their conversations stay in transcripts/.
-  if [ -d "$BACKUP_DIR/removed" ]; then find "$BACKUP_DIR/removed" -maxdepth 1 -name '*.tar' -mtime +30 -delete; fi
+  if [ -d "$BACKUP_DIR/removed" ]; then find "$BACKUP_DIR/removed" -maxdepth 1 \( -name '*.tar' -o -name '*.tar.new' \) -mtime +30 -delete; fi
   [ $failed = 0 ] || notify "backup of an Orca project failed, the previous copy was kept"
   return $failed
 }
