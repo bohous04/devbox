@@ -201,15 +201,20 @@ new_project() {
   local dir=/var/lib/orca-$1 slot=0 images; shift
   [ ! -e "$dir" ] || die "$dir already exists"
   images=$(cat "$IMAGE_FILE") || die "no image yet, run: orca-project update VERSION SHA256"
+  # Two projects must not pick the same ports.
+  mkdir -p /run/orca-projects; exec 6> /run/orca-projects/.slots; flock 6
   while grep -qxh "PORT=$((6768 + slot))" /var/lib/orca-*/config 2>/dev/null; do slot=$((slot + 1)); done
   mkdir -p "$dir"
   truncate -s 40G "$dir/home.img"; mkfs.ext4 -q -m 0 "$dir/home.img"
   truncate -s 20G "$dir/docker.img"; mkfs.ext4 -q -m 0 "$dir/docker.img"
   printf 'PORT=%s\nPREVIEW=%s\n%s\n' $((6768 + slot)) $((46800 + slot * 5)) "$images" > "$dir/config"
   if [ $# -gt 0 ]; then printf '%s\n' "$@" >> "$dir/config"; fi
+  exec 6>&-
 }
 
 MAX_WORKERS=3      # awake, per project
+MAX_ALL_WORKERS=6  # with the sleeping ones, which keep their disks
+MIN_FREE_DISK_GB=120
 MIN_FREE_GB=16     # a worker may use up to 14 GB
 room() {
   local p free awake=0
@@ -219,13 +224,18 @@ room() {
   [ "$free" -ge $MIN_FREE_GB ] || die "only $free GB of memory is free, wait for running work to finish"
 }
 worker() {
-  local area=$1 url=$2 i=1 w
+  local area=$1 url=$2 i=1 w p all=0 free
   load "$area"; [ -z "$WORKER_OF" ] || die "$area is a worker itself"
   [[ "$url" =~ ^https?://[A-Za-z0-9.:-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "bad repository address"
-  exec 7> "/run/orca-projects/$N.workers"; flock 7
+  mkdir -p /run/orca-projects; exec 7> "/run/orca-projects/$N.workers"; flock 7
   room "$area"
+  for p in $(projects); do if [[ "$p" =~ ^$area-w[0-9]+$ ]]; then all=$((all + 1)); fi; done
+  [ $all -lt $MAX_ALL_WORKERS ] || die "$area already has $all workers, remove one that is finished"
+  free=$(df --output=avail -BG /var/lib | tail -1 | tr -dc 0-9)
+  [ "$free" -ge $MIN_FREE_DISK_GB ] || die "only $free GB of disk is free"
   while [ -e "/var/lib/orca-$area-w$i" ]; do i=$((i + 1)); done
   w=$area-w$i
+  [ ${#w} -le 31 ] || die "the name $w is too long"
   new_project "$w" "WORKER_OF=$area" "REPO=$url"
   if ! "$0" worker-setup "$w" 7>&-; then
     systemctl disable --now "orca@$w.service" 2>/dev/null || true
@@ -259,6 +269,7 @@ sleep_worker() {
 wake() {
   need_worker "$1"
   if ! asleep; then echo "$1 is awake"; return 0; fi
+  exec 7> "/run/orca-projects/orca-$WORKER_OF.workers"; flock 7
   room "$WORKER_OF"; rm "$B/asleep"; systemctl enable -q --now "orca@$1.service"; echo "$1 is awake"
 }
 # Everything of a worker is gone after this. Only for one that never worked or that remove() has checked.
@@ -269,16 +280,19 @@ wipe() {
   rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
 }
 remove_worker() {
-  local left
+  local left stamp
   need_worker "$1"; if asleep; then die "wake $1 first, its work has to be checked"; fi
   left=$(docker exec -i "$N" bash -s < "$LIB/unsaved-work") || die "cannot check the work in $1, kept"
   [ "$(tail -1 <<< "$left")" = "all checked" ] || die "cannot check the work in $1, kept"
   [ "$left" = "all checked" ] || die "kept, there is work only here: $(sed '$d' <<< "$left" | paste -sd ';')"
-  # The conversations outlive the worker.
-  install -d -m 700 "$BACKUP_DIR/transcripts"
-  docker exec "$N" sh -c 'cd ~ && mkdir -p .claude/projects .codex/sessions && tar -czf - .claude/projects .codex/sessions' </dev/null \
-    > "$BACKUP_DIR/transcripts/$1-$(date +%Y%m%d%H%M%S).tar.gz"
+  # The conversations are kept for good, everything else for 30 days (backup() deletes it).
+  stamp=$(date +%Y%m%d%H%M%S); install -d -m 700 "$BACKUP_DIR/transcripts" "$BACKUP_DIR/removed"
+  (ulimit -f $((2 * 1024 * 1024)); docker exec "$N" sh -c 'cd ~ && mkdir -p .claude/projects .codex/sessions && tar -czf - .claude/projects .codex/sessions' </dev/null \
+    > "$BACKUP_DIR/transcripts/$1-$stamp.tar.gz")
   systemctl disable -q --now "orca@$1.service"
+  # The check above cannot see everything: files outside a repository, ignored ones, work begun a second ago.
+  # Now nothing runs any more, so this copy has it all.
+  archive "$BACKUP_DIR/removed/$1-$stamp.tar" home tmp || { systemctl enable -q --now "orca@$1.service"; die "$1 could not be archived, kept"; }
   timeout 20 docker exec "orca-$WORKER_OF" orca-ide environment rm --environment "$1" --json </dev/null >/dev/null || echo "$WORKER_OF still lists $1"
   wipe
   echo "$1 removed"
@@ -295,11 +309,18 @@ request() {
   local area=$1 cmd arg p; load "$area"
   read -r -t 10 -n 300 cmd arg || true
   case "$cmd" in
-    new) exec "$0" worker "$area" "$arg" </dev/null ;;
-    list) for p in $(projects); do [[ "$p" =~ ^$area-w[0-9]+$ ]] || continue; load "$p"; printf '%s\t%s\t%s\n' "$p" "$(if asleep; then echo asleep; else echo awake; fi)" "$REPO"; done ;;
-    sleep|wake|remove) [[ "$arg" =~ ^$area-w[0-9]+$ ]] || die "not a worker of this project"; exec "$0" "$cmd" "$arg" </dev/null ;;
+    new) detached worker "$area" "$arg" ;;
+    list) for p in $(projects); do [[ "$p" =~ ^$area-w[0-9]+$ ]] || continue; load "$p"; printf '%s\t%s\t%s\n' "$p" "$(if asleep; then echo asleep; else echo awake; fi)" "$REPO"; done; echo "status: ok" ;;
+    sleep|wake|remove) [[ "$arg" =~ ^$area-w[0-9]+$ ]] || die "not a worker of this project"; detached "$cmd" "$arg" ;;
     *) die "unknown request" ;;
   esac
+}
+# Not a child of the connection: an agent whose shell gives up must not kill the work halfway.
+detached() {
+  local out status=ok
+  out=$(mktemp /run/orca-projects/request.XXXXXX)
+  systemd-run -q --wait --collect -p "StandardOutput=append:$out" -p "StandardError=append:$out" "$0" "$@" </dev/null || status=failed
+  cat "$out"; rm -f "$out"; echo "status: $status"
 }
 
 # A folder with the dispatcher's rules. Only the owner can create a bot, so the app does that part.
@@ -409,20 +430,27 @@ check() {
   done
 }
 
+# --sparse and the size limit (the disk's own 40 GB): a huge empty file must not fill the host.
+archive() {
+  local out=$1 rc=0; shift
+  (ulimit -f $((41 * 1024 * 1024)); exec tar -C "$B/data" --sparse --one-file-system --exclude=node_modules --exclude=.cache --exclude='*.sock' \
+    --warning=no-file-changed -cf "$out.new" "$@") || rc=$?
+  # 1 = a file changed while being read, the archive is fine.
+  if [ $rc -le 1 ]; then mv "$out.new" "$out"; else rm -f "$out.new"; return 1; fi
+}
+
 # Next to devd's data, which the nightly borg job takes offsite. Docker images and volumes are not included.
 backup() {
-  local p rc failed=0
+  local p failed=0
   for p in $(projects); do
     load "$p"
     if asleep && ! mountpoint -q "$B/data"; then continue; fi
     mountpoint -q "$B/data" || { echo "orca-project: $p is not mounted, keeping its previous copy" >&2; failed=1; continue; }
-    install -d -m 700 "$BACKUP_DIR/$p"; cp "$B/config" "$BACKUP_DIR/$p/"; rc=0
-    # --sparse and the size limit (the disk's own 40 GB): a huge empty file must not fill the host.
-    (ulimit -f $((41 * 1024 * 1024)); exec tar -C "$B/data" --sparse --one-file-system --exclude=node_modules --exclude=.cache --exclude='*.sock' \
-      --warning=no-file-changed -cf "$BACKUP_DIR/$p/home.tar.new" home) || rc=$?
-    # 1 = a file changed while being read, the archive is fine.
-    if [ $rc -le 1 ]; then mv "$BACKUP_DIR/$p/home.tar.new" "$BACKUP_DIR/$p/home.tar"; else rm -f "$BACKUP_DIR/$p/home.tar.new"; failed=1; fi
+    install -d -m 700 "$BACKUP_DIR/$p"; cp "$B/config" "$BACKUP_DIR/$p/"
+    archive "$BACKUP_DIR/$p/home.tar" home || failed=1
   done
+  # Copies of removed workers; their conversations stay in transcripts/.
+  if [ -d "$BACKUP_DIR/removed" ]; then find "$BACKUP_DIR/removed" -maxdepth 1 -name '*.tar' -mtime +30 -delete; fi
   [ $failed = 0 ] || notify "backup of an Orca project failed, the previous copy was kept"
   return $failed
 }

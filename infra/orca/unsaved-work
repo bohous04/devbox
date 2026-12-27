@@ -1,5 +1,6 @@
 #!/bin/bash
-# Lists what would be lost with this worker. The last line is "all checked" only when every checkout was read;
+# Lists repositories with work that is only in this worker, to stop a removal the dispatcher did not think through.
+# Files elsewhere are not listed; orca-project archives the whole home before it deletes anything. The last line is "all checked" only when every checkout was read;
 # without it the caller must keep the worker.
 # Everything is in main(), because bash reads this script from stdin and git would eat the rest of it.
 set -euo pipefail
@@ -8,7 +9,7 @@ main() {
   working=$(orca-ide agent list --json | jq '[.result.agents[] | select(.state != "done" and .state != "idle")] | length')
   [ "$working" = 0 ] || echo "an agent is still working"
   # Both the checkouts on disk and those git knows about: either list alone can miss one.
-  list=$(find "$HOME" -xdev \( -name node_modules -o -path "$HOME/.*" \) -prune -o -name .git -print)
+  list=$(find "$HOME" /tmp -xdev \( -name node_modules -o -path "$HOME/.*" \) -prune -o -name .git -print)
   mapfile -t trees < <(
     while IFS= read -r g; do
       [ -n "$g" ] || continue
@@ -20,7 +21,7 @@ main() {
     git -C "$d" fetch -q --all
     # Assigned first: inside [ ] a failing git would look like "nothing found".
     out=$(git -C "$d" status --porcelain); [ -z "$out" ] || echo "$d has uncommitted changes"
-    out=$(git -C "$d" log --oneline -1 HEAD --branches --not --remotes); [ -z "$out" ] || echo "$d has commits that are not pushed"
+    out=$(git -C "$d" log --oneline -1 HEAD --branches --tags --not --remotes); [ -z "$out" ] || echo "$d has commits that are not pushed"
     out=$(git -C "$d" stash list); [ -z "$out" ] || echo "$d has a stash"
   done
   echo "all checked"

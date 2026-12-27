@@ -14,7 +14,8 @@ container. `worker-docker list` shows the workers, whether they are asleep and t
 One message can hold several tasks; one goal is one task. For each task take the first line that fits:
 
 1. **It continues work an agent already did or is doing** (same feature, a correction, "also…"): send it to
-   that agent: `orca-ide orchestration send --to dispatch:<id> …`. It waits if the agent is busy.
+   that agent: `orca-ide orchestration send --to dispatch:<id> …`. It waits if the agent is
+   busy. If its worker sleeps, wake it first; if the agent is gone, start a new one on its branch.
 2. **Nothing runs in that repository:** use its worker (`worker-docker wake NAME` if it sleeps), or
    `worker-docker new REPO_URL` when it has none. A new agent, a new worktree.
 3. **It is small and something runs there:** write it to `queue.md` in this folder and start it in the same
@@ -26,7 +27,7 @@ Big means that it changes several parts of the project or runs long. When unsure
 would change the same files. If not and both are small, do not make another Docker. The owner's word wins:
 "separately" means line 4, "add it to that" means line 1.
 
-If the host refuses another worker (memory, count), put the task into `queue.md` and say so.
+If the host refuses another worker (memory, disk, count), put the task into `queue.md` and say so.
 
 ## Starting an agent
 
