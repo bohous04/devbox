@@ -75,6 +75,7 @@ SKILLS_GLOB=/var/lib/docker/volumes/claude-home/_data/plugins/cache/*/MY-SKILLS/
 BACKUP_DIR=/var/lib/devd/orca-backup
 GH_HOSTS=/root/.config/gh/hosts.yml
 MCP_SERVERS="context7 playwright"
+SHARE_DIR=/srv/orca   # optional, see Shared folder
 EOF
 mkdir -p /etc/systemd/system/devbox-backup.service.d
 printf '[Service]\nExecStartPre=-/usr/local/bin/orca-project backup\n' > /etc/systemd/system/devbox-backup.service.d/orca.conf
@@ -94,6 +95,24 @@ working agent is skipped.
 `login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` from devbox. Agents
 in the project can read those tokens, so leave out servers that control production.
 
+## Shared folder
+
+With `SHARE_DIR` set, the home of every project and worker appears in `SHARE_DIR/NAME`. To open it from a computer, add this to
+`/etc/samba/smb.conf` and run `smbcontrol all reload-config`:
+
+```ini
+[orca]
+   path = /srv/orca
+   read only = no
+   valid users = root
+   force user = USER_WITH_UID_1000
+   force group = GROUP_WITH_GID_1000
+   wide links = no
+```
+
+`force user` keeps new files writable for the agents. Without `wide links` an agent's link cannot lead out of the share.
+Only the tailnet may reach port 445. The homes hold logins, so share them with nobody else.
+
 ## Limits
 
 - Workspaces of one project share Docker; `ws-port` gives each its own ports.
@@ -108,6 +127,7 @@ Remove its workers first (`orca-project list`, `orca-project remove NAME-wN`); t
 ```bash
 systemctl disable --now orca-requests@NAME orca@NAME
 docker network rm orca-NAME; nft delete table inet orca_NAME   # dashes in NAME become underscores
+umount /srv/orca/NAME && rmdir /srv/orca/NAME                  # with SHARE_DIR
 umount /var/lib/orca-NAME/data /var/lib/orca-NAME/docker
 rm -r /var/lib/orca-NAME                                       # deletes the project's work
 f=/etc/devd/orca-projects.json; jq 'del(.["NAME"])' $f > $f.new && mv $f.new $f   # closes the gate and takes back all grants
