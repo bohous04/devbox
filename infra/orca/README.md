@@ -13,6 +13,27 @@ Each project has three containers on a network of its own:
 
 Agents reach the internet but neither the host nor private networks (`isolate()`).
 
+## Dispatcher and workers
+
+`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. A chat
+there (or a bot the owner creates for that project in the app) splits the owner's messages into tasks and
+starts an agent for each. The agents run in **workers**: further Orca servers of the same project, one per
+repository and one more when two big tasks would touch each other's files.
+
+- A worker (`NAME-w1`, …) has its own home, Docker, disks and limits. With its project it shares the network,
+  the gate to production and the agents' logins, so treat a project and its workers as one zone of trust.
+- The logins of Claude and Codex are in `/var/lib/orca-NAME/data/logins`, mounted into the project and its
+  workers. Copies would log each other out, because refresh tokens rotate. A worker uses the accounts that were
+  selected when it started; after switching an account, put it to sleep and wake it.
+- The dispatcher has no access to the host's Docker. `worker-docker new|list|sleep|wake|remove` sends one line
+  to `orca-requests@NAME.service`, which knows only workers of that project. At most 3 are awake and a new one
+  needs 16 GB of free memory.
+- `remove` refuses while a repository in the worker has uncommitted, stashed or unpushed work. Then it stops the
+  worker and archives its home and `/tmp` into `BACKUP_DIR/removed` for 30 days, without `node_modules`, caches and
+  the worker's Docker volumes. Its conversations stay in `BACKUP_DIR/transcripts`.
+- A worker that sleeps keeps its disks. A project can have 6 workers in all, and a new one needs 120 GB of disk
+  that is free even if all existing ones fill up.
+
 ## Production access
 
 The only way to devd is a set of unix sockets of the project's own, mounted read-only from
@@ -43,9 +64,10 @@ devbox sessions (read access to a database, deployments):
 
 ```bash
 install -d /usr/local/lib/orca-project
-cp orca-project orca-rpc.js ws-port coolify-deploy gate-forward guide.md Dockerfile /usr/local/lib/orca-project/
+cp orca-project orca-rpc.js ws-port coolify-deploy gate-forward worker-docker unsaved-work guide.md dispatcher.md Dockerfile /usr/local/lib/orca-project/
 ln -sf /usr/local/lib/orca-project/orca-project /usr/local/bin/orca-project
-cp orca@.service orca-check.service orca-check.timer /etc/systemd/system/
+apt-get install -y socat
+cp orca@.service orca-requests@.service orca-check.service orca-check.timer /etc/systemd/system/
 cat > /etc/orca-projects.env <<EOF
 BIND_IP=$(tailscale ip -4)
 RULES_DIR=/var/lib/docker/volumes/claude-home/_data
@@ -81,8 +103,10 @@ in the project can read those tokens, so leave out servers that control producti
 
 ## Remove a project
 
+Remove its workers first (`orca-project list`, `orca-project remove NAME-wN`); they use its network and logins.
+
 ```bash
-systemctl disable --now orca@NAME
+systemctl disable --now orca-requests@NAME orca@NAME
 docker network rm orca-NAME; nft delete table inet orca_NAME   # dashes in NAME become underscores
 umount /var/lib/orca-NAME/data /var/lib/orca-NAME/docker
 rm -r /var/lib/orca-NAME                                       # deletes the project's work
