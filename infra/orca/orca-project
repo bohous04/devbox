@@ -1,6 +1,6 @@
 #!/bin/bash
 # One isolated Orca per project: own server, own Docker, own network, disks and ports.
-#   orca-project create NAME             disks, config, containers, start on boot
+#   orca-project create NAME [HOME_GB]   disks (40 GB home unless given), config, containers, start on boot
 #   orca-project up NAME                 (re)start; also what the systemd unit runs
 #   orca-project down NAME
 #   orca-project login NAME              copy the GitHub login and MCP servers from devbox
@@ -15,7 +15,7 @@
 #
 # Host settings live in /etc/orca-projects.env (BIND_IP, RULES_DIR, SKILLS_GLOB, BACKUP_DIR,
 # GH_HOSTS, MCP_SERVERS, SHARE_DIR), a project's in
-# /var/lib/orca-NAME/config. See infra/orca/README.md.
+# /var/lib/orca-NAME/config, what its dispatcher is for in /etc/orca-areas. See infra/orca/README.md.
 set -euo pipefail
 
 die() { echo "orca-project: $*" >&2; exit 1; }
@@ -31,12 +31,14 @@ GATE_FILE=/etc/devd/orca-projects.json
 GATE_DIR=/run/devd-orca
 REQUEST_DIR=/run/orca-requests
 DEVD_CONFIG=/etc/devd/config/config.json
+# NAME.repos: the only repositories its dispatcher may open; NAME.md: more rules for it; NAME.git-credentials.
+AREAS=/etc/orca-areas
 
 load() {
   [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "bad project name: $1"
   N=orca-$1; B=/var/lib/$N; H=$B/data/home
   [ -r "$B/config" ] || die "unknown project $1"
-  unset PORT PREVIEW IMAGE DOCKER_IMAGE WORKER_OF REPO; . "$B/config"
+  unset PORT PREVIEW IMAGE DOCKER_IMAGE WORKER_OF REPO; HOME_GB=40; . "$B/config"
   : "${PORT:?}" "${PREVIEW:?}" "${IMAGE:?}" "${DOCKER_IMAGE:?}"
   # A worker shares its project's network, logins and gate to production, never its files or Docker.
   WORKER_OF=${WORKER_OF:-}; AREA=${WORKER_OF:-$1}; LOGINS=/var/lib/orca-$AREA/data/logins
@@ -204,7 +206,9 @@ down() { load "$1"; lock; flock 8; remove "$N-docker" "$N" "$N-net"; }
 
 create() {
   [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ && ! "$1" =~ -(net|docker|w[0-9]+)$ ]] || die "bad project name: $1"
-  new_project "$1"
+  local gb=${2:-40}
+  [[ "$gb" =~ ^[1-9][0-9]{1,2}$ ]] || die "bad size of the home in GB: $gb"
+  new_project "$1" "$gb"
   gate '.[$p] //= {servers: [], apps: []}' "$1" ""
   systemctl enable --now "orca@$1.service" "orca-requests@$1.service"
   load "$1"
@@ -215,25 +219,25 @@ create() {
   echo "Next: docker exec -it $N orca-ide account add --agent claude   (then: orca-ide account select)"
   echo "      docker exec -it $N orca-ide pair"
 }
-# Disks, ports and config. Further arguments are more lines of the config.
+# NAME HOME_GB: disks, ports and config. Further arguments are more lines of the config.
 new_project() {
-  local dir=/var/lib/orca-$1 slot=0 images; shift
+  local dir=/var/lib/orca-$1 gb=$2 slot=0 images; shift 2
   [ ! -e "$dir" ] || die "$dir already exists"
   images=$(cat "$IMAGE_FILE") || die "no image yet, run: orca-project update VERSION SHA256"
   # Two projects must not pick the same ports.
   mkdir -p /run/orca-projects; exec 6> /run/orca-projects/.slots; flock 6
   while grep -qxh "PORT=$((6768 + slot))" /var/lib/orca-*/config 2>/dev/null; do slot=$((slot + 1)); done
   mkdir -p "$dir"
-  truncate -s 40G "$dir/home.img"; mkfs.ext4 -q -m 0 "$dir/home.img"
+  truncate -s "${gb}G" "$dir/home.img"; mkfs.ext4 -q -m 0 "$dir/home.img"
   truncate -s 20G "$dir/docker.img"; mkfs.ext4 -q -m 0 "$dir/docker.img"
-  printf 'PORT=%s\nPREVIEW=%s\n%s\n' $((6768 + slot)) $((46800 + slot * 5)) "$images" > "$dir/config"
+  printf 'PORT=%s\nPREVIEW=%s\nHOME_GB=%s\n%s\n' $((6768 + slot)) $((46800 + slot * 5)) "$gb" "$images" > "$dir/config"
   if [ $# -gt 0 ]; then printf '%s\n' "$@" >> "$dir/config"; fi
   exec 6>&-
 }
 
 MAX_WORKERS=3      # awake, per project
 MAX_ALL_WORKERS=6  # with the sleeping ones, which keep their disks
-MIN_FREE_DISK_GB=120
+SPARE_DISK_GB=60    # must stay free even if a new worker fills its 20 GB of Docker and its home
 MIN_FREE_GB=16     # a worker may use up to 14 GB
 room() {
   local p free awake=0
@@ -243,9 +247,11 @@ room() {
   [ "$free" -ge $MIN_FREE_GB ] || die "only $free GB of memory is free, wait for running work to finish"
 }
 worker() {
-  local area=$1 url=$2 i=1 w p all=0 free
+  local area=$1 url=$2 i=1 w p all=0 free need
   load "$area"; [ -z "$WORKER_OF" ] || die "$area is a worker itself"
   [[ "$url" =~ ^https?://[A-Za-z0-9.:-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "bad repository address"
+  # Case does not matter on GitHub and Gitea, and neither does the ending.
+  [ ! -e "$AREAS/$area.repos" ] && [ ! -L "$AREAS/$area.repos" ] || sed 's/\.git$//' "$AREAS/$area.repos" | grep -qixF -- "${url%.git}" || die "$url does not belong to $area, the owner can add it to $AREAS/$area.repos"
   mkdir -p /run/orca-projects; exec 7> "/run/orca-projects/$N.workers"; flock 7
   room "$area"
   for p in $(projects); do if [[ "$p" =~ ^$area-w[0-9]+$ ]]; then all=$((all + 1)); fi; done
@@ -253,11 +259,12 @@ worker() {
   # Disk images are sparse: what the existing ones may still grow by is not free.
   free=$(($(df --output=avail -B1 /var/lib | tail -1) - $(stat -c '%s %b %B' /var/lib/orca-*/*.img | awk '{n += $1 - $2 * $3} END {printf "%.0f", n}')))
   free=$((free / 1073741824))
-  [ "$free" -ge $MIN_FREE_DISK_GB ] || die "only $free GB of disk is free after what existing projects may still use"
+  need=$((HOME_GB + 20 + SPARE_DISK_GB))
+  [ "$free" -ge $need ] || die "only $free GB of disk is free after what existing projects may still use, $need GB are needed"
   while [ -e "/var/lib/orca-$area-w$i" ]; do i=$((i + 1)); done
   w=$area-w$i
   [ ${#w} -le 31 ] || die "the name $w is too long"
-  new_project "$w" "WORKER_OF=$area" "REPO=$url"
+  new_project "$w" "$HOME_GB" "WORKER_OF=$area" "REPO=$url"
   if ! "$0" worker-setup "$w" 7>&-; then
     systemctl disable --now "orca@$w.service" 2>/dev/null || true
     load "$w"; wipe
@@ -348,8 +355,16 @@ detached() {
 
 # A folder with the dispatcher's rules. Only the owner can create a bot, so the app does that part.
 dispatcher() {
+  local rules
   load "$1"; [ -z "$WORKER_OF" ] || die "$1 is a worker"
-  docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md' < "$LIB/dispatcher.md"
+  # Complete before it replaces the old rules.
+  rules=$(
+    set -e
+    cat "$LIB/dispatcher.md"
+    if [ -e "$AREAS/$1.repos" ]; then printf '\n## Repositories of this area\n\nThe host opens no others. If a task needs another one, tell the owner.\n\n'; sed 's/^/- /' "$AREAS/$1.repos"; fi
+    if [ -e "$AREAS/$1.md" ]; then echo; cat "$AREAS/$1.md"; fi
+  )
+  docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md' <<< "$rules"
   docker exec "$N" orca-ide repo add --path /home/dev/dispatcher --kind folder --json </dev/null >/dev/null
   echo "$1: open a chat in the project \"dispatcher\", or create a bot for that project in the app"
 }
@@ -394,6 +409,11 @@ login() {
       if [ -n "$value" ]; then docker exec "$N" sh -c 'git config --global "$1" >/dev/null || git config --global "$1" "$2"' sh "$key" "$value"; fi
     done
     echo "$1: GitHub login copied"
+  fi
+  # Other git servers, one https://USER:TOKEN@HOST per line. Only this area and its workers get them.
+  if [ -r "$AREAS/$AREA.git-credentials" ]; then
+    docker exec -i "$N" sh -c 'umask 077; cat > ~/.git-credentials && git config --global --replace-all credential.helper store' < "$AREAS/$AREA.git-credentials"
+    echo "$1: git credentials copied"
   fi
   [ -n "${MCP_SERVERS:-}" ] || return 0
   have=$(rpc mcpServers.list <<< '{}')
@@ -455,10 +475,10 @@ check() {
   done
 }
 
-# --sparse and the size limit (the disk's own 40 GB): a huge empty file must not fill the host.
+# --sparse and the size limit (the disk's own size): a huge empty file must not fill the host.
 archive() {
   local out=$1 rc=0; shift
-  (ulimit -f $((41 * 1024 * 1024)); exec tar -C "$B/data" --sparse --one-file-system --exclude=node_modules --exclude=.cache --exclude='*.sock' \
+  (ulimit -f $(((HOME_GB + 1) * 1024 * 1024)); exec tar -C "$B/data" --sparse --one-file-system --exclude=node_modules --exclude=.cache --exclude='*.sock' \
     --warning=no-file-changed -cf "$out.new" "$@") || rc=$?
   # 1 = a file changed while being read, the archive is fine.
   if [ $rc -le 1 ]; then mv "$out.new" "$out"; else rm -f "$out.new"; return 1; fi
@@ -516,7 +536,8 @@ update() {
 
 cmd=${1:-}; shift || true
 case "$cmd" in
-  create|up|down|login|share) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
+  create) [ $# = 1 ] || [ $# = 2 ] || die "usage: orca-project create NAME [HOME_GB]"; create "$@" ;;
+  up|down|login|share) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
   allow|deny) [ $# = 3 ] || die "usage: orca-project $cmd NAME server|app VALUE"; "$cmd" "$@" ;;
   update) [ $# = 2 ] || die "usage: update VERSION SHA256"; update "$@" ;;
   isolate)
