@@ -43,6 +43,7 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.repos` | one repository URL per line; the host opens workers only for these and the dispatcher knows them |
 | `NAME.md` | more rules for its dispatcher |
 | `NAME.git-credentials` | logins to other git servers for this area and its workers, mode 600; per line `http(s)://USER:TOKEN@HOST[:PORT]` with the same scheme as the repository, special characters percent-encoded |
+| `NAME.gitconfig` | `user.name` and `user.email` for commits of this area and its workers; without the file they get root's global ones |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
 and each awake worker after the last; to take access away, revoke the token on its server. Without

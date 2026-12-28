@@ -31,7 +31,8 @@ GATE_FILE=/etc/devd/orca-projects.json
 GATE_DIR=/run/devd-orca
 REQUEST_DIR=/run/orca-requests
 DEVD_CONFIG=/etc/devd/config/config.json
-# NAME.repos: the only repositories its dispatcher may open; NAME.md: more rules for it; NAME.git-credentials.
+# NAME.repos: the only repositories its dispatcher may open; NAME.md: more rules for it; NAME.git-credentials;
+# NAME.gitconfig: user.name and user.email of its commits.
 AREAS=/etc/orca-areas
 
 load() {
@@ -405,6 +406,12 @@ login() {
   if [ -r "${GH_HOSTS:-}" ]; then
     docker exec -i "$N" sh -c 'umask 077; mkdir -p ~/.config/gh && cat > ~/.config/gh/hosts.yml && gh auth setup-git' < "$GH_HOSTS"
     for key in user.name user.email; do
+      # An area with its own file must have both keys in it: commits under a wrong name cannot be taken back.
+      if [ -e "$AREAS/$AREA.gitconfig" ]; then
+        value=$(git config -f "$AREAS/$AREA.gitconfig" "$key") || die "$AREAS/$AREA.gitconfig has no $key"
+        docker exec "$N" git config --global "$key" "$value"
+        continue
+      fi
       value=$(HOME=/root git config --global "$key" || true)
       if [ -n "$value" ]; then docker exec "$N" sh -c 'git config --global "$1" >/dev/null || git config --global "$1" "$2"' sh "$key" "$value"; fi
     done
