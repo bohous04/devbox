@@ -147,6 +147,31 @@ export async function listCoolifyServiceDatabases(inst: CoolifyInstance, doFetch
   return found.flat();
 }
 
+/** What the application printed (its running containers), or its last deployment: the only trace of one that did not start.
+ *  Coolify marks lines of its own commands as hidden; they can carry environment values, so they never leave here. */
+export async function applicationLogs(
+  inst: CoolifyInstance, uuid: string, opts: { lines: number; deployment: boolean }, doFetch: Fetch = (r) => fetch(r),
+): Promise<{ status: string; commit?: string; logs: string }> {
+  const app = encodeURIComponent(uuid);
+  if (!opts.deployment) {
+    const row = await coolifyJson(inst, `/applications/${app}`, doFetch) as Row;
+    const status = str(row?.status) ?? "unknown";
+    // Coolify answers 400 for a container that does not run; the status says so better than an error.
+    if (!status.startsWith("running")) return { status, logs: "" };
+    const body = await coolifyJson(inst, `/applications/${app}/logs?lines=${opts.lines}`, doFetch) as Row;
+    if (typeof body?.logs !== "string") throw new CoolifyError("coolify_invalid_response", "connection", "Coolify: unexpected format of logs.");
+    return { status, logs: body.logs };
+  }
+  const list = await coolifyJson(inst, `/deployments/applications/${app}?skip=0&take=1`, doFetch) as Row;
+  const last = rowsOf(list?.deployments, "deployments")[0];
+  if (!last) return { status: "never deployed", logs: "" };
+  let entries: Row[];
+  try { entries = rowsOf(typeof last.logs === "string" ? JSON.parse(last.logs) : [], "deployment log"); }
+  catch { throw new CoolifyError("coolify_invalid_response", "connection", "Coolify: unexpected format of the deployment log."); }
+  const shown = entries.filter((e) => e.hidden === false && typeof e.output === "string").map((e) => (e.output as string).trimEnd());
+  return { status: str(last.status) ?? "unknown", ...(str(last.commit) ? { commit: str(last.commit) } : {}), logs: shown.join("\n").split("\n").slice(-opts.lines).join("\n") };
+}
+
 export interface DatabaseTarget extends CoolifyDatabase {
   id: string; instance: string; server: string; verified: boolean; matched: boolean; application?: string; applicationName?: string;
 }

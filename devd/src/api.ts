@@ -18,7 +18,7 @@ import type { DbTargets } from "./dbTargets";
 import { createDbRequest, getDbRequest, listDbRequests, serverReady, setDbRequestStatus } from "./dbRequests";
 import { addGrant, grantAccess, reloadCatalog } from "./prodDb";
 import { createDbOnboarding, type OnboardingHost } from "./dbOnboarding";
-import { discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
+import { applicationLogs, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
 import { addDatabase, type Engine } from "./prodDb";
 import { getOperation, listOperations, proposeOperation, setOperationStatus } from "./operationStore";
 import type { Database } from "bun:sqlite";
@@ -172,6 +172,7 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   mysqlProxyHost?: string;
   mysqlProxyReady?: () => boolean;
   discoverDbTargets?: typeof discoverDatabaseTargets;
+  applicationLogs?: typeof applicationLogs;
   prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
   /** OpenRouter API key. Deliberately only `hasKey`, not `getKey`: the HTTP layer sees this
    *  object, and whatever can be read from here sooner or later gets returned to someone in a response. */
@@ -721,6 +722,26 @@ export function createApp(d: ApiDeps): Hono {
     if (!inst) return c.json({ error: "unknown Coolify instance", code: "missing_configuration" }, 404);
     try { return c.json({ databases: await listCoolifyDatabases(inst) }); }
     catch { return c.json({ error: "Coolify database discovery failed; check connectivity and API permissions.", code: "coolify_unavailable" }, 502); }
+  });
+  app.get("/api/coolify/:instance/applications/:uuid/logs", async (c) => {
+    const denied = sessionGate(c); if (denied) return denied;
+    const instance = c.req.param("instance"), uuid = c.req.param("uuid");
+    // Before the vault and the instance, so a refusal does not depend on either.
+    if (orcaCaller(c) !== null && !orcaProject(c)?.logs?.includes(`${instance}/${uuid}`)) {
+      return c.json({ error: "this project may not read the logs of this application; the owner allows it with `orca-project allow` on the host", code: "application_not_allowed" }, 403);
+    }
+    if (!/^[A-Za-z0-9]+$/.test(uuid)) return c.json({ error: "bad application uuid" }, 400);
+    const lines = Number(c.req.query("lines") ?? 200);
+    if (!Number.isInteger(lines) || lines < 1 || lines > 2000) return c.json({ error: "lines must be 1 to 2000" }, 400);
+    const locked = vaultGate(c); if (locked) return locked;
+    const inst = d.coolifyInstances?.()[instance];
+    if (!inst) return c.json({ error: "unknown Coolify instance", code: "missing_configuration" }, 404);
+    const deployment = c.req.query("deployment") === "1";
+    try {
+      const result = await (d.applicationLogs ?? applicationLogs)(inst, uuid, { lines, deployment });
+      logEvent(d.db, c.req.header("x-devbox-session")?.trim() || null, "application_logs_read", { instance, application: uuid, deployment });
+      return c.json(result);
+    } catch (e) { const detail = safeOperationError(e); return c.json({ ...detail, error: detail.message }, 502); }
   });
   // Rechecks read-only prerequisites and continues the same approved plan after a
   // temporary outage/manual 1Password step, even when the dashboard is closed.

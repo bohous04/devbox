@@ -1,0 +1,17 @@
+#!/bin/bash
+# coolify-logs INSTANCE APP_UUID [--lines N]     what the running application printed (200 lines unless you say otherwise)
+# coolify-logs INSTANCE APP_UUID --deployment    the last deployment: its state and log, for an application that did not start
+set -euo pipefail
+usage() { sed -n '2,3s/^# //p' "$0" >&2; exit 2; }
+[ $# -ge 2 ] || usage
+[[ "$1" =~ ^[A-Za-z0-9._-]+$ && "$2" =~ ^[A-Za-z0-9]+$ ]] || usage
+url="$DEVD_URL/api/coolify/$1/applications/$2/logs" lines=200 deployment=0; shift 2
+while [ $# -gt 0 ]; do case "$1" in
+  --lines) lines=${2:?}; shift 2 ;;
+  --deployment) deployment=1; shift ;;
+  *) usage ;;
+esac; done
+r=$(curl -sS -m 60 -G --data-urlencode "lines=$lines" -d "deployment=$deployment" "$url")
+jq -e 'has("logs")' <<< "$r" >/dev/null 2>&1 || { jq -r '.error // .' <<< "$r" >&2; exit 1; }
+jq -r '"status: \(.status)\(if .commit then " (\(.commit))" else "" end)"' <<< "$r" >&2
+jq -r .logs <<< "$r"

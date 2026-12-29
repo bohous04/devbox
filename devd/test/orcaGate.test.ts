@@ -98,7 +98,7 @@ test("every route outside the list is closed, whatever the project claims to be"
   const h = await harness();
   insertSession(h.deps.db, { id: "dev-shop-web", folder: "apps", project: "shop", repo: "web", container: "dev-shop-web", port_base: 40100, status: "running", solo: 0, created_at: 1, last_active_at: 1, important: 0 });
   // The whole route table of the app: a route added later is closed too unless it is listed on purpose.
-  const listed = /^\/api\/(health|op\/ssh-keys|ssh-approvals(\/:id(\/activate)?)?|prod-db\/(catalog|:name\/(url|write)|writes\/:id|requests(\/:id(\/(prepare|resume))?)?)|operations(\/:id)?)$/;
+  const listed = /^\/api\/(health|op\/ssh-keys|ssh-approvals(\/:id(\/activate)?)?|prod-db\/(catalog|:name\/(url|write)|writes\/:id|requests(\/:id(\/(prepare|resume))?)?)|operations(\/:id)?|coolify\/:instance\/applications\/:uuid\/logs)$/;
   let closed = 0;
   for (const { method, path } of h.app.routes) {
     if (method === "ALL" || listed.test(path)) continue;
@@ -424,4 +424,28 @@ test("a failed setup approved for a removed project cannot be resumed by its suc
   expect((await h.alpha("POST", `/api/prod-db/requests/${id}/prepare`, {})).json.state).toBe("rejected");
   expect(await wantBilling(h.alpha)).toBeGreaterThan(id);
   expect(h.access["orca:alpha"]).toBeUndefined();
+});
+
+test("application logs: only the applications on the project's own list, and without asking the owner", async () => {
+  const read: string[] = [];
+  let locked = false;
+  const h = await harness({
+    coolifyInstances: () => ({ acme: { name: "acme", url: "https://coolify.invalid", token: "NEVER_RETURN", headers: {} } }),
+    vault: { isLocked: () => locked } as never,
+    applicationLogs: async (inst, uuid, o) => { read.push(`${inst.name}/${uuid}:${o.lines}:${o.deployment}`); return { status: "running", logs: "hello" }; },
+  });
+  const url = "/api/coolify/acme/applications/app1/logs";
+  // Allowed to deploy is not allowed to read, and a file from before `logs` existed allows no reading.
+  expect((await h.alpha("GET", url)).status).toBe(403);
+  h.save({ alpha: { servers: [], apps: [], logs: ["acme/app1"] }, beta: { servers: [], apps: ["acme/app1"], logs: [] } });
+  expect(await h.alpha("GET", `${url}?lines=5&deployment=1`)).toEqual({ status: 200, json: { status: "running", logs: "hello" } });
+  expect((await h.beta("GET", url)).status).toBe(403);
+  for (const other of ["/api/coolify/acme/applications/app2/logs", "/api/coolify/other/applications/app1/logs", "/api/coolify/acme/applications/app1%2f..%2fapp2/logs", "/api/coolify/acme/databases"]) {
+    expect([other, (await h.alpha("GET", other)).status]).toEqual([other, 403]);
+  }
+  for (const lines of ["0", "2001", "x", "1.5"]) expect((await h.alpha("GET", `${url}?lines=${lines}`)).status).toBe(400);
+  locked = true;
+  expect((await h.alpha("GET", url)).status).toBe(423);
+  expect(read).toEqual(["acme/app1:5:true"]);
+  expect(h.notes).toEqual([]);
 });
