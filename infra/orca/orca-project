@@ -14,7 +14,7 @@
 #   orca-project update VERSION SHA256   new Orca image for all projects; rolls back a project that does not come up
 #
 # Host settings live in /etc/orca-projects.env (BIND_IP, RULES_DIR, SKILLS_GLOB, BACKUP_DIR,
-# GH_HOSTS, MCP_SERVERS, PLUGINS, SHARE_DIR), a project's in
+# GH_HOSTS, MCP_SERVERS, MCP_DIR, PLUGINS, SHARE_DIR), a project's in
 # /var/lib/orca-NAME/config, what its dispatcher is for in /etc/orca-areas. See infra/orca/README.md.
 set -euo pipefail
 
@@ -32,7 +32,7 @@ GATE_DIR=/run/devd-orca
 REQUEST_DIR=/run/orca-requests
 DEVD_CONFIG=/etc/devd/config/config.json
 # NAME.repos: the only repositories its dispatcher may open; NAME.md: more rules for it; NAME.git-credentials;
-# NAME.gitconfig: user.name and user.email of its commits.
+# NAME.gitconfig: user.name and user.email of its commits; NAME.mcp: more MCP servers than MCP_SERVERS.
 AREAS=/etc/orca-areas
 
 load() {
@@ -198,6 +198,11 @@ up() {
   stage_rules
   if [ -n "${PLUGINS:-}" ]; then
     stage_plugins "$1" || { rm -rf "$B/plugins.new"; notify "$1: plugins were not updated" || true; }
+  fi
+  # MCP servers that are a script on the host. Their config names it by path, so it has the same one inside.
+  if [ -n "${MCP_DIR:-}" ]; then
+    if [ -d "$MCP_DIR" ]; then RUN_ARGS+=(-v "$MCP_DIR:$MCP_DIR:ro")
+    else notify "$1: MCP_DIR $MCP_DIR does not exist, its MCP servers will not start" || true; fi
   fi
   [ -n "$WORKER_OF" ] || isolate
   remove "$N-docker" "$N" "$N-net"
@@ -440,7 +445,7 @@ rpc() { timeout 20 docker exec -i "$N" node -e "$(cat "$LIB/orca-rpc.js")" "$1";
 # Subscriptions (Claude, Codex) are not copied: their refresh tokens rotate, so two copies log each other out.
 login() {
   load "$1"
-  local have add key value
+  local have add key value names=${MCP_SERVERS:-}
   if [ -r "${GH_HOSTS:-}" ]; then
     docker exec -i "$N" sh -c 'umask 077; mkdir -p ~/.config/gh && cat > ~/.config/gh/hosts.yml && gh auth setup-git' < "$GH_HOSTS"
     for key in user.name user.email; do
@@ -460,9 +465,11 @@ login() {
     docker exec -i "$N" sh -c 'umask 077; cat > ~/.git-credentials && git config --global --replace-all credential.helper store' < "$AREAS/$AREA.git-credentials"
     echo "$1: git credentials copied"
   fi
-  [ -n "${MCP_SERVERS:-}" ] || return 0
+  [ ! -e "$AREAS/$AREA.mcp" ] || names="$names $(tr -s '[:space:]' ' ' < "$AREAS/$AREA.mcp")"
+  [ -n "${names// }" ] || return 0
+  for key in $names; do jq -e --arg k "$key" '.mcpServers | has($k)' "$RULES_DIR/.claude.json" >/dev/null || echo "$1: $RULES_DIR/.claude.json has no MCP server $key" >&2; done
   have=$(rpc mcpServers.list <<< '{}')
-  add=$(jq -c --arg names "${MCP_SERVERS:-}" --slurpfile have <(printf '%s' "$have") \
+  add=$(jq -c --arg names "$names" --slurpfile have <(printf '%s' "$have") \
     '($names|split(" ")) as $n | ($have[0]|[.. | objects | .name? | strings]) as $h
      | {mcpServers: (.mcpServers | with_entries(select(.key as $k | ($n|index($k)) and ($h|index($k)|not))))}
      # The image has Chromium only; without this the server looks for Google Chrome.

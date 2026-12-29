@@ -44,9 +44,10 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.md` | more rules for its dispatcher |
 | `NAME.git-credentials` | logins to other git servers for this area and its workers, mode 600; per line `http(s)://USER:TOKEN@HOST[:PORT]` with the same scheme as the repository, special characters percent-encoded |
 | `NAME.gitconfig` | `user.name` and `user.email` for commits of this area and its workers; without the file they get root's global ones |
+| `NAME.mcp` | names of MCP servers for this area and its workers, on top of `MCP_SERVERS` |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
-and each awake worker after the last; to take access away, revoke the token on its server. Without
+and each awake worker after changing the others; to take access away, revoke the token on its server. Without
 `NAME.repos` any repository is allowed. For big repositories give the project a bigger home, `orca-project create NAME 150`;
 its workers get the same. The list limits workers, not the GitHub login: that one opens whatever the account can.
 
@@ -96,6 +97,7 @@ SKILLS_GLOB=/etc/orca-rules/skills
 BACKUP_DIR=/var/backups/orca      # must be part of your backup
 GH_HOSTS=/root/.config/gh/hosts.yml
 MCP_SERVERS=                      # names from RULES_DIR/.claude.json, e.g. "context7 playwright"
+MCP_DIR=                          # optional: folder with MCP servers that are scripts, mounted read-only at the same path
 PLUGINS=                          # Claude plugins installed in RULES_DIR/plugins, e.g. "frontend-design@claude-plugins-official"
 SHARE_DIR=/srv/orca               # optional, see Shared folder
 ```
@@ -116,7 +118,7 @@ of state through Pushover (`/etc/devd/watch.env`).
 Rebuilding with `update` also refreshes the agent CLIs, which come from `devbox:latest`. A project with a
 working agent is skipped.
 
-`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` from devbox. Agents
+`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox. Agents
 in the project can read those tokens, so leave out servers that control production.
 
 ## Shared folder
