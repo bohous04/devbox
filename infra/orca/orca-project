@@ -218,7 +218,7 @@ create() {
   login "$1"
   echo "$1 runs on $BIND_IP:$PORT, previews on $PREVIEW-$((PREVIEW + 4))."
   echo "Next: docker exec -it $N orca-ide account add --agent claude   (then: orca-ide account select)"
-  echo "      docker exec -it $N orca-ide pair"
+  echo "      docker exec -it $N orca-ide pair --mobile --address $BIND_IP   (a phone; without --mobile for Orca on a computer)"
 }
 # NAME HOME_GB: disks, ports and config. Further arguments are more lines of the config.
 new_project() {
