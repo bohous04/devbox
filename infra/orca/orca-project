@@ -173,7 +173,8 @@ up() {
   # The -net container owns the network and the ports, so Orca or Docker can restart without cutting
   # the other off. It never starts on its own (--restart no) and the others cannot start without it:
   # nothing runs before isolate() did.
-  docker run -d --name "$N-net" --hostname "$N" --init --network "$net" --label "orca.project=$1" --restart no \
+  # Phones show the host name. Orca makes a new identity when it changes, which ends every pairing.
+  docker run -d --name "$N-net" --hostname "$1" --init --network "$net" --label "orca.project=$1" --restart no \
     --memory 128m --pids-limit 512 --read-only --cap-drop ALL --security-opt no-new-privileges \
     -p "$BIND_IP:$PORT:$PORT" -p "$BIND_IP:$PREVIEW-$((PREVIEW + 4)):3000-3004" -v "$GATE_DIR/$AREA:/run/devd:ro" "$IMAGE" gate-forward >/dev/null
   docker run -d --name "$N-docker" --network "container:$N-net" --label "orca.project=$1" --restart on-failure:3 \
