@@ -31,8 +31,24 @@ repository and one more when two big tasks would touch each other's files.
 - `remove` refuses while a repository in the worker has uncommitted, stashed or unpushed work. Then it stops the
   worker and archives its home and `/tmp` into `BACKUP_DIR/removed` for 30 days, without `node_modules`, caches and
   the worker's Docker volumes. Its conversations stay in `BACKUP_DIR/transcripts`.
-- A worker that sleeps keeps its disks. A project can have 6 workers in all, and a new one needs 120 GB of disk
-  that is free even if all existing ones fill up.
+- A worker that sleeps keeps its disks. A project can have 6 workers in all, and a new one needs 60 GB of disk
+  more than it may use itself (120 GB by default) that is free even if all existing ones fill up.
+
+### Areas
+
+One project per area of work keeps, say, company and personal code apart. `/etc/orca-areas` says what an area is:
+
+| File | Meaning |
+|---|---|
+| `NAME.repos` | one repository URL per line; the host opens workers only for these and the dispatcher knows them |
+| `NAME.md` | more rules for its dispatcher |
+| `NAME.git-credentials` | logins to other git servers for this area and its workers, mode 600; per line `http(s)://USER:TOKEN@HOST[:PORT]` with the same scheme as the repository, special characters percent-encoded |
+| `NAME.gitconfig` | `user.name` and `user.email` for commits of this area and its workers; without the file they get root's global ones |
+
+Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
+and each awake worker after the last; to take access away, revoke the token on its server. Without
+`NAME.repos` any repository is allowed. For big repositories give the project a bigger home, `orca-project create NAME 150`;
+its workers get the same. The list limits workers, not the GitHub login: that one opens whatever the account can.
 
 ## Production access
 
@@ -67,7 +83,7 @@ On a clean Debian 13 with Tailscale up, as root in a checkout of this repository
 ```bash
 infra/orca/install.sh "$(tailscale ip -4)"       # Docker, tools, units, /etc/orca-projects.env, the devbox image
 orca-project update VERSION SHA256               # from the release's orca-server-sha256sums.txt
-orca-project create NAME
+orca-project create NAME [HOME_GB]
 ```
 
 The script can run again, for example after `git pull`: it keeps your settings and restarts nothing. Settings in
@@ -80,6 +96,7 @@ SKILLS_GLOB=/etc/orca-rules/skills
 BACKUP_DIR=/var/backups/orca      # must be part of your backup
 GH_HOSTS=/root/.config/gh/hosts.yml
 MCP_SERVERS=                      # names from RULES_DIR/.claude.json, e.g. "context7 playwright"
+PLUGINS=                          # Claude plugins installed in RULES_DIR/plugins, e.g. "frontend-design@claude-plugins-official"
 SHARE_DIR=/srv/orca               # optional, see Shared folder
 ```
 
@@ -131,10 +148,10 @@ Only the tailnet may reach port 445. The homes hold logins, so share them with n
 
 From `BACKUP_DIR/NAME/home.tar`, on the same or a new server. The logins to Claude and Codex are not in the backup, log in again.
 Several projects: create them in the order of `PORT` in their backed-up `config`, so they get the same ports and paired apps find them.
-Workers cannot be restored this way, remove them before you move to another server.
+Put `/etc/orca-areas` back first: without it a project opens any repository. Workers cannot be restored this way, remove them before you move to another server.
 
 ```bash
-orca-project create NAME                          # skip when the project still exists
+orca-project create NAME HOME_GB                  # from the backed-up config, 40 if missing; skip when the project still exists
 systemctl stop orca-requests@NAME orca@NAME
 mountpoint /var/lib/orca-NAME/data && find /var/lib/orca-NAME/data/home -mindepth 1 -delete   # deletes what is there now
 tar -C /var/lib/orca-NAME/data --numeric-owner -xpf BACKUP_DIR/NAME/home.tar
