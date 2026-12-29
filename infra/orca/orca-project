@@ -91,7 +91,7 @@ stage_rules() {
 }
 # Claude plugins (PLUGINS, as plugin@marketplace) in the version devbox has. Claude reads them from a read-only
 # folder and is told to by a system-wide file, so neither the home nor the settings.json that Orca writes change.
-# lnrt-skills does not belong here: stage_rules copies its skills, and Codex needs them too.
+# A plugin with only skills does not belong here: stage_rules copies those, and Codex needs them too.
 # Sessions can write to the source, so the copy runs in a throwaway container: a link there leads nowhere on the host.
 # Nothing here may keep the project down. When it fails, the project keeps the plugins it had.
 stage_plugins() {
