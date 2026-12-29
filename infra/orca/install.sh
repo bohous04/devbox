@@ -40,6 +40,7 @@ SKILLS_GLOB=/etc/orca-rules/skills
 BACKUP_DIR=/var/backups/orca
 GH_HOSTS=/root/.config/gh/hosts.yml
 MCP_SERVERS=
+MCP_DIR=
 PLUGINS=
 SHARE_DIR=/srv/orca
 ENV
