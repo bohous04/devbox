@@ -606,7 +606,12 @@ case "$cmd" in
   update) [ $# = 2 ] || die "usage: update VERSION SHA256"; update "$@" ;;
   isolate)
     if [ $# = 1 ]; then load "$1"; isolate
-    else for p in $(projects); do load "$p"; if docker network inspect "$N" >/dev/null 2>&1; then isolate; fi; done; fi ;;
+    else
+      # Each on its own: a mistake in one area's files must not leave the others open.
+      failed=0
+      for p in $(projects); do load "$p"; if docker network inspect "$N" >/dev/null 2>&1; then "$0" isolate "$p" || failed=1; fi; done
+      exit $failed
+    fi ;;
   worker) [ $# = 2 ] || die "usage: orca-project worker NAME REPO_URL"; worker "$@" ;;
   worker-setup) worker_setup "$1" ;;
   sleep) sleep_worker "${1:?}" ;;

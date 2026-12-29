@@ -132,12 +132,13 @@ in the project can read those tokens, so leave out servers that control producti
 The `xcode` MCP server of devbox works here too, for an area that has all of this:
 
 1. `/opt/mac-mcp/xcode` on the host: `registration.json` with the Mac's address, `known_hosts` and `catalog.json`
-   (devbox keeps them in `/etc/devd/mac-mcp`, a link will do); `/opt/mac-mcp` in `MCP_DIR`.
+   (with devbox: `ln -s /etc/devd/mac-mcp /opt/mac-mcp`); `/opt/mac-mcp` in `MCP_DIR`.
 2. The Mac in devd's `sshServers` under the same address, and `orca-project allow NAME server MAC`.
 3. `ADDRESS:22` in `/etc/orca-areas/NAME.hosts`, `xcode` in `/etc/orca-areas/NAME.mcp`.
 
 Then restart the project and run `orca-project login NAME`. `mac-sync` copies a repository to the Mac and keeps one
 approved connection open until 30 minutes after its last use. Whoever has it can run anything as that user of the Mac.
+Taking the access away does not end an open connection: also restart the project and its workers.
 
 ## Shared folder
 
