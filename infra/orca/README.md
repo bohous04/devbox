@@ -96,6 +96,7 @@ SKILLS_GLOB=/etc/orca-rules/skills
 BACKUP_DIR=/var/backups/orca      # must be part of your backup
 GH_HOSTS=/root/.config/gh/hosts.yml
 MCP_SERVERS=                      # names from RULES_DIR/.claude.json, e.g. "context7 playwright"
+PLUGINS=                          # Claude plugins installed in RULES_DIR/plugins, e.g. "frontend-design@claude-plugins-official"
 SHARE_DIR=/srv/orca               # optional, see Shared folder
 ```
 

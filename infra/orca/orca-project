@@ -14,7 +14,7 @@
 #   orca-project update VERSION SHA256   new Orca image for all projects; rolls back a project that does not come up
 #
 # Host settings live in /etc/orca-projects.env (BIND_IP, RULES_DIR, SKILLS_GLOB, BACKUP_DIR,
-# GH_HOSTS, MCP_SERVERS, SHARE_DIR), a project's in
+# GH_HOSTS, MCP_SERVERS, PLUGINS, SHARE_DIR), a project's in
 # /var/lib/orca-NAME/config, what its dispatcher is for in /etc/orca-areas. See infra/orca/README.md.
 set -euo pipefail
 
@@ -88,6 +88,31 @@ stage_rules() {
   # Codex reads the same rules from its own places.
   cp "$STAGE/.claude/CLAUDE.md" "$STAGE/.codex/AGENTS.md"; cp -r "$STAGE/.claude/skills" "$STAGE/.agents/skills"
   chmod -R a+rX "$STAGE"
+}
+# Claude plugins (PLUGINS, as plugin@marketplace) in the version devbox has. Claude reads them from a read-only
+# folder and is told to by a system-wide file, so neither the home nor the settings.json that Orca writes change.
+# lnrt-skills does not belong here: stage_rules copies its skills, and Codex needs them too.
+stage_plugins() {
+  local from=$RULES_DIR/plugins to=$B/plugins plugin name market version dir ok=()
+  rm -rf "$to"; mkdir -p "$to/seed"
+  for plugin in ${PLUGINS:-}; do
+    name=${plugin%@*}; market=${plugin#*@}
+    version=$(jq -r --arg p "$plugin" '[.plugins[$p][]? | select(.scope=="user").version][0] // empty' "$from/installed_plugins.json")
+    dir=cache/$market/$name/$version
+    # Sessions can write to this folder. A link in the path must not make root copy something else.
+    if [ -z "$version" ] || [ "$(realpath -e "$from/$dir" 2>/dev/null)" != "$(realpath "$from")/$dir" ] \
+      || [ "$(realpath -e "$from/marketplaces/$market/.claude-plugin" 2>/dev/null)" != "$(realpath "$from")/marketplaces/$market/.claude-plugin" ]; then
+      notify "$1: the plugin $plugin is not installed in devbox"; continue
+    fi
+    mkdir -p "$to/seed/${dir%/*}" "$to/seed/marketplaces/$market"
+    cp -r "$from/$dir" "$to/seed/${dir%/*}/"; rm -rf "$to/seed/$dir/.in_use"
+    cp -r "$from/marketplaces/$market/.claude-plugin" "$to/seed/marketplaces/$market/"
+    ok+=("$plugin")
+  done
+  jq '($ARGS.positional | map(split("@")[1])) as $m | with_entries(select(.key as $k | $m | index($k)))' \
+    "$from/known_marketplaces.json" --args "${ok[@]}" > "$to/seed/known_marketplaces.json"
+  jq -n '{enabledPlugins: ($ARGS.positional | map({(.): true}) | add // {})}' --args "${ok[@]}" > "$to/settings.json"
+  chmod -R a+rX "$to"
 }
 # Unpacked in a throwaway container: the home belongs to the agent, and a symlink planted there must not
 # lead a write from the host anywhere else.
@@ -170,6 +195,10 @@ up() {
   remove "$N-docker" "$N" "$N-net"
   # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
   install_rules || notify "$1: rules and skills were not updated, the project's home is full or damaged"
+  if [ -n "${PLUGINS:-}" ]; then
+    stage_plugins "$1"
+    RUN_ARGS+=(-v "$B/plugins/seed:/opt/claude-plugins:ro" -v "$B/plugins/settings.json:/etc/claude-code/managed-settings.d/orca.json:ro" -e CLAUDE_CODE_PLUGIN_SEED_DIR=/opt/claude-plugins)
+  fi
   # The -net container owns the network and the ports, so Orca or Docker can restart without cutting
   # the other off. It never starts on its own (--restart no) and the others cannot start without it:
   # nothing runs before isolate() did.
