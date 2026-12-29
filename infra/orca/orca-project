@@ -92,27 +92,32 @@ stage_rules() {
 # Claude plugins (PLUGINS, as plugin@marketplace) in the version devbox has. Claude reads them from a read-only
 # folder and is told to by a system-wide file, so neither the home nor the settings.json that Orca writes change.
 # lnrt-skills does not belong here: stage_rules copies its skills, and Codex needs them too.
+# Sessions can write to the source, so the copy runs in a throwaway container: a link there leads nowhere on the host.
+# Nothing here may keep the project down. When it fails, the project keeps the plugins it had.
 stage_plugins() {
-  local from=$RULES_DIR/plugins to=$B/plugins plugin name market version dir ok=()
-  rm -rf "$to"; mkdir -p "$to/seed"
-  for plugin in ${PLUGINS:-}; do
-    name=${plugin%@*}; market=${plugin#*@}
-    version=$(jq -r --arg p "$plugin" '[.plugins[$p][]? | select(.scope=="user").version][0] // empty' "$from/installed_plugins.json")
-    dir=cache/$market/$name/$version
-    # Sessions can write to this folder. A link in the path must not make root copy something else.
-    if [ -z "$version" ] || [ "$(realpath -e "$from/$dir" 2>/dev/null)" != "$(realpath "$from")/$dir" ] \
-      || [ "$(realpath -e "$from/marketplaces/$market/.claude-plugin" 2>/dev/null)" != "$(realpath "$from")/marketplaces/$market/.claude-plugin" ]; then
-      notify "$1: the plugin $plugin is not installed in devbox"; continue
-    fi
-    mkdir -p "$to/seed/${dir%/*}" "$to/seed/marketplaces/$market"
-    cp -r "$from/$dir" "$to/seed/${dir%/*}/"; rm -rf "$to/seed/$dir/.in_use"
-    cp -r "$from/marketplaces/$market/.claude-plugin" "$to/seed/marketplaces/$market/"
-    ok+=("$plugin")
-  done
-  jq '($ARGS.positional | map(split("@")[1])) as $m | with_entries(select(.key as $k | $m | index($k)))' \
-    "$from/known_marketplaces.json" --args "${ok[@]}" > "$to/seed/known_marketplaces.json"
-  jq -n '{enabledPlugins: ($ARGS.positional | map({(.): true}) | add // {})}' --args "${ok[@]}" > "$to/settings.json"
-  chmod -R a+rX "$to"
+  local new=$B/plugins.new missing
+  rm -rf "$new" && install -d -o 1000 -g 1000 "$new" || return 1
+  missing=$(timeout 60 docker run --rm -i --init --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -v "$RULES_DIR:/from:ro" -v "$new:/to" -e "PLUGINS=$PLUGINS" "$IMAGE" bash -s <<'COPY'
+set -eu
+from=/from/plugins; to=/to/seed; ok=(); mkdir -p "$to"
+for plugin in $PLUGINS; do
+  name=${plugin%@*}; market=${plugin#*@}
+  version=$(jq -r --arg p "$plugin" '[.plugins[$p][]? | select(.scope=="user").version][0] // empty' "$from/installed_plugins.json")
+  dir=cache/$market/$name/$version
+  if [ -z "$version" ] || [ ! -d "$from/$dir" ] || [ ! -d "$from/marketplaces/$market/.claude-plugin" ]; then echo "$plugin"; continue; fi
+  mkdir -p "$to/${dir%/*}" "$to/marketplaces/$market"
+  cp -r "$from/$dir" "$to/${dir%/*}/"; rm -rf "$to/$dir/.in_use"
+  [ -e "$to/marketplaces/$market/.claude-plugin" ] || cp -r "$from/marketplaces/$market/.claude-plugin" "$to/marketplaces/$market/"
+  ok+=("$plugin")
+done
+jq '($ARGS.positional | map(split("@")[1])) as $m | with_entries(select(.key as $k | $m | index($k)))' \
+  "$from/known_marketplaces.json" --args "${ok[@]}" > "$to/known_marketplaces.json"
+jq -n '{enabledPlugins: ($ARGS.positional | map({(.): true}) | add // {})}' --args "${ok[@]}" > /to/settings.json
+chmod -R a+rX /to
+COPY
+  ) || return 1
+  [ -z "$missing" ] || notify "$1: plugins not installed in devbox: ${missing//$'\n'/ }" || true
 }
 # Unpacked in a throwaway container: the home belongs to the agent, and a symlink planted there must not
 # lead a write from the host anywhere else.
@@ -191,12 +196,15 @@ up() {
   fi
   STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
   stage_rules
+  if [ -n "${PLUGINS:-}" ]; then
+    stage_plugins "$1" || { rm -rf "$B/plugins.new"; notify "$1: plugins were not updated" || true; }
+  fi
   [ -n "$WORKER_OF" ] || isolate
   remove "$N-docker" "$N" "$N-net"
   # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
   install_rules || notify "$1: rules and skills were not updated, the project's home is full or damaged"
-  if [ -n "${PLUGINS:-}" ]; then
-    stage_plugins "$1"
+  if [ -e "$B/plugins.new/settings.json" ]; then rm -rf "$B/plugins"; mv "$B/plugins.new" "$B/plugins"; fi
+  if [ -n "${PLUGINS:-}" ] && [ -e "$B/plugins/settings.json" ]; then
     RUN_ARGS+=(-v "$B/plugins/seed:/opt/claude-plugins:ro" -v "$B/plugins/settings.json:/etc/claude-code/managed-settings.d/orca.json:ro" -e CLAUDE_CODE_PLUGIN_SEED_DIR=/opt/claude-plugins)
   fi
   # The -net container owns the network and the ports, so Orca or Docker can restart without cutting
@@ -337,7 +345,7 @@ wipe() {
   remove "$N-docker" "$N" "$N-net"
   unshare_files "${N#orca-}"
   for d in data docker; do if mountpoint -q "$B/$d"; then umount "$B/$d"; fi; done
-  rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
+  rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rm -rf "$B/plugins" "$B/plugins.new"; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
 }
 remove_worker() {
   local left stamp
