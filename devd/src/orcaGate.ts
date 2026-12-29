@@ -21,6 +21,8 @@ export interface OrcaProject {
   servers: string[];
   /** Coolify applications the project may ask to deploy, as `<instance>/<application uuid>`. */
   apps: string[];
+  /** Applications whose logs the project may read, in the same form. Reading needs no approval, so it is a list of its own. */
+  logs?: string[];
 }
 
 const NAME = /^[a-z][a-z0-9-]{0,30}$/;
@@ -42,9 +44,9 @@ export function readOrcaProjects(path: string): Map<string, OrcaProject> {
   const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
   return new Map(Object.entries(raw).map(([name, p]) => {
     if (!NAME.test(name)) throw new Error(`${path}: bad project name`);
-    const { servers, apps } = (p ?? {}) as Partial<OrcaProject>;
-    if (!strings(servers) || !strings(apps)) throw new Error(`${path}: ${name} needs the lists "servers" and "apps"`);
-    return [name, { servers, apps }];
+    const { servers, apps, logs = [] } = (p ?? {}) as Partial<OrcaProject>;
+    if (!strings(servers) || !strings(apps) || !strings(logs)) throw new Error(`${path}: ${name} needs the lists "servers" and "apps", and "logs" must be one`);
+    return [name, { servers, apps, logs }];
   }));
 }
 
@@ -70,6 +72,7 @@ const ROUTES: { method: string; re: RegExp }[] = [
   { method: "POST", re: /^\/api\/prod-db\/requests\/[1-9][0-9]*\/(prepare|resume)$/ },
   { method: "POST", re: /^\/api\/operations$/ },
   { method: "GET", re: /^\/api\/operations\/[1-9][0-9]*$/ },
+  { method: "GET", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/applications\/[A-Za-z0-9]+\/logs$/ },
 ];
 const APPROVAL = /^\/api\/ssh-approvals\/([A-Za-z0-9-]+)/;
 const WRITE = /^\/api\/prod-db\/writes\/([0-9]+)$/;

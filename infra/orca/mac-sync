@@ -1,0 +1,54 @@
+#!/bin/bash
+# mac-sync               copies this repository to the build Mac and generates its Xcode project there; prints the folder
+# mac-sync --run CMD     runs a shell command in that folder, without copying first
+# mac-sync --connect     only opens the connection
+# Replaces devbox's script of the same name: here several repositories share one container, and the approved
+# connection stays open (30 minutes after its last use), so one approval covers a whole round of builds and tests.
+set -euo pipefail
+die() { echo "mac-sync: $*" >&2; exit 1; }
+REG=/opt/mac-mcp/xcode/registration.json
+[ -r "$REG" ] || die "this project has no build Mac"
+target=$(jq -r .target "$REG") key=$(jq -r .keyTitle "$REG")
+[[ "$target" =~ ^[A-Za-z0-9_.-]+@[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "bad target in $REG"
+mkdir -p ~/.ssh; chmod 700 ~/.ssh
+ssh=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=${REG%/*}/known_hosts" -o GlobalKnownHostsFile=/dev/null
+  -o ConnectTimeout=15 -o "ControlPath=$HOME/.ssh/mac.sock")
+
+connect() {
+  local log rc=0
+  exec 9> ~/.ssh/mac.lock; flock 9   # two agents at once would ask the owner twice
+  if ! "${ssh[@]}" -O check "$target" 2>/dev/null; then
+    # The connection that stays in the background keeps its stderr open; a caller reading ours would wait for it.
+    log=$(mktemp)
+    rm -f ~/.ssh/mac.sock   # left by a container that was stopped; ssh would not replace it
+    srv "$key" --why "Building and testing an iOS app on the build Mac" "${ssh[@]:1}" -T -o ControlMaster=yes -o ControlPersist=30m \
+      -o ServerAliveInterval=30 "$target" true > "$log" 2>&1 9>&- || rc=$?
+    cat "$log" >&2; rm -f "$log"
+    [ $rc = 0 ] || exit $rc
+    "${ssh[@]}" -O check "$target" 2>/dev/null || die "the connection did not stay open"
+  fi
+  exec 9>&-
+}
+
+if [ "${1:-}" = --connect ]; then connect; exit; fi
+top=$(git rev-parse --show-toplevel 2>/dev/null) || die "run it inside a repository"
+# One folder per worktree, so two of them never build each other's sources.
+name=$(basename "$top" | tr -c 'A-Za-z0-9_.\n' -)
+dir=builds/orca-$(hostname)-$name-$(printf %s "$top" | sha256sum | cut -c1-8)
+if [ "${1:-}" = --run ]; then
+  [ $# = 2 ] || die "usage: mac-sync --run 'COMMAND'"
+  connect
+  exec "${ssh[@]}" "$target" "export PATH=/opt/homebrew/bin:\$PATH; cd $(printf %q "$dir") || { echo 'run mac-sync first' >&2; exit 1; }; $2"
+fi
+ios=${1:-ios}
+[[ "$ios" =~ ^[A-Za-z0-9][A-Za-z0-9_./-]*$ && "$ios" != *..* ]] || die "bad subfolder"
+connect
+"${ssh[@]}" "$target" "mkdir -p $(printf %q "$dir")"
+# A project that xcodegen makes on the Mac is not in the repository, so --delete must leave it alone.
+keep=()
+while IFS= read -r spec; do spec=${spec%project.yml}; keep+=("--exclude=/${spec#"$top"/}*.xcodeproj"); done \
+  < <(find "$top" -maxdepth 4 -name node_modules -prune -o -name project.yml -print)
+rsync -az --delete --exclude=node_modules --exclude=.next --exclude=.git --exclude=DerivedData --exclude='*.xcuserstate' \
+  ${keep[@]+"${keep[@]}"} -e "$(printf '%q ' "${ssh[@]}")" "$top/" "$target:$dir/" >&2
+"${ssh[@]}" "$target" "if [ -f $(printf %q "$dir/$ios/project.yml") ]; then cd $(printf %q "$dir/$ios") && /opt/homebrew/bin/xcodegen generate --quiet; fi" >&2 || die "xcodegen failed"
+"${ssh[@]}" "$target" "cd $(printf %q "$dir") && pwd"

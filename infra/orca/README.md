@@ -44,6 +44,7 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.md` | more rules for its dispatcher |
 | `NAME.git-credentials` | logins to other git servers for this area and its workers, mode 600; per line `http(s)://USER:TOKEN@HOST[:PORT]` with the same scheme as the repository, special characters percent-encoded |
 | `NAME.gitconfig` | `user.name` and `user.email` for commits of this area and its workers; without the file they get root's global ones |
+| `NAME.hosts` | addresses on private networks it and its workers may connect to, `IP:PORT` per line; apply with `orca-project isolate NAME` |
 | `NAME.mcp` | names of MCP servers for this area and its workers, on top of `MCP_SERVERS` |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
@@ -69,9 +70,14 @@ devbox sessions (read access to a database, deployments):
 | `prod-db write` | databases approved for writing | devd runs that exact statement |
 | `coolify-deploy` | applications from `orca-project allow NAME app INSTANCE/UUID` | devd queues the deployment |
 
+`coolify-logs` is the exception: it reads the output or the last deployment of the applications from
+`orca-project allow NAME logs INSTANCE/UUID` without asking. Lines that Coolify marks as hidden are left out.
+Do not add applications that print other people's data.
+
 - An SSH key opens every server that uses it. devd therefore gives a project a key only when all servers in
   devd's config with that key are allowed for it.
-- Servers on private networks and on this host stay unreachable, approved or not: `isolate()` blocks them.
+- Servers on private networks and on this host stay unreachable, approved or not: `isolate()` blocks them, except
+  the addresses in the area's `NAME.hosts`.
 - The lists are in `/etc/devd/orca-projects.json`. A project missing there has no gate; an unreadable file
   closes the gate for all of them.
 - Revoking database access: remove it from devd's access file, then restart devd.
@@ -97,7 +103,7 @@ SKILLS_GLOB=/etc/orca-rules/skills
 BACKUP_DIR=/var/backups/orca      # must be part of your backup
 GH_HOSTS=/root/.config/gh/hosts.yml
 MCP_SERVERS=                      # names from RULES_DIR/.claude.json, e.g. "context7 playwright"
-MCP_DIR=                          # optional: folder with MCP servers that are scripts, mounted read-only at the same path
+MCP_DIR=                          # optional: folders MCP servers need (their scripts), mounted read-only at the same path
 PLUGINS=                          # Claude plugins installed in RULES_DIR/plugins, e.g. "frontend-design@claude-plugins-official"
 SHARE_DIR=/srv/orca               # optional, see Shared folder
 ```
@@ -120,6 +126,19 @@ working agent is skipped.
 
 `login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox. Agents
 in the project can read those tokens, so leave out servers that control production.
+
+## Building iOS apps on a Mac
+
+The `xcode` MCP server of devbox works here too, for an area that has all of this:
+
+1. `/opt/mac-mcp/xcode` on the host: `registration.json` with the Mac's address, `known_hosts` and `catalog.json`
+   (with devbox: `ln -s /etc/devd/mac-mcp /opt/mac-mcp`); `/opt/mac-mcp` in `MCP_DIR`.
+2. The Mac in devd's `sshServers` under the same address, and `orca-project allow NAME server MAC`.
+3. `ADDRESS:22` in `/etc/orca-areas/NAME.hosts`, `xcode` in `/etc/orca-areas/NAME.mcp`.
+
+Then restart the project and run `orca-project login NAME`. `mac-sync` copies a repository to the Mac and keeps one
+approved connection open until 30 minutes after its last use. Whoever has it can run anything as that user of the Mac.
+Taking the access away does not end an open connection: also restart the project and its workers.
 
 ## Shared folder
 

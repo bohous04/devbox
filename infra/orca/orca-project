@@ -5,7 +5,8 @@
 #   orca-project down NAME
 #   orca-project login NAME              copy the GitHub login and MCP servers from devbox
 #   orca-project allow|deny NAME server SERVER          a server from devd's config
-#   orca-project allow|deny NAME app INSTANCE/UUID      a Coolify application
+#   orca-project allow|deny NAME app INSTANCE/UUID      a Coolify application it may ask to deploy
+#   orca-project allow|deny NAME logs INSTANCE/UUID     a Coolify application whose logs it may read, without asking
 #   orca-project dispatcher NAME         rules for a chat or bot that splits the owner's work and starts agents for it
 #   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
 #   orca-project share NAME              the project's files in SHARE_DIR (a network share); `up` does it too
@@ -32,7 +33,8 @@ GATE_DIR=/run/devd-orca
 REQUEST_DIR=/run/orca-requests
 DEVD_CONFIG=/etc/devd/config/config.json
 # NAME.repos: the only repositories its dispatcher may open; NAME.md: more rules for it; NAME.git-credentials;
-# NAME.gitconfig: user.name and user.email of its commits; NAME.mcp: more MCP servers than MCP_SERVERS.
+# NAME.gitconfig: user.name and user.email of its commits; NAME.mcp: more MCP servers than MCP_SERVERS;
+# NAME.hosts: addresses on private networks it may connect to, one IP:PORT per line.
 AREAS=/etc/orca-areas
 
 load() {
@@ -53,9 +55,17 @@ wait_for() { for _ in $(seq 1 "$2"); do "$1" && return 0; sleep 1; done; return 
 
 # Agents may reach the internet, but not this host nor private networks (devd, database proxy, tailnet).
 isolate() {
-  local br t=${N//-/_}
+  local br t=${N//-/_} host hosts=''
+  if [ -e "$AREAS/$AREA.hosts" ]; then
+    while read -r host || [ -n "$host" ]; do
+      [ -n "$host" ] || continue
+      [[ "$host" =~ ^([0-9]{1,3}(\.[0-9]{1,3}){3}):([0-9]{1,5})$ ]] || die "$AREAS/$AREA.hosts: expected IP:PORT, not $host"
+      hosts+="    iifname \"BRIDGE\" ip daddr ${BASH_REMATCH[1]} tcp dport ${BASH_REMATCH[3]} accept"$'\n'
+    done < "$AREAS/$AREA.hosts"
+  fi
   br="br-$(docker network inspect "$N" --format '{{.Id}}' | cut -c1-12)"
   ip link show "$br" >/dev/null
+  hosts=${hosts//BRIDGE/$br}
   # add + delete + define is one transaction: a restart never leaves a moment without the rules.
   nft -f - <<NFT
 add table inet $t
@@ -69,7 +79,7 @@ table inet $t {
   chain forward {
     type filter hook forward priority -5; policy accept;
     iifname "$br" ct state established,related accept
-    iifname "$br" oifname != "$br" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
+$hosts    iifname "$br" oifname != "$br" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
     iifname "$br" oifname != "$br" ip6 daddr { fc00::/7, fe80::/10 } counter drop
   }
 }
@@ -174,7 +184,7 @@ unshare_files() {
 }
 
 up() {
-  local net RUN_ARGS=()
+  local net dir RUN_ARGS=()
   load "$1"; lock; flock 8
   if asleep; then echo "$1 is asleep"; return 0; fi
   net=orca-$AREA
@@ -199,11 +209,11 @@ up() {
   if [ -n "${PLUGINS:-}" ]; then
     stage_plugins "$1" || { rm -rf "$B/plugins.new"; notify "$1: plugins were not updated" || true; }
   fi
-  # MCP servers that are a script on the host. Their config names it by path, so it has the same one inside.
-  if [ -n "${MCP_DIR:-}" ]; then
-    if [ -d "$MCP_DIR" ]; then RUN_ARGS+=(-v "$MCP_DIR:$MCP_DIR:ro")
-    else notify "$1: MCP_DIR $MCP_DIR does not exist, its MCP servers will not start" || true; fi
-  fi
+  # Files that MCP servers need from the host. Their config names them by path, so they have the same one inside.
+  for dir in ${MCP_DIR:-}; do
+    if [ -d "$dir" ]; then RUN_ARGS+=(-v "$dir:$dir:ro")
+    else notify "$1: $dir (MCP_DIR) does not exist, its MCP servers will not start" || true; fi
+  done
   [ -n "$WORKER_OF" ] || isolate
   remove "$N-docker" "$N" "$N-net"
   # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
@@ -429,10 +439,10 @@ change_gate() {
   case "$2" in
     server) list=servers; [[ "$3" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad server name"
       [ "$cmd" = deny ] || jq -e --arg v "$3" 'any(.sshServers[]?; .name==$v)' "$DEVD_CONFIG" >/dev/null || die "devd's config has no server $3" ;;
-    app) list=apps; [[ "$3" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9]+$ ]] || die "expected INSTANCE/UUID" ;;
-    *) die "expected server or app" ;;
+    app|logs) list=${2/app/apps}; [[ "$3" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9]+$ ]] || die "expected INSTANCE/UUID" ;;
+    *) die "expected server, app or logs" ;;
   esac
-  gate ".[\$p] = ({servers: [], apps: []} + (.[\$p] // {})) | .[\$p].$list |= (. $4)" "$1" "$3"
+  gate ".[\$p] = ({servers: [], apps: [], logs: []} + (.[\$p] // {})) | .[\$p].$list |= (. $4)" "$1" "$3"
   jq -c --arg p "$1" '.[$p]' "$GATE_FILE"
   # A key opens every server that uses it, so devd gives it out only when all of them are allowed.
   jq -r --arg p "$1" --slurpfile gate "$GATE_FILE" '.sshServers as $all | $gate[0][$p].servers as $ok
@@ -469,11 +479,13 @@ login() {
   [ -n "${names// }" ] || return 0
   for key in $names; do jq -e --arg k "$key" '.mcpServers | has($k)' "$RULES_DIR/.claude.json" >/dev/null || echo "$1: $RULES_DIR/.claude.json has no MCP server $key" >&2; done
   have=$(rpc mcpServers.list <<< '{}')
-  add=$(jq -c --arg names "$names" --slurpfile have <(printf '%s' "$have") \
+  add=$(jq -c --arg names "$names" --arg session "orca-$AREA" --slurpfile have <(printf '%s' "$have") \
     '($names|split(" ")) as $n | ($have[0]|[.. | objects | .name? | strings]) as $h
      | {mcpServers: (.mcpServers | with_entries(select(.key as $k | ($n|index($k)) and ($h|index($k)|not))))}
      # The image has Chromium only; without this the server looks for Google Chrome.
-     | if .mcpServers.playwright then .mcpServers.playwright.args += ["--browser", "chromium"] else . end' "$RULES_DIR/.claude.json")
+     | if .mcpServers.playwright then .mcpServers.playwright.args += ["--browser", "chromium"] else . end
+     # Codex starts MCP servers with a clean environment, and this one asks devd for the key.
+     | if .mcpServers.xcode then .mcpServers.xcode.env = {DEVD_URL: "http://127.0.0.1:14300", DEVD_SESSION_ID: $session, SRV_AGENT_SOCK: "/run/devd/agent/ssh-agent.sock"} else . end' "$RULES_DIR/.claude.json")
   if [ "$(jq '.mcpServers|length' <<< "$add")" -gt 0 ]; then
     jq -c '{source: tojson}' <<< "$add" | rpc mcpServers.add >/dev/null
     echo "$1: MCP servers added: $(jq -r '.mcpServers|keys|join(", ")' <<< "$add")"
@@ -557,7 +569,7 @@ update() {
   local v=$1 sha=$2 image sidecar state had_docker p failed=0
   [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || die "usage: update VERSION SHA256"
   dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
-  cp "$LIB/Dockerfile" "$LIB/ws-port" "$LIB/coolify-deploy" "$LIB/gate-forward" "$LIB/worker-docker" "$dir/"
+  cp "$LIB/Dockerfile" "$LIB/ws-port" "$LIB/coolify-deploy" "$LIB/gate-forward" "$LIB/worker-docker" "$LIB/coolify-logs" "$LIB/mac-sync" "$LIB/mac-transport.py" "$dir/"
   curl -fsSL -o "$dir/orca-server.tar.gz" "https://github.com/stablyai/orca/releases/download/v$v/orca-server-linux-x64.tar.gz"
   echo "$sha  $dir/orca-server.tar.gz" | sha256sum -c --quiet || die "checksum does not match"
   # The date is in the tag because the agent CLIs come from devbox:latest and change without an Orca release.
@@ -590,11 +602,16 @@ cmd=${1:-}; shift || true
 case "$cmd" in
   create) [ $# = 1 ] || [ $# = 2 ] || die "usage: orca-project create NAME [HOME_GB]"; create "$@" ;;
   up|down|login|share) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
-  allow|deny) [ $# = 3 ] || die "usage: orca-project $cmd NAME server|app VALUE"; "$cmd" "$@" ;;
+  allow|deny) [ $# = 3 ] || die "usage: orca-project $cmd NAME server|app|logs VALUE"; "$cmd" "$@" ;;
   update) [ $# = 2 ] || die "usage: update VERSION SHA256"; update "$@" ;;
   isolate)
     if [ $# = 1 ]; then load "$1"; isolate
-    else for p in $(projects); do load "$p"; if docker network inspect "$N" >/dev/null 2>&1; then isolate; fi; done; fi ;;
+    else
+      # Each on its own: a mistake in one area's files must not leave the others open.
+      failed=0
+      for p in $(projects); do load "$p"; if docker network inspect "$N" >/dev/null 2>&1; then "$0" isolate "$p" || failed=1; fi; done
+      exit $failed
+    fi ;;
   worker) [ $# = 2 ] || die "usage: orca-project worker NAME REPO_URL"; worker "$@" ;;
   worker-setup) worker_setup "$1" ;;
   sleep) sleep_worker "${1:?}" ;;

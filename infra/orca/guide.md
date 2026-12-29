@@ -22,5 +22,13 @@ You run in an isolated container that belongs to one project. Several workspaces
   - Changing data: `prod-db write DB --sql "…"` (`--scope migration` for schema). The owner approves that
     exact statement. To run the same statement again, add a new `--idempotency-key`.
   - Deploying: `coolify-deploy INSTANCE APP_UUID --commit SHA`. The commit stays pinned in Coolify.
+  - Reading what an application printed needs no approval: `coolify-logs INSTANCE APP_UUID`, and with
+    `--deployment` the last deployment, when it did not start. Logs can hold personal data: quote only what you need.
   - "Not allowed for this project" means the owner has to add the server or application on the host.
+- **iOS apps** (only where you have the `xcode` MCP server): it builds and tests on a real Mac. Run `mac-sync` in
+  the repository first: it copies your sources there, generates the Xcode project and prints the folder to use in
+  paths for the MCP. **Run it again after every change**, or you test old code. For what the MCP cannot do there is
+  `mac-sync --run 'COMMAND'`, in that folder. The first connection asks the owner for a key. The Mac is small and
+  shared: one build at a time, shut the simulator down when you are done, touch nothing outside your folder.
+  Uploading to TestFlight or the App Store needs the owner's word in the chat for that very upload.
 - `preview` and `open` from devbox do not work here, nor do private networks.

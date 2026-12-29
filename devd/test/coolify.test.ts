@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { coolifyInstancesFromMcp, listCoolifyDatabases, discoverDatabaseTargets, discoveryBlocksForTarget } from "../src/coolify";
+import { applicationLogs, coolifyInstancesFromMcp, listCoolifyDatabases, discoverDatabaseTargets, discoveryBlocksForTarget } from "../src/coolify";
 
 const mcp = {
   "shop-coolify": { command: "npx", args: ["@masonator/coolify-mcp"], env: { COOLIFY_BASE_URL: "https://coolify.shop.example", COOLIFY_ACCESS_TOKEN: "TOK" } },
@@ -192,4 +192,33 @@ test("an exact Coolify resource UUID matches its database even when the name dif
   expect(result.candidates[0]).toMatchObject({ uuid: db.uuid, matched: true, verified: true });
   const byName = await discoverDatabaseTargets({ ...options, wanted: "warehouse", project: undefined }, fixture([db]));
   expect(byName.candidates[0]!.matched).toBe(false);
+});
+
+const logsOf = (routes: Record<string, unknown>, opts = { lines: 2, deployment: false }) => {
+  const asked: string[] = [];
+  const result = applicationLogs(inst, "app123", opts, async (req) => {
+    const url = new URL(req.url), path = url.pathname.replace("/api/v1", "") + url.search;
+    asked.push(path);
+    if (!(path in routes)) return new Response("no", { status: 404 });
+    return Response.json(routes[path]);
+  });
+  return { result, asked };
+};
+
+test("logs of a running application, and the status instead of an error when it does not run", async () => {
+  const up = logsOf({ "/applications/app123": { status: "running:healthy", secret: "NEVER_RETURN" }, "/applications/app123/logs?lines=2": { logs: "a\nb" } });
+  expect(await up.result).toEqual({ status: "running:healthy", logs: "a\nb" });
+  const down = logsOf({ "/applications/app123": { status: "exited:unhealthy" } });
+  expect(await down.result).toEqual({ status: "exited:unhealthy", logs: "" });
+  expect(down.asked).toEqual(["/applications/app123"]);
+  await expect(logsOf({ "/applications/app123": { status: "running" }, "/applications/app123/logs?lines=2": {} }).result).rejects.toThrow(/format/);
+});
+
+test("the last deployment's log leaves out what Coolify hides, or does not say is visible", async () => {
+  const path = "/deployments/applications/app123?skip=0&take=1";
+  const entries = [{ output: "docker build --build-arg KEY=NEVER_RETURN", hidden: true }, { output: "NEVER_RETURN" }, { output: "one\n", hidden: false }, { output: "two\nthree", hidden: false }];
+  const { result } = logsOf({ [path]: { deployments: [{ status: "failed", commit: "abc", logs: JSON.stringify(entries) }] } }, { lines: 2, deployment: true });
+  expect(await result).toEqual({ status: "failed", commit: "abc", logs: "two\nthree" });
+  expect(await logsOf({ [path]: { deployments: [] } }, { lines: 2, deployment: true }).result).toEqual({ status: "never deployed", logs: "" });
+  await expect(logsOf({ [path]: { deployments: [{ status: "failed", logs: "{" }] } }, { lines: 2, deployment: true }).result).rejects.toThrow(/format/);
 });
