@@ -35,6 +35,7 @@ REQUEST_DIR=/run/orca-requests
 DEVD_CONFIG=/etc/devd/config/config.json
 # NAME.repos: the only repositories its dispatcher may open, HOST/OWNER/* for all of an owner; NAME.md: more rules for it; NAME.git-credentials;
 # NAME.gitconfig: user.name and user.email of its commits; NAME.mcp: more MCP servers than MCP_SERVERS;
+# NAME.closed: neither GH_HOSTS nor MCP_SERVERS, only what the files above give it;
 # NAME.hosts: addresses on private networks it may connect to, one IP:PORT per line.
 AREAS=/etc/orca-areas
 
@@ -498,9 +499,15 @@ rpc() { timeout 20 docker exec -i "$N" node -e "$(cat "$LIB/orca-rpc.js")" "$1";
 # Subscriptions (Claude, Codex) are not copied: their refresh tokens rotate, so two copies log each other out.
 login() {
   load "$1"
-  local have add key value names=${MCP_SERVERS:-}
-  if [ -r "${GH_HOSTS:-}" ]; then
-    docker exec -i "$N" sh -c 'umask 077; mkdir -p ~/.config/gh && cat > ~/.config/gh/hosts.yml && gh auth setup-git' < "$GH_HOSTS"
+  local have add key value names=${MCP_SERVERS:-} hosts=${GH_HOSTS:-}
+  # AREA.closed: nothing the owner uses elsewhere, only what the area's own files give it.
+  if [ -e "$AREAS/$AREA.closed" ]; then hosts='' names=''; fi
+  [ -r "$hosts" ] || hosts=''
+  if [ -n "$hosts" ]; then
+    docker exec -i "$N" sh -c 'umask 077; mkdir -p ~/.config/gh && cat > ~/.config/gh/hosts.yml && gh auth setup-git' < "$hosts"
+    echo "$1: GitHub login copied"
+  fi
+  if [ -n "$hosts" ] || [ -e "$AREAS/$AREA.gitconfig" ]; then
     for key in user.name user.email; do
       # An area with its own file must have both keys in it: commits under a wrong name cannot be taken back.
       if [ -e "$AREAS/$AREA.gitconfig" ]; then
@@ -511,7 +518,6 @@ login() {
       value=$(HOME=/root git config --global "$key" || true)
       if [ -n "$value" ]; then docker exec "$N" sh -c 'git config --global "$1" >/dev/null || git config --global "$1" "$2"' sh "$key" "$value"; fi
     done
-    echo "$1: GitHub login copied"
   fi
   # Other git servers, one https://USER:TOKEN@HOST per line. Only this area and its workers get them.
   if [ -r "$AREAS/$AREA.git-credentials" ]; then

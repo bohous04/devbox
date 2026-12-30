@@ -50,6 +50,7 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.hosts` | addresses on private networks it and its workers may connect to, `IP:PORT` per line; apply with `orca-project isolate NAME` |
 | `NAME.egress` | for an area that reads private data: the fixed address of a gate container in the network `orca-NAME`. TCP 443 goes to the gate, which passes on the TLS names it knows; everything else out is dropped, and the gate also answers DNS, because Docker would resolve names from the host. You run the gate; without it the area reaches nothing. Create the network with a `--subnet` first; apply with `systemctl restart orca@NAME` |
 | `NAME.mcp` | names of MCP servers for this area and its workers, on top of `MCP_SERVERS` |
+| `NAME.closed` | an empty file for an area that must not reach the rest of your work: it gets neither `GH_HOSTS` nor `MCP_SERVERS`. Give it a token for its own repository in `NAME.git-credentials` and set `NAME.gitconfig`. Make it before `orca-project create`, which already copies the logins; what an area has got it keeps |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
 and each awake worker after changing the others; to take access away, revoke the token on its server. Without
@@ -148,7 +149,7 @@ of state through Pushover (`/etc/devd/watch.env`).
 Rebuilding with `update` also refreshes the agent CLIs, which come from `devbox:latest`. A project with a
 working agent is skipped.
 
-`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox. Agents
+`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox, except into an area with `NAME.closed`. Agents
 in the project can read those tokens, so leave out servers that control production.
 
 ## Building iOS apps on a Mac

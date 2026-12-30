@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -70,4 +70,27 @@ test.skipIf(!gnuTar)("the backup leaves out Orca's lock, which would stop a rest
   const files = run.stdout.toString();
   expect(files).toContain("home/.config/orca/kept");
   expect(files).not.toContain("orcad.lock");
+});
+
+test("login gives a closed area only what its own files hold", () => {
+  const dir = join(root, String(made++)), bin = join(dir, "bin"); mkdirSync(bin, { recursive: true });
+  // Notes what would go into the container, with its input.
+  writeFileSync(join(bin, "docker"), `#!/bin/bash\n[ "$2" != -i ] || in=$(cat)\necho "docker $* <$in>" >> "${dir}/log"\n`, { mode: 0o755 });
+  mkdirSync(join(dir, "rules")); writeFileSync(join(dir, "rules/.claude.json"), JSON.stringify({ mcpServers: { tasks: { command: "tasks" }, browser: { command: "browser" } } }));
+  writeFileSync(join(dir, "hosts.yml"), "owner-login");
+  const login = script.match(/^login\(\) \{[\s\S]*?^\}/m)![0];
+  const run = () => {
+    writeFileSync(join(dir, "log"), "");
+    const r = Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo "$*"; exit 3; }; load() { N=orca-lab; AREA=lab; }; rpc() { if [ "$1" = mcpServers.list ]; then echo '{}'; else cat >> "$LOG"; fi; }; ${login}\nlogin lab`],
+      { env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, AREAS: dir, LOG: join(dir, "log"), GH_HOSTS: join(dir, "hosts.yml"), MCP_SERVERS: "tasks", RULES_DIR: join(dir, "rules") } });
+    return { code: r.exitCode, log: readFileSync(join(dir, "log"), "utf8") };
+  };
+  expect(run()).toMatchObject({ code: 0, log: expect.stringMatching(/owner-login[\s\S]*tasks/) });
+  writeFileSync(join(dir, "lab.closed"), "");
+  expect(run()).toEqual({ code: 0, log: "" });
+  writeFileSync(join(dir, "lab.git-credentials"), "https://x:own-token@github.com"); writeFileSync(join(dir, "lab.gitconfig"), "[user]\nname = Lab\nemail = lab@example.com\n"); writeFileSync(join(dir, "lab.mcp"), "browser\n");
+  const { code, log } = run();
+  expect(code).toBe(0);
+  for (const own of ["own-token", "user.name Lab", "lab@example.com", "browser"]) expect(log).toContain(own);
+  for (const other of ["owner-login", "tasks"]) expect(log).not.toContain(other);
 });
