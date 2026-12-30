@@ -67,9 +67,16 @@ export const STORAGE_SHAPE: Shape = { fields: ["uuid", "id", "name", "mount_path
 export const SERVER_RESOURCE_SHAPE: Shape = { fields: ["uuid", "name", "type", "status", ...TIMES] };
 
 export const isRow = (v: unknown): v is Row => !!v && typeof v === "object" && !Array.isArray(v);
-/** Credentials hide in addresses too: `https://user:token@host`, `?token=…`. */
+const TOKEN = /(?<![A-Za-z0-9])(?:gh[a-z]_|github_pat_|glpat-|xox[a-z]-|sk-|AKIA|eyJ)[A-Za-z0-9_.-]{10,}/g;
+/** Long and mixed like a generated key, unlike words joined by dashes. */
+const looksSecret = (part: string): boolean => part.length >= 20 && /^[\w.~%+=-]+$/.test(part)
+  && (/[a-z]/.test(part) && /[A-Z]/.test(part) && /[0-9]/.test(part) || (part.match(/[A-Za-z](?=[0-9])|[0-9](?=[A-Za-z])/g)?.length ?? 0) >= 4);
+/** Credentials hide in addresses too: `https://user:token@host`, `user:token@host/path`, `?token=…`, `/hooks/<token>`. */
 export function safeText(v: string): string {
-  return v.replace(/(:\/\/)\S*@/g, "$1").replace(/(:\/\/[^\s?#]*)[?#]\S*/g, "$1").replace(/^(\/[^\s?#]*)[?#].*$/s, "$1").slice(0, 2000);
+  return v.replace(/(:\/\/)\S*@/g, "$1").replace(/(^|[\s"',;=(])[^\s\/@:"']+:[^\s@]*@(?!sha256:)/g, "$1")
+    .replace(/(:\/\/[^\s?#]*)[?#]\S*/g, "$1").replace(/^(\/[^\s?#]*)[?#].*$/s, "$1").replace(TOKEN, "…")
+    .replace(/(:\/\/[^\s\/]+|(?:^|[\s"',;=(])[\w-]+(?:\.[\w-]+)+(?::\d+)?)(\/[^\s"',;]+)/g, (_, host: string, path: string) => host + path.split("/").map((p) => looksSecret(p) ? "…" : p).join("/"))
+    .slice(0, 2000);
 }
 const scalar = (v: unknown): string | number | boolean | undefined =>
   typeof v === "string" ? safeText(v) : typeof v === "number" || typeof v === "boolean" ? v : undefined;
@@ -124,31 +131,41 @@ export interface FieldDef {
   choices?: string[]; min?: number; max?: number;
   /** Coolify wants the text encoded. */
   base64?: boolean;
-  /** Can run commands or widen access: the approval screen says so. Like every setting it is shown in full. */
-  danger?: boolean;
+  /** The approval screen says so and shows it first. Like every setting it is shown in full. */
+  danger?: Danger;
   /** Key of the address in `urls`: Coolify calls it differently for applications and services. */
   url?: "domain" | "url";
 }
+type Danger = "commands" | "reach";
+const RISK: Record<Danger, string> = { commands: "Can run commands or widen access: ", reach: "Changes which code runs or who can reach it: " };
+/** Everything with such a prefix comes first on the approval screen. */
+export const riskyFirst = (blocks: string[][]): string[] => {
+  const risky = (b: string[]) => Object.values(RISK).some((r) => b[0]!.startsWith(r));
+  return [...blocks.filter(risky), ...blocks.filter((b) => !risky(b))].flat();
+};
 type Fields = Record<string, FieldDef>;
 const bool: FieldDef = { type: "bool" }, line: FieldDef = { type: "line" }, id: FieldDef = { type: "uuid" }, secret: FieldDef = { type: "secret" };
-const risky: FieldDef = { type: "line", danger: true }, riskyBool: FieldDef = { type: "bool", danger: true };
-const encoded: FieldDef = { type: "text", base64: true, danger: true };
+const risky: FieldDef = { type: "line", danger: "commands" }, riskyBool: FieldDef = { type: "bool", danger: "commands" };
+const reach: FieldDef = { type: "line", danger: "reach" }, reachBool: FieldDef = { type: "bool", danger: "reach" };
+const encoded: FieldDef = { type: "text", base64: true, danger: "commands" };
 const int = (min: number, max: number): FieldDef => ({ type: "int", min, max });
 const choice = (...choices: string[]): FieldDef => ({ type: "choice", choices });
 const all = (names: string[], def: FieldDef): Fields => Object.fromEntries(names.map((n) => [n, def]));
 
 const NAMED: Fields = { name: line, description: line };
 const LIMIT_FIELDS: Fields = { ...all(["limits_memory", "limits_memory_swap", "limits_memory_reservation", "limits_cpus", "limits_cpuset"], line), limits_memory_swappiness: int(0, 100), limits_cpu_shares: int(0, 262144) };
-const HEALTH_FIELDS: Fields = { health_check_enabled: bool, health_check_interval: int(1, 86400), health_check_timeout: int(1, 86400), health_check_retries: int(1, 1000), health_check_start_period: int(0, 86400) };
+const marked = (fields: Fields): Fields => Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, { ...f, danger: "reach" }]));
+const HEALTH_FIELDS = marked({ health_check_enabled: bool, health_check_interval: int(1, 86400), health_check_timeout: int(1, 86400), health_check_retries: int(1, 1000), health_check_start_period: int(0, 86400) });
 const APPLICATION: Fields = {
   ...NAMED, ...LIMIT_FIELDS, ...HEALTH_FIELDS,
-  ...all(["git_repository", "git_branch", "git_commit_sha", "ports_exposes", "domains", "docker_registry_image_name", "docker_registry_image_tag", "base_directory", "publish_directory",
-    "health_check_path", "health_check_port", "health_check_host", "dockerfile_location", "dockerfile_target_build", "docker_compose_location", "preview_url_template"], line),
-  build_pack: choice("nixpacks", "railpack", "static", "dockerfile", "dockercompose"), redirect: choice("www", "non-www", "both"),
-  health_check_method: choice("GET", "HEAD", "POST", "OPTIONS"), health_check_scheme: choice("http", "https"), health_check_return_code: int(100, 599),
-  watch_paths: { type: "text" }, docker_compose_domains: { type: "urls", url: "domain" },
+  ports_exposes: line,
+  ...all(["git_repository", "git_branch", "git_commit_sha", "domains", "docker_registry_image_name", "docker_registry_image_tag", "base_directory", "publish_directory",
+    "health_check_path", "health_check_port", "health_check_host", "dockerfile_location", "dockerfile_target_build", "docker_compose_location", "preview_url_template"], reach),
+  redirect: choice("www", "non-www", "both"), watch_paths: { type: "text" },
+  ...marked({ build_pack: choice("nixpacks", "railpack", "static", "dockerfile", "dockercompose"), docker_compose_domains: { type: "urls", url: "domain" }, connect_to_docker_network: bool,
+    health_check_method: choice("GET", "HEAD", "POST", "OPTIONS"), health_check_scheme: choice("http", "https"), health_check_return_code: int(100, 599) }),
   ...all(["is_static", "is_spa", "is_auto_deploy_enabled", "is_force_https_enabled", "is_git_submodules_enabled", "is_git_lfs_enabled", "is_git_shallow_clone_enabled",
-    "use_build_server", "disable_build_cache", "use_build_secrets", "is_gzip_enabled", "is_stripprefix_enabled", "is_consistent_container_name_enabled", "connect_to_docker_network", "instant_deploy"], bool),
+    "use_build_server", "disable_build_cache", "use_build_secrets", "is_gzip_enabled", "is_stripprefix_enabled", "is_consistent_container_name_enabled", "instant_deploy"], bool),
   max_restart_count: int(0, 1000), docker_images_to_keep: int(0, 100), stop_grace_period: int(1, 3600),
   ...all(["install_command", "build_command", "start_command", "pre_deployment_command", "pre_deployment_command_container", "post_deployment_command", "post_deployment_command_container",
     "docker_compose_custom_start_command", "docker_compose_custom_build_command", "custom_docker_run_options", "ports_mappings"], risky),
@@ -157,7 +174,7 @@ const APPLICATION: Fields = {
   ...all(["manual_webhook_secret_github", "manual_webhook_secret_gitlab", "manual_webhook_secret_bitbucket", "manual_webhook_secret_gitea"], secret),
 };
 const SERVICE: Fields = {
-  ...NAMED, connect_to_docker_network: bool, instant_deploy: bool, urls: { type: "urls", url: "url" }, force_domain_override: riskyBool, is_container_label_escape_enabled: riskyBool,
+  ...NAMED, connect_to_docker_network: reachBool, instant_deploy: bool, urls: { type: "urls", url: "url", danger: "reach" }, force_domain_override: riskyBool, is_container_label_escape_enabled: riskyBool,
   docker_compose_raw: encoded,
 };
 const ENGINE_FIELDS: Record<string, Fields> = {
@@ -170,9 +187,9 @@ const ENGINE_FIELDS: Record<string, Fields> = {
   dragonfly: { dragonfly_password: secret },
   clickhouse: { clickhouse_admin_user: line, clickhouse_admin_password: secret },
 };
-const DATABASE: Fields = { ...NAMED, ...LIMIT_FIELDS, image: line, is_public: riskyBool, public_port: { type: "int", min: 1, max: 65535, danger: true }, public_port_timeout: int(0, 86400), instant_deploy: bool };
+const DATABASE: Fields = { ...NAMED, ...LIMIT_FIELDS, image: reach, is_public: riskyBool, public_port: { type: "int", min: 1, max: 65535, danger: "commands" }, public_port_timeout: int(0, 86400), instant_deploy: bool };
 const SERVER: Fields = {
-  ...NAMED, ip: risky, port: { type: "int", min: 1, max: 65535, danger: true }, user: risky, private_key_uuid: { type: "uuid", danger: true }, is_build_server: bool, instant_validate: bool,
+  ...NAMED, ip: risky, port: { type: "int", min: 1, max: 65535, danger: "commands" }, user: risky, private_key_uuid: { type: "uuid", danger: "commands" }, is_build_server: bool, instant_validate: bool,
   proxy_type: choice("traefik", "caddy", "none"),
 };
 const SERVER_LIMITS: Fields = { concurrent_builds: int(1, 100), dynamic_timeout: int(1, 86400), deployment_queue_limit: int(1, 1000), connection_timeout: int(1, 300), wildcard_domain: line };
@@ -180,7 +197,7 @@ const SERVER_LIMITS: Fields = { concurrent_builds: int(1, 100), dynamic_timeout:
 export const UPDATE_FIELDS: Record<"application" | "service" | "database" | "project" | "environment" | "server", Fields> = {
   application: APPLICATION, service: SERVICE,
   database: { ...DATABASE, ...HEALTH_FIELDS, ...Object.assign({}, ...Object.values(ENGINE_FIELDS)) as Fields },
-  project: NAMED, environment: NAMED, server: { ...SERVER, ...SERVER_LIMITS },
+  project: NAMED, environment: { ...NAMED, name: { type: "name" } }, server: { ...SERVER, ...SERVER_LIMITS },
 };
 
 /** Where a new resource goes. devd resolves these to names for the approval screen. */
@@ -195,7 +212,7 @@ export const CREATIONS: Record<string, Creation> = {
   "application/deploy-key": { path: "/applications/private-deploy-key", label: "application from a private repository (deploy key)", fields: { ...PLACEMENT, ...NEW_APPLICATION, private_key_uuid: id }, required: [...PLACED, ...git, "private_key_uuid"] },
   "application/dockerfile": { path: "/applications/dockerfile", label: "application from a Dockerfile", fields: { ...PLACEMENT, ...NEW_APPLICATION }, required: [...PLACED, "dockerfile"] },
   "application/docker-image": { path: "/applications/dockerimage", label: "application from a Docker image", fields: { ...PLACEMENT, ...NEW_APPLICATION }, required: [...PLACED, "docker_registry_image_name", "ports_exposes"] },
-  service: { path: "/services", label: "service", fields: { ...PLACEMENT, ...SERVICE, type: { type: "name" } }, required: PLACED },
+  service: { path: "/services", label: "service", fields: { ...PLACEMENT, ...SERVICE, type: { type: "name", danger: "reach" } }, required: PLACED },
   ...Object.fromEntries(Object.entries(ENGINE_FIELDS).map(([engine, fields]) =>
     [`database/${engine}`, { path: `/databases/${engine}`, label: `${engine} database`, fields: { ...PLACEMENT, ...DATABASE, ...fields }, required: PLACED }])),
   project: { path: "/projects", label: "project", fields: NAMED, required: ["name"] },
@@ -204,7 +221,8 @@ export const CREATIONS: Record<string, Creation> = {
 };
 /** `type` decides which fields fit; Coolify checks the combination. */
 export const STORAGE_FIELDS: Fields = {
-  type: choice("persistent", "file"), resource_uuid: id, name: line, mount_path: risky, fs_path: risky, is_directory: bool, content: { type: "text", danger: true }, is_preview_suffix_enabled: bool,
+  // A volume's name with a slash would be a folder of the host.
+  type: choice("persistent", "file"), resource_uuid: id, name: { type: "name" }, mount_path: risky, fs_path: risky, is_directory: bool, content: { type: "text", danger: "commands" }, is_preview_suffix_enabled: bool,
 };
 
 /** Read only after the owner approved it for this resource. */
@@ -239,7 +257,7 @@ export function checkField(name: string, def: FieldDef, value: unknown): unknown
     case "secret": if (typeof value !== "string" || !SECRET.test(value)) throw bad("must be 1 to 4096 characters on one line"); return value;
     case "line":
       if (typeof value !== "string" || !LINE.test(value)) throw bad("must be one line of plain text, at most 2000 characters; empty clears it");
-      if (/:\/\/[^\s/]*@/.test(value) && name === "git_repository") throw bad("must not contain a login");
+      if (name === "git_repository" && /:\/\/[^\s/]*@|^[^\s/@]+:[^\s@]*@/.test(value)) throw bad("must not contain a login");
       return value;
     case "text": {
       const text = typeof value === "string" ? value.replace(/\r\n/g, "\n") : value;
@@ -263,16 +281,37 @@ export function checkFields(input: unknown, defs: Fields, what: string): Row {
   }));
 }
 
+const LOOKALIKE_LETTERS = "[авекмнорстухѕіјӏԁԛԝһүαβεικνορτυχζημ]";
+/** A word that passes for a Latin one: letters of two alphabets, only look-alikes of another one, or Latin variants
+ *  such as full-width. Accents (Czech and others) are plain Latin and do not count. */
+function deceptive(value: string): boolean {
+  return (value.match(/[\p{L}\p{M}\p{Nl}]+/gu) ?? []).some((word) =>
+    /[\p{L}--[\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]]/v.test(word) && /\p{Script=Latin}/u.test(word)
+    || new RegExp(`^${LOOKALIKE_LETTERS}+$`, "iu").test(word)
+    || /[ıɐ-ʯᴀ-ᶿ]/u.test(word) || [...word].some((ch) => /[A-Za-z]/.test(ch.normalize("NFKC")) && !/[A-Za-z]/.test(ch)));
+}
 /** Text that is not devd's own, on the approval screen: always in quotes, with everything visible that a screen would
  *  hide or merge (line breaks, tabs, repeated or unusual spaces, invisible and direction-changing characters). */
 export function quoted(value: string): string {
+  const warning = deceptive(value) ? " (careful: it has letters of another alphabet that look like Latin ones)" : "";
   return JSON.stringify(value)
     .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}·]|(?! )\p{Zs}/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`)
-    .replace(/(?<=^") +| {2,}| +(?="$)/g, (spaces) => "·".repeat(spaces.length));
+    .replace(/(?<=^") +| {2,}| +(?="$)/g, (spaces) => "·".repeat(spaces.length)) + warning;
 }
+/** Names of variables that make a build, a shell, an interpreter or a loader execute something. Their values are shown
+ *  and stored, so a name that commonly holds a credential (GIT_TOKEN, DOCKER_PASSWORD, LD_SDK_KEY) must not match. */
+const EXECUTES = new RegExp(`^(?:${[
+  "(?:NIXPACKS|RAILPACK|BASH_FUNC)_.*", "(?:.*_)?(?:COMMAND|CMD)", "PATH|ENV|BASH_ENV|SHELL|SHELLOPTS|BASHOPTS|IFS|PS4|ZDOTDIR|EDITOR|VISUAL|PAGER|BROWSER",
+  "LD_(?:PRELOAD|LIBRARY_PATH|AUDIT)|DYLD_.*|GCONV_PATH|OPENSSL_(?:CONF|MODULES|ENGINES)", "GIT_(?:SSH|SSH_VARIANT|EXTERNAL_DIFF|PAGER|EDITOR|SEQUENCE_EDITOR|ASKPASS|EXEC_PATH|TEMPLATE_DIR|CONFIG.*)|SSH_ASKPASS",
+  "(?:NODE|BUN|JAVA_TOOL|_JAVA|JDK_JAVA|ELIXIR_ERL)_OPTIONS|NODE_PATH", "PYTHON(?:STARTUP|PATH|HOME|USERBASE|WARNINGS|BREAKPOINT|EXECUTABLE|PLATLIBDIR)", "PERL5(?:OPT|LIB|DB)|PERLLIB",
+  "RUBY(?:OPT|LIB|SHELL)|BUNDLE_GEMFILE|GEM_(?:HOME|PATH)", "(?:JAVA|MAVEN|GRADLE|SBT|CATALINA|JRE|JVM)_(?:OPTS|ARGS)|CLASSPATH", "PHPRC|PHP_INI_SCAN_DIR", "DOTNET_(?:STARTUP_HOOKS|ADDITIONAL_DEPS)|(?:COR|CORECLR)_.*PROFILER.*",
+  "ERL_.*FLAGS|GOFLAGS|GOTOOLCHAIN|RUSTFLAGS|RUSTC|RUSTC_.*WRAPPER|CARGO_.*(?:RUNNER|LINKER|RUSTC|WRAPPER)|MAKEFLAGS|MAKEFILES|CC|CXX", "LUA_(?:INIT|PATH|CPATH).*|R_(?:PROFILE|ENVIRON)(?:_USER)?",
+  "NPM_CONFIG_(?:SCRIPT_SHELL|SHELL|GIT|USERCONFIG|GLOBALCONFIG|PREFIX|NODE_OPTIONS|IGNORE_SCRIPTS)", "COMPOSE_FILE|DOCKER_HOST",
+].join("|")})$`, "i");
+export const executes = (key: string): boolean => EXECUTES.test(key);
 /** What a setting becomes, in full, as lines of the approval screen. */
 export function describeField(name: string, def: FieldDef, value: unknown, before?: unknown): string[] {
-  const risk = def.danger ? "Can run commands or widen access: " : "";
+  const risk = def.danger ? RISK[def.danger] : "";
   if (def.type === "secret") return [`${risk}Set ${name} to a new secret value (not shown).`];
   if (def.type === "text") {
     const lines = (value as string).split("\n");

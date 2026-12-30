@@ -9,7 +9,7 @@ import type { Database } from "bun:sqlite";
 import { CoolifyError, coolifyJson, rowsOf, type CoolifyInstance } from "./coolify";
 import {
   CONFIG_FIELDS, CREATIONS, CREDENTIAL_FIELDS, ENV_KEY, ENV_SHAPE, SERVER_RESOURCE_SHAPE, SHAPES, STORAGE_FIELDS, STORAGE_SHAPE, UPDATE_FIELDS, UUID,
-  checkField, checkFields, currentValue, describeField, encodeField, invalid, isRow, quoted, rawValue, readable, readableList, safeText, shortList, type Kind, type Row,
+  checkField, checkFields, currentValue, describeField, encodeField, executes, invalid, riskyFirst, isRow, quoted, rawValue, readable, readableList, safeText, shortList, type Kind, type Row,
 } from "./coolifyCatalog";
 import { getOperation, proposeOperation, type OpRow } from "./operationStore";
 
@@ -23,6 +23,8 @@ const fail = (code: string, category: CoolifyError["category"], message: string)
 
 /** Coolify's error text can repeat what was sent, so only the names of refused fields that we sent get out. */
 async function call(inst: CoolifyInstance, path: string, doFetch: Fetch, method = "GET", body?: Row): Promise<unknown> {
+  // An address is normalized on the way: "/projects/x/environments/.." would be another resource.
+  if (path.split("?")[0]!.split("/").slice(1).some((p) => !p || /^(?:\.|%2e){1,2}$/i.test(p))) throw invalid("the resource has no usable uuid or name");
   let refused: string[] = [], status = 0;
   const watch: Fetch = async (req) => {
     const res = await doFetch(req);
@@ -99,12 +101,14 @@ interface Plan {
   /** What must still hold when the request runs; only its digest is kept. */
   guard?: unknown;
   reveal?: Reveal;
+  /** Destroys something; apps can ask for a second confirmation. */
+  irreversible?: boolean;
 }
 type Reveal = { kind: Resource; uuid: string; envs: { uuid: string; name: string }[] } | { kind: Resource; uuid: string; fields: string[] };
 interface Ctx { inst: CoolifyInstance; fetch: Fetch; input: Row }
 type Action = (c: Ctx) => Promise<Plan>;
 
-const nameOf = (row: Row): string => quoted(typeof row.name === "string" && row.name.trim() ? row.name.trim().slice(0, 200) : "(no name)");
+const nameOf = (row: Row): string => quoted(typeof row.name === "string" && row.name.trim() ? safeText(row.name.trim()).slice(0, 200) : "(no name)");
 const text = (v: unknown): string => typeof v === "string" ? v : "";
 const digest = (v: unknown): string => createHash("sha256").update(JSON.stringify(v) ?? "").digest("hex");
 function only(input: Row, names: string[]): void {
@@ -122,6 +126,20 @@ function flag(input: Row, name: string): boolean | undefined {
 
 const FLAGS = ["is_literal", "is_multiline", "is_shown_once"], APP_FLAGS = [...FLAGS, "is_buildtime", "is_runtime"];
 const FLAG_LABEL: Record<string, string> = { is_literal: "literal", is_multiline: "multiline", is_shown_once: "locked", is_buildtime: "at build time", is_runtime: "at run time" };
+/** Which code a deployment of an application runs. Coolify deploys on start and restart too. */
+function source(row: Row): { lines: string[]; guard: unknown } {
+  const lines = (fields: string[]) => fields.filter((f) => text(row[f])).map((f) => `${f}: ${quoted(safeText(text(row[f])))}`);
+  const image = row.build_pack === "dockerimage" || !text(row.git_repository) && !!text(row.docker_registry_image_name);
+  const pinned = /sha256[:-]/.test(text(row.docker_registry_image_name) + text(row.docker_registry_image_tag));
+  const inline = !!text(row.dockerfile), fixed = /^[a-f0-9]{7,64}$/i.test(text(row.git_commit_sha));
+  return {
+    lines: [...inline ? ["Built from the Dockerfile saved in Coolify."] : [],
+      ...image ? [...lines(["docker_registry_image_name", "docker_registry_image_tag"]),  ...pinned ? [] : ["Whatever image has this name and tag at that moment will be deployed."]]
+        : text(row.git_repository) ? [...lines(["git_repository", "git_branch", ...fixed ? ["git_commit_sha"] : []]), ...fixed ? [] : ["No commit is fixed: whatever is newest on the branch at that moment will be deployed."]] : []],
+    guard: digest([...["git_repository", "git_branch", "git_commit_sha", "docker_registry_image_name", "docker_registry_image_tag", "build_pack", "base_directory", "dockerfile", "docker_compose_raw"],
+      ...CONFIG_FIELDS, "dockerfile_location", "dockerfile_target_build", "docker_compose_location"].map((f) => row[f])),
+  };
+}
 const envName = (key: string, preview: boolean) => preview ? `${key} (preview deployments)` : key;
 
 const changeEnv: Action = async ({ inst, fetch, input }) => {
@@ -149,13 +167,17 @@ const changeEnv: Action = async ({ inst, fetch, input }) => {
   const resource = await readOne(inst, kind, input.uuid, fetch), path = `${PATHS[kind]}/${resource.uuid}/envs`;
   const rows = rowsOf(await call(inst, path, fetch), "environment variables");
   const existing = (key: string, preview: boolean) => rows.find((r) => r.key === key && (r.is_preview === true) === preview);
-  const changes: string[] = [], guard: unknown[] = [], steps: Step[] = [];
+  const changes: string[][] = [], guard: unknown[] = [], steps: Step[] = [];
   const data = sets.map(({ row, key, preview, name }) => {
     const old = existing(key, preview);
     // Coolify resets a flag that is not sent, so the current ones go along.
     const sent = Object.fromEntries(flags.flatMap((f) => { const v = row[f] ?? old?.[f]; return typeof v === "boolean" ? [[f, v]] : []; }));
     const shown = flags.filter((f) => typeof row[f] === "boolean" && row[f] !== old?.[f]).map((f) => `${FLAG_LABEL[f]}: ${row[f] ? "yes" : "no"}`);
-    changes.push(`${old ? "Change" : "Add"} ${name}${shown.length ? `, ${shown.join(", ")}` : ""}.`);
+    const head = `${old ? "Change" : "Add"} ${name}${shown.length ? `, ${shown.join(", ")}` : ""}.`;
+    if (executes(key)) {
+      const [first, ...lines] = describeField(name, { type: "text", danger: "commands" }, checkField(name, { type: "text" }, row.value));
+      changes.push([first!, ...lines, head]);
+    } else changes.push([`${head} The value is not shown and devd did not check it.`]);
     guard.push([name, old?.uuid, digest(old?.value)]);
     return { key, value: row.value, ...(kind === "application" ? { is_preview: preview } : {}), ...sent };
   });
@@ -163,13 +185,13 @@ const changeEnv: Action = async ({ inst, fetch, input }) => {
   for (const { key, preview, name } of removes) {
     const old = existing(key, preview);
     if (!old || typeof old.uuid !== "string" || !UUID.test(old.uuid)) throw invalid(`${name} is not set, so it cannot be removed`);
-    changes.push(`Remove ${name}. Its value is lost.`);
+    changes.push([`Remove ${name}. Its value is lost.`]);
     guard.push([name, old.uuid, digest(old.value)]);
     steps.push({ method: "DELETE", path: `${path}/${old.uuid}` });
   }
   return {
-    title: `Change environment variables of ${kind} ${nameOf(resource)}`, resource: resource.uuid as string, steps, guard,
-    changes: [...changes, "New values are not shown here. The change takes effect with the next deployment or restart."],
+    title: `Change environment variables of ${kind} ${nameOf(resource)}`, resource: resource.uuid as string, steps, guard, irreversible: removes.length > 0,
+    changes: [...riskyFirst(changes), "The change takes effect with the next deployment or restart."],
   };
 };
 
@@ -178,16 +200,17 @@ const updateSettings: Action = async ({ inst, fetch, input }) => {
   only(input, ["kind", "uuid", "fields", ...(kind === "environment" ? ["project_uuid"] : [])]);
   const defs = UPDATE_FIELDS[kind], fields = checkFields(input.fields, defs, kind);
   const { row, path, title } = await target({ inst, fetch, input }, kind);
-  const changes: string[] = [];
+  const blocks: string[][] = [];
   for (const [name, value] of Object.entries(fields)) {
-    changes.push(...describeField(name, defs[name]!, value, currentValue(kind, row, name)));
-    if (name === "private_key_uuid") changes.push(await namedKey(inst, fetch, "/security/keys", value, "SSH key"));
+    blocks.push(describeField(name, defs[name]!, value, currentValue(kind, row, name)));
+    if (name === "private_key_uuid") blocks.at(-1)!.push(await namedKey(inst, fetch, "/security/keys", value, "SSH key"));
   }
-  if (fields.instant_deploy === true) changes.push(`Coolify deploys the ${kind} at once.`);
+  const changes = riskyFirst(blocks), deploys = fields.instant_deploy === true;
+  if (deploys) changes.push(`Queue a deployment of the ${kind} at once.`, ...(kind === "application" ? source({ ...row, ...fields }).lines : []));
   return {
     title: `Change settings of ${title}`, resource: text(row.uuid) || undefined, changes,
     steps: [{ method: "PATCH", path, body: Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, encodeField(defs[k]!, v)])) }],
-    guard: Object.keys(fields).map((k) => [k, digest(rawValue(row, k))]),
+    guard: [Object.keys(fields).map((k) => [k, digest(rawValue(row, k))]), deploys ? source(row).guard : null],
   };
 };
 
@@ -202,7 +225,7 @@ async function target({ inst, fetch, input }: Ctx, kind: Resource | "environment
 }
 function environmentOf(project: Row, wanted: unknown): Row {
   const rows = rowsOf(project.environments, "environments");
-  const env = typeof wanted === "string" && wanted ? rows.find((r) => r.uuid === wanted) ?? rows.find((r) => r.name === wanted) : undefined;
+  const env = typeof wanted === "string" && wanted && !/^\.{1,2}$/.test(wanted) ? rows.find((r) => r.uuid === wanted) ?? rows.find((r) => r.name === wanted) : undefined;
   if (!env) throw invalid(`environment: project ${nameOf(project)} has no such environment`);
   return env;
 }
@@ -235,14 +258,15 @@ const create: Action = async ({ inst, fetch, input }) => {
     body.server_uuid = server.uuid;
     places.push(`server ${nameOf(server)}`);
   }
-  const changes = [`Create a new ${label}${places.length ? ` in ${places.join(", ")}` : ""}.`];
+  const blocks: string[][] = [];
   for (const [name, value] of Object.entries(rest)) {
     body[name] = encodeField(defs[name]!, value);
-    changes.push(...describeField(name, defs[name]!, value));
-    if (name === "private_key_uuid") changes.push(await namedKey(inst, fetch, "/security/keys", value, "SSH key"));
-    if (name === "github_app_uuid") changes.push(await namedKey(inst, fetch, "/github-apps", value, "GitHub app"));
+    blocks.push(describeField(name, defs[name]!, value));
+    if (name === "private_key_uuid") blocks.at(-1)!.push(await namedKey(inst, fetch, "/security/keys", value, "SSH key"));
+    if (name === "github_app_uuid") blocks.at(-1)!.push(await namedKey(inst, fetch, "/github-apps", value, "GitHub app"));
   }
-  if (fields.instant_deploy === true) changes.push("Coolify starts it at once.");
+  const changes = [`Create a new ${label}${places.length ? ` in ${places.join(", ")}` : ""}.`, ...riskyFirst(blocks)];
+  if (fields.instant_deploy === true) changes.push(...(kind.startsWith("application/") ? ["Queue a deployment of the application at once.", ...source(fields).lines] : ["Coolify starts it at once."]));
   return { title: `Create ${label}${typeof fields.name === "string" && fields.name ? ` ${quoted(fields.name)}` : ""}`, changes, steps: [{ method: "POST", path: where, body }] };
 };
 
@@ -250,16 +274,16 @@ const lifecycle = (action: "start" | "stop" | "restart" | "deploy"): Action => a
   only(input, ["kind", "uuid", ...(action === "deploy" ? ["force"] : [])]);
   const kind = kindOf(input.kind, action === "deploy" ? ["application", "service"] as const : RUNNING), row = await readOne(inst, kind, input.uuid, fetch);
   const force = action === "deploy" && flag(input, "force") === true;
-  const source = ["git_repository", "git_branch", "git_commit_sha", "docker_registry_image_name", "docker_registry_image_tag"].filter((f) => text(row[f]));
-  const what = {
+  const deploys = kind === "application" && action !== "stop", from = source(row);
+  const what = deploys ? `Queue a deployment of the application${action === "deploy" ? "" : `; that is how Coolify ${action}s one`}${force ? ", built again without the cache" : ""}.` : {
     start: `Start the ${kind}.`, stop: `Stop the ${kind}. It is unavailable until somebody starts it again.`, restart: `Restart the ${kind}. It can be unavailable for a moment.`,
     deploy: `Queue a deployment of the ${kind}${force ? ", built again without the cache" : ""}.`,
   }[action];
   return {
     title: `${action[0]!.toUpperCase()}${action.slice(1)} ${kind} ${nameOf(row)}`, resource: row.uuid as string,
-    changes: [what, ...(action === "deploy" && kind === "application" ? source.map((f) => `${f}: ${quoted(safeText(text(row[f])))}`) : [])],
+    changes: [what, ...(deploys ? from.lines : [])],
     steps: [action === "deploy" ? { method: "POST", path: "/deploy", body: { uuid: row.uuid, ...(force ? { force: true } : {}) } } : { method: "POST", path: `${PATHS[kind]}/${row.uuid}/${action}` }],
-    guard: action === "deploy" ? source.map((f) => [f, digest(row[f])]) : undefined,
+    guard: action === "stop" ? undefined : from.guard,
   };
 };
 
@@ -277,13 +301,13 @@ const cancelDeployment: Action = async ({ inst, fetch, input }) => {
 };
 
 const describeStorage = (s: Storage): string =>
-  `${s.type === "file" ? (s.row.is_directory === true ? "folder" : "file") : "volume"} ${s.type === "file" ? quoted(text(s.row.fs_path)) : nameOf(s.row)}${text(s.row.host_path) ? ` (server folder ${quoted(text(s.row.host_path))})` : ""} mounted at ${quoted(text(s.row.mount_path))}`;
+  `${s.type === "file" ? (s.row.is_directory === true ? "folder" : "file") : "volume"} ${s.type === "file" ? quoted(safeText(text(s.row.fs_path))) : nameOf(s.row)}${text(s.row.host_path) ? ` (server folder ${quoted(text(s.row.host_path))})` : ""} mounted at ${quoted(text(s.row.mount_path))}`;
 
 const changeStorage: Action = async ({ inst, fetch, input }) => {
   only(input, ["kind", "uuid", "change", "storage_uuid", "fields"]);
   const kind = kindOf(input.kind, ["application", "service", "database"] as const), resource = await readOne(inst, kind, input.uuid, fetch);
   const path = `${PATHS[kind]}/${resource.uuid}/storages`, title = `storage of ${kind} ${nameOf(resource)}`;
-  const describe = (fields: Row) => Object.entries(fields).flatMap(([k, v]) => describeField(k, STORAGE_FIELDS[k]!, v));
+  const describe = (fields: Row) => riskyFirst(Object.entries(fields).map(([k, v]) => describeField(k, STORAGE_FIELDS[k]!, v)));
   if (input.change === "add") {
     if (input.storage_uuid !== undefined) throw invalid("storage_uuid: a new storage has none yet");
     const fields = checkFields(input.fields, STORAGE_FIELDS, "storage");
@@ -296,7 +320,7 @@ const changeStorage: Action = async ({ inst, fetch, input }) => {
   if (input.change === "remove") {
     if (input.fields !== undefined) throw invalid("fields: not used when a storage is removed");
     return {
-      title: `Remove ${title}`, resource: resource.uuid as string, steps: [{ method: "DELETE", path: `${path}/${storage.uuid}` }], guard: digest(storage.row),
+      title: `Remove ${title}`, resource: resource.uuid as string, steps: [{ method: "DELETE", path: `${path}/${storage.uuid}` }], guard: digest(storage.row), irreversible: true,
       changes: [`Remove the ${describeStorage(storage)}.`, storage.type === "file" ? "Coolify also deletes it on the server. This cannot be undone." : `The ${kind} loses access to this data. This cannot be undone.`],
     };
   }
@@ -317,11 +341,11 @@ const remove: Action = async ({ inst, fetch, input }) => {
       const inside = rowsOf(await call(inst, `${path}/resources`, fetch), "resources");
       if (inside.length) throw fail("coolify_not_empty", "decision", `The server still has ${inside.length} resources; delete or move them first.`);
       changes.push(`Its address is ${quoted(text(row.ip))}. The machine itself stays as it is, Coolify only stops managing it.`);
-      return { title: `Delete ${title}`, resource, changes, steps: [{ method: "DELETE", path: `${path}?remove_resources_from_server=false` }] };
+      return { title: `Delete ${title}`, resource, changes, irreversible: true, steps: [{ method: "DELETE", path: `${path}?remove_resources_from_server=false` }] };
     }
     if (kind === "project") changes.push(...rowsOf(row.environments ?? [], "environments").map((e) => `Goes with it: environment ${nameOf(e)}.`));
     changes.push(`Coolify refuses this while the ${kind} still has applications, services or databases.`);
-    return { title: `Delete ${title}`, resource, changes, steps: [{ method: "DELETE", path }] };
+    return { title: `Delete ${title}`, resource, changes, irreversible: true, steps: [{ method: "DELETE", path }] };
   }
   only(input, ["kind", "uuid", "delete_volumes"]);
   // Coolify deletes volumes unless told otherwise; here it has to be asked for.
@@ -342,9 +366,13 @@ const remove: Action = async ({ inst, fetch, input }) => {
   const fate = volumes ? "Deletes with all its data" : "Stays on the server but no longer belongs to anything";
   if (storages === null) changes.push(`devd could not read the list of volumes from this version of Coolify. ${volumes ? "All volumes are deleted with their data." : "The volumes stay on the server."}`);
   else if (!storages.length) changes.push("Coolify lists no volumes for it.");
-  else changes.push(...storages.map((s) => s.type === "file" ? `Its configuration folder on the server is deleted; Coolify forgets the ${describeStorage(s)}.` : `${fate}: ${describeStorage(s)}.`));
+  else {
+    const lost = storages.filter((s) => s.type === "persistent").map((s) => `${fate}: ${describeStorage(s)}.`);
+    if (volumes) changes.splice(1, 0, ...lost); else changes.push(...lost);
+    changes.push(...storages.filter((s) => s.type === "file").map((s) => `Its configuration folder on the server is deleted; Coolify forgets the ${describeStorage(s)}.`));
+  }
   return {
-    title: `Delete ${title}`, resource, changes,
+    title: `Delete ${title}`, resource, changes, irreversible: true,
     steps: [{ method: "DELETE", path: `${path}?delete_volumes=${volumes}&delete_configurations=true&delete_connected_networks=true&docker_cleanup=false` }],
   };
 };
@@ -428,7 +456,7 @@ export function createCoolifyRequests(d: CoolifyRequestsDeps) {
     const { action, why, ...input } = body;
     if (typeof action !== "string" || !Object.hasOwn(ACTIONS, action)) throw invalid(`action: must be one of ${Object.keys(ACTIONS).join(", ")}`);
     if (typeof why !== "string" || !why.trim()) throw invalid("why: say in one sentence what this is for; the owner reads it before approving");
-    const reason = checkField("why", { type: "line" }, why.trim()) as string;
+    const reason = (checkField("why", { type: "line" }, why) as string).replace(/\s+/g, " ").trim();
     if (reason.length > 500) throw invalid("why: at most 500 characters");
     const { plan, hash } = await planned(instance(name), action, input);
     sweep();
@@ -438,7 +466,7 @@ export function createCoolifyRequests(d: CoolifyRequestsDeps) {
     if (same) return { row: getOperation(d.db, same[0])!, created: false };
     if (mine.length >= MAX_WAITING) throw fail("coolify_too_many_waiting", "decision", `${MAX_WAITING} requests of this project already wait for the owner.`);
     const id = proposeOperation(d.db, { session, op: PREFIX + action, params: {
-      app: plan.title, instance: name, ...(plan.resource ? { resource: plan.resource } : {}), why: reason,
+      app: plan.title, instance: name, ...(plan.resource ? { resource: plan.resource } : {}), why: quoted(reason), ...(plan.irreversible ? { irreversible: "1" } : {}),
       changes: JSON.stringify([`Requested by Orca project ${session}, on Coolify ${quoted(name)}.`, ...plan.changes]), idempotencyKey: randomUUID(),
     } });
     waiting.set(id, { session, instance: name, action, input, plan: hash, key, expires: now() + REQUEST_TTL_MS });

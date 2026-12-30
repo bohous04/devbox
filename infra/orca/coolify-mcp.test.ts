@@ -47,6 +47,12 @@ test("speaks MCP and offers every action of devd's catalogue", async () => {
   expect(seen.map((s) => s.body.action).sort()).toEqual(Object.keys(ACTIONS).sort());
 }, 30_000);
 
+test("odd input does not end the server, and only a known protocol version is confirmed", async () => {
+  const answers = await talk({ id: 1, method: "initialize", params: { protocolVersion: "1999-01-01" } }, { id: 2, method: "tools/call", params: null }, { id: 3, method: "initialize", params: null }, { id: 4, method: "ping", params: null });
+  expect(answers.map((a) => a.result.protocolVersion)).toEqual(["2025-06-18", undefined, "2025-06-18", undefined]);
+  expect(answers[1].result.isError).toBe(true);
+});
+
 test("a change returns at once with the request's id; status waits only as long as asked", async () => {
   seen.length = 0;
   const change = { instance: "acme", kind: "application", uuid: "app1", set: [{ key: "API_KEY", value: "v" }], why: "New key." };
