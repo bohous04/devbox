@@ -48,6 +48,7 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.git-credentials` | logins to other git servers for this area and its workers, mode 600; per line `http(s)://USER:TOKEN@HOST[:PORT]` with the same scheme as the repository, special characters percent-encoded |
 | `NAME.gitconfig` | `user.name` and `user.email` for commits of this area and its workers; without the file they get root's global ones |
 | `NAME.hosts` | addresses on private networks it and its workers may connect to, `IP:PORT` per line; apply with `orca-project isolate NAME` |
+| `NAME.egress` | for an area that reads private data: the fixed address of a gate container in the network `orca-NAME`. TCP 443 goes to the gate, which passes on the TLS names it knows; everything else out is dropped, and the gate also answers DNS, because Docker would resolve names from the host. You run the gate; without it the area reaches nothing. Create the network with a `--subnet` first; apply with `systemctl restart orca@NAME` |
 | `NAME.mcp` | names of MCP servers for this area and its workers, on top of `MCP_SERVERS` |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project

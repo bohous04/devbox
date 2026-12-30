@@ -55,7 +55,7 @@ wait_for() { for _ in $(seq 1 "$2"); do "$1" && return 0; sleep 1; done; return 
 
 # Agents may reach the internet, but not this host nor private networks (devd, database proxy, tailnet).
 isolate() {
-  local br t=${N//-/_} host hosts=''
+  local br t=${N//-/_} host hosts='' gate nat='' only=''
   if [ -e "$AREAS/$AREA.hosts" ]; then
     while read -r host || [ -n "$host" ]; do
       [ -n "$host" ] || continue
@@ -65,6 +65,16 @@ isolate() {
   fi
   br="br-$(docker network inspect "$N" --format '{{.Id}}' | cut -c1-12)"
   ip link show "$br" >/dev/null
+  # AREA.egress holds the fixed address of a gate in the area's own network that knows which names may be reached.
+  # Everything else out is dropped, so without a working gate the area reaches nothing.
+  if [ -e "$AREAS/$AREA.egress" ]; then
+    gate=$(<"$AREAS/$AREA.egress"); [[ "$gate" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "$AREAS/$AREA.egress: expected an IP"
+    nat="  chain to_gate { type nat hook prerouting priority -110; iifname \"$br\" ip saddr != $gate ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } tcp dport 443 dnat ip to $gate:443; }
+  chain via_host { type nat hook postrouting priority 90; iifname \"$br\" oifname \"$br\" ip daddr $gate tcp dport 443 masquerade; }"
+    only="    iifname \"$br\" oifname != \"$br\" ip saddr != $gate counter drop
+    iifname \"$br\" oifname != \"$br\" tcp dport != 443 counter drop
+    iifname \"$br\" oifname != \"$br\" meta l4proto != tcp counter drop"
+  fi
   hosts=${hosts//BRIDGE/$br}
   # add + delete + define is one transaction: a restart never leaves a moment without the rules.
   nft -f - <<NFT
@@ -81,7 +91,9 @@ table inet $t {
     iifname "$br" ct state established,related accept
 $hosts    iifname "$br" oifname != "$br" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
     iifname "$br" oifname != "$br" ip6 daddr { fc00::/7, fe80::/10 } counter drop
+$only
   }
+$nat
 }
 NFT
 }
@@ -184,7 +196,7 @@ unshare_files() {
 }
 
 up() {
-  local net dir RUN_ARGS=()
+  local net dir RUN_ARGS=() NET_ARGS=()
   load "$1"; lock; flock 8
   if asleep; then echo "$1 is asleep"; return 0; fi
   net=orca-$AREA
@@ -215,6 +227,8 @@ up() {
     else notify "$1: $dir (MCP_DIR) does not exist, its MCP servers will not start" || true; fi
   done
   [ -n "$WORKER_OF" ] || isolate
+  # Docker resolves names from the host, past the rules above, so names could carry data out. The gate answers them instead.
+  [ ! -e "$AREAS/$AREA.egress" ] || NET_ARGS=(--dns "$(<"$AREAS/$AREA.egress")")
   remove "$N-docker" "$N" "$N-net"
   # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
   install_rules || notify "$1: rules and skills were not updated, the project's home is full or damaged"
@@ -228,7 +242,7 @@ up() {
   # Phones show the host name. Orca makes a new identity when it changes, which ends every pairing.
   docker run -d --name "$N-net" --hostname "$1" --init --network "$net" --label "orca.project=$1" --restart no \
     --memory 128m --pids-limit 512 --read-only --cap-drop ALL --security-opt no-new-privileges \
-    -p "$BIND_IP:$PORT:$PORT" -p "$BIND_IP:$PREVIEW-$((PREVIEW + 4)):3000-3004" -v "$GATE_DIR/$AREA:/run/devd:ro" "$IMAGE" gate-forward >/dev/null
+    -p "$BIND_IP:$PORT:$PORT" -p "$BIND_IP:$PREVIEW-$((PREVIEW + 4)):3000-3004" -v "$GATE_DIR/$AREA:/run/devd:ro" "${NET_ARGS[@]}" "$IMAGE" gate-forward >/dev/null
   docker run -d --name "$N-docker" --network "container:$N-net" --label "orca.project=$1" --restart on-failure:3 \
     --memory 12g --memory-swap 12g --cpus 4 --pids-limit 4096 \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
