@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -112,22 +112,26 @@ test("a closed area without a list of repositories opens none", () => {
 
 test("create notes that an area is closed and gives it no gate; up starts it without the owner's tools and with its own rules", () => {
   const dir = join(root, String(made++)); mkdirSync(join(dir, "orca-lab"), { recursive: true });
-  for (const d of ["tools", "bin"]) mkdirSync(join(dir, d));
+  for (const d of ["tools", "backup"]) mkdirSync(join(dir, d));
+  writeFileSync(join(dir, "image"), "IMAGE=i\n");
   const stubs = `die() { echo "DIED $*"; exit 3; }; lock() { :; }; flock() { :; }; asleep() { false; }; mountpoint() { :; }; install() { :; }; share() { :; }; share_logins() { :; }
-    stage_rules() { :; }; stage_plugins() { echo "plugins $PLUGINS"; }; install_rules() { :; }; isolate() { :; }; remove() { :; }; notify() { echo "$*"; }; wait_for() { :; }; systemctl() { :; }; rpc() { cat >/dev/null; }; login() { :; }; mktemp() { echo "$AREAS/stage"; }
-    docker() { echo "docker $*" >&2; }; gate() { echo "gate $*"; }; new_project() { echo "new $*"; shift 2; printf '%s\\n' "$@" > "$AREAS/orca-lab/config"; }
+    stage_rules() { :; }; stage_plugins() { echo "plugins $PLUGINS"; }; install_rules() { :; }; isolate() { :; }; remove() { echo "removed $*"; }; notify() { echo "$*"; }; wait_for() { :; }; systemctl() { :; }; rpc() { cat >/dev/null; }; login() { :; }; mktemp() { echo "$AREAS/stage"; }
+    docker() {
+      echo "docker $*" >&2
+      # The check of the managed folder runs for real, only outside a container and as the user of the test.
+      case "$*" in *"--user 1000:1000"*) local c="\${!#}"; c=\${c//\\/etc\\/claude-code\\/managed-settings.d\\/area.json/$AREAS\\/lab.managed\\/settings.json}; sh -c "\${c//\\/opt\\/orca-area/$AREAS\\/lab.managed}" ;; esac; }; gate() { echo "gate $*"; }; new_project() { echo "new $*"; shift 2; printf '%s\\n' "$@" > "$AREAS/orca-lab/config"; }
     load() { N=orca-lab; AREA=lab; WORKER_OF=\${AS_WORKER:-}; B=$AREAS/orca-lab; H=$B/home; LOGINS=$B/logins; PORT=1; PREVIEW=2; IMAGE=i; DOCKER_IMAGE=d; }; worker_logins() { :; }`.replaceAll("\\$", "$");
   // Without -u: the bash of macOS takes an empty array for an unset one.
   const run = (call: string, env: Record<string, string> = {}) => {
-    const r = Bun.spawnSync(["bash", "-c", `set -eo pipefail; ${stubs}\n${take(dir, "marked", "closed", "up", "create")}\n${call}`],
-      { env: { PATH: process.env.PATH!, AREAS: dir, BIND_IP: "ip", GATE_DIR: join(dir, "gate"), REQUEST_DIR: join(dir, "req"), PLUGINS: "all@owner", MCP_DIR: join(dir, "tools"), ...env } });
+    const r = Bun.spawnSync(["bash", "-c", `set -eo pipefail; ${stubs}\n${take(dir, "marked", "closed", "managed_args", "managed_ok", "up", "create")}\n${call}`],
+      { env: { PATH: process.env.PATH!, AREAS: dir, BIND_IP: "ip", GATE_DIR: join(dir, "gate"), REQUEST_DIR: join(dir, "req"), BACKUP_DIR: join(dir, "backup"), IMAGE_FILE: join(dir, "image"), PLUGINS: "all@owner", MCP_DIR: join(dir, "tools"), ...env } });
     return r.stdout.toString() + r.stderr.toString();
   };
   const open = run("create lab; up lab");
   for (const has of ["gate ", "plugins all@owner", `${dir}/tools:`]) expect(open).toContain(has);
   expect(open).not.toContain("/opt/orca-area");
 
-  writeFileSync(join(dir, "lab.closed"), ""); mkdirSync(join(dir, "lab.managed")); writeFileSync(join(dir, "lab.managed/settings.json"), "{}");
+  writeFileSync(join(dir, "lab.closed"), ""); mkdirSync(join(dir, "lab.managed")); writeFileSync(join(dir, "lab.managed/settings.json"), '{"model":"m"}');
   expect(run("create lab")).toContain("new lab 40 CLOSED=1 MANAGED=1\n");
   expect(run("create lab")).not.toContain("gate ");
   rmSync(join(dir, "lab.closed"));
@@ -142,5 +146,28 @@ test("create notes that an area is closed and gives it no gate; up starts it wit
   expect(run("up lab")).toContain("plugins design@shop");
   rmSync(join(dir, "lab.managed"), { recursive: true });
   const lost = run("up lab");
-  expect(lost).toContain("DIED"); expect(lost).not.toContain("docker run");
+  expect(lost).toContain("DIED"); expect(lost).toContain("removed orca-lab-docker orca-lab"); expect(lost).not.toContain("docker run");
+  // Files that Claude Code would skip. Nothing may start, and what runs is stopped.
+  mkdirSync(join(dir, "lab.managed")); const settings = join(dir, "lab.managed/settings.json"), gate = join(dir, "lab.managed/gate.ts");
+  const cases: [string, string, number, number][] = [["empty", "", 0o644, 0o644], ["blank", "\n", 0o644, 0o644], ["nothing in it", "{}", 0o644, 0o644], ["a list", "[1]", 0o644, 0o644], ["broken", "{", 0o644, 0o644], ["two", '{"a":1}{"b":1}', 0o644, 0o644],
+    ["secret", '{"model":"m"}', 0o000, 0o644], ["gate secret", '{"model":"m"}', 0o644, 0o000], ["fine", '{"model":"m"}', 0o644, 0o644]];
+  for (const [name, text, mode, gateMode] of cases) {
+    if (mode * gateMode === 0 && process.getuid!() === 0) continue; // root reads everything
+    rmSync(settings, { force: true }); rmSync(gate, { force: true });
+    writeFileSync(settings, text); chmodSync(settings, mode); writeFileSync(gate, "x"); chmodSync(gate, gateMode);
+    const out = run("up lab"), fine = name === "fine";
+    expect([name, out.includes("docker run -d"), out.includes("DIED")]).toEqual([name, fine, !fine]);
+  }
+});
+
+test("create on a new server takes the marks from the backup when the areas' files are not back yet", () => {
+  const dir = join(root, String(made++)); for (const d of ["orca-lab", "backup/lab", "bin"]) mkdirSync(join(dir, d), { recursive: true });
+  writeFileSync(join(dir, "image"), "IMAGE=i\n");
+  const run = () => Bun.spawnSync(["bash", "-c", `set -eo pipefail; die() { echo "DIED $*"; exit 3; }; docker() { :; }; systemctl() { :; }; rpc() { cat >/dev/null; }; login() { echo login; }; load() { :; }; gate() { echo gate; }; new_project() { echo "new $*"; }
+    ${take(dir, "marked", "closed", "managed_args", "managed_ok", "create")}\ncreate lab`], { env: { PATH: process.env.PATH!, AREAS: join(dir, "none"), BACKUP_DIR: join(dir, "backup"), IMAGE_FILE: join(dir, "image") } }).stdout.toString();
+  expect(run()).toContain("new lab 40\ngate");
+  writeFileSync(join(dir, "backup/lab/config"), "PORT=1\nCLOSED=1\n");
+  expect(run()).toStartWith("new lab 40 CLOSED=1\nlogin");
+  writeFileSync(join(dir, "backup/lab/config"), "PORT=1\nCLOSED=1\nMANAGED=1\n");
+  expect(run()).toStartWith("DIED"); expect(run()).not.toContain("new ");
 });

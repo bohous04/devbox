@@ -56,6 +56,18 @@ marked() {   # AREA KEY FILE
   [ -e "$AREAS/$1.$3" ] || [ -L "$AREAS/$1.$3" ] || grep -qx "$2=1" "/var/lib/orca-$1/config" 2>/dev/null
 }
 closed() { marked "$1" CLOSED closed; }
+# Claude Code skips a managed file that its user cannot read, and an empty one says nothing: either way it would start
+# without the area's rules. Root can read everything, so the question is asked the way Claude will: mounted, as uid 1000.
+managed_args() { MANAGED_ARGS=(-v "$AREAS/$1.managed:/opt/orca-area:ro" -v "$AREAS/$1.managed/settings.json:/etc/claude-code/managed-settings.d/area.json:ro"); }
+managed_ok() {   # AREA IMAGE
+  local dir=$AREAS/$1.managed MANAGED_ARGS
+  [ -f "$dir/settings.json" ] || die "$dir/settings.json is missing"
+  managed_args "$1"
+  docker run --rm --user 1000:1000 --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${MANAGED_ARGS[@]}" "$2" sh -c '
+    for f in /opt/orca-area/*; do [ -r "$f" ] || exit 1; done
+    jq -es "length == 1 and (.[0] | type == \"object\" and length > 0)" /etc/claude-code/managed-settings.d/area.json >/dev/null' \
+    || die "$dir: uid 1000 cannot read everything in it, or settings.json is not a JSON object with something in it"
+}
 projects() { local c; for c in /var/lib/orca-*/config; do [ -e "$c" ] || continue; c=${c%/config}; echo "${c#/var/lib/orca-}"; done; }
 remove() { local c; for c in "$@"; do if docker container inspect "$c" >/dev/null 2>&1; then docker stop -t 15 "$c" >/dev/null; docker rm "$c" >/dev/null; fi; done; }
 orca_ready() { timeout 10 docker exec "$N" orca-ide status --json </dev/null 2>/dev/null | jq -e '.result.runtime.state=="ready"' >/dev/null 2>&1; }
@@ -205,7 +217,7 @@ unshare_files() {
 }
 
 up() {
-  local net dir RUN_ARGS=() NET_ARGS=()
+  local net dir RUN_ARGS=() NET_ARGS=() MANAGED_ARGS
   load "$1"; lock; flock 8
   if asleep; then echo "$1 is asleep"; return 0; fi
   if closed "$AREA"; then
@@ -213,9 +225,9 @@ up() {
     [ ! -e "$AREAS/$AREA.plugins" ] || PLUGINS=$(tr -s '[:space:]' ' ' < "$AREAS/$AREA.plugins")
   fi
   if marked "$AREA" MANAGED managed; then
-    # Without its rules the area must not run at all.
-    [ -r "$AREAS/$AREA.managed/settings.json" ] || die "$AREAS/$AREA.managed/settings.json is missing"
-    RUN_ARGS+=(-v "$AREAS/$AREA.managed:/opt/orca-area:ro" -v "$AREAS/$AREA.managed/settings.json:/etc/claude-code/managed-settings.d/area.json:ro")
+    # Without its rules the area must not run at all, not even what runs now.
+    ( managed_ok "$AREA" "$IMAGE" ) || { remove "$N-docker" "$N" "$N-net"; exit 1; }
+    managed_args "$AREA"; RUN_ARGS+=("${MANAGED_ARGS[@]}")
   fi
   net=orca-$AREA
   mkdir -p "$B/data" "$B/docker"
@@ -294,11 +306,15 @@ create() {
   [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ && ! "$1" =~ -(net|docker|w[0-9]+)$ ]] || die "bad project name: $1"
   local gb=${2:-40}
   [[ "$gb" =~ ^[1-9][0-9]{1,2}$ ]] || die "bad size of the home in GB: $gb"
-  local marks=()
-  if closed "$1"; then marks+=(CLOSED=1); fi
-  if marked "$1" MANAGED managed; then marks+=(MANAGED=1); fi
+  # On a new server the backup may be there before /etc/orca-areas is.
+  local marks=() old=$BACKUP_DIR/$1/config
+  if closed "$1" || grep -qx CLOSED=1 "$old" 2>/dev/null; then marks+=(CLOSED=1); fi
+  if marked "$1" MANAGED managed || grep -qx MANAGED=1 "$old" 2>/dev/null; then
+    managed_ok "$1" "$(sed -n 's/^IMAGE=//p' "$IMAGE_FILE")"
+    marks+=(MANAGED=1)
+  fi
   new_project "$1" "$gb" ${marks[@]+"${marks[@]}"}
-  closed "$1" || gate '.[$p] //= {servers: [], apps: []}' "$1" ""
+  [[ " ${marks[*]-} " == *" CLOSED=1 "* ]] || gate '.[$p] //= {servers: [], apps: []}' "$1" ""
   systemctl enable --now "orca@$1.service" "orca-requests@$1.service"
   load "$1"
   # Questions from an agent can be answered on the phone only in a structured chat.
