@@ -3,21 +3,22 @@
 # a dead one is reported by the other. WATCH has lines "REASON DETAIL FAILURES KIND TARGET [LIMIT]":
 #   url URL           answers below 400          tcp HOST:PORT     accepts a connection
 #   disk PATH PCT     is filled below PCT        fresh FILE MIN    was changed in the last MIN minutes
-#   gone FILE_GLOB MIN    no such file is older than MIN minutes (a job that never ended)
-# Lines "beat - 1 run COMMAND…" are run every time and tell the other server or a service outside that this one lives.
+# Lines "beat - 1 run COMMAND…" are run every time: to tell the other server or a service outside that this one lives, and
+# for "night-conductor stuck".
 set -euo pipefail
-ETC=${NIGHT_ETC:-/etc/night} S=${NIGHT_STATE:-/var/lib/night}/watch ALARM=${NIGHT_ALARM:-/usr/local/sbin/night-alarm}
+ETC=${NIGHT_ETC:-/etc/night} S=${NIGHT_STATE:-/var/lib/night}/watch RUN=${NIGHT_RUN:-/run/night} ALARM=${NIGHT_ALARM:-/usr/local/sbin/night-alarm}
 CONTROL=${NIGHT_CONTROL:-https://api.pushover.net/}
-mkdir -p "$S"; exec 7> "$S/lock"; flock -n 7 || exit 0
+usable() { mkdir -p "$1" && echo x > "$1/.probe"; }
+usable "$S" 2>/dev/null || { S=$RUN/watch; usable "$S"; }   # a full disk must not silence the alarm about it
+exec 7> "$S/lock"; flock -n 7 || exit 0
 "$ALARM" tick || true
 age() { echo $((($(date +%s) - $(stat -c %Y -- "$1")) / 60)); }
 ok() {
-  local f; case "$1" in
+  case "$1" in
     url) curl -fsSL -m 15 -o /dev/null -- "$2" 2>/dev/null ;;
     tcp) timeout 10 bash -c 'exec 3<>"/dev/tcp/${0%:*}/${0##*:}"' "$2" 2>/dev/null ;;
     disk) [ "$(df --output=pcent -- "$2" | tail -1 | tr -dc 0-9)" -lt "$3" ] ;;
     fresh) [ -e "$2" ] && [ "$(age "$2")" -le "$3" ] ;;
-    gone) while read -r f; do [ "$(age "$f")" -le "$3" ] || return 1; done < <(compgen -G "$2" || true) ;;
     *) echo "night-watch: unknown kind $1" >&2; return 1 ;;
   esac
 }
@@ -26,7 +27,7 @@ online=no; if curl -sS -m 15 -o /dev/null "$CONTROL" 2>/dev/null; then online=ye
 while read -r reason detail need kind target limit <&3; do
   [[ -n "$reason" && "$reason" != \#* ]] || continue
   if [ "$reason" = beat ]; then timeout 30 bash -c "$target $limit" < /dev/null > /dev/null 2>&1 || echo "beat failed"; continue; fi
-  case $kind in disk|gone) ;; *) [ $online = yes ] || continue ;; esac
+  case $kind in disk) ;; *) [ $online = yes ] || continue ;; esac
   c=$S/$reason.$detail n=0
   if ok "$kind" "$target" "$limit"; then
     [ ! -e "$c" ] || { "$ALARM" clear "$reason" "$detail" && rm "$c"; } || true

@@ -7,11 +7,19 @@
 #   night-alarm tick                     every 2 minutes: sends what did not go out and repeats until it is confirmed
 #   night-alarm morning                  sends the lines left for the morning as one message
 # A wake-up is a Pushover message with priority 2; it repeats every minute until "Acknowledge" is tapped in the app.
+# When Pushover does not take it, it goes once through devd's notifications too, and says so. Needs only curl, no jq.
 set -euo pipefail
-ETC=${NIGHT_ETC:-/etc/night} S=${NIGHT_STATE:-/var/lib/night}/alarm API=${PUSHOVER_API:-https://api.pushover.net/1}
+ETC=${NIGHT_ETC:-/etc/night}
+# DEVD_URL and NIGHT_KEYS of this server, for every caller.
+# shellcheck disable=SC1091
+[ ! -r "$ETC/env" ] || . "$ETC/env"
+S=${NIGHT_STATE:-/var/lib/night}/alarm RUN=${NIGHT_RUN:-/run/night} API=${PUSHOVER_API:-https://api.pushover.net/1}
 KEYS=${NIGHT_KEYS:-/etc/devd/watch.env} QUIET=${NIGHT_QUIET:-43200}
 die() { echo "night-alarm: $*" >&2; exit 1; }
-mkdir -p "$S/active"; chmod 700 "$S"; exec 8> "$S/lock"; flock -w 60 8 || die "locked"
+# A full disk is one of the reasons to raise an alarm, so it must not be what stops it.
+usable() { mkdir -p "$1/active" "$1/told" && chmod 700 "$1" && echo x > "$1/.probe"; }
+usable "$S" 2>/dev/null || { echo "night-alarm: $S cannot be written, using $RUN" >&2; S=$RUN/alarm; usable "$S"; }
+exec 8> "$S/lock"; flock -w 60 8 || die "locked"
 
 api() {   # PATH [NAME=VALUE…]; the keys go through stdin, so they are not in the process list
   local path=$1 kv; shift
@@ -27,11 +35,18 @@ reason() {   # sets LEVEL TITLE TEXT
   [ -n "$r" ] || r=$(printf 'morning\t%s\tNight\tUnknown reason %s: %%s' "$1" "$1")
   IFS=$'\t' read -r LEVEL _ TITLE TEXT <<< "$r"; TEXT=${TEXT//%s/$2}
 }
+told() {   # FILE; the second way, once per alarm
+  local n=$S/told/${1##*/} m; [ ! -e "$n" ] || return 0
+  [ -n "${DEVD_URL:-}" ] || { echo "no second way is set (DEVD_URL)" >&2; return 0; }
+  m=$(printf '{"title":"%s","message":"%s (Pushover did not take this alarm.)"}' "${TITLE//[\"\\]/}" "${TEXT//[\"\\]/}")
+  if curl -fsS -m 15 -o /dev/null -H 'content-type: application/json' -d "$m" "$DEVD_URL/api/notify"; then touch "$n"; fi
+}
 wake() {   # FILE; its lines: reason detail | receipt | time of the confirmation
   local r d out id; read -r r d < "$1" || true; reason "$r" "$d"
-  out=$(api messages.json priority=2 retry=60 expire=3000 sound=persistent "title=$TITLE" "message=$TEXT") || { echo "not sent, will be tried again: $r $d" >&2; return 0; }
-  id=$(jq -r '.receipt // empty' <<< "$out" 2>/dev/null) || true
-  [[ "$id" =~ ^[A-Za-z0-9]+$ ]] || { echo "Pushover gave no receipt: $r $d" >&2; return 0; }
+  out=$(api messages.json priority=2 retry=60 expire=3000 sound=persistent "title=$TITLE" "message=$TEXT") || { echo "not sent, will be tried again: $r $d" >&2; told "$1"; return 0; }
+  if [[ "$out" =~ \"receipt\":\ *\"([A-Za-z0-9]+)\" ]]; then id=${BASH_REMATCH[1]}
+  else echo "Pushover gave no receipt: $r $d" >&2; id=sent-$(date +%s); fi   # it did go out, so only repeat it when it would have ended
+  rm -f "$S/told/${1##*/}"
   printf '%s %s\n%s\n' "$r" "$d" "$id" > "$1.new"; mv "$1.new" "$1"
 }
 tick() {
@@ -41,9 +56,10 @@ tick() {
     id=$(sed -n 2p "$f") ack=$(sed -n 3p "$f")
     if [ -n "$ack" ]; then [ $((now - ack)) -lt "$QUIET" ] || rm "$f"
     elif [ -z "$id" ]; then wake "$f"
+    elif [[ "$id" == sent-* ]]; then [ $((now - ${id#sent-})) -lt 3000 ] || wake "$f"
     elif state=$(receipt "$id"); then
-      if [ "$(jq -r .acknowledged <<< "$state")" = 1 ]; then echo "$now" >> "$f"
-      elif [ "$(jq -r .expired <<< "$state")" = 1 ]; then wake "$f"; fi
+      if [[ "$state" =~ \"acknowledged\":\ *1 ]]; then echo "$now" >> "$f"
+      elif [[ "$state" =~ \"expired\":\ *1 ]]; then wake "$f"; fi
     fi
   done
 }
@@ -55,8 +71,8 @@ case "$cmd" in
     if [ "$LEVEL" != wake ]; then printf '%s\n' "$(date +%H:%M) $TITLE: $TEXT" >> "$S/morning"
     elif [ ! -e "$f" ]; then printf '%s %s\n' "$why" "$detail" > "$f"; wake "$f"; fi ;;   # the same alarm twice is one alarm
   clear) [ -e "$f" ] || exit 0; id=$(sed -n 2p "$f"); ack=$(sed -n 3p "$f")
-    [ -z "$id" ] || [ -n "$ack" ] || api "receipts/$id/cancel.json" >/dev/null || die "the alarm could not be cancelled"
-    reason "$why" "$detail"; printf '%s\n' "$(date +%H:%M) $TITLE: over ($detail)" >> "$S/morning"; rm "$f" ;;
+    [ -z "$id" ] || [ -n "$ack" ] || [[ "$id" == sent-* ]] || api "receipts/$id/cancel.json" >/dev/null || die "the alarm could not be cancelled"
+    reason "$why" "$detail"; printf '%s\n' "$(date +%H:%M) $TITLE: over ($detail)" >> "$S/morning"; rm -f "$f" "$S/told/$why.$detail" ;;
   confirmed) [ -e "$f" ] && [ -n "$(sed -n 3p "$f")" ] ;;
   tick) tick ;;
   morning) [ -s "$S/morning" ] || exit 0

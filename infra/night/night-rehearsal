@@ -6,7 +6,11 @@
 #   night-rehearsal [--without-alarm]
 set -euo pipefail
 export TZ=${NIGHT_TZ:-Europe/Prague}
-ETC=${NIGHT_ETC:-/etc/night} S=${NIGHT_STATE:-/var/lib/night} ALARM=${NIGHT_ALARM:-/usr/local/sbin/night-alarm}
+ETC=${NIGHT_ETC:-/etc/night}
+# DEVD_URL and NIGHT_KEYS of this server, for every caller.
+# shellcheck disable=SC1091
+[ ! -r "$ETC/env" ] || . "$ETC/env"
+S=${NIGHT_STATE:-/var/lib/night} ALARM=${NIGHT_ALARM:-/usr/local/sbin/night-alarm}
 STEPS=${NIGHT_STEPS:-/usr/local/lib/night/rehearsal.d} WAIT=${NIGHT_CONFIRM_WAIT:-1800} DEVD=${DEVD_URL:-http://127.0.0.1:4300}
 mkdir -p "$S"; chmod 700 "$S"; exec 6> "$S/rehearsal.lock"; flock -n 6 || { echo "already running" >&2; exit 1; }
 export REHEARSAL_DIR=$S/rehearsal

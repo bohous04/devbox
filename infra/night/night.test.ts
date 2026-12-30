@@ -7,17 +7,18 @@ import { join } from "node:path";
 const linux = describe.skipIf(process.platform !== "linux");
 const root = mkdtempSync(join(tmpdir(), "night-")), DAY = 86_400;
 const sent: { path: string; form: Record<string, string> }[] = [];
-let receipt = { acknowledged: 0, expired: 0 }, pushover = 200;
+let receipt = { acknowledged: 0, expired: 0 }, pushover = 200, noReceipt = false;
 const server = Bun.serve({
   port: 0, hostname: "127.0.0.1",
   fetch: async (req) => {
     const path = new URL(req.url).pathname;
     if (path === "/up") return new Response("ok");
     if (path === "/down") return new Response("no", { status: 502 });
+    if (noReceipt && path === "/messages.json") { sent.push({ path, form: {} }); return Response.json({ status: 1 }); }
     if (req.method === "GET") return Response.json({ status: 1, ...receipt });
     const form = path === "/api/notify" ? await req.json() as any : Object.fromEntries(await req.formData() as any);
     sent.push({ path, form });
-    return Response.json({ status: 1, receipt: "r123" }, { status: pushover });
+    return Response.json({ status: 1, receipt: "r123" }, { status: path === "/api/notify" ? 200 : pushover });
   },
 });
 afterAll(() => { server.stop(true); rmSync(root, { recursive: true, force: true }); });
@@ -27,7 +28,7 @@ const at = (...p: string[]) => join(dir, ...p);
 const read = (...p: string[]) => existsSync(at(...p)) ? readFileSync(at(...p), "utf8") : "";
 const program = (path: string, body: string) => { writeFileSync(path, `#!/bin/bash\n${body}\n`); chmodSync(path, 0o755); };
 beforeEach(() => {
-  dir = join(root, String(n++)); sent.length = 0; receipt = { acknowledged: 0, expired: 0 }; pushover = 200;
+  dir = join(root, String(n++)); sent.length = 0; receipt = { acknowledged: 0, expired: 0 }; pushover = 200; noReceipt = false;
   mkdirSync(at("etc", "jobs.d"), { recursive: true }); mkdirSync(at("area")); mkdirSync(at("bin")); mkdirSync(at("steps"));
   writeFileSync(at("keys"), "PUSHOVER_TOKEN=t0ken\nPUSHOVER_USER=us3r\n");
   writeFileSync(at("etc", "signals"), `${at("area")}\n${at("nowhere*")}\n`);
@@ -35,7 +36,7 @@ beforeEach(() => {
   program(at("alarm"), `echo "$*" >> ${at("alarms")}`);
   const base = `http://127.0.0.1:${server.port}`;
   env = { ...process.env as any, PATH: `${at("bin")}:${process.env.PATH}`, NIGHT_ETC: at("etc"), NIGHT_STATE: at("state"), NIGHT_ALARM: at("alarm"), NIGHT_KEYS: at("keys"), PUSHOVER_API: base,
-    NIGHT_CONTROL: `${base}/up`, DEVD_URL: base, NIGHT_STEPS: at("steps"), NIGHT_RETRY: "1", NIGHT_TZ: "UTC", NIGHT_END: "2 hours", NIGHT_MINUTE: "1", NIGHT_GRACE: "1" };
+    NIGHT_CONTROL: `${base}/up`, DEVD_URL: base, NIGHT_STEPS: at("steps"), NIGHT_RETRY: "1", NIGHT_TZ: "UTC", NIGHT_END: "2 hours", NIGHT_MINUTE: "1", NIGHT_GRACE: "1", NIGHT_LOCK_WAIT: "1", NIGHT_RUN: at("run") };
 });
 async function sh(script: string, ...args: string[]) {
   const p = Bun.spawn([join(import.meta.dir, script), ...args], { env, stdout: "pipe", stderr: "pipe" });
@@ -130,9 +131,31 @@ linux("night-conductor", () => {
     jobs(PLAN); await sh("night-conductor", "queue", "app"); writeFileSync(at("state", "current", "web"), "\n");
     expect((await sh("night-conductor", "crashed")).code).toBe(0);
     await sh("night-conductor", "run");
-    expect(read("alarms")).toBe("raise night-crashed web\nraise night-crashed web\n");
+    expect(read("alarms")).toBe("raise night-crashed web\n");
     expect(calls()).toEqual(["files run", "files health", "db run", "db health"]);
   });
+  test("the time of a running update is its start, not when it was asked for", async () => {
+    jobs(PLAN, { web: `run) stat -c %Y ${at("state", "current", "web")} > ${at("started")}; ${join(import.meta.dir, "night-conductor")} stuck ;;` });
+    await sh("night-conductor", "queue", "web"); const old = Date.now() / 1000 - DAY / 2; utimesSync(at("state", "queue", "web"), old, old);
+    await sh("night-conductor", "run");
+    expect(Date.now() / 1000 - Number(read("started"))).toBeLessThan(60); expect(read("alarms")).toBe("");
+  });
+  test("an update cut off by a reboot wakes once, stops one night and lets go", async () => {
+    jobs(PLAN); await sh("night-conductor", "status"); writeFileSync(at("state", "current", "web"), "\n");
+    expect((await sh("night-conductor", "stuck")).code).toBe(0); await sh("night-conductor", "stuck"); expect(read("alarms")).toBe("raise night-crashed web\n");
+    await sh("night-conductor", "queue", "app"); await sh("night-conductor", "run"); expect(calls().some((c) => c.startsWith("app"))).toBe(false);
+    await sh("night-conductor", "run"); expect(calls()).toContain("app run"); expect(read("alarms")).toBe("raise night-crashed web\n");
+  });
+  test("resolved ends the alarm and frees the next night", async () => {
+    jobs(PLAN); await sh("night-conductor", "status"); writeFileSync(at("state", "current", "web"), "\n"); await sh("night-conductor", "stuck");
+    expect((await sh("night-conductor", "resolved", "web")).code).toBe(0); expect(read("alarms")).toContain("clear night-crashed web");
+    expect((await sh("night-conductor", "resolved", "web")).code).toBe(1);
+    await sh("night-conductor", "queue", "app"); await sh("night-conductor", "run"); expect(calls()).toContain("app run");
+  });
+  test("a timeout with a working service is unclear and the window stays taken", async () => {
+    jobs(PLAN, { web: "run) sleep 30 ;;" }); await sh("night-conductor", "queue", "web"); await sh("night-conductor", "run");
+    expect(read("alarms")).toBe("raise update-unclear web\n"); expect(calls()).not.toContain("web back"); expect(read("area", "night-window")).toMatch(/^taken /);
+  }, 20_000);
   test("the queue takes only updates from the plan, once, and gives them back", async () => {
     jobs(PLAN);
     for (const bad of [["files"], ["nothing"], ["../web"], ["web", "$(id)"], ["web", "a;b"], [""]]) expect((await sh("night-conductor", "queue", ...bad)).code).not.toBe(0);
@@ -158,6 +181,17 @@ linux("night-window", () => {
     expect(await ask(5.5, `taken ${T + 5 * H}`)).toBe(0);
     expect(await ask(5.5, "nonsense x")).toBe(0);
   });
+  test("the nights when the clock changes", async () => {
+    env.NIGHT_TZ = "Europe/Prague"; env.NIGHT_SIGNAL = at("none");
+    const at_ = async (iso: string, minutes = "60") => { env.NIGHT_NOW = String(Date.parse(iso) / 1000); return (await sh("night-window", minutes)).code; };
+    expect(await at_("2027-03-28T01:30:00+01:00", "20")).toBe(0);
+    expect(await at_("2027-03-28T01:30:00+01:00")).toBe(1);
+    expect(await at_("2027-03-28T04:00:00+02:00")).toBe(1);
+    expect(await at_("2027-03-28T05:10:00+02:00")).toBe(0);
+    expect(await at_("2027-03-27T23:00:00+01:00", "170")).toBe(0);
+    expect(await at_("2027-10-31T04:30:00+01:00")).toBe(1);
+    expect(await at_("2027-10-31T05:10:00+01:00")).toBe(0);
+  });
   test("work that would not end before 2:00 does not start", async () => {
     expect(await ask(1.5, "")).toBe(1);
     expect(await ask(1.5, "", "20")).toBe(0);
@@ -177,10 +211,24 @@ linux("night-alarm", () => {
     expect((await sh("night-alarm", "confirmed", "update-broken", "web")).code).toBe(0);
     env.NIGHT_QUIET = "0"; await sh("night-alarm", "tick"); await sh("night-alarm", "raise", "update-broken", "web"); expect(sent.length).toBe(3);
   });
+  test("without jq and without a receipt it does not ring every 2 minutes", async () => {
+    program(at("bin", "jq"), "exit 127"); await sh("night-alarm", "raise", "server-dead", "one"); await sh("night-alarm", "tick"); await sh("night-alarm", "tick");
+    expect(sent.length).toBe(1); receipt.acknowledged = 1; await sh("night-alarm", "tick"); expect((await sh("night-alarm", "confirmed", "server-dead", "one")).code).toBe(0);
+    noReceipt = true; await sh("night-alarm", "raise", "server-dead", "two"); await sh("night-alarm", "tick"); expect(sent.length).toBe(2);
+  });
+  test("it is sent even when the state cannot be written", async () => {
+    writeFileSync(at("file"), ""); env.NIGHT_STATE = at("file");
+    expect((await sh("night-alarm", "raise", "server-dead", "one")).code).toBe(0); await sh("night-alarm", "tick"); await sh("night-alarm", "raise", "server-dead", "one"); expect(sent.length).toBe(1);
+    writeFileSync(at("etc", "watch"), "disk-full here 1 disk / 1\n"); await sh("night-watch"); expect(read("alarms")).toContain("raise disk-full here");
+  });
+  test("when Pushover refuses, devd tells it once and says so", async () => {
+    pushover = 400; await sh("night-alarm", "raise", "server-dead", "one"); await sh("night-alarm", "tick");
+    const devd = sent.filter((s) => s.path === "/api/notify"); expect(devd.length).toBe(1); expect(devd[0].form).toEqual({ title: "Server", message: "one (Pushover did not take this alarm.)" });
+    env.DEVD_URL = ""; expect((await sh("night-alarm", "raise", "server-dead", "two")).code).toBe(0);
+  });
   test("what could not be sent goes out later", async () => {
     pushover = 500; expect((await sh("night-alarm", "raise", "server-dead", "one")).code).toBe(0);
-    pushover = 200; await sh("night-alarm", "tick"); expect(sent.length).toBe(2);
-    await sh("night-alarm", "tick"); expect(sent.length).toBe(2);
+    pushover = 200; await sh("night-alarm", "tick"); await sh("night-alarm", "tick"); expect(sent.filter((s) => s.path === "/messages.json").length).toBe(2);
     await sh("night-alarm", "clear", "server-dead", "one"); expect(sent.at(-1)!.path).toBe("/receipts/r123/cancel.json");
   });
   test("the rest waits for one quiet message in the morning, an unknown reason too", async () => {
@@ -204,10 +252,10 @@ linux("night-watch", () => {
     watch("production-down web 2 url BASE/up\n"); await sh("night-watch"); await sh("night-watch");
     expect(read("alarms").match(/clear production-down web/g)?.length).toBe(1);
   });
-  test("an old or missing file is a failure, a job that never ended too", async () => {
+  test("an old or missing file is a failure", async () => {
     writeFileSync(at("new"), ""); writeFileSync(at("old"), ""); utimesSync(at("old"), Date.now() / 1000 - DAY, Date.now() / 1000 - DAY);
-    watch(`beat-lost a 1 fresh ${at("new")} 10\nbeat-lost b 1 fresh ${at("old")} 10\nbeat-lost c 1 fresh ${at("none")} 10\nnight-crashed d 1 gone ${at("ol*")} 60\nnight-crashed e 1 gone ${at("none*")} 60\n`);
-    await sh("night-watch"); expect(read("alarms")).toBe("tick\nraise beat-lost b\nraise beat-lost c\nraise night-crashed d\n");
+    watch(`beat-lost a 1 fresh ${at("new")} 10\nbeat-lost b 1 fresh ${at("old")} 10\nbeat-lost c 1 fresh ${at("none")} 10\n`);
+    await sh("night-watch"); expect(read("alarms")).toBe("tick\nraise beat-lost b\nraise beat-lost c\n");
   });
   test("a server without a way out judges only itself, and beats when it lives", async () => {
     env.NIGHT_CONTROL = "http://127.0.0.1:1/";
@@ -277,4 +325,12 @@ test("every script passes shellcheck", async () => {
   if (!Bun.which("shellcheck")) return console.warn("shellcheck is missing, skipped");
   const files = ["night-conductor", "night-window", "night-alarm", "night-watch", "night-rehearsal", "rehearsal.d/way-back", "rehearsal.d/restore-orca"];
   expect(Bun.spawnSync(["shellcheck", "-S", "warning", "-e", "SC1091", ...files], { cwd: import.meta.dir }).stdout.toString()).toBe("");
+});
+
+test.skipIf(!Bun.which("systemd-analyze"))("the timer runs every night of the year once, also when the clock changes", () => {
+  const lines = [...readFileSync(join(import.meta.dir, "night-conductor.timer"), "utf8").matchAll(/^OnCalendar=(.*)$/gm)].map((m) => m[1]);
+  for (const [from, day, hour] of [["2027-03-27 12:00", "2027-03-28", "03:00:00"], ["2027-10-30 12:00", "2027-10-31", "02:00:00"], ["2027-03-28 12:00", "2027-03-29", "02:00:00"]]) {
+    const next = lines.map((l) => Bun.spawnSync(["systemd-analyze", "calendar", `--base-time=${from}`, l], { env: { ...process.env, TZ: "Europe/Prague" } }).stdout.toString().match(/Next elapse: \w+ (\S+ \S+)/)![1]).sort();
+    expect(next[0]).toBe(`${day} ${hour}`);
+  }
 });

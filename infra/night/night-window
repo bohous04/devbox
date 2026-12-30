@@ -6,13 +6,14 @@ set -euo pipefail
 export TZ=${NIGHT_TZ:-Europe/Prague}
 FILE=${NIGHT_SIGNAL:-/run/orca-host/night-window} now=${NIGHT_NOW:-$(date +%s)} need=${1:-60}
 [[ "$need" =~ ^[0-9]{1,3}$ ]] || { echo "usage: night-window [MINUTES]" >&2; exit 1; }
+clock() { date -d "$1" +%s 2>/dev/null || date -d "${1/02:00/03:00}" +%s; }   # 2:00 does not exist when summer time begins
 day=$(date -d "@$now" +%F) state='' at=0
-from=$(date -d "$day 02:00" +%s) to=$(date -d "$day 05:00" +%s)
+from=$(clock "$day 02:00") to=$(date -d "$day 05:00" +%s)
 [ ! -r "$FILE" ] || read -r state at < "$FILE" || true
 [[ "$at" =~ ^[0-9]+$ ]] || at=0
 if [ "$state" = taken ] && [ "$at" -gt "$now" ]; then echo "taken until $(date -d "@$at" +%H:%M) at the latest"; exit 1; fi
 if [ "$now" -ge "$to" ] || { [ "$state" = free ] && [ "$at" -ge "$from" ]; }; then
-  from=$(date -d "$day 02:00 tomorrow" +%s)
+  from=$(clock "$(date -d "$day 12:00 tomorrow" +%F) 02:00")
 elif [ "$now" -ge "$from" ]; then echo "taken until 05:00"; exit 1; fi
 [ $((now + need * 60)) -le "$from" ] || { echo "taken from 02:00, that is in $(((from - now) / 60)) minutes"; exit 1; }
 echo free

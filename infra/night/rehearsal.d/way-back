@@ -20,6 +20,6 @@ echo 'update app 1' > "$D/etc/plan"
 "$D/etc/jobs.d/app" first; "$D/etc/jobs.d/app" health
 export NIGHT_ETC=$D/etc NIGHT_STATE=$D/state NIGHT_ALARM=$D/alarm NIGHT_END="1 hour"
 "$CONDUCTOR" queue app; "$CONDUCTOR" run
-[ "$(cat "$D/alarms")" = "raise update-failed app" ] && [ -e "$D/state/failed/app" ]
+[ "$(cat "$D/alarms")" = "raise update-failed app" ]; [ -e "$D/state/failed/app" ]
 "$D/etc/jobs.d/app" health
 echo "RESULT age=0 items=1"

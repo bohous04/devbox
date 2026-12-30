@@ -32,10 +32,15 @@ night-window 90    # exit 0: free for at least 90 minutes; exit 1: taken, says u
 | `reasons` | `wake\|morning`, reason, title, text, separated by tabs; the only place that decides what may wake somebody |
 | `watch` | what `night-watch` looks at every 2 minutes, see its header |
 | `signals` | folders for `night-window` |
+| `env` | `DEVD_URL=…` and, when the keys are elsewhere, `NIGHT_KEYS=…` |
 | `rehearsal`, `rehearsal-args` | steps of the monthly rehearsal and the project it restores |
 
 A job gets an action and the arguments from the queue: `run`, `health`, and for updates `ready` (75 = not now) and `back` (64 = there is
-no way back). After a timeout `back` is not called, because the update may still be changing things.
+no way back). After a timeout `back` is not called, because the update may still be
+changing things; if the service answers, that is `update-unclear`, and the window stays taken until 6:00.
+
+An update that ended halfway (a crash, a reboot) wakes the owner once and the next night only backs up. Whoever looked after it runs
+`night-conductor resolved NAME`, which ends the alarm and frees the night. `night-watch` needs the line `beat - 1 run night-conductor stuck`.
 
 ## The alarm
 
@@ -43,6 +48,8 @@ no way back). After a timeout `back` is not called, because the update may still
 app; `night-watch` sends it again when Pushover stops after 50 times, or when it could not be sent. The text comes only from `reasons`.
 The keys are in `/etc/devd/watch.env` (`PUSHOVER_TOKEN`, `PUSHOVER_USER`; another file with `NIGHT_KEYS`). On an iPhone, turn on Critical
 Alerts for emergency priority in Pushover's settings, otherwise silent mode and Focus mute it.
+
+When Pushover does not take an alarm, it goes once through devd's notifications (`DEVD_URL`) and says so.
 
 Install `night-alarm` and `night-watch` on a second server too: each watches the other one, and `beat` lines tell it that this one lives.
 A `beat` line can also call a service outside, for the case that both are dead.
