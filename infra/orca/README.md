@@ -15,10 +15,13 @@ Agents reach the internet but neither the host nor private networks (`isolate()`
 
 ## Dispatcher and workers
 
-`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. A chat
-there (or a bot the owner creates for that project in the app) splits the owner's messages into tasks and
-starts an agent for each. The agents run in **workers**: further Orca servers of the same project, one per
-repository and one more when two big tasks would touch each other's files.
+`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. A
+chat there (or a bot the owner creates for that project in the app) splits the owner's messages into tasks and
+starts an agent for each. It keeps running tasks, open questions and decisions in `state.md` there. Claude
+gets that file at the start of a chat and after each summary of a long one, which `dispatcher-settings.json`
+makes happen at 150,000 tokens, so a chat can go on for good and a new one knows the same. The agents run in
+**workers**: further Orca servers of the same project, one per repository and one more when two big tasks
+would touch each other's files.
 
 - A worker (`NAME-w1`, …) has its own home, Docker, disks and limits. With its project it shares the network,
   the gate to production and the agents' logins, so treat a project and its workers as one zone of trust.
@@ -45,6 +48,7 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.git-credentials` | logins to other git servers for this area and its workers, mode 600; per line `http(s)://USER:TOKEN@HOST[:PORT]` with the same scheme as the repository, special characters percent-encoded |
 | `NAME.gitconfig` | `user.name` and `user.email` for commits of this area and its workers; without the file they get root's global ones |
 | `NAME.hosts` | addresses on private networks it and its workers may connect to, `IP:PORT` per line; apply with `orca-project isolate NAME` |
+| `NAME.egress` | for an area that reads private data: the fixed address of a gate container in the network `orca-NAME`. TCP 443 goes to the gate, which passes on the TLS names it knows; everything else out is dropped, and the gate also answers DNS, because Docker would resolve names from the host. You run the gate; without it the area reaches nothing. Create the network with a `--subnet` first; apply with `systemctl restart orca@NAME` |
 | `NAME.mcp` | names of MCP servers for this area and its workers, on top of `MCP_SERVERS` |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
