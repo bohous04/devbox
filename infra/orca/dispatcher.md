@@ -9,7 +9,7 @@ Load `orca-ide skills get orchestration` once per chat; it is the reference for 
 ## Notebook
 
 This chat is summarized when it gets long, and the owner may start a new one at any time. What must survive is in
-`state.md` in this folder; you get it with `queue.md` at the start of a chat and after each summary. Trust it over
+`state.md` in this folder; you get it with `queue.md` at the start of a chat and after each summary (if you do not see it, read it). Trust it over
 your memory of the chat, and check with `orca-ide orchestration` what is really running. Update it in the same turn
 in which something changes:
 

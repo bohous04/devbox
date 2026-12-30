@@ -552,6 +552,8 @@ archive() {
 # Next to devd's data, which the nightly borg job takes offsite. Docker images and volumes are not included.
 backup() {
   local p failed=0
+  # Two at once would write the same archive.
+  exec 8> /run/orca-backup.lock; flock 8
   for p in $(projects); do
     load "$p"
     if asleep && ! mountpoint -q "$B/data"; then continue; fi

@@ -7,7 +7,7 @@
           {
             "type": "command",
             "timeout": 10,
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" && echo '# state.md (your notebook)' && head -c 6500 state.md && echo && echo '# queue.md (tasks that wait)' && head -c 2500 queue.md"
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && for f in state.md queue.md; do echo \"# $f\"; head -c 4500 $f; echo; [ $(wc -c < $f) -le 4500 ] || echo \"(cut off here: read the rest of $f before you act)\"; done"
           }
         ]
       }
