@@ -19,6 +19,7 @@ import { createDbRequest, getDbRequest, listDbRequests, serverReady, setDbReques
 import { addGrant, grantAccess, reloadCatalog } from "./prodDb";
 import { createDbOnboarding, type OnboardingHost } from "./dbOnboarding";
 import { applicationLogs, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
+import { createCoolifyRequests, isCoolifyOp, readCoolify } from "./coolifyRequests";
 import { addDatabase, type Engine } from "./prodDb";
 import { getOperation, listOperations, proposeOperation, setOperationStatus } from "./operationStore";
 import type { Database } from "bun:sqlite";
@@ -110,7 +111,7 @@ import { createShare, extendShare, isShared, lastShareId, listActiveShares, list
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
 import { createRateLimiter } from "./rateLimit";
-import { isOrcaSession, ORCA_MYSQL_HOST, ORCA_PG_HOST, orcaCaller, orcaGuard, orcaKeyAllowed, orcaAccessKey, type OrcaProject } from "./orcaGate";
+import { isOrcaSession, ORCA_MYSQL_HOST, ORCA_PG_HOST, orcaCaller, orcaGuard, orcaKeyAllowed, orcaAccessKey, orcaSession, type OrcaProject } from "./orcaGate";
 import type { PushResult, UnpushedReport } from "./unpushed";
 import { codexAccountsRoutes, type CodexAccounts } from "./codexAccounts";
 import { CodexSessionAccountError, type CodexSessionAccounts } from "./codexSessionAccounts";
@@ -174,6 +175,8 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   mysqlProxyReady?: () => boolean;
   discoverDbTargets?: typeof discoverDatabaseTargets;
   applicationLogs?: typeof applicationLogs;
+  /** How devd reaches Coolify for the Orca projects' MCP server; tests replace it. */
+  coolifyFetch?: (req: Request) => Promise<Response>;
   prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
   /** OpenRouter API key. Deliberately only `hasKey`, not `getKey`: the HTTP layer sees this
    *  object, and whatever can be read from here sooner or later gets returned to someone in a response. */
@@ -714,7 +717,54 @@ export function createApp(d: ApiDeps): Hono {
   app.get("/api/coolify/instances", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
     const locked = vaultGate(c); if (locked) return locked;
-    return c.json({ instances: Object.keys(d.coolifyInstances?.() ?? {}).sort() });
+    const names = Object.keys(d.coolifyInstances?.() ?? {}).sort();
+    return c.json({ instances: orcaCaller(c) === null ? names : names.filter((n) => orcaProject(c)?.coolify?.includes(n)) });
+  });
+  // Coolify for Orca projects (infra/orca/coolify-mcp): reading without secrets, and changes that wait for the owner.
+  const coolify = createCoolifyRequests({
+    db: d.db, instances: () => d.coolifyInstances?.() ?? {}, fetch: d.coolifyFetch,
+    allowed: (session, instance) => isOrcaSession(session) && !!d.orcaProject?.(session.replace(/^orca-/, ""))?.coolify?.includes(instance),
+  });
+  /** Before the vault and the instance, so a refusal does not depend on either. */
+  const coolifyGate = (c: Context, instance: string): Response | null =>
+    orcaCaller(c) !== null && orcaProject(c)?.coolify?.includes(instance) ? vaultGate(c)
+      : c.json({ error: "this project may not use this Coolify instance; the owner allows it with `orca-project allow NAME coolify INSTANCE` on the host", code: "instance_not_allowed" }, 403);
+  const coolifyError = (c: Context, e: unknown) => {
+    const detail = safeOperationError(e);
+    return c.json({ ...detail, error: detail.message }, detail.code === "coolify_request_invalid" ? 400 : detail.code === "coolify_not_found" ? 404 : detail.category === "decision" ? 409 : 502);
+  };
+  app.get("/api/coolify/:instance/resources/:kind/:uuid?/:part?", async (c) => {
+    const { instance, kind, uuid, part } = c.req.param() as { instance: string; kind: string; uuid?: string; part?: string };
+    const denied = coolifyGate(c, instance); if (denied) return denied;
+    const inst = d.coolifyInstances?.()[instance];
+    if (!inst) return c.json({ error: "unknown Coolify instance", code: "missing_configuration" }, 404);
+    try { return c.json(await readCoolify(inst, kind, uuid, part, d.coolifyFetch)); }
+    catch (e) { return coolifyError(c, e); }
+  });
+  app.post("/api/coolify/:instance/requests", async (c) => {
+    const instance = c.req.param("instance"), denied = coolifyGate(c, instance); if (denied) return denied;
+    const session = orcaSession(orcaCaller(c)!);
+    try {
+      const { row, created } = await coolify.propose(session, instance, await c.req.json().catch(() => null));
+      if (created) {
+        logEvent(d.db, session, "operation_proposed", { op: row.op, id: row.id });
+        d.notify(sharedTitle(row.op === "coolify-secrets" ? "Coolify secrets requested" : "Coolify change awaiting approval", session),
+          `#${row.id}: ${(JSON.parse(row.params) as { app: string }).app} on ${instance}`, { target: { kind: "operations", id: String(row.id) }, blocked: true });
+      }
+      return c.json(row);
+    } catch (e) { return coolifyError(c, e); }
+  });
+  app.post("/api/coolify/requests/:id/secrets", async (c) => {
+    if (orcaCaller(c) === null) return c.json({ error: "only the Orca project that asked can read the values" }, 403);
+    const locked = vaultGate(c); if (locked) return locked;
+    const session = orcaSession(orcaCaller(c)!), id = Number(c.req.param("id"));
+    try {
+      const result = await coolify.collect(session, id);
+      if (!result) return c.json({ error: "nothing to read: the request is not yours, not approved, already read, or the time is up" }, 404);
+      logEvent(d.db, session, "coolify_secrets_read", { id, count: result.count });
+      c.header("cache-control", "no-store");
+      return c.json({ values: result.values });
+    } catch (e) { return coolifyError(c, e); }
   });
   app.get("/api/coolify/:instance/databases", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
@@ -761,7 +811,7 @@ export function createApp(d: ApiDeps): Hono {
     }
     if (!d.db.query("UPDATE operations SET status='running' WHERE id=? AND status='approved'").run(id).changes) return;
     try {
-      const result = await d.execOperation(row.op, params);
+      const result = isCoolifyOp(row.op) ? await coolify.execute(row) : await d.execOperation(row.op, params);
       setOperationStatus(d.db, id, "executed", { result });
       logEvent(d.db, row.session_id, "operation_executed", { id, op: row.op, afterWrite: params.afterWrite });
     } catch (e) {
@@ -773,10 +823,11 @@ export function createApp(d: ApiDeps): Hono {
   d.db.query("UPDATE operations SET status='failed',error='Host restarted during execution; verify external result before creating another operation.' WHERE status='running'").run();
   d.db.query("UPDATE prod_writes SET status='failed',error='Host restarted during SQL execution; transaction result must be verified before any new proposal.' WHERE status='approved'").run();
   const operationTimer = setInterval(() => {
-    if (d.vault?.isLocked()) return;
     // A synchronous throw in setInterval is an uncaught exception (crashes the process);
     // a closed DB (end of the app's lifetime, typically in tests) stops the timer.
     try {
+      coolify.sweep(); // also with a locked vault: waiting requests hold values in memory
+      if (d.vault?.isLocked()) return;
       for (const op of listOperations(d.db, { status: "approved" })) if (op.op !== "db-onboard") void executeQueuedOperation(op.id);
     } catch (e) {
       if (e instanceof RangeError && /closed database/.test(e.message)) clearInterval(operationTimer);
@@ -815,6 +866,7 @@ export function createApp(d: ApiDeps): Hono {
     if (row.status !== "pending") return c.json({ error: `proposal is in state ${row.status}` }, 409);
     if (row.op === "db-onboard") onboarding.reject(Number(JSON.parse(row.params).requestId));
     else setOperationStatus(d.db, id, "rejected");
+    coolify.forget(id);
     return c.body(null, 204);
   });
 

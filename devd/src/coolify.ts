@@ -36,7 +36,7 @@ const str = (v: unknown): string | undefined => typeof v === "string" && v.trim(
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 export class CoolifyError extends Error {
-  constructor(public code: string, public category: "configuration" | "connection" | "permission", message: string) { super(message); }
+  constructor(public code: string, public category: "configuration" | "connection" | "permission" | "decision", message: string) { super(message); }
 }
 
 /** Errors deliberately omit raw response bodies/URLs: upstream payloads may carry credentials. */
@@ -55,7 +55,7 @@ export async function coolifyJson(inst: CoolifyInstance, path: string, doFetch: 
   catch { throw new CoolifyError("coolify_invalid_response", "connection", `Coolify ${inst.name}: the response is not valid JSON.`); }
 }
 
-function rowsOf(value: unknown, label: string): Row[] {
+export function rowsOf(value: unknown, label: string): Row[] {
   const rows = Array.isArray(value) ? value : value && typeof value === "object" && Array.isArray((value as Row).data) ? (value as Row).data : null;
   if (!rows || rows.some((r: unknown) => !r || typeof r !== "object" || Array.isArray(r))) throw new CoolifyError("coolify_invalid_response", "connection", `Coolify: unexpected format of ${label}.`);
   return rows;
