@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_CONFIG, loadConfig, loadSecrets, saveConfig, saveGiteaTokens, materializeGiteaTokens } from "../src/config";
+import { DEFAULT_CONFIG, loadConfig, loadSecrets, saveConfig, saveGiteaTokens, materializeGiteaTokens, validateConfig } from "../src/config";
 
 const dir = () => mkdtempSync(join(tmpdir(), "devd-cfg-"));
 
@@ -83,4 +83,12 @@ test("materializeGiteaTokens overwrites the content and permissions of an existi
   materializeGiteaTokens(p, { Portal: "secret" }, [{ name: "Portal", url: "http://198.51.100.7:3000/" }]);
   expect([0o600, 0o644]).toContain(statSync(p).mode & 0o777); // 0600 as root, otherwise 0644 fallback
   expect(JSON.parse(readFileSync(p, "utf8"))).toEqual({ "198.51.100.7:3000": "secret" });
+});
+
+test("validateConfig: apns.extraBundleIds must be an array of bundle ids, or the default app would lose its alerts", () => {
+  const withApps = (extraBundleIds: unknown) =>
+    ({ ...DEFAULT_CONFIG, settings: { ...DEFAULT_CONFIG.settings, apns: { keyPath: "k", keyId: "k", teamId: "t", bundleId: "com.example.app", extraBundleIds } } });
+  for (const bad of ["com.example.second", {}, 1, null, [1], [" "]]) expect(() => validateConfig(withApps(bad))).toThrow("extraBundleIds");
+  expect(() => validateConfig(withApps(["com.example.second"]))).not.toThrow();
+  expect(() => validateConfig(withApps(undefined))).not.toThrow();
 });

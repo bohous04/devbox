@@ -19,9 +19,16 @@ export interface ApnsConfig {
   keyPath: string;
   keyId: string;
   teamId: string;
+  /** The default app: devices registered without an app, and all Live Activities. */
   bundleId: string;
+  /** Other apps of the same team that also get the alerts. The key has to be valid for them too. */
+  extraBundleIds?: string[];
   sandbox?: boolean;
 }
+
+/** Every app (APNs topic) that alerts may go to, the default one first. */
+export const pushApps = (cfg: ApnsConfig | null | undefined): string[] =>
+  cfg?.bundleId ? [...new Set([cfg.bundleId, ...(cfg.extraBundleIds ?? [])])] : [];
 
 export interface ApnsNotification {
   title: string;
