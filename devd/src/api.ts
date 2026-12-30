@@ -174,7 +174,7 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   mysqlProxyReady?: () => boolean;
   discoverDbTargets?: typeof discoverDatabaseTargets;
   applicationLogs?: typeof applicationLogs;
-  prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
+  prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
   /** OpenRouter API key. Deliberately only `hasKey`, not `getKey`: the HTTP layer sees this
    *  object, and whatever can be read from here sooner or later gets returned to someone in a response. */
   openrouter?: { hasKey: () => boolean; setKey: (key: string) => void };
@@ -576,7 +576,7 @@ export function createApp(d: ApiDeps): Hono {
     const id = proposeOperation(d.db, { session, op: body.op!, params: v.params });
     logEvent(d.db, session, "operation_proposed", { op: body.op, id });
     if (isOrcaSession(session)) {
-      d.notify(sharedTitle("Deployment awaiting approval", session), `#${id}: ${v.params.instance}/${v.params.application}${v.params.commit ? ` at ${v.params.commit.slice(0, 12)}` : ""}`,
+      d.notify(sharedTitle("Deployment awaiting approval", session), `#${id}: ${v.params.app ?? `${v.params.instance}/${v.params.application}`}${v.params.commit ? ` at ${v.params.commit.slice(0, 12)}` : ""}`,
         { target: { kind: "operations", id: String(id) }, blocked: true });
     } else if (!OPERATIONS[body.op!]!.needsApproval &&
         d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) {

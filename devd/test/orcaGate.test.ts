@@ -249,10 +249,11 @@ test("database: a refusal holds for a day, not for good", async () => {
 
 test("deploy: waits for approval and only the project's own application can be asked for", async () => {
   const h = await harness();
-  const params = { instance: "acme", application: "app1" };
+  const params = { instance: "acme", application: "app1", why: "Fixes the sign-in." };
   const op = await h.alpha("POST", "/api/operations", { op: "deploy", params });
   expect(op.json.status).toBe("pending");
   expect(JSON.parse(JSON.parse(op.json.params).changes)[0]).toBe("Requested by Orca project orca-alpha.");
+  expect(JSON.parse(op.json.params).why).toBe("Fixes the sign-in.");
   expect(h.notes).toEqual(["Deployment awaiting approval (orca-alpha)"]);
   expect(h.notified).toEqual(["operations"]); // the screen where it can be approved
   await Bun.sleep(80);

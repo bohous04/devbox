@@ -21,7 +21,7 @@ You run in an isolated container that belongs to one project. Several workspaces
     Docker containers on their own network.
   - Changing data: `prod-db write DB --sql "…"` (`--scope migration` for schema). The owner approves that
     exact statement. To run the same statement again, add a new `--idempotency-key`.
-  - Deploying: `coolify-deploy INSTANCE APP_UUID --commit SHA`. The commit stays pinned in Coolify.
+  - Deploying: `coolify-deploy INSTANCE APP_UUID --commit SHA --why "REASON"`; the owner reads the reason before approving. The commit stays pinned in Coolify.
   - Reading what an application printed needs no approval: `coolify-logs INSTANCE APP_UUID`, and with
     `--deployment` the last deployment, when it did not start. Logs can hold personal data: quote only what you need.
   - "Not allowed for this project" means the owner has to add the server or application on the host.

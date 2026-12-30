@@ -37,7 +37,7 @@ export interface OperationExecDeps {
   fetch?: (req: Request) => Promise<Response>;
 }
 export interface PreparedCoolifyDeployment {
-  project: string; application: string; instance?: string; commit?: string; previousCommit?: string; changes: string[];
+  project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[];
 }
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
@@ -60,8 +60,10 @@ function target(d: OperationExecDeps, params: Record<string, string>) {
 async function readApplication(d: OperationExecDeps, t: ReturnType<typeof target>) {
   const value = await coolifyJson(t.inst, `/applications/${encodeURIComponent(t.application)}`, d.fetch);
   if (!value || typeof value !== "object" || Array.isArray(value) || (value as { uuid?: unknown }).uuid !== t.application) throw failure("application_unverified", "connection", "Coolify did not confirm the requested application UUID.");
-  const sha = (value as { git_commit_sha?: unknown }).git_commit_sha;
-  return { commit: typeof sha === "string" && sha.trim() ? sha.trim() : "HEAD" };
+  const { git_commit_sha: sha, name } = value as { git_commit_sha?: unknown; name?: unknown };
+  // Only for the approval screen; one line without characters that could disguise it.
+  const app = typeof name === "string" ? name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().slice(0, 100) : "";
+  return { app, commit: typeof sha === "string" && sha.trim() ? sha.trim() : "HEAD" };
 }
 
 /** Read-only preparation. Pinning the application is an explicit part of approval. */
@@ -73,7 +75,7 @@ export async function prepareCoolifyDeployment(d: OperationExecDeps, input: Reco
     stage = "target_verification";
     const app = await readApplication(d, t);
     return {
-      project: t.project, application: t.application, ...(t.instance ? { instance: t.instance } : {}),
+      project: t.project, application: t.application, ...(app.app ? { app: app.app } : {}), ...(t.instance ? { instance: t.instance } : {}),
       ...(params.commit ? { commit: params.commit.toLowerCase(), previousCommit: app.commit } : {}),
       changes: [
         ...(params.commit && app.commit.toLowerCase() !== params.commit.toLowerCase() ? [`Pin application ${t.application} to commit ${params.commit.toLowerCase()} (currently ${app.commit}). The pin stays in place for subsequent deploys.`] : []),
