@@ -63,10 +63,10 @@ managed_ok() {   # AREA IMAGE
   local dir=$AREAS/$1.managed MANAGED_ARGS
   [ -f "$dir/settings.json" ] || die "$dir/settings.json is missing"
   managed_args "$1"
-  docker run --rm --user 1000:1000 --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${MANAGED_ARGS[@]}" "$2" sh -c '
+  timeout 60 docker run --rm --user 1000:1000 --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${MANAGED_ARGS[@]}" "$2" sh -c '
     for f in /opt/orca-area/*; do [ -r "$f" ] || exit 1; done
     jq -es "length == 1 and (.[0] | type == \"object\" and length > 0)" /etc/claude-code/managed-settings.d/area.json >/dev/null' \
-    || die "$dir: uid 1000 cannot read everything in it, or settings.json is not a JSON object with something in it"
+    || die "$dir: uid 1000 cannot read everything in it, settings.json is not a JSON object with something in it, or Docker failed"
 }
 projects() { local c; for c in /var/lib/orca-*/config; do [ -e "$c" ] || continue; c=${c%/config}; echo "${c#/var/lib/orca-}"; done; }
 remove() { local c; for c in "$@"; do if docker container inspect "$c" >/dev/null 2>&1; then docker stop -t 15 "$c" >/dev/null; docker rm "$c" >/dev/null; fi; done; }

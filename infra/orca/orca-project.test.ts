@@ -114,7 +114,7 @@ test("create notes that an area is closed and gives it no gate; up starts it wit
   const dir = join(root, String(made++)); mkdirSync(join(dir, "orca-lab"), { recursive: true });
   for (const d of ["tools", "backup"]) mkdirSync(join(dir, d));
   writeFileSync(join(dir, "image"), "IMAGE=i\n");
-  const stubs = `die() { echo "DIED $*"; exit 3; }; lock() { :; }; flock() { :; }; asleep() { false; }; mountpoint() { :; }; install() { :; }; share() { :; }; share_logins() { :; }
+  const stubs = `die() { echo "DIED $*"; exit 3; }; timeout() { echo "timeout $1" >&2; [ -z "\${HANGS:-}" ] || return 124; shift; "$@"; }; lock() { :; }; flock() { :; }; asleep() { false; }; mountpoint() { :; }; install() { :; }; share() { :; }; share_logins() { :; }
     stage_rules() { :; }; stage_plugins() { echo "plugins $PLUGINS"; }; install_rules() { :; }; isolate() { :; }; remove() { echo "removed $*"; }; notify() { echo "$*"; }; wait_for() { :; }; systemctl() { :; }; rpc() { cat >/dev/null; }; login() { :; }; mktemp() { echo "$AREAS/stage"; }
     docker() {
       echo "docker $*" >&2
@@ -142,6 +142,8 @@ test("create notes that an area is closed and gives it no gate; up starts it wit
     expect(closed).toContain("/home/dev/.config/orca/claude-profiles".slice(0, env.AS_WORKER ? 9 : undefined));
     for (const no of ["plugins ", `${dir}/tools:`]) expect(closed).not.toContain(no);
   }
+  const hung = run("up lab", { HANGS: "1" });
+  expect(hung).toContain("timeout 60"); expect(hung).toContain("or Docker failed"); expect(hung).not.toContain("docker run -d");
   writeFileSync(join(dir, "lab.plugins"), "design@shop\n");
   expect(run("up lab")).toContain("plugins design@shop");
   rmSync(join(dir, "lab.managed"), { recursive: true });
@@ -163,7 +165,7 @@ test("create notes that an area is closed and gives it no gate; up starts it wit
 test("create on a new server takes the marks from the backup when the areas' files are not back yet", () => {
   const dir = join(root, String(made++)); for (const d of ["orca-lab", "backup/lab", "bin"]) mkdirSync(join(dir, d), { recursive: true });
   writeFileSync(join(dir, "image"), "IMAGE=i\n");
-  const run = () => Bun.spawnSync(["bash", "-c", `set -eo pipefail; die() { echo "DIED $*"; exit 3; }; docker() { :; }; systemctl() { :; }; rpc() { cat >/dev/null; }; login() { echo login; }; load() { :; }; gate() { echo gate; }; new_project() { echo "new $*"; }
+  const run = () => Bun.spawnSync(["bash", "-c", `set -eo pipefail; die() { echo "DIED $*"; exit 3; }; timeout() { echo "timeout $1" >&2; [ -z "\${HANGS:-}" ] || return 124; shift; "$@"; }; docker() { :; }; systemctl() { :; }; rpc() { cat >/dev/null; }; login() { echo login; }; load() { :; }; gate() { echo gate; }; new_project() { echo "new $*"; }
     ${take(dir, "marked", "closed", "managed_args", "managed_ok", "create")}\ncreate lab`], { env: { PATH: process.env.PATH!, AREAS: join(dir, "none"), BACKUP_DIR: join(dir, "backup"), IMAGE_FILE: join(dir, "image") } }).stdout.toString();
   expect(run()).toContain("new lab 40\ngate");
   writeFileSync(join(dir, "backup/lab/config"), "PORT=1\nCLOSED=1\n");
