@@ -315,18 +315,32 @@ room() {
   free=$(awk '/MemAvailable/{print int($2 / 1048576)}' /proc/meminfo)
   [ "$free" -ge $MIN_FREE_GB ] || die "only $free GB of memory is free, wait for running work to finish"
 }
-# Case does not matter on GitHub and Gitea, and neither does the ending. A line HOST/OWNER/* allows every repository
-# of that owner, new ones too, except those that another area names: they are kept apart on purpose.
+# A line HOST/OWNER/* allows every repository of that owner, new ones too, except those that another area names: they
+# are kept apart on purpose. The address comes from an agent, so both sides are compared in one spelling, and a file
+# that cannot be understood refuses instead of opening what it was meant to protect.
 repo_allowed() {
-  local area=$1 url=${2%.git} f
-  [ -e "$AREAS/$area.repos" ] || [ -L "$AREAS/$area.repos" ] || return 0
-  if sed 's/\.git$//' "$AREAS/$area.repos" | grep -qixF -- "$url"; then return 0; fi
-  grep -qixF -- "${url%/*}/*" "$AREAS/$area.repos" || return 1
+  local own=$AREAS/$1.repos f files=() odd=0
+  [ -e "$own" ] || [ -L "$own" ] || return 0
+  [ -f "$own" ] && [ -r "$own" ] || return 1
   for f in "$AREAS"/*.repos; do
-    [ "$f" != "$AREAS/$area.repos" ] || continue
-    [ -r "$f" ] || return 1
-    if sed 's/\.git$//' "$f" | grep -qixF -- "$url"; then return 1; fi
+    [ "$f" != "$own" ] || continue
+    if [ -f "$f" ] && [ -r "$f" ]; then files+=("$f"); else odd=1; fi
   done
+  OWN=$own URL=$2 ODD=$odd awk '
+    function same(s) {
+      s = tolower(s); gsub(/^[ \t\r]+|[ \t\r]+$/, "", s)
+      while (s ~ /(\/|\.git)$/) sub(/(\/|\.git)$/, "", s)
+      return s
+    }
+    function bare(s) { sub(/^https?:\/\//, "", s); return s }
+    BEGIN { url = same(ENVIRON["URL"]); all = url; sub(/[^\/]*$/, "*", all); bad = ENVIRON["ODD"] }
+    { line = same($0) }
+    FILENAME == ENVIRON["OWN"] { if (line == url) exact = 1; if (line == all) whole = 1; next }
+    line == "" { next }
+    line !~ /^https?:\/\/[a-z0-9.:-]+\/[a-z0-9._-]+\/([a-z0-9._-]+|\*)$/ { bad = 1 }
+    bare(line) == bare(url) || bare(line) == bare(all) { bad = 1 }
+    END { exit !(exact || (whole && !bad)) }
+  ' "$own" ${files[@]+"${files[@]}"}
 }
 worker() {
   local area=$1 url=$2 i=1 w p all=0 free need
