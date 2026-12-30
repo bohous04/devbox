@@ -66,7 +66,7 @@ const gnuTar = Bun.spawnSync(["tar", "--version"]).stdout.toString().includes("G
 test.skipIf(!gnuTar)("the backup leaves out Orca's lock, which would stop a restored one", () => {
   const archive = script.match(/^archive\(\) \{[\s\S]*?^\}/m)![0];
   const run = Bun.spawnSync(["bash", "-c", `set -e; cd "$AREAS"; mkdir -p data/home/.config/orca; touch data/home/.config/orca/orcad.lock data/home/.config/orca/kept
-    B=$PWD; HOME_GB=1; ${archive}; archive "$PWD/home.tar" home; tar -tf home.tar`], { env: { ...process.env, AREAS: areas } });
+    B=$PWD; HOME_GB=1; ${archive}; archive "$PWD/home.tar" home; tar -tf home.tar`], { env: { ...process.env, AREAS: areas({}).dir } });
   const files = run.stdout.toString();
   expect(files).toContain("home/.config/orca/kept");
   expect(files).not.toContain("orcad.lock");
