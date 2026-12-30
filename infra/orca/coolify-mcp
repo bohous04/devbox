@@ -1,0 +1,146 @@
+#!/usr/bin/env node
+// MCP server `coolify` for agents in an Orca project's container. It only translates tools into requests to devd
+// (devd/src/coolifyRequests.ts), which holds the Coolify token, checks everything and asks the owner. JSON-RPC over
+// stdio, one message per line, without dependencies, so it needs no install in the image.
+"use strict";
+const url = process.env.DEVD_URL || "http://127.0.0.1:14300";
+
+const string = (description) => ({ type: "string", description });
+const choice = (values, description) => ({ type: "string", enum: values, ...(description ? { description } : {}) });
+const INSTANCE = string("Coolify instance, a name from `instances`.");
+const WHY = string("One sentence for the owner: what this is for. They read it before approving.");
+const UUID = string("The resource's uuid, from `list`.");
+const PROJECT = string("Only for an environment: the uuid of its project.");
+const WAITS = " Changes nothing by itself: the owner sees the request on their phone and approves or rejects it. You get a request id at once; follow it with `request_status`.";
+const RUNNING = ["application", "service", "database"], CHANGEABLE = [...RUNNING, "project", "environment", "server"];
+const object = (properties, required) => ({ type: "object", properties, required, additionalProperties: false });
+const flags = { is_preview: { type: "boolean", description: "Applications only: the variable of preview deployments." } };
+const variable = {
+  key: { type: "string" }, value: { type: "string" }, ...flags,
+  is_buildtime: { type: "boolean", description: "Applications only." }, is_runtime: { type: "boolean", description: "Applications only." },
+  is_literal: { type: "boolean" }, is_multiline: { type: "boolean", description: "Needed for a value with line breaks." }, is_shown_once: { type: "boolean", description: "Locks the value for good: nobody can read it again." },
+};
+
+/** `run` returns [method, path, body]. */
+const path = (...parts) => "/api/coolify/" + parts.map(encodeURIComponent).join("/");
+const request = (action) => ({ instance, ...body }) => ["POST", path(instance, "requests"), { action, ...body }];
+const TOOLS = {
+  instances: { description: "The Coolify instances this project may use. An empty list means the owner has not allowed any.", schema: object({}, []), run: () => ["GET", path("instances")] },
+  list: {
+    description: "List resources of a Coolify instance. Needs no approval.",
+    schema: object({ instance: INSTANCE, kind: choice(["application", "service", "database", "project", "server", "deployment", "private_key", "github_app"], "`deployment` lists the ones queued or running now.") }, ["instance", "kind"]),
+    run: (a) => ["GET", path(a.instance, "resources", a.kind)],
+  },
+  get: {
+    description: "Read one resource, or one part of it. Needs no approval. Secrets are never included: `left_out` names the fields that exist but are not shown, and environment variables come without values. What an application printed is in the command `coolify-logs`.",
+    schema: object({ instance: INSTANCE, kind: choice([...RUNNING, "project", "server", "deployment"], "A project includes its environments."), uuid: UUID,
+      part: choice(["envs", "storages", "deployments", "resources", "domains"], "Leave out for the resource itself. envs, storages: application, service, database. deployments: application. resources, domains: server.") }, ["instance", "kind", "uuid"]),
+    run: (a) => ["GET", path(a.instance, "resources", a.kind, a.uuid, ...(a.part ? [a.part] : []))],
+  },
+  change_env: {
+    description: "Ask to add, change or remove environment variables of one resource. Put all changes of that resource into one request. The owner sees the names, not the values, so never put a value into `why`. Exception: variables that can make a build or a runtime execute something (NIXPACKS_*, RAILPACK_*, NODE_OPTIONS, LD_PRELOAD, PATH, GIT_*, *_COMMAND and similar) are configuration, not secrets: their new value is shown in full and stored, so never put a secret into them." + WAITS,
+    schema: object({ instance: INSTANCE, kind: choice(RUNNING), uuid: UUID, set: { type: "array", items: object(variable, ["key", "value"]) }, remove: { type: "array", items: object({ key: { type: "string" }, ...flags }, ["key"]) }, why: WHY }, ["instance", "kind", "uuid", "why"]),
+    run: request("env"),
+  },
+  update: {
+    description: "Ask to change settings of a resource. `fields` uses the names of Coolify's API, e.g. {\"build_command\":\"npm run build\",\"domains\":\"https://app.example.com\"}; an unknown name returns the list of known ones. Plain text also for docker_compose_raw, dockerfile, custom_labels and *_conf, not base64. The owner sees every new value in full (except passwords), so keep secrets out and use environment variables." + WAITS,
+    schema: object({ instance: INSTANCE, kind: choice(CHANGEABLE), uuid: UUID, project_uuid: PROJECT, fields: { type: "object" }, why: WHY }, ["instance", "kind", "uuid", "fields", "why"]),
+    run: request("update"),
+  },
+  create: {
+    description: "Ask to create a resource. `fields` uses the names of Coolify's API. Applications, services and databases need project_uuid, server_uuid and environment (its name or uuid). A service needs `type` (a Coolify template) or docker_compose_raw. The error for a missing or unknown field says what is needed." + WAITS,
+    schema: object({ instance: INSTANCE, kind: choice(["application/public", "application/github-app", "application/deploy-key", "application/dockerfile", "application/docker-image", "service",
+      ...["postgresql", "mysql", "mariadb", "mongodb", "redis", "keydb", "dragonfly", "clickhouse"].map((e) => `database/${e}`), "project", "environment", "server"]), fields: { type: "object" }, why: WHY }, ["instance", "kind", "fields", "why"]),
+    run: request("create"),
+  },
+  change_storage: {
+    description: "Ask to add, change or remove a volume or a mounted file. Fields: type (persistent or file), name, mount_path, fs_path, is_directory, content, and for a service resource_uuid. The owner sees the content of a file, so keep secrets out." + WAITS,
+    schema: object({ instance: INSTANCE, kind: choice(RUNNING), uuid: UUID, change: choice(["add", "update", "remove"]), storage_uuid: string("For update and remove, from `get` with part storages."), fields: { type: "object" }, why: WHY }, ["instance", "kind", "uuid", "change", "why"]),
+    run: request("storage"),
+  },
+  control: {
+    description: "Ask to start, stop, restart or deploy a resource. Deploy is for applications and services and uses the commit or branch set in Coolify; `force` builds without the cache." + WAITS,
+    schema: object({ instance: INSTANCE, action: choice(["start", "stop", "restart", "deploy"]), kind: choice(RUNNING), uuid: UUID, force: { type: "boolean" }, why: WHY }, ["instance", "action", "kind", "uuid", "why"]),
+    run: ({ action, ...a }) => request(action)(a),
+  },
+  cancel_deployment: { description: "Ask to cancel a queued or running deployment." + WAITS, schema: object({ instance: INSTANCE, uuid: string("The deployment's uuid."), why: WHY }, ["instance", "uuid", "why"]), run: request("cancel-deployment") },
+  delete: {
+    description: "Ask to delete a resource for good. Volumes stay on the server unless delete_volumes is true. Projects and environments must be empty." + WAITS,
+    schema: object({ instance: INSTANCE, kind: choice(CHANGEABLE), uuid: UUID, project_uuid: PROJECT, delete_volumes: { type: "boolean", description: "Application, service, database: also delete the data." }, why: WHY }, ["instance", "kind", "uuid", "why"]),
+    run: request("delete"),
+  },
+  request_secrets: {
+    description: "Ask to read secret values of one resource: env (environment values), credentials (a database's logins and addresses) or config (commands, compose file, Dockerfile, labels). Ask only when the task cannot be done without them. After the approval read them with `read_secrets` within 10 minutes." + WAITS,
+    schema: object({ instance: INSTANCE, kind: choice(RUNNING), uuid: UUID, what: choice(["env", "credentials", "config"]), why: WHY }, ["instance", "kind", "uuid", "what", "why"]),
+    run: request("secrets"),
+  },
+  read_secrets: {
+    description: "The values from an approved `request_secrets`. Works once. Do not repeat them in the chat, files, commits or logs.",
+    schema: object({ request_id: { type: "integer", minimum: 1 } }, ["request_id"]), run: (a) => ["POST", path("requests", String(a.request_id), "secrets"), {}],
+  },
+  request_status: {
+    description: "Whether the owner has decided and how it ended: pending, approved, running, executed, failed or rejected. A request waits for up to 24 hours. Do other work meanwhile, and never look for a way around a rejection.",
+    schema: object({ request_id: { type: "integer", minimum: 1 }, wait_seconds: { type: "integer", minimum: 0, maximum: 45, description: "Wait this long for a decision, 0 unless given." } }, ["request_id"]),
+  },
+};
+
+async function devd(method, where, body) {
+  let res;
+  try {
+    res = await fetch(url + where, { method, signal: AbortSignal.timeout(120_000), ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
+  } catch { throw new Error("devd did not answer. If you sent a request, the same one can be sent again: it is not asked twice while it waits."); }
+  const text = await res.text();
+  let json;
+  try { json = JSON.parse(text); } catch { throw new Error(`devd answered ${res.status} without JSON`); }
+  if (!res.ok) throw new Error(json.error || `devd answered ${res.status}`);
+  return json;
+}
+function view(row) {
+  let shown = [];
+  try { shown = JSON.parse(JSON.parse(row.params).changes); } catch {}
+  return { request_id: row.id, status: row.status, ...(row.result ? { result: row.result } : {}), ...(row.error ? { error: row.error } : {}), owner_sees: shown,
+    ...(row.status === "pending" ? { next: "Tell the owner what you asked for and why, then check request_status." } : {}) };
+}
+const DECIDED = ["executed", "failed", "rejected"];
+async function callTool(name, args) {
+  const tool = Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined;
+  if (!tool) throw new Error(`unknown tool ${name}`);
+  for (const k of tool.schema.required) if (args[k] === undefined) throw new Error(`missing ${k}`);
+  if (name === "request_status") {
+    const id = Number(args.request_id), until = Date.now() + Math.min(Math.max(Number(args.wait_seconds) || 0, 0), 45) * 1000;
+    if (!Number.isInteger(id) || id < 1) throw new Error("request_id must be a whole number");
+    for (;;) {
+      const row = await devd("GET", `/api/operations/${id}`);
+      if (DECIDED.includes(row.status) || Date.now() >= until) return view(row);
+      await new Promise((r) => setTimeout(r, Math.min(3000, until - Date.now())));
+    }
+  }
+  const result = await devd(...tool.run(args));
+  return result.op && result.params ? view(result) : result;
+}
+
+const VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
+async function handle(message) {
+  const { id, method } = message ?? {}, params = message?.params ?? {};
+  if (id === undefined || id === null || method === undefined) return; // a notification or somebody's answer
+  if (method === "initialize") {
+    return send({ id, result: { protocolVersion: VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS[0], capabilities: { tools: {} }, serverInfo: { name: "coolify", version: "1.0.0" },
+      instructions: "Coolify through devd. Reading is free and never shows secrets. Every change waits for the owner's approval; tell them what you asked for." } });
+  }
+  if (method === "ping") return send({ id, result: {} });
+  if (method === "tools/list") return send({ id, result: { tools: Object.entries(TOOLS).map(([name, t]) => ({ name, description: t.description, inputSchema: t.schema })) } });
+  if (method === "tools/call") {
+    try { send({ id, result: { content: [{ type: "text", text: JSON.stringify(await callTool(params.name, params.arguments ?? {}), null, 1) }] } }); }
+    catch (e) { send({ id, result: { content: [{ type: "text", text: e.message }], isError: true } }); }
+    return;
+  }
+  send({ id, error: { code: -32601, message: `unknown method ${method}` } });
+}
+// Not `process.exit` at the end of input: answers may still be on their way.
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  let message;
+  try { message = JSON.parse(line); } catch { return send({ id: null, error: { code: -32700, message: "invalid JSON" } }); }
+  void handle(message);
+});

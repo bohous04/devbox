@@ -73,6 +73,7 @@ devbox sessions (read access to a database, deployments):
 | `db-request`, `prod-db` | databases the owner approved for this project | reading through devd's proxy; the password stays on the host |
 | `prod-db write` | databases approved for writing | devd runs that exact statement |
 | `coolify-deploy` | applications from `orca-project allow NAME app INSTANCE/UUID` | devd queues the deployment |
+| `coolify` MCP server | instances from `orca-project allow NAME coolify INSTANCE` | devd makes exactly the change that was shown |
 
 `coolify-logs` is the exception: it reads the output or the last deployment of the applications from
 `orca-project allow NAME logs INSTANCE/UUID` without asking. Lines that Coolify marks as hidden are left out.
@@ -86,6 +87,25 @@ Do not add applications that print other people's data.
   closes the gate for all of them.
 - Revoking database access: remove it from devd's access file, then restart devd.
 - Taking a server away (`orca-project deny`) also unloads its key; removing the project revokes its grants.
+
+### The `coolify` MCP server
+
+Gives an area all of one Coolify instance: applications, services, databases, projects, environments, servers,
+deployments, storages and environment variables. The token stays in devd (`devd/src/coolifyRequests.ts`).
+
+- Reading needs no approval. Answers contain only listed fields (`devd/src/coolifyCatalog.ts`), so no environment
+  values, passwords, compose files or commands; they name what was left out.
+- Every change is one request. The approval screen shows the names devd read from Coolify, every new setting in full,
+  for variables only their names (and the value where the name can make something execute, such as `NIXPACKS_*`), and for a deletion what goes with it. devd plans the request again before it runs
+  and refuses it when anything shown has changed.
+- Secret values are a request of their own per resource. After the approval the area can read them once within 10 minutes.
+- Waiting requests keep their content only in memory: they end after 24 hours or when devd restarts, and have to be sent again.
+
+To turn it on: `orca-project allow NAME coolify INSTANCE` (the name of the `INSTANCE-coolify` server in devd's vault),
+add `coolify` to `/etc/orca-areas/NAME.mcp`, and run `orca-project login NAME` for the area and each awake worker. It needs an
+image built with `coolify-mcp` in it. Allow it only where the area may see everything in that instance: names,
+domains and addresses of all its resources are readable. The Coolify token needs the abilities `read`, `write`, `deploy`,
+in newer versions also `delete`, and `read:sensitive` for secret values.
 
 ## Install
 

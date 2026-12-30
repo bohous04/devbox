@@ -23,6 +23,8 @@ export interface OrcaProject {
   apps: string[];
   /** Applications whose logs the project may read, in the same form. Reading needs no approval, so it is a list of its own. */
   logs?: string[];
+  /** Names of Coolify instances the project may read, and ask to change (coolifyRequests.ts). */
+  coolify?: string[];
 }
 
 const NAME = /^[a-z][a-z0-9-]{0,30}$/;
@@ -44,9 +46,9 @@ export function readOrcaProjects(path: string): Map<string, OrcaProject> {
   const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
   return new Map(Object.entries(raw).map(([name, p]) => {
     if (!NAME.test(name)) throw new Error(`${path}: bad project name`);
-    const { servers, apps, logs = [] } = (p ?? {}) as Partial<OrcaProject>;
-    if (!strings(servers) || !strings(apps) || !strings(logs)) throw new Error(`${path}: ${name} needs the lists "servers" and "apps", and "logs" must be one`);
-    return [name, { servers, apps, logs }];
+    const { servers, apps, logs = [], coolify = [] } = (p ?? {}) as Partial<OrcaProject>;
+    if (!strings(servers) || !strings(apps) || !strings(logs) || !strings(coolify)) throw new Error(`${path}: ${name} needs the lists "servers" and "apps", and "logs" and "coolify" must be lists too`);
+    return [name, { servers, apps, logs, coolify }];
   }));
 }
 
@@ -73,6 +75,10 @@ const ROUTES: { method: string; re: RegExp }[] = [
   { method: "POST", re: /^\/api\/operations$/ },
   { method: "GET", re: /^\/api\/operations\/[1-9][0-9]*$/ },
   { method: "GET", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/applications\/[A-Za-z0-9]+\/logs$/ },
+  { method: "GET", re: /^\/api\/coolify\/instances$/ },
+  { method: "GET", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/resources\/[a-z_]+(\/[A-Za-z0-9-]+(\/[a-z]+)?)?$/ },
+  { method: "POST", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/requests$/ },
+  { method: "POST", re: /^\/api\/coolify\/requests\/[1-9][0-9]*\/secrets$/ },
 ];
 const APPROVAL = /^\/api\/ssh-approvals\/([A-Za-z0-9-]+)/;
 const WRITE = /^\/api\/prod-db\/writes\/([0-9]+)$/;
@@ -81,7 +87,7 @@ const WRITE = /^\/api\/prod-db\/writes\/([0-9]+)$/;
  *  a request from anywhere else may not claim to be one. */
 export function orcaGuard(d: { db: Database; project: (name: string) => OrcaProject | undefined }): MiddlewareHandler {
   // Every POST can end in a prompt on the owner's phone.
-  const posts = createRateLimiter(40, 10 * 60_000);
+  const posts = createRateLimiter(40, 10 * 60_000), coolifyReads = createRateLimiter(300, 10 * 60_000);
   return async (c, next) => {
     const caller = orcaCaller(c), claimed = c.req.header("x-devbox-session")?.trim();
     if (caller === null) {
@@ -95,8 +101,9 @@ export function orcaGuard(d: { db: Database; project: (name: string) => OrcaProj
     const approval = APPROVAL.exec(c.req.path), write = WRITE.exec(c.req.path);
     if (approval && getApproval(d.db, approval[1]!)?.session_id !== claimed) return c.json({ error: "unknown request" }, 404);
     if (write && getProposal(d.db, Number(write[1]))?.session_id !== claimed) return c.json({ error: "unknown write" }, 404);
-    if (c.req.method === "POST") {
-      const limit = posts.take(caller);
+    const limiter = c.req.method === "POST" ? posts : c.req.path.startsWith("/api/coolify/") ? coolifyReads : null;
+    if (limiter) {
+      const limit = limiter.take(caller);
       if (!limit.ok) return c.json({ error: `too many requests, try again in ${limit.retryAfterSec} s` }, 429, { "retry-after": String(limit.retryAfterSec) });
     }
     return next();
@@ -147,6 +154,9 @@ export function forgetOtherProjects(
       d.db.query("UPDATE operations SET status='rejected' WHERE id=?").run(r.operation_id);
     })();
   }
+  // The same for a change in Coolify that still waits; devd then drops its content from memory.
+  const changes = d.db.query("SELECT id, session_id FROM operations WHERE session_id LIKE 'orca-%' AND op LIKE 'coolify-%' AND status='pending'").all() as { id: number; session_id: string }[];
+  for (const o of changes) if (gone(o.session_id)) d.db.query("UPDATE operations SET status='rejected' WHERE id=?").run(o.id);
   const keys = Object.keys(d.access ?? {}).filter((k) => k.startsWith("orca:") && !projects.has(k.slice("orca:".length)));
   if (!keys.length || !d.accessPath) return;
   dropAccess(d.accessPath, keys);

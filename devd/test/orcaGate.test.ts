@@ -98,7 +98,7 @@ test("every route outside the list is closed, whatever the project claims to be"
   const h = await harness();
   insertSession(h.deps.db, { id: "dev-shop-web", folder: "apps", project: "shop", repo: "web", container: "dev-shop-web", port_base: 40100, status: "running", solo: 0, created_at: 1, last_active_at: 1, important: 0 });
   // The whole route table of the app: a route added later is closed too unless it is listed on purpose.
-  const listed = /^\/api\/(health|op\/ssh-keys|ssh-approvals(\/:id(\/activate)?)?|prod-db\/(catalog|:name\/(url|write)|writes\/:id|requests(\/:id(\/(prepare|resume))?)?)|operations(\/:id)?|coolify\/:instance\/applications\/:uuid\/logs)$/;
+  const listed = /^\/api\/(health|op\/ssh-keys|ssh-approvals(\/:id(\/activate)?)?|prod-db\/(catalog|:name\/(url|write)|writes\/:id|requests(\/:id(\/(prepare|resume))?)?)|operations(\/:id)?|coolify\/(instances|:instance\/(applications\/:uuid\/logs|requests|resources\/:kind.*)|requests\/:id\/secrets))$/;
   let closed = 0;
   for (const { method, path } of h.app.routes) {
     if (method === "ALL" || listed.test(path)) continue;
