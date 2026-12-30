@@ -7,7 +7,7 @@ test("push_devices: upsert is idempotent, delete removes", () => {
   upsertPushDevice(db, { token: "t1", platform: "ios", name: "iPhone 2" }); // rename, not a duplicate
   expect(listPushDevices(db)).toHaveLength(1);
   expect(listPushDevices(db)[0].name).toBe("iPhone 2");
-  deletePushDevice(db, "t1");
+  deletePushDevice(db, { token: "t1", bundle_id: null });
   expect(listPushDevices(db)).toHaveLength(0);
 });
 

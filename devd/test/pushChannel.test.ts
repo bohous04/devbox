@@ -1,4 +1,5 @@
 import { expect, test, beforeEach } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -285,4 +286,56 @@ test("a push with no registered device is logged once per episode, not dropped s
   });
   expect(calls).toHaveLength(1);
   expect(second.filter((m) => m.includes("no registered device"))).toHaveLength(1);
+});
+
+const topicOf = (cmd: string[]) => cmd.find((x) => x.startsWith("apns-topic: "))!.slice("apns-topic: ".length);
+const tokenOf = (cmd: string[]) => cmd.at(-1)!.split("/").at(-1)!;
+
+test("each device gets the alert under the topic of its own app", async () => {
+  const db = openDb(":memory:");
+  const c = { ...cfg(await makeKeyFile()), extraBundleIds: ["com.example.second"] };
+  upsertPushDevice(db, { token: "tok1", platform: "ios" });
+  upsertPushDevice(db, { token: "tok2", platform: "ios", bundleId: "com.example.second" });
+  // Its app was taken out of the configuration.
+  upsertPushDevice(db, { token: "tok3", platform: "ios", bundleId: "com.example.removed" });
+  const calls: string[][] = [];
+  createApnsChannel({ db, run: okRun(calls), now: () => Date.now() }, c).send("t", "m");
+  await flush();
+  expect(calls.map((x) => [tokenOf(x), topicOf(x)])).toEqual([["tok1", "com.example.app"], ["tok2", "com.example.second"]]);
+  expect(listPushDevices(db)).toHaveLength(3);
+});
+
+test("a dead token of one app leaves the other app registered", async () => {
+  const db = openDb(":memory:");
+  const c = { ...cfg(await makeKeyFile()), extraBundleIds: ["com.example.second"] };
+  upsertPushDevice(db, { token: "tok1", platform: "ios" });
+  upsertPushDevice(db, { token: "tok2", platform: "ios", bundleId: "com.example.second" });
+  const run: RunFn = async (cmd) => ({ code: 0, stdout: tokenOf(cmd) === "tok2" ? "410" : "200", stderr: "" });
+  createApnsChannel({ db, run, now: () => Date.now() }, c).send("t", "m");
+  await flush();
+  expect(listPushDevices(db).map((d) => d.token)).toEqual(["tok1"]);
+});
+
+test("a token registered for another app during the send is not deleted by the old app's answer", async () => {
+  const db = openDb(":memory:");
+  const c = { ...cfg(await makeKeyFile()), extraBundleIds: ["com.example.second"] };
+  upsertPushDevice(db, { token: "tok1", platform: "ios" });
+  const run: RunFn = async () => {
+    upsertPushDevice(db, { token: "tok1", platform: "ios", bundleId: "com.example.second" });
+    return { code: 0, stdout: '{"reason":"DeviceTokenNotForTopic"}\n400', stderr: "" };
+  };
+  createApnsChannel({ db, run, now: () => Date.now() }, c).send("t", "m");
+  await flush();
+  expect(listPushDevices(db).map((d) => d.bundle_id)).toEqual(["com.example.second"]);
+});
+
+test("a database from before several apps keeps its devices, which belong to the default app", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "pushchannel-db-")), "devd.sqlite");
+  const old = new Database(path);
+  old.run("CREATE TABLE push_devices (token TEXT PRIMARY KEY, platform TEXT NOT NULL, name TEXT, registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL)");
+  old.run("INSERT INTO push_devices VALUES ('tok1','ios','iPhone',1,2)");
+  old.close();
+  openDb(path).close();
+  const db = openDb(path); // a second start adds nothing
+  expect(listPushDevices(db)).toEqual([{ token: "tok1", platform: "ios", name: "iPhone", registered_at: 1, last_seen_at: 2, bundle_id: null }]);
 });

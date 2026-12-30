@@ -59,6 +59,10 @@ it on the server, and add to `settings` in `/etc/devd/config.json`:
 
 `sandbox: true` for builds installed from Xcode, `false` for TestFlight and release builds.
 
+Another app of the same team can get the same alerts: add `"extraBundleIds": ["com.yourname.other"]` next to
+`bundleId` and restart devd. That app reads `GET /api/push/apps` and, when it is listed, sends its `bundleId` with
+`POST /api/push/register`. Live Activities go only to the app in `bundleId`.
+
 ## Trying the Live Activity without a server
 
 A Debug build launched with the argument `--live-activity-preview` shows a screen that starts

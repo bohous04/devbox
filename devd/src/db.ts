@@ -539,6 +539,8 @@ export function openDb(path: string): Database {
   db.run(`CREATE TABLE IF NOT EXISTS push_devices (
     token TEXT PRIMARY KEY, platform TEXT NOT NULL, name TEXT,
     registered_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL)`);
+  // The app the token belongs to; NULL = the default one (settings.apns.bundleId).
+  if (!(db.query("PRAGMA table_info(push_devices)").all() as { name: string }[]).some((c) => c.name === "bundle_id")) db.run("ALTER TABLE push_devices ADD COLUMN bundle_id TEXT");
   db.run(`CREATE TABLE IF NOT EXISTS push_alerts (
     alert_id TEXT PRIMARY KEY, title TEXT NOT NULL, message TEXT NOT NULL,
     session_id TEXT, created_at INTEGER NOT NULL, last_sent_at INTEGER NOT NULL,
@@ -1690,22 +1692,23 @@ export function pruneAccountLeases(db: Database, keepMs = 90 * 86_400_000): void
 
 export interface PushDeviceRow {
   token: string; platform: string; name: string | null;
-  registered_at: number; last_seen_at: number;
+  registered_at: number; last_seen_at: number; bundle_id: string | null;
 }
 
-export function upsertPushDevice(db: Database, r: { token: string; platform: string; name?: string | null }): void {
+export function upsertPushDevice(db: Database, r: { token: string; platform: string; name?: string | null; bundleId?: string | null }): void {
   const now = Date.now();
-  db.query(`INSERT INTO push_devices (token, platform, name, registered_at, last_seen_at) VALUES (?,?,?,?,?)
-    ON CONFLICT(token) DO UPDATE SET platform=excluded.platform, name=excluded.name, last_seen_at=excluded.last_seen_at`)
-    .run(r.token, r.platform, r.name ?? null, now, now);
+  db.query(`INSERT INTO push_devices (token, platform, name, registered_at, last_seen_at, bundle_id) VALUES (?,?,?,?,?,?)
+    ON CONFLICT(token) DO UPDATE SET platform=excluded.platform, name=excluded.name, last_seen_at=excluded.last_seen_at, bundle_id=excluded.bundle_id`)
+    .run(r.token, r.platform, r.name ?? null, now, now, r.bundleId ?? null);
 }
 
 export function listPushDevices(db: Database): PushDeviceRow[] {
   return db.query(`SELECT * FROM push_devices`).all() as PushDeviceRow[];
 }
 
-export function deletePushDevice(db: Database, token: string): void {
-  db.query(`DELETE FROM push_devices WHERE token=?`).run(token);
+/** Only while the token still belongs to the app it was sent to: Apple's answer says nothing about another one. */
+export function deletePushDevice(db: Database, r: Pick<PushDeviceRow, "token" | "bundle_id">): void {
+  db.query(`DELETE FROM push_devices WHERE token=? AND bundle_id IS ?`).run(r.token, r.bundle_id);
 }
 
 export interface PushAlertRow {

@@ -104,6 +104,7 @@ import {
   activateApproval, parseGrantDuration, createApproval, decideApproval, getApproval, grantsSince,
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
+import { pushApps } from "./apns";
 import { isApprovalAllowed, isMacAddress, macAddresses, type MacAddresses } from "./network";
 import { createShare, extendShare, isShared, lastShareId, listActiveShares, listShareHistory, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
@@ -2226,16 +2227,22 @@ export function createApp(d: ApiDeps): Hono {
     return c.json({ ok: true });
   });
 
+  // The apps this devd can push to. An app asks before it registers: an older devd has no such route
+  // and would send to the token under the default app's topic.
+  app.get("/api/push/apps", (c) => c.json({ apps: pushApps(d.cfg.settings.apns) }));
+
   // Registration of iOS (APNs) devices for emergency push notifications. No extra
   // auth — same exposure as /api/agent-event (behind CF/tailnet).
   app.post("/api/push/register", async (c) => {
-    const body = (await c.req.json().catch(() => null)) as { token?: string; platform?: string; name?: string } | null;
+    const body = (await c.req.json().catch(() => null)) as { token?: string; platform?: string; name?: string; bundleId?: unknown } | null;
     if (!body || !body.token || !body.platform) return c.json({ error: "token and platform are required" }, 400);
     // An APNs device token is a hex string. The token is then passed directly into curl argv
     // (see apnsCurlArgs) as part of the URL — validation here is defense in depth
     // next to `-g`/globoff in curl, not the only safeguard.
     if (!/^[0-9a-f]{8,}$/i.test(body.token)) return c.json({ error: "token must be a hex string" }, 400);
-    upsertPushDevice(d.db, { token: body.token, platform: body.platform, name: body.name ?? null });
+    const bundleId = body.bundleId ?? null;
+    if (bundleId !== null && (typeof bundleId !== "string" || !pushApps(d.cfg.settings.apns).includes(bundleId))) return c.json({ error: "bundleId is not a configured app" }, 400);
+    upsertPushDevice(d.db, { token: body.token, platform: body.platform, name: body.name ?? null, bundleId });
     return c.json({ ok: true });
   });
 
