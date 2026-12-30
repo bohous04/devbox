@@ -75,3 +75,11 @@ test("reading and errors", async () => {
   expect(await call("get", { instance: "acme" })).toEqual({ error: true, text: "missing kind" });
   expect(await call("constructor", {})).toEqual({ error: true, text: "unknown tool constructor" });
 }, 15_000);
+
+test("orca-project update puts every file the image copies into the build folder", async () => {
+  const [dockerfile, script] = await Promise.all(["Dockerfile", "orca-project"].map((f) => Bun.file(join(import.meta.dir, f)).text()));
+  const update = script!.match(/^update\(\) \{[\s\S]*?^\}/m)![0];
+  const files = [...dockerfile!.matchAll(/^COPY (?!.*--from=)(.*)$/gm)].flatMap((m) => m[1]!.split(/\s+/).filter((f) => !f.startsWith("--")).slice(0, -1));
+  expect(files).toContain("coolify-mcp");
+  expect(files.filter((f) => !update.includes(`"$LIB/${f}"`) && !update.includes(`"$dir/${f}"`))).toEqual([]);
+});
