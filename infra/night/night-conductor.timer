@@ -1,0 +1,10 @@
+[Unit]
+Description=Starts the night at 2:00
+
+[Timer]
+# Not persistent: a missed night must not start in the middle of a day.
+OnCalendar=*-*-* 02:00:00 Europe/Prague
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

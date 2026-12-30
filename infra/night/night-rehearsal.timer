@@ -1,0 +1,8 @@
+[Unit]
+Description=On the 2nd of every month at 11:00
+
+[Timer]
+OnCalendar=*-*-02 11:00:00 Europe/Prague
+
+[Install]
+WantedBy=timers.target

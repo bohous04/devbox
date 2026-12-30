@@ -1,0 +1,8 @@
+[Unit]
+Description=Monthly rehearsal: restores, the way back and the alarm
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/night/rehearsal.env
+ExecStart=/usr/local/sbin/night-rehearsal
+TimeoutStartSec=3h

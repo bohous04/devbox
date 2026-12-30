@@ -1,0 +1,106 @@
+#!/bin/bash
+# Runs everything that changes a server at night, one thing after another: first the backups, then the updates that
+# somebody queued during the day. It decides when; what to update is decided by whoever queues it.
+#   night-conductor run                  one night, started by night-conductor.timer
+#   night-conductor queue NAME [ARG…]    asks for an update that the plan knows
+#   night-conductor cancel NAME          only while it waits
+#   night-conductor has NAME             exit 0 while it waits or runs
+#   night-conductor status
+#   night-conductor crashed              called by systemd when a night ended without finishing
+# Files: PLAN has lines "backup|update NAME MAX_MINUTES" in the order they run; JOBS/NAME is a program, see README.md.
+set -euo pipefail
+export TZ=${NIGHT_TZ:-Europe/Prague}
+ETC=${NIGHT_ETC:-/etc/night} S=${NIGHT_STATE:-/var/lib/night} ALARM=${NIGHT_ALARM:-/usr/local/sbin/night-alarm}
+END=${NIGHT_END:-today 06:00} RETRY=${NIGHT_RETRY:-300} GRACE=${NIGHT_GRACE:-60}
+PLAN=$ETC/plan JOBS=$ETC/jobs.d
+die() { echo "night-conductor: $*" >&2; exit 1; }
+log() { echo "$(date '+%F %T') $*"; }
+raise() { "$ALARM" raise "$@" || log "the alarm could not be stored: $*"; }
+planned() { awk -v k="$1" '$1 == k { print $2, $3 }' "$PLAN"; }
+mkdir -p "$S"/{queue,current,failed,good}; chmod 700 "$S"
+
+# The plan is checked as a whole before anything starts: a typo must not cost the backup in the middle of a night.
+check_plan() {
+  local kind name max rest
+  while read -r kind name max rest; do
+    [[ -n "$kind" && "$kind" != \#* ]] || continue
+    [[ "$kind" =~ ^(backup|update)$ && "$name" =~ ^[a-z0-9-]+$ && "$max" =~ ^[1-9][0-9]{0,2}$ && -z "$rest" ]] || die "bad line in the plan: $kind $name $max $rest"
+    [ -x "$JOBS/$name" ] || die "$JOBS/$name is missing"
+  done < "$PLAN"
+}
+
+signal() {   # taken|free EPOCH, for everybody who must not start heavy work now (see night-window)
+  local g d; [ -r "$ETC/signals" ] || return 0
+  while read -r g; do
+    while read -r d; do
+      [ -d "$d" ] || continue
+      { printf '%s %s\n' "$1" "$2" > "$d/.night-window.new" && chmod 644 "$d/.night-window.new" && mv "$d/.night-window.new" "$d/night-window"; } || log "no signal in $d"
+    done < <(compgen -G "$g" || true)
+  done < "$ETC/signals"
+}
+
+job() {   # NAME MAX_MINUTES ACTION [ARG…]
+  local name=$1 max=$2 rc=0; shift 2
+  log "$name: $*"
+  timeout -k "$GRACE" "$((max * ${NIGHT_MINUTE:-60}))" "$JOBS/$name" "$@" < /dev/null 9>&- || rc=$?
+  [ $rc = 0 ] || log "$name: $1 ended with $rc"
+  return $rc
+}
+
+update() {   # NAME MAX ARG…; fails when nothing else may run tonight
+  local name=$1 max=$2 rc=0; shift 2
+  job "$name" "$max" run "$@" || rc=$?
+  if [ $rc = 0 ] && job "$name" 5 health "$@"; then log "$name: OK"; rm "$S/current/$name"; return 0; fi
+  # The updates go back by themselves when they can, so first look whether there is anything left to repair.
+  if [ $rc != 0 ] && job "$name" 5 health "$@"; then log "$name: failed, the service works"; raise update-failed "$name"
+  # After a timeout the update may still be changing things; a second hand in it would make it worse.
+  elif [ $rc != 124 ] && [ $rc != 137 ] && job "$name" "$max" back "$@" && job "$name" 5 health "$@"; then log "$name: failed, went back"; raise update-failed "$name"
+  else log "$name: BROKEN"; raise update-broken "$name"; fi
+  mv "$S/current/$name" "$S/failed/$name"
+  return 1
+}
+
+run() {
+  local end name max f bad=0 waiting args
+  exec 9> "$S/lock"; flock -n 9 || die "already running"
+  check_plan
+  end=$(date -d "$END" +%s); [ "$(date +%s)" -lt "$end" ] || die "it is after $END, nothing starts"
+  trap 'signal free "$(date +%s)"' EXIT
+  signal taken "$end"
+  # What the last night left behind may be half done, so tonight only backs up.
+  for f in "$S"/current/*; do [ -e "$f" ] || continue; bad=1; log "${f##*/} was interrupted earlier"; raise night-crashed "${f##*/}"; mv "$f" "$S/failed/"; done
+  while read -r name max <&3; do
+    if job "$name" "$max" run && job "$name" 5 health; then log "$name: OK"; touch "$S/good/$name"
+    else bad=1; raise backup-failed "$name"; fi
+  done 3< <(planned backup)
+  [ $bad = 0 ] || { log "no updates tonight"; return 0; }
+  while :; do
+    waiting=0
+    while read -r name max <&3; do
+      [ -e "$S/queue/$name" ] || continue
+      # Room for the update, the way back and the checks has to be there before it starts.
+      if [ $(($(date +%s) + (max + 10) * 60)) -gt "$end" ]; then log "$name: does not fit before $END, waits for the next night"; continue; fi
+      read -r -a args < "$S/queue/$name" || true
+      if ! job "$name" 5 ready "${args[@]}"; then waiting=1; continue; fi
+      mv "$S/queue/$name" "$S/current/$name" 2>/dev/null || continue   # cancelled in the meantime
+      update "$name" "$max" "${args[@]}" || { log "stopping, the rest waits for the next night"; return 0; }
+    done 3< <(planned update)
+    [ $waiting = 1 ] || break
+    sleep "$RETRY"
+  done
+}
+
+known() { [[ "${1:-}" =~ ^[a-z0-9-]+$ ]] && planned update | grep -q "^$1 " || die "the plan has no update '${1:-}'"; }
+has() { [ -e "$S/queue/$1" ] || [ -e "$S/current/$1" ]; }
+case "${1:-}" in
+  run) run; log "the night is over" ;;
+  queue) shift; known "$@"; name=$1; shift
+    [[ "$*" =~ ^[A-Za-z0-9@._\ -]*$ ]] || die "bad characters"
+    ! has "$name" || die "$name already waits or runs"
+    printf '%s\n' "$*" > "$S/queue/.$name.$$"; mv "$S/queue/.$name.$$" "$S/queue/$name"; echo "queued: $name $*" ;;
+  cancel) known "${2:-}"; rm "$S/queue/$2" 2>/dev/null || die "$2 does not wait"; echo "cancelled: $2" ;;
+  has) known "${2:-}"; has "$2" ;;
+  status) for d in queue current failed good; do for f in "$S/$d"/*; do [ ! -e "$f" ] || echo "$d ${f##*/} $(cat "$f") ($(date -r "$f" '+%F %H:%M'))"; done; done ;;
+  crashed) f=$(ls "$S/current" | head -1); if [ -n "$f" ]; then raise night-crashed "$f"; else raise night-unfinished; fi ;;
+  *) die "usage: run | queue NAME [ARG…] | cancel NAME | has NAME | status" ;;
+esac

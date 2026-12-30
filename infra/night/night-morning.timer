@@ -1,0 +1,9 @@
+[Unit]
+Description=Every morning at 7:30
+
+[Timer]
+OnCalendar=*-*-* 07:30:00 Europe/Prague
+Persistent=true
+
+[Install]
+WantedBy=timers.target

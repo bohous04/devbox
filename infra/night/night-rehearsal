@@ -1,0 +1,50 @@
+#!/bin/bash
+# Once a month, in the daytime: do the backups really restore, does the way back work, does the alarm wake anybody?
+# REHEARSAL has lines "NAME MAX_MINUTES MAX_AGE_HOURS MIN_ITEMS"; every NAME is a program in rehearsal.d. It gets an empty
+# folder in $REHEARSAL_DIR, labels its containers night.rehearsal=1 and ends with "RESULT age=HOURS items=COUNT".
+# Its exit code alone is not believed: an old or an empty backup restores without an error too.
+#   night-rehearsal [--without-alarm]
+set -euo pipefail
+export TZ=${NIGHT_TZ:-Europe/Prague}
+ETC=${NIGHT_ETC:-/etc/night} S=${NIGHT_STATE:-/var/lib/night} ALARM=${NIGHT_ALARM:-/usr/local/sbin/night-alarm}
+STEPS=${NIGHT_STEPS:-/usr/local/lib/night/rehearsal.d} WAIT=${NIGHT_CONFIRM_WAIT:-1800} DEVD=${DEVD_URL:-http://127.0.0.1:4300}
+mkdir -p "$S"; chmod 700 "$S"; exec 6> "$S/rehearsal.lock"; flock -n 6 || { echo "already running" >&2; exit 1; }
+export REHEARSAL_DIR=$S/rehearsal
+clean() {
+  local ids; ids=$(docker ps -aq --filter label=night.rehearsal=1) || ids=''
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker rm -f $ids >/dev/null || true
+  rm -rf --one-file-system "$REHEARSAL_DIR"
+}
+trap clean EXIT
+good='' bad='' count=0
+while read -r name max maxage min <&3; do
+  [[ -n "$name" && "$name" != \#* ]] || continue
+  count=$((count + 1)) rc=0; clean; mkdir -m 700 "$REHEARSAL_DIR"
+  out=$(timeout -k 30 "$((max * 60))" "$STEPS/$name" < /dev/null 6>&-) || rc=$?
+  printf '%s\n' "$out"
+  if [ $rc != 0 ]; then bad+="$name: failed ($rc). "
+  elif ! [[ "$(tail -1 <<< "$out")" =~ ^RESULT\ age=([0-9]{1,6})\ items=([0-9]{1,9})$ ]]; then bad+="$name: gave no result. "
+  elif [ "${BASH_REMATCH[1]}" -gt "$maxage" ]; then bad+="$name: the backup is ${BASH_REMATCH[1]} h old. "
+  elif [ "${BASH_REMATCH[2]}" -lt "$min" ]; then bad+="$name: only ${BASH_REMATCH[2]} items. "
+  else good+="$name "; fi
+done 3< "$ETC/rehearsal"
+[ $count -gt 0 ] || bad+="Nothing was rehearsed. "
+if [ "${1:-}" != --without-alarm ]; then
+  hour=$(date +%-H)
+  if [ "$hour" -lt 9 ] || [ "$hour" -ge 20 ]; then bad+="alarm: not tested, it is night. "
+  elif ! "$ALARM" raise test-alarm; then bad+="alarm: could not be raised. "
+  else
+    end=$(($(date +%s) + WAIT))
+    until "$ALARM" confirmed test-alarm; do
+      [ "$(date +%s)" -lt "$end" ] || break
+      sleep "${NIGHT_CONFIRM_EVERY:-20}"; "$ALARM" tick || true
+    done
+    if "$ALARM" confirmed test-alarm; then good+="alarm "; else bad+="alarm: nobody confirmed it. "; fi
+    "$ALARM" clear test-alarm || true
+  fi
+fi
+if [ -n "$bad" ]; then title="Rehearsal: something does not work" text="$bad${good:+Works: $good}"; else title="Rehearsal: everything works" text="Works: $good"; fi
+echo "$title. $text"
+jq -n --arg t "$title" --arg m "$text" '{title: $t, message: $m}' | curl -fsS -m 15 -H 'content-type: application/json' -d @- "$DEVD/api/notify" || "$ALARM" raise rehearsal-report
+[ -z "$bad" ]
