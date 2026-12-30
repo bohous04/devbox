@@ -200,6 +200,7 @@ orca-project create NAME HOME_GB                  # from the backed-up config, 4
 systemctl stop orca-requests@NAME orca@NAME
 mountpoint /var/lib/orca-NAME/data && find /var/lib/orca-NAME/data/home -mindepth 1 -delete   # deletes what is there now
 tar -C /var/lib/orca-NAME/data --numeric-owner -xpf BACKUP_DIR/NAME/home.tar
+rm -f /var/lib/orca-NAME/data/home/.config/orca/orcad.lock   # in backups made before 31 Dec 2026; Orca would not start with it
 systemctl start orca@NAME orca-requests@NAME
 ```
 
