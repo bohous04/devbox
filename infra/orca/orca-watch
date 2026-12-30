@@ -1,0 +1,288 @@
+#!/usr/bin/env node
+// Standing watches ("tell me about new MacBooks under …"). A plain script: it reads public listings on a schedule, filters
+// them and says what is new or cheaper. No model and no private data here; it runs in an area with the open web and knows
+// only the criteria. What it could not decide by itself carries `doubts` for a person or a model.
+// All text from listings is untrusted: it is printed as data and never means anything to this script.
+//   orca-watch add < criteria.json | list | pause ID | resume ID | delete ID | run ID [--dry] [--pages N]
+"use strict";
+const fs = require("node:fs"), path = require("node:path");
+const ROOT = process.env.WATCH_ROOT || path.join(process.env.HOME || ".", "watches");
+const AGENT = "Mozilla/5.0 (compatible; personal-watch/1.0)", PAUSE_MS = 1500, DETAILS = 60;
+const HOSTS = new Set(["www.bazos.cz", "pc.bazos.cz", "www.macbookarna.cz"]);
+
+// --- criteria -------------------------------------------------------------------------------------------------------
+const CHIPS = ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9"];
+const ALLOWED = { id: 1, name: 1, words: 1, sources: 1, minRamGb: 1, minStorageGb: 1, minChip: 1, maxPrice: 1, minPrice: 1, places: 1, when: 1 };
+function criteria(c) {
+  const bad = (m) => { throw new Error(m); };
+  if (!c || typeof c !== "object" || Array.isArray(c)) bad("expected an object");
+  for (const k of Object.keys(c)) if (!ALLOWED[k]) bad(`unknown field ${k}`); // a typo must not silently widen the watch
+  if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(c.id ?? "")) bad("id: small letters, digits and dashes");
+  const line = (v, max) => typeof v === "string" && v.trim() === v && v.length > 0 && v.length <= max && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v);
+  if (!line(c.name, 80)) bad("name: one line, at most 80 characters");
+  const list = (v, max) => Array.isArray(v) && v.length > 0 && v.length <= 10 && v.every((x) => line(x, max));
+  if (!list(c.words, 40)) bad("words: 1 to 10 words that must all be in the title");
+  if (!list(c.sources, 40) || c.sources.some((s) => !Object.hasOwn(SOURCES, s))) bad(`sources: some of ${Object.keys(SOURCES).join(", ")}`);
+  for (const k of ["minRamGb", "minStorageGb", "maxPrice", "minPrice"]) if (c[k] !== undefined && !(Number.isInteger(c[k]) && c[k] > 0 && c[k] < 1e7)) bad(`${k}: a positive whole number`);
+  if (c.minChip !== undefined && !CHIPS.includes(c.minChip)) bad("minChip: M1 to M9");
+  if (c.places !== undefined && !list(c.places, 40)) bad("places: 1 to 10 names");
+  if (c.when !== undefined && !["morning", "now"].includes(c.when)) bad("when: morning or now");
+  return c;
+}
+
+// --- reading what a listing says ------------------------------------------------------------------------------------
+const plain = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+const clean = (s, max) => s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
+const uniq = (a) => [...new Set(a)];
+function read(text) {
+  const t = plain(text).replace(/\u00a0/g, " ");
+  const ram = [], storage = []; let rest = t;
+  // "16/512 GB", "16GB/1TB", "8/256"
+  for (const m of t.matchAll(/(?<![\d.,])(\d{1,3})\s?(?:gb)?\s?(?:ram)?\s?[/|+]\s?(\d{1,4})\s?(gb|tb)?\b/g)) {
+    const a = +m[1], b = m[3] === "tb" ? +m[2] * 1024 : +m[2];
+    if ([8, 16, 18, 24, 32, 36, 48, 64, 96, 128].includes(a) && [128, 256, 512, 1000, 1024, 2048, 4096, 8192].includes(b)) { ram.push(a); storage.push(b); rest = rest.replace(m[0], " "); }
+  }
+  for (const m of rest.matchAll(/(?<![\d.,])(\d{1,4})\s?(gb|tb)\b(\s?(?:ram|unified|sjednocen\S*|operacni\S*|pameti ram|lpddr\S*))?/g)) {
+    const n = m[2] === "tb" ? +m[1] * 1024 : +m[1];
+    if (m[3] || n < 128) { if (n >= 4 && n <= 128) ram.push(n); } else storage.push(n);
+  }
+  for (const m of t.matchAll(/\bram\s?:?\s?(\d{1,3})\s?gb/g)) ram.push(+m[1]);
+  return {
+    ram: uniq(ram), storage: uniq(storage),
+    chip: uniq([...t.matchAll(/(?<![a-z0-9.])m([1-9])(?!\d)/g)].map((m) => +m[1])),
+    intel: /\bintel\b|\bi[3579](?:-|\s|,|\b)|\bcore m\b/.test(t),
+  };
+}
+const WANTED = /^\W*(koupim|shanim|poptavam|hledam|vykup|vykoupim|kupim)/;
+const BROKEN = /(?<!ne)(?<!bez )(nefunkcni|nefunguje|nejde zapnout|poskozen|rozbit|na (nahradni )?dily|vadn[aeyi]|polit[yae]|prasnut|praskl|icloud (lock|zamek)|\bmdm\b|zablokovan)/;
+const POST = /\b(poslu|posilam|poslat|zaslu|zaslani|zaslat|posleme|postou|dobirk|zasilkovn|balikovn|dopravu? (zdarma|v cene)|ppl|dpd)/;
+const ONLY_IN_PERSON = /neposilam|neposlu|nezasilam|(jen|pouze|jedine) (osobni|osobne)|osobni (predani|odber) (pouze|jen)/;
+/** `no` = certainly not wanted. `doubts` = the script cannot tell; it never guesses in favour of the listing. */
+function judge(c, item) {
+  const title = plain(item.title);
+  if (!c.words.every((w) => title.includes(plain(w)))) return { no: "words" };
+  if (WANTED.test(title)) return { no: "somebody is buying" };
+  const doubts = [], t = read(item.title), d = read(item.text ?? "");
+  // The title decides; the description also talks about other machines, upgrades and video sizes.
+  const fact = (name) => t[name].length ? t[name] : d[name];
+  const least = (name, min, what) => {
+    const v = fact(name);
+    if (!v.length) { doubts.push(`${what} není uvedeno`); return true; }
+    if (v.every((x) => x < min)) return false;
+    if (v.some((x) => x < min)) doubts.push(`${what} není jasné: ${v.join(", ")}`);
+    else if (t[name].length && d[name].length === 1 && d[name][0] < min) doubts.push(`${what}: nadpis ${v[0]}, popis ${d[name][0]}`);
+    return true;
+  };
+  if (c.minChip) {
+    if (!t.chip.length && t.intel) return { no: "Intel" };
+    if (!fact("chip").length && d.intel) return { no: "Intel" };
+    if (!least("chip", +c.minChip.slice(1), "čip")) return { no: "chip" };
+  }
+  if (c.minRamGb && !least("ram", c.minRamGb, "paměť")) return { no: "memory" };
+  if (c.minStorageGb && !least("storage", c.minStorageGb, "disk")) return { no: "storage" };
+  if (item.price === null) doubts.push("cena není uvedená");
+  else {
+    if (c.maxPrice && item.price > c.maxPrice) return { no: "price" };
+    if (c.minPrice && item.price < c.minPrice) return { no: "price" };
+  }
+  let way = null;
+  if (c.places) {
+    const text = plain(item.text ?? "");
+    if (item.place && c.places.some((p) => plain(item.place).includes(plain(p)))) way = "osobně";
+    else if (item.eshop || (POST.test(text) && !ONLY_IN_PERSON.test(text))) way = "poštou";
+    else if (!item.place) doubts.push("místo není uvedené");
+    else return { no: "place" };
+  }
+  if (BROKEN.test(`${title} ${plain(item.text ?? "")}`)) doubts.push("možná vadný nebo zablokovaný kus");
+  return { doubts, facts: { ...(way ? { way } : {}), chip: fact("chip").map((n) => `M${n}`).join("/"), ramGb: fact("ram").join("/"), storageGb: fact("storage").join("/") } };
+}
+/** Far below the others: a bait or a broken piece. Needs enough others to compare with. */
+function suspicious(found) {
+  const prices = found.filter((f) => f.price !== null).map((f) => f.price).sort((a, b) => a - b);
+  if (prices.length < 5) return;
+  const median = prices[Math.floor(prices.length / 2)];
+  for (const f of found) if (f.price !== null && f.price < median * 0.45) f.doubts.push("podezřele levné proti ostatním");
+}
+
+// --- sources --------------------------------------------------------------------------------------------------------
+const entities = (s) => s.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos|nbsp));/gi, (_, d, x, n) =>
+  n ? { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " }[n.toLowerCase()] : String.fromCodePoint(Math.min(d ? +d : parseInt(x, 16), 0x10ffff)));
+const strip = (s) => entities(s.replace(/<[^>]*>/g, " "));
+const money = (s) => { const m = /^\D{0,3}(\d[\d\s\u00a0]*)/.exec(s ?? ""); return m ? +m[1].replace(/\D/g, "") || null : null; };
+
+/** robots.txt, the group for everybody. A site that closes a path stops the watch, and the watch says so. */
+function allowed(robots, url) {
+  const u = new URL(url), target = u.pathname + u.search; let mine = false, agents = true, best = { length: -1, allow: true };
+  for (const raw of robots.split(/\r?\n/)) {
+    const m = /^\s*(user-agent|allow|disallow)\s*:\s*(.*?)\s*(#.*)?$/i.exec(raw); if (!m) continue;
+    const key = m[1].toLowerCase(), v = m[2];
+    if (key === "user-agent") { if (!agents) { mine = false; agents = true; } if (v === "*") mine = true; continue; }
+    agents = false; if (!mine || !v) continue;
+    const re = new RegExp("^" + v.replace(/[.+?^{}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\\?\$$/, (e) => e === "$" ? "$" : e));
+    if (re.test(target) && (v.length > best.length || (v.length === best.length && key === "allow"))) best = { length: v.length, allow: key === "allow" };
+  }
+  return best.allow;
+}
+function reader(fetcher = fetch, pause = PAUSE_MS) {
+  const robots = new Map();
+  const get = async (url) => {
+    if (!HOSTS.has(new URL(url).host)) throw new Error("this address is not a known source");
+    await new Promise((r) => setTimeout(r, pause));
+    const res = await fetcher(url, { headers: { "user-agent": AGENT }, redirect: "error", signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) throw new Error(`${new URL(url).host} answered ${res.status}`);
+    const text = await res.text();
+    if (text.length > 5e6) throw new Error(`${new URL(url).host} sent too much`);
+    return text;
+  };
+  return async (url) => {
+    const { origin } = new URL(url);
+    if (!robots.has(origin)) robots.set(origin, await get(`${origin}/robots.txt`));
+    if (!allowed(robots.get(origin), url)) throw new Error(`${origin} no longer allows reading ${new URL(url).pathname}`);
+    return get(url);
+  };
+}
+const BAZOS_AD = /^https:\/\/pc\.bazos\.cz\/inzerat\/(\d+)\/[a-z0-9-]+\.php$/;
+function facebookMail(eml) {
+  const [head, ...body] = eml.split(/\r?\n\r?\n/);
+  if (!/^from:.*@(facebookmail|facebook)\.com>?\s*$/im.test(head)) return [];
+  let html = body.join("\n\n");
+  if (/quoted-printable/i.test(eml)) html = Buffer.from(html.replace(/=\r?\n/g, "").replace(/=([0-9A-F]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))), "latin1").toString("utf8");
+  const items = new Map();
+  for (const [, href, inner] of html.matchAll(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)) {
+    // Only the number is taken from the link; the rest could lead elsewhere.
+    const id = /facebook\.com(?:%2F|\/)marketplace(?:%2F|\/)item(?:%2F|\/)(\d{5,25})/i.exec(entities(href))?.[1]; if (!id) continue;
+    const text = clean(strip(inner), 300), price = /(\d[\d\s\u00a0.,]*)\s?(?:Kč|CZK)|CZK\s?(\d[\d\s\u00a0.,]*)/.exec(text);
+    if (text.length > (items.get(id)?.title.length ?? 0)) items.set(id, { key: `facebook-${id}`, url: `https://www.facebook.com/marketplace/item/${id}/`, title: text, text, price: price ? +(price[1] ?? price[2]).replace(/\D/g, "") || null : null, at: null, place: null });
+  }
+  return [...items.values()];
+}
+const SOURCES = {
+  // The category feed that the site links itself. A feed or a search with a word (`hledat=`) is closed to robots.
+  "bazos-notebooky": {
+    // The feed has the last 50 advertisements, about seven hours.
+    window: true,
+    async list(get, pages) {
+      const xml = await get("https://www.bazos.cz/rss.php?rub=pc&cat=10");
+      const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].flatMap(([, i]) => {
+        const f = (n) => strip((new RegExp(`<${n}>([\\s\\S]*?)</${n}>`).exec(i)?.[1] ?? "").replace(/^\s*<!\[CDATA\[|\]\]>\s*$/g, ""));
+        const link = f("link").trim(), id = BAZOS_AD.exec(link)?.[1]; if (!id) return [];
+        const m = /^(.*): ([^:]*)$/s.exec(f("title").trim());
+        return [{ key: `bazos-${id}`, url: link, title: m ? m[1] : f("title"), price: money(m?.[2]), text: f("description"), at: Date.parse(f("pubDate")), partial: true }];
+      });
+      for (let p = 0; p < pages; p++) {
+        const html = await get(`https://pc.bazos.cz/notebook/${p ? `${p * 20}/` : ""}`);
+        for (const b of html.split('<div class="inzeraty inzeratyflex">').slice(1)) {
+          const href = /<h2 class=["']?nadpis["']?><a href="([^"]+)">([\s\S]*?)<\/a>/.exec(b), link = href && new URL(href[1], "https://pc.bazos.cz").href, id = link && BAZOS_AD.exec(link)?.[1];
+          if (!id || items.some((x) => x.key === `bazos-${id}`)) continue;
+          items.push({ key: `bazos-${id}`, url: link, title: strip(href[2]), price: money(strip(/class="inzeratycena"[^>]*>([\s\S]*?)<\/div>/.exec(b)?.[1] ?? "")), text: strip(/class=["']?popis["']?>([\s\S]*?)<\/div>/.exec(b)?.[1] ?? ""), at: null, partial: true });
+        }
+      }
+      return items;
+    },
+    async detail(get, item) {
+      const html = await get(item.url), text = /<div class=["']?popisdetail["']?>([\s\S]*?)<\/div>/.exec(html);
+      if (!text) throw new Error("bazos.cz: an advertisement has no description, the page has changed");
+      const about = entities(/<meta property="og:description" content="([^"]*)"/.exec(html)?.[1] ?? "");
+      const picture = /<meta property="og:image" content="(https:\/\/www\.bazos\.cz\/img\/[\w/.?=]+)"/.exec(html)?.[1] ?? null;
+      return { ...item, text: strip(text[1]), place: /, Lokalita: ([^.]*)\./.exec(about)?.[1] ?? null, price: money(/, Cena: ([^,]*),/.exec(about)?.[1]) ?? item.price, picture };
+    },
+  },
+  // Optional. Alerts for a saved search that Facebook itself mails to the agent's own account; this never opens Facebook.
+  // Something else saves those messages as WATCH_ROOT/facebook/*.eml. NOT PROVEN on a real alert yet: whether Facebook
+  // mails them at all, and in what form, shows only once the owner has the account.
+  "facebook-mail": {
+    async list() {
+      const dir = path.join(ROOT, "facebook"), files = fs.readdirSync(dir).filter((f) => f.endsWith(".eml")), items = [];
+      if (!files.length) throw new Error("žádný e-mail s upozorněním z Facebooku");
+      const newest = Math.max(...files.map((f) => fs.statSync(path.join(dir, f)).mtimeMs));
+      if (Date.now() - newest > 7 * 86_400_000) throw new Error("týden nepřišlo žádné upozornění z Facebooku");
+      for (const f of files) items.push(...facebookMail(fs.readFileSync(path.join(dir, f), "utf8")));
+      return items;
+    },
+  },
+  macbookarna: {
+    async list(get) {
+      const items = [];
+      for (const page of ["macbook-air", "macbook-pro"]) {
+        const html = await get(`https://www.macbookarna.cz/${page}`);
+        for (const b of html.split('data-selector="product"').slice(1)) {
+          if (!b.includes('data-list="Category"')) continue;
+          if (/vyprodáno/i.test(b.slice(0, 6000))) continue;
+          const a = /<a data-link="product" href="(\/[a-z0-9/-]+)"[^>]*title="([^"]*)"/.exec(b), img = /<img src="(\/[\w./-]+)"/.exec(b); if (!a) continue;
+          items.push({ key: `macbookarna-${a[1].slice(1)}`, url: `https://www.macbookarna.cz${a[1]}`, title: entities(a[2]), price: money(/data-price="(\d+)"/.exec(b)?.[1]), text: "", at: null, place: "e-shop, záruka 1 rok", eshop: true, picture: img ? `https://www.macbookarna.cz${img[1]}` : null });
+        }
+      }
+      return items;
+    },
+  },
+};
+
+// --- one run --------------------------------------------------------------------------------------------------------
+/** What is new or cheaper than in `state`, and the state to save once the owner really got it. */
+async function run(c, state, { get, pages = 0, now = Date.now() }) {
+  let elsewhere = 0;
+  const found = [], problems = [], next = { ...state, seen: { ...state.seen }, ran: { ...state.ran }, failed: { ...state.failed } };
+  for (const name of c.sources) {
+    const source = SOURCES[name];
+    try {
+      const all = await source.list(get, pages);
+      if (!all.length) throw new Error("no listings at all, the page has probably changed");
+      const oldest = Math.min(...all.filter((i) => i.at).map((i) => i.at));
+      if (source.window && !pages && state.ran?.[name] && oldest > state.ran[name]) problems.push({ source: name, text: "mezi dvěma běhy byla mezera, nějaké inzeráty hlídka neviděla" });
+      let details = 0;
+      for (let item of all) {
+        if (judge(item.partial ? { ...c, places: undefined } : c, item).no) continue;
+        const before = next.seen[item.key];
+        if (before && item.price !== null && before.price !== null && item.price >= before.price) continue;
+        if (item.partial) {
+          if (++details > DETAILS) { problems.push({ source: name, text: `víc než ${DETAILS} nových shod najednou, zbytek přijde příště` }); break; }
+          item = await source.detail(get, item);
+        }
+        const j = judge(c, item);
+        if (j.no === "place") elsewhere++;
+        if (j.no) { next.seen[item.key] = { price: item.price, at: now }; continue; }
+        // The same thing advertised again under another number.
+        const twin = `${plain(item.title)}|${item.price}|${item.place ?? ""}`;
+        if (!before && Object.values(next.seen).some((s) => s.twin === twin)) { next.seen[item.key] = { price: item.price, at: now }; continue; }
+        const cheaper = before && before.price !== null && item.price !== null && item.price < before.price;
+        next.seen[item.key] = { price: item.price, at: now, twin };
+        if (before && !cheaper) continue;
+        found.push({ source: name, title: clean(item.title, 120), price: item.price, ...(cheaper ? { was: before.price } : {}), place: item.place ? clean(item.place, 60) : null, picture: item.picture ?? null, url: item.url, ...j.facts, doubts: j.doubts });
+      }
+      next.ran[name] = now; delete next.failed[name];
+    } catch (e) {
+      const f = state.failed?.[name];
+      next.failed[name] = { since: f?.since ?? now, told: f && now - f.told < 86_400_000 ? f.told : now };
+      // Once a day while it lasts: a silent watch would look like "nothing new".
+      if (next.failed[name].told === now) problems.push({ source: name, text: `nefunguje od ${new Date(next.failed[name].since).toISOString().slice(0, 16)}: ${clean(String(e?.message ?? e), 200)}` });
+    }
+  }
+  suspicious(found);
+  for (const [k, s] of Object.entries(next.seen)) if (now - s.at > 200 * 86_400_000) delete next.seen[k];
+  found.sort((a, b) => a.doubts.length - b.doubts.length || (a.price ?? Infinity) - (b.price ?? Infinity));
+  return { found, elsewhere, problems, state: next };
+}
+
+// --- files ----------------------------------------------------------------------------------------------------------
+const file = (id, kind) => { if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(id ?? "")) throw new Error("bad id"); return path.join(ROOT, `${id}.${kind}.json`); };
+const load = (f, missing) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) { if (e.code === "ENOENT" && missing) return missing; throw e; } };
+const save = (f, v) => { fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 }); fs.writeFileSync(`${f}.new`, JSON.stringify(v, null, 1), { mode: 0o600 }); fs.renameSync(`${f}.new`, f); };
+async function main([cmd, id, ...rest]) {
+  if (cmd === "add") { const c = criteria(JSON.parse(fs.readFileSync(0, "utf8"))); save(file(c.id, "watch"), { ...c, paused: false }); return c; }
+  if (cmd === "list") return !fs.existsSync(ROOT) ? [] : fs.readdirSync(ROOT).filter((f) => f.endsWith(".watch.json")).map((f) => {
+    const w = load(path.join(ROOT, f)), s = load(file(w.id, "state"), {}); return { ...w, ran: s.ran ?? {}, failed: s.failed ?? {} };
+  });
+  const f = file(id, "watch"), w = load(f);
+  if (cmd === "pause" || cmd === "resume") { save(f, { ...w, paused: cmd === "pause" }); return { id, paused: cmd === "pause" }; }
+  if (cmd === "delete") { for (const k of ["watch", "state"]) fs.rmSync(file(id, k), { force: true }); return { id, deleted: true }; }
+  if (cmd !== "run") throw new Error("add, list, pause, resume, delete or run");
+  const dry = rest.includes("--dry"), pages = rest.includes("--pages") ? Number(rest[rest.indexOf("--pages") + 1]) : 0;
+  if (!Number.isInteger(pages) || pages < 0 || pages > 20) throw new Error("--pages: 0 to 20");
+  if (w.paused && !dry) return { paused: true };
+  const { paused, ...c } = w, out = await run(criteria(c), dry ? {} : load(file(id, "state"), {}), { get: reader(), pages });
+  // Printed before it is remembered: a find is rather told twice than never.
+  process.stdout.write(JSON.stringify({ watch: id, found: out.found, elsewhere: out.elsewhere, problems: out.problems }, null, 1) + "\n");
+  if (!dry) save(file(id, "state"), out.state);
+}
+module.exports = { facebookMail, criteria, judge, read, allowed, reader, run, SOURCES };
+if (require.main === module) main(process.argv.slice(2)).then((v) => { if (v !== undefined) console.log(JSON.stringify(v, null, 1)); }, (e) => { console.error(String(e?.message ?? e)); process.exit(1); });
