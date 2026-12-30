@@ -162,7 +162,7 @@ export function forgetOtherProjects(
   const changes = d.db.query("SELECT id, session_id FROM operations WHERE session_id LIKE 'orca-%' AND op LIKE 'coolify-%' AND status='pending'").all() as { id: number; session_id: string }[];
   for (const o of changes) if (gone(o.session_id)) d.db.query("UPDATE operations SET status='rejected' WHERE id=?").run(o.id);
   for (const h of d.db.query("SELECT DISTINCT session_id FROM handoffs WHERE status='pending'").all() as { session_id: string }[]) {
-    if (gone(h.session_id)) d.db.query("UPDATE handoffs SET status='rejected', text=NULL WHERE session_id=? AND status='pending'").run(h.session_id);
+    if (gone(h.session_id)) d.db.query("UPDATE handoffs SET status='rejected', text=NULL, decided_at=? WHERE session_id=? AND status='pending'").run(Date.now(), h.session_id);
   }
   const keys = Object.keys(d.access ?? {}).filter((k) => k.startsWith("orca:") && !projects.has(k.slice("orca:".length)));
   if (!keys.length || !d.accessPath) return;

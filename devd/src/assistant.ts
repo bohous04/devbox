@@ -45,12 +45,39 @@ export interface Handoff {
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 export const handoffDigest = (h: Pick<Handoff, "kind" | "target" | "title" | "text">): string => sha(JSON.stringify([h.kind, h.target, h.title, h.text]));
 
-const LIFETIME = 24 * 3_600_000, SKEW = 2 * 60_000, MAX_TEXT = 4000, MAX_WAITING = 10, KEEP = 30 * 24 * 3_600_000;
-// Nothing the owner could not see on the screen, or that looks the same as something else: no control or ignorable
-// characters (Unicode's own list, not ours), no space but the ordinary one, none at the end of a line, one form of letters.
-const HIDDEN = /[^\P{C}\n]|\p{Default_Ignorable_Code_Point}|[^\P{Z} ]|\u2800| (?=\n|$)/u;
-const text = (v: unknown, max: number, lines: boolean): v is string =>
-  typeof v === "string" && v.trim().length > 0 && v.length <= max && !HIDDEN.test(v) && v === v.normalize("NFC") && (lines || !v.includes("\n"));
+const LIFETIME = 24 * 3_600_000, SKEW = 2 * 60_000, MAX_TEXT = 4000, MAX_WAITING = 10, DAY = 24 * 3_600_000, KEEP = 30 * 24 * 3_600_000;
+// The owner approves what they see, so only characters that look like themselves may pass: ASCII, Latin letters with accents
+// and the punctuation of Czech text. A list of what is allowed, because lists of look-alikes never end (Cyrillic а, U+2010, …).
+const PLAIN = /[\n -~\u00a0-\u017f\u01a0\u01a1\u01af\u01b0\u01cd-\u01dc\u0218-\u021b\u1e00-\u1eff„“”‚‘’‹›–—…•€™→←↑↓≤≥≠≈✓✗]/u;
+// Inside those ranges: spaces and signs nobody sees or could take for another, and letters that are another one in disguise.
+const NOT_PLAIN = /[\u00a0\u00ad\u00a8\u00aa\u00af\u00b4\u00b7\u00b8\u00ba\u0131-\u0133\u0138\u013f\u0140\u0149\u017f\u1e9a-\u1e9d\u1efa-\u1eff]/u;
+const MAX_LINES = 120;
+const SCRIPTS_SEEN = ["Cyrillic", "Greek", "Hebrew", "Arabic", "Armenian", "Cherokee"].map((n) => [n, new RegExp(`\\p{Script=${n}}`, "u")] as const);
+function describe(ch: string): string {
+  const code = `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`;
+  if (/\p{M}/u.test(ch)) return `${code}, a combining mark; write the letter with its accent as one character (NFC)`;
+  if (/\p{Default_Ignorable_Code_Point}|\p{C}|\u2800/u.test(ch)) return `${code}, an invisible character`;
+  if (/\p{Z}/u.test(ch)) return `${code}, a space that is not the ordinary one`;
+  if (/\p{Pd}|\u2212/u.test(ch)) return `${code} "${ch}", a kind of dash; use - or –`;
+  const script = SCRIPTS_SEEN.find(([, re]) => re.test(ch))?.[0];
+  return `${code} "${ch}", ${script ? `a ${script} character` : /\p{L}|\p{N}/u.test(ch) ? "not an ordinary Latin letter or digit" : "a sign that is not on the list of ordinary ones"}`;
+}
+/** Why this may not be shown for approval, precise enough for the assistant to correct it; null when it may. */
+export function unclear(v: unknown, max: number, lines: boolean): string | null {
+  if (typeof v !== "string" || !v.trim()) return "a text is required";
+  if (v.length > max) return `at most ${max} characters, this has ${v.length}`;
+  let line = 1, column = 0;
+  for (const ch of v) {
+    column++;
+    if (ch === "\n" && !lines) return "one line only";
+    if (!PLAIN.test(ch) || NOT_PLAIN.test(ch)) return `line ${line}, character ${column}: ${describe(ch)}`;
+    if (ch === "\n") { line++; column = 0; }
+  }
+  const at = v.search(/ (?=\n|$)/);
+  if (at >= 0) return `line ${v.slice(0, at).split("\n").length}: a space at the end of the line`;
+  if (/\n{4}/.test(v)) return "at most two blank lines in a row";
+  return line > MAX_LINES ? `at most ${MAX_LINES} lines, this has ${line}` : null;
+}
 
 /** What usually is private. It only draws the owner's attention; the text itself is what gets approved. */
 export function privateHints(s: string): string[] {
@@ -131,7 +158,7 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     const denied = d.approvalGate(c); if (denied) return denied;
     if (!adding.take("all").ok) return c.json({ error: "too many attempts, try again later" }, 429);
     const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!text(b.name, 60, false)) return c.json({ error: "name is required" }, 400);
+    if (typeof b.name !== "string" || !b.name.trim() || b.name.length > 60 || /[\p{C}\p{Zl}\p{Zp}]/u.test(b.name)) return c.json({ error: "name is required" }, 400);
     try { publicKey(String(b.chatKey)); publicKey(String(b.confirmKey)); } catch { return c.json({ error: "chatKey and confirmKey must be P-256 public keys" }, 400); }
     if (b.chatKey === b.confirmKey) return c.json({ error: "the two keys must differ" }, 400);
     if (!d.passphrase) return c.json({ error: "vault is not configured" }, 503);
@@ -197,15 +224,15 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     const b = (await c.req.json().catch(() => ({}))) as Record<string, unknown>, kind = b.kind ?? "task";
     if (kind !== "task" && kind !== "watch") return c.json({ error: "kind: task or watch" }, 400);
     if (typeof b.to !== "string" || !targets.includes(b.to)) return c.json({ error: `to: one of ${targets.join(", ")}` }, 400);
-    if (!text(b.title, 90, false)) return c.json({ error: "title: one line, at most 90 visible characters" }, 400);
+    const title = unclear(b.title, 90, false); if (title) return c.json({ error: `title: ${title}` }, 400);
     let body = b.text;
     if (kind === "watch") {
       // Stored the way it is shown and run: no field can hide in formatting. orca-watch checks the meaning.
       try { const v = JSON.parse(String(b.text)); if (!v || typeof v !== "object" || Array.isArray(v)) throw 0; body = JSON.stringify(v, null, 1); } catch { return c.json({ error: "text: criteria as a JSON object" }, 400); }
     }
-    if (!text(body, MAX_TEXT, true)) return c.json({ error: `text: 1 to ${MAX_TEXT} visible characters` }, 400);
+    const problem = unclear(body, MAX_TEXT, true); if (problem) return c.json({ error: `text: ${problem}` }, 400);
     expire();
-    const session = orcaSession(caller), h = { kind, target: b.to, title: b.title, text: body } as const, digest = handoffDigest(h);
+    const session = orcaSession(caller), h = { kind, target: b.to, title: b.title as string, text: body as string } as const, digest = handoffDigest(h);
     const same = d.db.query("SELECT id, status FROM handoffs WHERE session_id=? AND digest=? AND status='pending'").get(session, digest);
     if (same) return c.json(same);
     const unsure = d.db.query("SELECT id, status FROM handoffs WHERE digest=? AND status='unknown' ORDER BY id DESC").get(digest) as { id: number } | null;
@@ -232,9 +259,10 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     const s = await signed(c, "chat_key"); if (s instanceof Response) return s;
     expire();
     const rows = d.db.query("SELECT * FROM handoffs ORDER BY status IN ('pending','delivering','unknown') DESC, id DESC LIMIT 100").all() as Handoff[];
-    // Also a reworded one: the owner should look into the dispatcher's chat first.
-    const unsure = new Set(rows.filter((h) => h.status === "unknown").map((h) => `${h.kind} ${h.target}`));
-    return c.json(rows.map((h) => ({ ...h, repeats: h.status === "pending" && unsure.has(`${h.kind} ${h.target}`), hints: privateHints(`${h.title}\n${h.text ?? ""}`) })), 200, { "cache-control": "no-store" });
+    // Also a reworded one, but only for a day: a warning that never ends is one nobody reads. The very same text always.
+    const lost = rows.filter((h) => h.status === "unknown");
+    const repeats = (h: Handoff) => lost.some((u) => u.digest === h.digest || (u.kind === h.kind && u.target === h.target && (u.decided_at ?? u.ts) > now() - DAY));
+    return c.json(rows.map((h) => ({ ...h, repeats: h.status === "pending" && repeats(h), hints: privateHints(`${h.title}\n${h.text ?? ""}`) })), 200, { "cache-control": "no-store" });
   });
   app.post("/api/assistant/handoffs/:id/approve", async (c) => {
     const s = await signed(c, "confirm_key"); if (s instanceof Response) return s;

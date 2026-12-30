@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createApp } from "../src/api";
-import { handoffDigest, parseAssistant, privateHints } from "../src/assistant";
+import { handoffDigest, parseAssistant, privateHints, unclear } from "../src/assistant";
 import { forgetOtherProjects, type OrcaProject } from "../src/orcaGate";
 import type { RunOpts } from "../src/proc";
 import { fakeDeps } from "./helpers/apiHarness";
@@ -231,4 +231,62 @@ test("texts are gone 30 days after the decision, also when nobody asks", async (
   const later = put("delivered", 31);
   await Bun.sleep(30);
   expect(row(later)).toMatchObject({ text: null });
+});
+
+test("look-alikes are refused and the message says which character and where", () => {
+  const why = (t: string) => unclear(t, 4000, true);
+  expect(why("Podívej se\nna https://\u0430pple.com")).toBe('line 2, character 12: U+0430 "\u0430", a Cyrillic character');
+  expect(why("e\u0301")).toBe("line 1, character 2: U+0301, a combining mark; write the letter with its accent as one character (NFC)");
+  expect(why("web\u2010app")).toContain('U+2010 "\u2010", a kind of dash');
+  expect(why("a\u200bb")).toBe("line 1, character 2: U+200B, an invisible character");
+  expect(why("5\u00a0000")).toBe("line 1, character 2: U+00A0, a space that is not the ordinary one");
+  // Greek, Hebrew, Arabic digits, mathematical, fullwidth, small capitals, IPA, click, ligature, dots and slashes that are not.
+  for (const x of ["\u03bf", "\u05d0", "\u0661", "\u{1d41a}", "\uff41", "\uff0f", "\u1d00", "\u0251", "\u01c3", "\u01bf", "\u0185", "\u0138", "\ufb01", "\u2011", "\u2212", "\u2024", "\u2044", "\u2215", "\ua789", "\u0131", "\u017f", "\u00b7", "\u212a", "\u2160", "\u13aa"]) {
+    expect([x, why(`a${x}b`) === null]).toEqual([x, false]);
+  }
+  expect(why("a\n\n\nb")).toBeNull();
+  expect(why("a\n\n\n\nb")).toBe("at most two blank lines in a row");
+  expect(why(Array(121).fill("a").join("\n"))).toBe("at most 120 lines, this has 121");
+  expect(why("x".repeat(4001))).toBe("at most 4000 characters, this has 4001");
+  expect(unclear("dva\nřádky", 90, false)).toBe("one line only");
+});
+
+test("ordinary Czech passes", () => {
+  for (const t of [
+    "Příliš žluťoučký kůň úpěl ďábelské ódy. PŘÍLIŠ ŽLUŤOUČKÝ KŮŇ ÚPĚL ĎÁBELSKÉ ÓDY!",
+    "Na webu se na mobilu (390 px) překrývá menu – oprav to, prosím, do pátku 8. 1. 2027.",
+    "Tlačítko „Objednat“ nic nedělá; v konzoli je chyba: TypeError: x is not a function…",
+    "Zákazník píše: „Vidím ‚chyba 500‘ a nic víc.“ Zkontroluj https://example.com/kosik?id=12&krok=2#platba.",
+    "Cena je 14 990 Kč (12 388 Kč bez DPH, 21 %), tj. ≈ 600 € za kus; sleva 5–10 %.",
+    "Byt 2+kk, 54 m², teplota 21 °C, rozměr 30 × 40 cm, § 12, tolerance ±½ mm.",
+    "Seznam:\n- první věc\n  - podbod\n• druhá věc → hotovo ✓\n\n```sh\nbun test && echo \"ok\" | tee log_1.txt\n```",
+    "Müller, Łódź, naïve, Ångström, français, señor, Đorđe, Nguyễn",
+    '{\n "id": "macbook",\n "places": [\n  "Praha",\n  "Ústí nad Labem"\n ],\n "maxPrice": 15000\n}',
+  ]) expect([t, unclear(t, 4000, true)]).toEqual([t, null]);
+});
+
+test("the assistant is told what to correct", async () => {
+  const h = await harness();
+  expect(await (await h.propose({ title: "Oprav \u0430pp" })).json()).toEqual({ error: 'title: line 1, character 7: U+0430 "\u0430", a Cyrillic character' });
+});
+
+test("the warning about an uncertain hand-over ends after a day, for the same text it stays", async () => {
+  const h = await harness(), DAY = 86_400_000;
+  const put = (title: string, ago: number) => h.deps.db.query("INSERT INTO handoffs (ts, session_id, kind, target, title, text, digest, status, decided_at) VALUES (?,'orca-helper','task','web',?,'x',?,'unknown',?)")
+    .run(Date.now() - ago, title, handoffDigest({ kind: "task", target: "web", title, text: "x" }), Date.now() - ago);
+  put("stará", 1.1 * DAY);
+  const id = async (title: string) => (await (await h.propose({ title, text: "x", again: true })).json() as { id: number }).id;
+  const other = await id("jiná"), same = await id("stará");
+  const repeats = async (n: number) => ((await (await h.by("chat", "GET", "/api/assistant/handoffs")).json()) as { id: number; repeats: boolean }[]).find((x) => x.id === n)!.repeats;
+  expect([await repeats(other), await repeats(same)]).toEqual([false, true]);
+  put("čerstvá", 0.5 * DAY);
+  expect(await repeats(other)).toBe(true);
+});
+
+test("a title of a project that is gone is cleared like any other", async () => {
+  const h = await harness(), { id } = await (await h.propose()).json() as { id: number };
+  forgetOtherProjects({ db: h.deps.db }, new Set(["web"]));
+  const row = h.deps.db.query("SELECT status, decided_at FROM handoffs WHERE id=?").get(id) as { status: string; decided_at: number | null };
+  expect(row.status).toBe("rejected");
+  expect(row.decided_at).toBeGreaterThan(Date.now() - 60_000);
 });

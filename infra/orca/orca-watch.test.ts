@@ -161,3 +161,16 @@ test("adding never replaces a watch, changing is a command of its own", async ()
   expect(JSON.parse((await cli("change", { ...mac, maxPrice: 9000 })).out)).toMatchObject({ was: { maxPrice: 15000 }, now: { maxPrice: 9000 } });
   rmSync(root, { recursive: true, force: true });
 });
+
+test("a missing robots.txt stops the source, and advertisements that are all gone are reported", async () => {
+  const ads = [1, 2].map((id) => ({ id, title: `MacBook Air M1 16GB/256GB ${id}`, price: "14 000" })), site = bazos(ads);
+  const web = (gone: (u: string) => boolean) => w.reader(async (u: string) => gone(u) ? new Response("", { status: 404 }) : new Response(u.endsWith("robots.txt") ? "" : await site.get(u)), 0);
+  const closed = await w.run(mac, {}, { get: web((u) => u === "https://pc.bazos.cz/robots.txt"), now: 1000 });
+  expect(closed.found).toEqual([]);
+  expect(closed.problems.map((p: { text: string }) => p.text)).toEqual([expect.stringContaining("has no robots.txt")]);
+  const all = await w.run(mac, {}, { get: web((u) => u.includes("/inzerat/")), now: 1000 });
+  expect(all.problems.map((p: { text: string }) => p.text)).toEqual([expect.stringContaining("žádný z nových inzerátů (2)")]);
+  // One taken down among others is nothing to talk about.
+  const one = await w.run(mac, {}, { get: web((u) => u.includes("/inzerat/1/")), now: 1000 });
+  expect([one.found.length, one.problems]).toEqual([1, []]);
+});
