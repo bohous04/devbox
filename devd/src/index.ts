@@ -11,7 +11,10 @@ import { createVault } from "./vault";
 import { createVaultNotifier } from "./vaultNotifier";
 import { createGitProxy } from "./gitProxy";
 import { createPlaceholderStore } from "./placeholders";
-import { createOperationExec, prepareCoolifyDeployment } from "./operationExec";
+import { createOperationExec, deploymentOf, prepareCoolifyDeployment } from "./operationExec";
+import { createPictureStore, inspectDeployment } from "./deployProof";
+import { createDeployWatch, probeAddress } from "./deployWatch";
+import { githubApi } from "./github";
 import { createDbTargets } from "./dbTargets";
 import { startDbProxy, type DbProxyDeps } from "./dbProxy";
 import { createOrcaGate, forgetOtherProjects, isOrcaSession, orcaAgentDir, readOrcaProjects } from "./orcaGate";
@@ -1044,6 +1047,12 @@ if (vaultPath && !vault) console.error(`DEVD_VAULT=${vaultPath} does not exist â
 // Operation broker. Credentials are read from `secrets` only on call, i.e. after the vault is unlocked.
 const operationDeps = { coolify: () => secrets.coolify, coolifyInstances: () => coolifyInstancesFromMcp((secrets.mcpServers ?? {}) as Record<string, unknown>) };
 const execOperation = createOperationExec(operationDeps);
+const deployWatch = createDeployWatch({
+  db, instances: operationDeps.coolifyInstances, probe: probeAddress,
+  redeploy: async (p) => deploymentOf(await execOperation("deploy", { instance: p.instance, application: p.application, commit: p.commit, previousCommit: p.replaced })),
+  notify: (title, message, o) => notify(title, message, { target: { kind: "operations", id: String(o.operation) }, ...(o.urgent ? { important: true } : {}) }),
+});
+setInterval(guardedTick("deploy watch", () => deployWatch.tick()), 30_000);
 
 // Proxy for prod-db. Requires DEVD_DB_PROXY_PORT; without a working proxy the API returns
 // a configuration error and never sends the real password into the session.
@@ -1134,6 +1143,9 @@ const apiDeps: ApiDeps = {
   dbProxyReady: () => dbProxyReady,
   mysqlProxyHost: mysqlProxyPort ? `${DB_PROXY_BIND}:${mysqlProxyPort}` : undefined,
   mysqlProxyReady: () => mysqlProxyReady,
+  pictures: createPictureStore(env("DEVD_DEPLOY_PROOFS", "/var/lib/devd/deploy-proofs")),
+  inspectDeployment: (p, o) => inspectDeployment({ instances: operationDeps.coolifyInstances, github: githubApi }, p, o),
+  deployWatch, probeAddress,
   prepareDeployment: (params) => prepareCoolifyDeployment(operationDeps, params),
   dbOnboardingHost: prodCatalog && opAvailable ? createDbOnboardingHost({
     token: needOpToken, catalog: () => prodCatalog, proxyReady: (engine) => engine === "mariadb" ? mysqlProxyReady : dbProxyReady,

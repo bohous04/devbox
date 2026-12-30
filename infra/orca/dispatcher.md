@@ -70,6 +70,11 @@ Then write one line per task to the owner: what you started, where, and why ther
   repository and remove it there.
 - Merging is the owner's decision. Work done side by side is merged one branch at a time: after the first,
   the other agent takes the new main branch into its own, resolves conflicts and runs the tests again.
+- A change of a web that is ready to deploy needs a proof first. Start a **new** agent on the branch, never the author, with the
+  exact commit and the task "try to break this: phone and desktop, forms, links, empty and long content; change nothing;
+  report the commit, what you tried and what you found". Problems go back to the author, and the new commit is checked again.
+  Then the author's worker sends `coolify-deploy … --proof` (see its guide) with that verdict word for word. Do not ask the owner
+  in the chat as well: the request is the question.
 - When nothing runs or waits in a worker, `worker-docker sleep NAME`. Remove a worker only when the owner
   asks, or it is the second one for a repository and its branch is merged. If removal is refused because
   something is not pushed, tell the owner; do not work around it.

@@ -1,26 +1,42 @@
 #!/bin/bash
-# coolify-deploy INSTANCE APP_UUID --why "REASON" [--commit SHA] [--after-write ID]   ask for a deployment, wait for the owner and its start
+# coolify-deploy INSTANCE APP_UUID --why "REASON" [--commit SHA] [--proof DIR] [--after-write ID]   ask for a deployment, wait for the owner and its start
 # coolify-deploy status ID
 set -euo pipefail
 usage() { sed -n '2,3s/^# //p' "$0" >&2; exit 2; }
 api() { curl -sS -m 60 -H 'content-type: application/json' "$@"; }
-show() { jq -r '"#\(.id) \(.status)" + (if .result then ": \(.result)" elif .error then ": \(.error)" else "" end)' <<< "$1"; }
+show() { jq -r '"#\(.id) \(.status)" + (if .result then ": \(.result)" elif .error then ": \(.error)" else "" end) + (if .watch then "\nafter the deployment: \(.watch.state)" + (if .watch.note then ", \(.watch.note)" else "" end) else "" end)' <<< "$1"; }
 if [ "${1:-}" = status ]; then
   [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || usage
   show "$(api "$DEVD_URL/api/operations/$2")"; exit
 fi
 [ $# -ge 2 ] || usage
-instance=$1 application=$2 commit='' after='' why=''; shift 2
+instance=$1 application=$2 commit='' after='' why='' proof=''; shift 2
 while [ $# -gt 0 ]; do case "$1" in
   --commit) commit=${2:?}; shift 2 ;;
   --after-write) after=${2:?}; shift 2 ;;
+  --proof) proof=${2:?}; shift 2 ;;
   --why) why=${2:?}; shift 2 ;;
   *) usage ;;
 esac; done
 [ -n "$why" ] || { echo "missing --why: say in one sentence what this deployment brings; the owner reads it before approving" >&2; exit 2; }
+claims=null
+if [ -n "$proof" ]; then
+  [ -r "$proof/proof.json" ] || { echo "$proof/proof.json is missing" >&2; exit 2; }
+  claims=$(jq -ce 'del(.pictures)' "$proof/proof.json") || { echo "$proof/proof.json is not a JSON object" >&2; exit 2; }
+  for name in before-phone after-phone before-desktop after-desktop; do
+    for file in "$proof/$name".{png,jpg}; do
+      [ -r "$file" ] || continue
+      answer=$(curl -sS -m 60 -X POST -H 'content-type: application/octet-stream' --data-binary "@$file" "$DEVD_URL/api/deploy-proofs/pictures")
+      picture=$(jq -r '.id // empty' <<< "$answer")
+      [ -n "$picture" ] || { echo "$file: $(jq -r '.error // .' <<< "$answer")" >&2; exit 1; }
+      claims=$(jq -c --arg k "${name%%-*}" --arg s "${name#*-}" --arg v "$picture" '.pictures[$k + ($s[:1] | ascii_upcase) + $s[1:]] = $v' <<< "$claims")
+      break
+    done
+  done
+fi
 # A new key per call: without it devd would return the previous identical request instead of asking again.
-op=$(jq -nc --arg i "$instance" --arg a "$application" --arg c "$commit" --arg w "$after" --arg y "$why" --arg k "$(cat /proc/sys/kernel/random/uuid)" \
-  '{op:"deploy",params:({instance:$i,application:$a,why:$y,idempotencyKey:$k} + (if $c=="" then {} else {commit:$c} end) + (if $w=="" then {} else {afterWrite:$w} end))}' \
+op=$(jq -nc --arg i "$instance" --arg a "$application" --arg c "$commit" --arg w "$after" --arg y "$why" --arg k "$(cat /proc/sys/kernel/random/uuid)" --argjson p "$claims" \
+  '{op:"deploy",params:({instance:$i,application:$a,why:$y,idempotencyKey:$k} + (if $c=="" then {} else {commit:$c} end) + (if $w=="" then {} else {afterWrite:$w} end))} + (if $p==null then {} else {proof:$p} end)' \
   | api -X POST -d @- "$DEVD_URL/api/operations")
 id=$(jq -r '.id // empty' <<< "$op")
 [ -n "$id" ] || { jq -r '.error // .' <<< "$op" >&2; exit 1; }

@@ -15,6 +15,13 @@ class OperationError extends Error {
 function failure(code: string, category: SafeOperationError["category"], message: string): OperationError {
   return new OperationError({ code, category, message });
 }
+export const deploymentMoved = (what: string): Error => failure("deployment_moved", "decision", `${what} Nothing was deployed; ask again.`);
+/** The deployment id in the text that a finished `deploy` returns. */
+export function deploymentOf(result: string): string {
+  const id = /; deployment=([A-Za-z0-9_-]+)/.exec(result)?.[1];
+  if (!id) throw failure("deployment_unknown", "connection", "The deployment was queued, but devd does not know its id and cannot watch it.");
+  return id;
+}
 export function safeOperationError(error: unknown): SafeOperationError {
   if (error instanceof OperationError) return { ...error.details };
   // coolifyJson already replaces HTTP response bodies and transport errors with safe text.

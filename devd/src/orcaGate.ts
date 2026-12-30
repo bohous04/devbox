@@ -25,6 +25,8 @@ export interface OrcaProject {
   logs?: string[];
   /** Names of Coolify instances the project may read, and ask to change (coolifyRequests.ts). */
   coolify?: string[];
+  /** Applications where devd may put the previous version back by itself after a deployment (deployWatch.ts). */
+  returns?: string[];
 }
 
 const NAME = /^[a-z][a-z0-9-]{0,30}$/;
@@ -46,9 +48,9 @@ export function readOrcaProjects(path: string): Map<string, OrcaProject> {
   const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
   return new Map(Object.entries(raw).map(([name, p]) => {
     if (!NAME.test(name)) throw new Error(`${path}: bad project name`);
-    const { servers, apps, logs = [], coolify = [] } = (p ?? {}) as Partial<OrcaProject>;
-    if (!strings(servers) || !strings(apps) || !strings(logs) || !strings(coolify)) throw new Error(`${path}: ${name} needs the lists "servers" and "apps", and "logs" and "coolify" must be lists too`);
-    return [name, { servers, apps, logs, coolify }];
+    const { servers, apps, logs = [], coolify = [], returns = [] } = (p ?? {}) as Partial<OrcaProject>;
+    if (!strings(servers) || !strings(apps) || !strings(logs) || !strings(coolify) || !strings(returns)) throw new Error(`${path}: ${name} needs the lists "servers" and "apps", and "logs", "coolify" and "returns" must be lists too`);
+    return [name, { servers, apps, logs, coolify, returns }];
   }));
 }
 
@@ -75,6 +77,7 @@ const ROUTES: { method: string; re: RegExp }[] = [
   { method: "POST", re: /^\/api\/operations$/ },
   { method: "GET", re: /^\/api\/operations\/[1-9][0-9]*$/ },
   { method: "GET", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/applications\/[A-Za-z0-9]+\/logs$/ },
+  { method: "POST", re: /^\/api\/deploy-proofs\/pictures$/ },
   { method: "GET", re: /^\/api\/coolify\/instances$/ },
   { method: "GET", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/resources\/[a-z_]+(\/[A-Za-z0-9-]+(\/[a-z]+)?)?$/ },
   { method: "POST", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/requests$/ },

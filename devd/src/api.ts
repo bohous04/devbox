@@ -1,11 +1,13 @@
 import type { AgentUpkeepResult, AgentUpkeepStatus, UpkeepProvider } from "../../shared/agentUpkeep";
 import { createCodexResetReader } from "./codexResets";
 import { buildWeeklyUsage, weeklyUsageRange } from "./weeklyUsage";
-import { safeOperationError } from "./operationExec";
+import { deploymentMoved, deploymentOf, safeOperationError } from "./operationExec";
 import { RemoteRestoreError } from "../../infra/codex-remote/restoreSession";
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { OpRateLimited } from "./opRateLimit";
+import { describeChecks, parseProof, ProofError, type Checks, type PictureStore, type Proof } from "./deployProof";
+import type { DeployWatch } from "./deployWatch";
 import { upgradeWebSocket } from "hono/bun";
 import type { ServerWebSocket } from "bun";
 import { dashboardOrigins, originGuard, stateChangingGetGuard } from "./originGuard";
@@ -21,7 +23,7 @@ import { createDbOnboarding, type OnboardingHost } from "./dbOnboarding";
 import { applicationLogs, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
 import { createCoolifyRequests, isCoolifyOp, readCoolify } from "./coolifyRequests";
 import { addDatabase, type Engine } from "./prodDb";
-import { getOperation, listOperations, proposeOperation, setOperationStatus } from "./operationStore";
+import { getOperation, listOperations, proposeOperation, setOperationStatus, type OpRow } from "./operationStore";
 import type { Database } from "bun:sqlite";
 import { registerMirrorRoutes } from "./mirrorApi";
 import { macHookRefusal, SESSION_SECRET_HEADER } from "./macSecret";
@@ -177,6 +179,11 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   applicationLogs?: typeof applicationLogs;
   /** How devd reaches Coolify for the Orca projects' MCP server; tests replace it. */
   coolifyFetch?: (req: Request) => Promise<Response>;
+  /** Proof of a deployment (deployProof.ts) and the watch after it (deployWatch.ts), only for Orca projects. */
+  pictures?: PictureStore;
+  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; database?: boolean }) => Promise<{ checks: Checks; settled: boolean }>;
+  deployWatch?: DeployWatch;
+  probeAddress?: (address: string) => Promise<boolean>;
   prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
   /** OpenRouter API key. Deliberately only `hasKey`, not `getKey`: the HTTP layer sees this
    *  object, and whatever can be read from here sooner or later gets returned to someone in a response. */
@@ -542,12 +549,19 @@ export function createApp(d: ApiDeps): Hono {
 
   // Broker of named operations: the agent sends a PROPOSAL with parameters, never a credential.
   // Whether separate approval is needed is set by the catalog; credentials are read only at execution.
+  const withWatch = (row: OpRow) => { const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined; return watch ? { ...row, watch } : row; };
   app.post("/api/operations", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
-    const body = (await c.req.json().catch(() => ({}))) as { op?: string; params?: Record<string, unknown> };
+    const body = (await c.req.json().catch(() => ({}))) as { op?: string; params?: Record<string, unknown>; proof?: unknown };
     const v = validateParams(body.op ?? "", body.params ?? {});
     if (!v.ok) return c.json({ error: v.error }, 400);
     const session = c.req.header("x-devbox-session")?.trim() || null;
+    const orcaName = orcaCaller(c);
+    if (body.proof !== undefined) {
+      if (orcaName === null || body.op !== "deploy" || !d.pictures) return c.json({ error: "a proof belongs to a deployment of an Orca project" }, 400);
+      try { v.params.proof = JSON.stringify(parseProof(body.proof, v.params.commit, (id) => d.pictures!.has(orcaName, id))); }
+      catch (e) { if (e instanceof ProofError) return c.json({ error: e.message, code: "proof_invalid" }, 400); throw e; }
+    }
     const intent = JSON.stringify(v.params);
     const earlier = listOperations(d.db, { limit: 500 }).find((row) => {
       if (row.session_id !== session || row.op !== body.op) return false;
@@ -572,6 +586,13 @@ export function createApp(d: ApiDeps): Hono {
           const p = await d.prepareDeployment(v.params);
           for (const [k, value] of Object.entries(p)) if (typeof value === "string") v.params[k] = value;
           v.params.changes = JSON.stringify(isOrcaSession(session) ? [`Requested by Orca project ${session}.`, ...p.changes] : p.changes);
+          if (orcaName !== null && v.params.commit && d.inspectDeployment) {
+            const target = `${v.params.instance}/${v.params.application}`, proof = v.params.proof ? JSON.parse(v.params.proof) as Proof : undefined;
+            // After an approved SQL the previous code may no longer fit the database.
+            const { checks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, database: proof?.database || !!v.params.afterWrite });
+            v.params.checks = JSON.stringify(checks);
+            v.params.changes = JSON.stringify([...JSON.parse(v.params.changes) as string[], describeChecks(checks)]);
+          }
         } catch (e) { const detail = safeOperationError(e); return c.json({ ...detail, error: detail.message }, 409); }
       } else if (v.params.application || v.params.commit || !v.params.project) return c.json({ error: "deployment preflight unavailable" }, 503);
     }
@@ -591,14 +612,28 @@ export function createApp(d: ApiDeps): Hono {
 
   app.get("/api/operations", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
-    return c.json(listOperations(d.db).filter((r) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) || r.session_id === c.req.header("x-devbox-session")));
+    return c.json(listOperations(d.db).map(withWatch).filter((r) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) || r.session_id === c.req.header("x-devbox-session")));
   });
   app.get("/api/operations/:id", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
     const row = getOperation(d.db, Number(c.req.param("id")));
     if (!row) return c.json({ error: "unknown operation" }, 404);
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) && row.session_id !== c.req.header("x-devbox-session")) return c.json({ error: "operation belongs to another session" }, 403);
-    return c.json(row);
+    return c.json(withWatch(row));
+  });
+
+  // Pictures of a proof: uploaded one by one before the request, readable only on the owner's devices.
+  app.post("/api/deploy-proofs/pictures", async (c) => {
+    const project = orcaCaller(c);
+    if (project === null || !d.pictures) return c.json({ error: "only Orca projects upload pictures of a proof" }, 403);
+    try { return c.json({ id: d.pictures.save(project, new Uint8Array(await c.req.arrayBuffer())) }); }
+    catch (e) { if (e instanceof ProofError) return c.json({ error: e.message, code: "proof_invalid" }, 400); throw e; }
+  });
+  app.get("/api/deploy-proofs/pictures/:project/:id", (c) => {
+    const denied = approvalGate(c); if (denied) return denied;
+    const p = d.pictures?.read(c.req.param("project"), c.req.param("id"));
+    if (!p) return c.json({ error: "unknown picture" }, 404);
+    return c.body(p.bytes, 200, { "content-type": p.type, "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox", "cache-control": "private, max-age=86400" });
   });
 
   const onboarding = createDbOnboarding({
@@ -799,6 +834,21 @@ export function createApp(d: ApiDeps): Hono {
   const onboardingTimer = setInterval(() => { void onboarding.tick().catch(() => {}); }, 15_000);
   onboardingTimer.unref();
 
+  /** The owner approved what `checks` said; when that no longer holds, nothing is deployed. Returns what to watch afterwards. */
+  const readyToDeploy = async (row: OpRow, params: Record<string, string>) => {
+    if (row.op !== "deploy" || !params.checks) return null;
+    if (!d.inspectDeployment) throw deploymentMoved("devd cannot check the deployment again.");
+    const shown = JSON.parse(params.checks) as Checks, target = { instance: params.instance!, application: params.application!, commit: params.commit! };
+    // Only what runs and what is being deployed can change; the comparison of two fixed commits cannot.
+    const { checks, settled } = await d.inspectDeployment(target, { returns: "minutes" in shown.returns });
+    if (!settled) throw deploymentMoved("Another deployment of this application is in progress.");
+    if (checks.running !== shown.running) throw deploymentMoved("Another version runs now than when the owner was asked.");
+    const returns = "minutes" in shown.returns;
+    if (!shown.address || !returns && (shown.returns as { no: string }).no === "not_enabled") return null;
+    if (!d.deployWatch || !d.probeAddress) throw deploymentMoved("The promised check after the deployment is not available.");
+    if (checks.address !== shown.address) throw deploymentMoved("The application's address has changed.");
+    return { operation_id: row.id, instance: target.instance, application: target.application, app: params.app ?? target.application, commit_sha: target.commit, previous_sha: returns ? shown.running! : "", address: shown.address, answered: await d.probeAddress(shown.address) };
+  };
   const executeQueuedOperation = async (id: number) => {
     const row = getOperation(d.db, id); if (!row || row.status !== "approved" || !d.execOperation || d.vault?.isLocked()) return;
     const params = JSON.parse(row.params) as Record<string, string>;
@@ -811,7 +861,9 @@ export function createApp(d: ApiDeps): Hono {
     }
     if (!d.db.query("UPDATE operations SET status='running' WHERE id=? AND status='approved'").run(id).changes) return;
     try {
+      const watch = await readyToDeploy(row, params);
       const result = isCoolifyOp(row.op) ? await coolify.execute(row) : await d.execOperation(row.op, params);
+      if (watch) d.deployWatch!.start({ ...watch, deployment: deploymentOf(result) }, watch.answered);
       setOperationStatus(d.db, id, "executed", { result });
       logEvent(d.db, row.session_id, "operation_executed", { id, op: row.op, afterWrite: params.afterWrite });
     } catch (e) {
