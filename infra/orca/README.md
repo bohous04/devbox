@@ -43,7 +43,7 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 
 | File | Meaning |
 |---|---|
-| `NAME.repos` | one repository URL per line; the host opens workers only for these and the dispatcher knows them |
+| `NAME.repos` | one repository URL per line, or `https://HOST/OWNER/*` for all repositories of an owner, new ones too, except those named in another area's file (a line there that is not an address, a comment too, closes the whole owner until it is fixed); the host opens workers only for these and the dispatcher knows them |
 | `NAME.md` | more rules for its dispatcher |
 | `NAME.git-credentials` | logins to other git servers for this area and its workers, mode 600; per line `http(s)://USER:TOKEN@HOST[:PORT]` with the same scheme as the repository, special characters percent-encoded |
 | `NAME.gitconfig` | `user.name` and `user.email` for commits of this area and its workers; without the file they get root's global ones |
