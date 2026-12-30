@@ -42,6 +42,14 @@ test("no catalog entry has a free-form command parameter", () => {
 });
 
 
+test("a deployment's reason is one line of plain text; anything that could disguise the request is refused", () => {
+  const target = { instance: "acme", application: "app123" };
+  expect(validateParams("deploy", { ...target, why: " Opravuje přihlášení (ticket 12) – „hned“ " })).toEqual({ ok: true, params: { ...target, why: "Opravuje přihlášení (ticket 12) – „hned“" } });
+  for (const why of ["two\nlines", "turned \u202e around", "hidden\u200bspace", "line\u2028break", "x".repeat(501)]) {
+    expect(validateParams("deploy", { ...target, why })).toEqual({ ok: false, error: "why: invalid format" });
+  }
+});
+
 test("deploy accepts a dynamic project or a complete explicit Coolify target, resolved against trusted config later", () => {
   expect(validateParams("deploy", { project: " apps-invoice-creator " })).toEqual({ ok: true, params: { project: "apps-invoice-creator" } });
   expect(validateParams("deploy", { instance: " acme ", application: " app123 ", commit: "a".repeat(40), afterWrite: "7", idempotencyKey: "deploy:fixture" })).toEqual({ ok: true, params: { instance: "acme", application: "app123", commit: "a".repeat(40), afterWrite: "7", idempotencyKey: "deploy:fixture" } });

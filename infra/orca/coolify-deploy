@@ -1,5 +1,5 @@
 #!/bin/bash
-# coolify-deploy INSTANCE APP_UUID [--commit SHA] [--after-write ID]   ask for a deployment, wait for the owner and its start
+# coolify-deploy INSTANCE APP_UUID --why "REASON" [--commit SHA] [--after-write ID]   ask for a deployment, wait for the owner and its start
 # coolify-deploy status ID
 set -euo pipefail
 usage() { sed -n '2,3s/^# //p' "$0" >&2; exit 2; }
@@ -10,15 +10,17 @@ if [ "${1:-}" = status ]; then
   show "$(api "$DEVD_URL/api/operations/$2")"; exit
 fi
 [ $# -ge 2 ] || usage
-instance=$1 application=$2 commit='' after=''; shift 2
+instance=$1 application=$2 commit='' after='' why=''; shift 2
 while [ $# -gt 0 ]; do case "$1" in
   --commit) commit=${2:?}; shift 2 ;;
   --after-write) after=${2:?}; shift 2 ;;
+  --why) why=${2:?}; shift 2 ;;
   *) usage ;;
 esac; done
+[ -n "$why" ] || { echo "missing --why: say in one sentence what this deployment brings; the owner reads it before approving" >&2; exit 2; }
 # A new key per call: without it devd would return the previous identical request instead of asking again.
-op=$(jq -nc --arg i "$instance" --arg a "$application" --arg c "$commit" --arg w "$after" --arg k "$(cat /proc/sys/kernel/random/uuid)" \
-  '{op:"deploy",params:({instance:$i,application:$a,idempotencyKey:$k} + (if $c=="" then {} else {commit:$c} end) + (if $w=="" then {} else {afterWrite:$w} end))}' \
+op=$(jq -nc --arg i "$instance" --arg a "$application" --arg c "$commit" --arg w "$after" --arg y "$why" --arg k "$(cat /proc/sys/kernel/random/uuid)" \
+  '{op:"deploy",params:({instance:$i,application:$a,why:$y,idempotencyKey:$k} + (if $c=="" then {} else {commit:$c} end) + (if $w=="" then {} else {afterWrite:$w} end))}' \
   | api -X POST -d @- "$DEVD_URL/api/operations")
 id=$(jq -r '.id // empty' <<< "$op")
 [ -n "$id" ] || { jq -r '.error // .' <<< "$op" >&2; exit 1; }

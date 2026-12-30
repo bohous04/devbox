@@ -63,6 +63,13 @@ test("read-only preparation reveals persistent pin change and immutable target",
   expect(f.requests.map((r) => r.method)).toEqual(["GET"]);
 });
 
+test("preparation carries the application's name from Coolify, without characters that could disguise it", async () => {
+  const named = (name: unknown) => prepareCoolifyDeployment({ coolify: () => coolify, fetch: async () => Response.json({ uuid: "uuid-shop", git_commit_sha: "HEAD", name }) }, { project: "shop" });
+  expect((await named("shop-web:main")).app).toBe("shop-web:main");
+  expect((await named(" shop\u202e\nweb ")).app).toBe("shopweb");
+  for (const none of [undefined, "", " \n", 7]) expect(await named(none)).not.toHaveProperty("app");
+});
+
 test("approved exact SHA is pinned, verified, queued by POST and verified in queue", async () => {
   const f = fixture();
   const result = await createOperationExec(f)("deploy", { project: "shop", application: "uuid-shop", commit: sha, previousCommit: "HEAD" });
