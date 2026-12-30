@@ -136,8 +136,8 @@ export interface FieldDef {
   /** Key of the address in `urls`: Coolify calls it differently for applications and services. */
   url?: "domain" | "url";
 }
-type Danger = "commands" | "reach";
-const RISK: Record<Danger, string> = { commands: "Can run commands or widen access: ", reach: "Changes which code runs or who can reach it: " };
+type Danger = "commands" | "reach" | "origin";
+export const RISK: Record<Danger, string> = { origin: "Changes where code is downloaded from or whom it trusts: ", commands: "Can run commands or widen access: ", reach: "Changes which code runs or who can reach it: " };
 /** Everything with such a prefix comes first on the approval screen. */
 export const riskyFirst = (blocks: string[][]): string[] => {
   const risky = (b: string[]) => Object.values(RISK).some((r) => b[0]!.startsWith(r));
@@ -309,6 +309,9 @@ const EXECUTES = new RegExp(`^(?:${[
   "NPM_CONFIG_(?:SCRIPT_SHELL|SHELL|GIT|USERCONFIG|GLOBALCONFIG|PREFIX|NODE_OPTIONS|IGNORE_SCRIPTS)", "COMPOSE_FILE|DOCKER_HOST",
 ].join("|")})$`, "i");
 export const executes = (key: string): boolean => EXECUTES.test(key);
+/** Where packages come from and whom downloads trust. An index address often holds a login, so the value stays hidden. */
+const ORIGIN = /^(?:NPM_CONFIG_REGISTRY|PIP_(?:EXTRA_)?INDEX_URL|UV_INDEX_URL|UV_DEFAULT_INDEX|YARN_RC_FILENAME|YARN_REGISTRY|NODE_EXTRA_CA_CERTS)$/i;
+export const setsOrigin = (key: string): boolean => ORIGIN.test(key);
 /** What a setting becomes, in full, as lines of the approval screen. */
 export function describeField(name: string, def: FieldDef, value: unknown, before?: unknown): string[] {
   const risk = def.danger ? RISK[def.danger] : "";

@@ -9,7 +9,7 @@ import type { Database } from "bun:sqlite";
 import { CoolifyError, coolifyJson, rowsOf, type CoolifyInstance } from "./coolify";
 import {
   CONFIG_FIELDS, CREATIONS, CREDENTIAL_FIELDS, ENV_KEY, ENV_SHAPE, SERVER_RESOURCE_SHAPE, SHAPES, STORAGE_FIELDS, STORAGE_SHAPE, UPDATE_FIELDS, UUID,
-  checkField, checkFields, currentValue, describeField, encodeField, executes, invalid, riskyFirst, isRow, quoted, rawValue, readable, readableList, safeText, shortList, type Kind, type Row,
+  checkField, checkFields, currentValue, describeField, encodeField, executes, invalid, RISK, riskyFirst, setsOrigin, isRow, quoted, rawValue, readable, readableList, safeText, shortList, type Kind, type Row,
 } from "./coolifyCatalog";
 import { getOperation, proposeOperation, type OpRow } from "./operationStore";
 
@@ -108,7 +108,12 @@ type Reveal = { kind: Resource; uuid: string; envs: { uuid: string; name: string
 interface Ctx { inst: CoolifyInstance; fetch: Fetch; input: Row }
 type Action = (c: Ctx) => Promise<Plan>;
 
-const nameOf = (row: Row): string => quoted(typeof row.name === "string" && row.name.trim() ? safeText(row.name.trim()).slice(0, 200) : "(no name)");
+/** A name is not an address: cutting a "login" out of it would show the owner the name of something else. */
+function nameOf(row: Row): string {
+  const name = typeof row.name === "string" && row.name.trim() ? row.name.slice(0, 200) : "(no name)";
+  return quoted(name) + (safeText(name) === name ? "" : " (careful: this name looks like it contains a login or a token)");
+}
+const withUuid = (uuid: unknown): string => text(uuid) ? ` (uuid ${text(uuid)})` : "";
 const text = (v: unknown): string => typeof v === "string" ? v : "";
 const digest = (v: unknown): string => createHash("sha256").update(JSON.stringify(v) ?? "").digest("hex");
 function only(input: Row, names: string[]): void {
@@ -168,16 +173,20 @@ const changeEnv: Action = async ({ inst, fetch, input }) => {
   const rows = rowsOf(await call(inst, path, fetch), "environment variables");
   const existing = (key: string, preview: boolean) => rows.find((r) => r.key === key && (r.is_preview === true) === preview);
   const changes: string[][] = [], guard: unknown[] = [], steps: Step[] = [];
+  let overwrites = false;
   const data = sets.map(({ row, key, preview, name }) => {
     const old = existing(key, preview);
     // Coolify resets a flag that is not sent, so the current ones go along.
     const sent = Object.fromEntries(flags.flatMap((f) => { const v = row[f] ?? old?.[f]; return typeof v === "boolean" ? [[f, v]] : []; }));
     const shown = flags.filter((f) => typeof row[f] === "boolean" && row[f] !== old?.[f]).map((f) => `${FLAG_LABEL[f]}: ${row[f] ? "yes" : "no"}`);
     const head = `${old ? "Change" : "Add"} ${name}${shown.length ? `, ${shown.join(", ")}` : ""}.`;
+    // Said even when the value is the same: the agent sees this too and could guess a secret by it.
+    const lost = old ? " Its old value is lost." : "";
+    if (old) overwrites = true;
     if (executes(key)) {
       const [first, ...lines] = describeField(name, { type: "text", danger: "commands" }, checkField(name, { type: "text" }, row.value));
-      changes.push([first!, ...lines, head]);
-    } else changes.push([`${head} The value is not shown and devd did not check it.`]);
+      changes.push([first!, ...lines, head + lost]);
+    } else changes.push([`${setsOrigin(key) ? RISK.origin : ""}${head} The value is not shown and devd did not check it.${lost}`]);
     guard.push([name, old?.uuid, digest(old?.value)]);
     return { key, value: row.value, ...(kind === "application" ? { is_preview: preview } : {}), ...sent };
   });
@@ -185,12 +194,12 @@ const changeEnv: Action = async ({ inst, fetch, input }) => {
   for (const { key, preview, name } of removes) {
     const old = existing(key, preview);
     if (!old || typeof old.uuid !== "string" || !UUID.test(old.uuid)) throw invalid(`${name} is not set, so it cannot be removed`);
-    changes.push([`Remove ${name}. Its value is lost.`]);
+    changes.push([`${setsOrigin(key) ? RISK.origin : ""}Remove ${name}. Its value is lost.`]);
     guard.push([name, old.uuid, digest(old.value)]);
     steps.push({ method: "DELETE", path: `${path}/${old.uuid}` });
   }
   return {
-    title: `Change environment variables of ${kind} ${nameOf(resource)}`, resource: resource.uuid as string, steps, guard, irreversible: removes.length > 0,
+    title: `Change environment variables of ${kind} ${nameOf(resource)}`, resource: resource.uuid as string, steps, guard, irreversible: overwrites || removes.length > 0,
     changes: [...riskyFirst(changes), "The change takes effect with the next deployment or restart."],
   };
 };
@@ -321,12 +330,13 @@ const changeStorage: Action = async ({ inst, fetch, input }) => {
     if (input.fields !== undefined) throw invalid("fields: not used when a storage is removed");
     return {
       title: `Remove ${title}`, resource: resource.uuid as string, steps: [{ method: "DELETE", path: `${path}/${storage.uuid}` }], guard: digest(storage.row), irreversible: true,
-      changes: [`Remove the ${describeStorage(storage)}.`, storage.type === "file" ? "Coolify also deletes it on the server. This cannot be undone." : `The ${kind} loses access to this data. This cannot be undone.`],
+      changes: [`Remove the ${describeStorage(storage)}${withUuid(storage.uuid)}.`, storage.type === "file" ? "Coolify also deletes it on the server. This cannot be undone." : `The ${kind} loses access to this data. This cannot be undone.`],
     };
   }
   const { type, resource_uuid, fs_path, is_directory, ...editable } = STORAGE_FIELDS, fields = checkFields(input.fields, editable, "storage");
   return {
-    title: `Change ${title}`, resource: resource.uuid as string, changes: [`Change the ${describeStorage(storage)}.`, ...describe(fields)],
+    title: `Change ${title}`, resource: resource.uuid as string, irreversible: fields.content !== undefined,
+    changes: [`Change the ${describeStorage(storage)}.`, ...(fields.content !== undefined ? ["The current content is lost."] : []), ...describe(fields)],
     steps: [{ method: "PATCH", path, body: { uuid: storage.uuid, type: storage.type, ...fields } }], guard: digest(storage.row),
   };
 };
@@ -334,7 +344,7 @@ const changeStorage: Action = async ({ inst, fetch, input }) => {
 const remove: Action = async ({ inst, fetch, input }) => {
   const kind = kindOf(input.kind, ["application", "service", "database", "project", "environment", "server"] as const);
   const { row, path, title } = await target({ inst, fetch, input }, kind);
-  const changes = [`Delete the ${title}. This cannot be undone.`], resource = text(row.uuid) || undefined;
+  const changes = [`Delete the ${title}${withUuid(row.uuid)}. This cannot be undone.`], resource = text(row.uuid) || undefined;
   if (kind === "project" || kind === "environment" || kind === "server") {
     only(input, ["kind", "uuid", ...(kind === "environment" ? ["project_uuid"] : [])]);
     if (kind === "server") {
