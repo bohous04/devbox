@@ -35,20 +35,22 @@ export interface AssistantDeps {
   /** Address of a trusted device; the same gate as for approvals. */
   approvalGate: (c: Context) => Response | null;
   now?: () => number;
+  sweepMs?: number;
 }
 
 export interface Handoff {
   id: number; ts: number; session_id: string; kind: "task" | "watch"; target: string; title: string; text: string | null;
-  digest: string; status: "pending" | "delivering" | "delivered" | "rejected" | "expired" | "failed"; decided_at: number | null; error: string | null;
+  digest: string; status: "pending" | "delivering" | "delivered" | "rejected" | "expired" | "failed" | "unknown"; decided_at: number | null; error: string | null;
 }
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 export const handoffDigest = (h: Pick<Handoff, "kind" | "target" | "title" | "text">): string => sha(JSON.stringify([h.kind, h.target, h.title, h.text]));
 
-const LIFETIME = 24 * 3_600_000, SKEW = 2 * 60_000, MAX_TEXT = 4000, MAX_WAITING = 10;
-// Nothing the owner could not see on the screen: no control, zero-width or text-direction characters.
-const HIDDEN = /[^\P{C}\n]|[\p{Zl}\p{Zp}\u115f\u1160\u3164\uffa0\u2800\u{e0000}-\u{e0fff}]|\p{Variation_Selector}/u;
+const LIFETIME = 24 * 3_600_000, SKEW = 2 * 60_000, MAX_TEXT = 4000, MAX_WAITING = 10, KEEP = 30 * 24 * 3_600_000;
+// Nothing the owner could not see on the screen, or that looks the same as something else: no control or ignorable
+// characters (Unicode's own list, not ours), no space but the ordinary one, none at the end of a line, one form of letters.
+const HIDDEN = /[^\P{C}\n]|\p{Default_Ignorable_Code_Point}|[^\P{Z} ]|\u2800| (?=\n|$)/u;
 const text = (v: unknown, max: number, lines: boolean): v is string =>
-  typeof v === "string" && v.trim().length > 0 && v.length <= max && !HIDDEN.test(v) && (lines || !v.includes("\n"));
+  typeof v === "string" && v.trim().length > 0 && v.length <= max && !HIDDEN.test(v) && v === v.normalize("NFC") && (lines || !v.includes("\n"));
 
 /** What usually is private. It only draws the owner's attention; the text itself is what gets approved. */
 export function privateHints(s: string): string[] {
@@ -75,23 +77,30 @@ const SCRIPTS = {
   watch: `orca-watch add`,
 };
 
+/** It is not known whether the text arrived; only the owner can find out. */
+class Unsure extends Error { constructor(message: string, readonly timedOut = false) { super(message); } }
+
 export interface ChatEntry { from: "owner" | "assistant"; phone: boolean; text: string }
 
 export function registerAssistant(app: Hono, d: AssistantDeps): void {
   const now = d.now ?? Date.now, seen = new Map<string, number>();
   const adding = createRateLimiter(5, 10 * 60_000, now), saying = createRateLimiter(30, 10 * 60_000, now);
   // Unknown whether it arrived; sending again on its own could do the work twice.
-  d.db.query("UPDATE handoffs SET status='failed', error='interrupted, it may have been delivered' WHERE status='delivering'").run();
+  d.db.query("UPDATE handoffs SET status='unknown', error='devd was restarted meanwhile' WHERE status='delivering'").run();
 
   const inside = async (project: string, script: string, args: string[], stdin = "", timeoutMs = 30_000): Promise<string> => {
     const r = await d.run(["docker", "exec", "-i", "-u", "dev", `orca-${project}`, "bash", "-lc", script, "bash", ...args], { stdin, timeoutMs, maxStdout: 2_000_000 });
     // The output may hold private text, so an error carries only a code.
     if (r.code === 44) throw new Error("the chat is not open in Orca");
-    if (r.code !== 0) throw new Error(r.timedOut ? "Orca did not answer in time" : `Orca refused it (code ${r.code})`);
+    if (r.code === 45) throw new Error("a watch with this id already exists");
+    if (r.timedOut) throw new Unsure("Orca did not answer in time", true);
+    if (r.code !== 0) throw new Unsure(`the command in the container failed (code ${r.code})`);
     return r.stdout;
   };
   const sent = (out: string): string => {
-    const r = JSON.parse(out) as { ok?: boolean; result?: { requestId?: string } };
+    let r: { ok?: boolean; result?: { requestId?: string } } | null;
+    try { r = JSON.parse(out); } catch { throw new Unsure("Orca sent an answer that makes no sense"); }
+    if (typeof r?.ok !== "boolean") throw new Unsure("Orca sent an answer that makes no sense");
     if (!r.ok) throw new Error("Orca did not accept the message");
     return r.result?.requestId ?? "";
   };
@@ -168,7 +177,17 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
   });
 
   // --- handing work over --------------------------------------------------------------------------------------------
-  const expire = () => { d.db.query("UPDATE handoffs SET status='expired', text=NULL, decided_at=? WHERE status='pending' AND ts<?").run(now(), now() - LIFETIME); };
+  const expire = () => {
+    d.db.query("UPDATE handoffs SET status='expired', text=NULL, decided_at=? WHERE status='pending' AND ts<?").run(now(), now() - LIFETIME);
+    // The dispatcher's chat has the text; here only the fact stays.
+    d.db.query("UPDATE handoffs SET title='', text=NULL, digest='' WHERE digest<>'' AND status NOT IN ('pending','delivering') AND decided_at<?").run(now() - KEEP);
+  };
+  // Also when nobody asks for anything.
+  const sweep = setInterval(() => {
+    try { expire(); } catch (e) { if (e instanceof RangeError && /closed database/.test(e.message)) clearInterval(sweep); else console.error("hand-over sweep failed:", (e as Error).message); }
+  }, d.sweepMs ?? 3_600_000);
+  sweep.unref();
+  expire();
   const get = (id: number) => { expire(); return d.db.query("SELECT * FROM handoffs WHERE id=?").get(id) as Handoff | null; };
 
   // From the assistant's own socket only (orcaGuard); the project's list says where it may hand work to.
@@ -189,6 +208,8 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     const session = orcaSession(caller), h = { kind, target: b.to, title: b.title, text: body } as const, digest = handoffDigest(h);
     const same = d.db.query("SELECT id, status FROM handoffs WHERE session_id=? AND digest=? AND status='pending'").get(session, digest);
     if (same) return c.json(same);
+    const unsure = d.db.query("SELECT id, status FROM handoffs WHERE digest=? AND status='unknown' ORDER BY id DESC").get(digest) as { id: number } | null;
+    if (unsure && b.again !== true) return c.json({ ...unsure, error: "the same hand-over may have been delivered already; ask the owner, then file it with again: true" }, 409);
     if ((d.db.query("SELECT COUNT(*) n FROM handoffs WHERE status='pending'").get() as { n: number }).n >= MAX_WAITING) return c.json({ error: "too many hand-overs already wait for the owner" }, 429);
     const id = Number(d.db.query("INSERT INTO handoffs (ts, session_id, kind, target, title, text, digest, status) VALUES (?,?,?,?,?,?,?,'pending')")
       .run(now(), session, h.kind, h.target, h.title, h.text, digest).lastInsertRowid);
@@ -210,8 +231,10 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
   app.get("/api/assistant/handoffs", async (c) => {
     const s = await signed(c, "chat_key"); if (s instanceof Response) return s;
     expire();
-    const rows = d.db.query("SELECT * FROM handoffs ORDER BY status='pending' DESC, id DESC LIMIT 50").all() as Handoff[];
-    return c.json(rows.map((h) => ({ ...h, hints: privateHints(`${h.title}\n${h.text ?? ""}`) })), 200, { "cache-control": "no-store" });
+    const rows = d.db.query("SELECT * FROM handoffs ORDER BY status IN ('pending','delivering','unknown') DESC, id DESC LIMIT 100").all() as Handoff[];
+    // Also a reworded one: the owner should look into the dispatcher's chat first.
+    const unsure = new Set(rows.filter((h) => h.status === "unknown").map((h) => `${h.kind} ${h.target}`));
+    return c.json(rows.map((h) => ({ ...h, repeats: h.status === "pending" && unsure.has(`${h.kind} ${h.target}`), hints: privateHints(`${h.title}\n${h.text ?? ""}`) })), 200, { "cache-control": "no-store" });
   });
   app.post("/api/assistant/handoffs/:id/approve", async (c) => {
     const s = await signed(c, "confirm_key"); if (s instanceof Response) return s;
@@ -228,7 +251,12 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
       if (h.kind === "watch") await inside(h.target, SCRIPTS.watch, [], h.text);
       else sent(await inside(h.target, SCRIPTS.hand, [], `${FROM_ASSISTANT}\n${h.title}\n\n${h.text}`));
       end("delivered", null);
-    } catch (e) { end("failed", (e as Error).message); return failure(c, e); }
+    } catch (e) {
+      // A watch is written at the very end, so any refusal but a timeout means that nothing happened.
+      const status = e instanceof Unsure && (h.kind === "task" || e.timedOut) ? "unknown" : "failed";
+      end(status, (e as Error).message);
+      return c.json({ id: h.id, status, error: (e as Error).message }, 502);
+    }
     return c.json({ id: h.id, status: "delivered" });
   });
   app.post("/api/assistant/handoffs/:id/reject", async (c) => {

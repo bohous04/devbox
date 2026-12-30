@@ -109,3 +109,55 @@ test("only the number is taken from a link in Facebook's mail", () => {
   expect(w.facebookMail(mail("notification@facebookmail.com"))).toMatchObject([{ url: "https://www.facebook.com/marketplace/item/123456789/", price: 13500 }]);
   expect(w.facebookMail(mail("a@facebookmail.com.evil.example"))).toEqual([]);
 });
+
+test("a page is counted while it comes, and one run has a limit of time", async () => {
+  let sent = 0;
+  const endless = async (u: string) => u.endsWith("robots.txt") ? new Response("") : new Response(new ReadableStream({ pull(c) { sent++; c.enqueue(new Uint8Array(1_000_000)); if (sent > 50) c.close(); } }));
+  await expect(w.reader(endless, 0)("https://www.bazos.cz/x")).rejects.toThrow("too much");
+  expect(sent).toBeLessThan(10);
+  const get = w.reader(async () => { await Bun.sleep(30); return new Response(""); }, 0, 50);
+  await expect((async () => { for (let i = 0; i < 20; i++) await get("https://www.bazos.cz/x"); })()).rejects.toThrow();
+});
+
+test("a page made to be slow is read quickly", async () => {
+  const start = performance.now();
+  await w.run(mac, {}, { get: async () => "<item>".repeat(800_000), now: 1 });
+  await w.run(mac, {}, { get: async () => `<item>${"<title>".repeat(400_000)}</item>`, now: 1 });
+  w.facebookMail(`From: a@facebookmail.com\n\n${"<a ".repeat(300_000)}`);
+  w.allowed(`User-agent: *\nDisallow: /${"*a".repeat(40)}*b`, `https://x.cz/${"a".repeat(80)}`);
+  expect(performance.now() - start).toBeLessThan(2000);
+}, 20_000);
+
+test("one unreadable advertisement is said once and does not stop the others; a refusal does", async () => {
+  const good = { id: 1, title: "MacBook Air M1 16GB/256GB", price: "14 000" }, broken = { ...good, id: 2, title: "MacBook Air M1 16GB/256GB modrý" }, gone = { ...good, id: 3 };
+  const site = bazos([broken, gone, good]);
+  const get = async (u: string) => { if (u.includes("/2/")) return "<html>nic</html>"; if (u.includes("/3/")) throw Object.assign(new Error("404"), { gone: true }); return site.get(u); };
+  const a = await w.run(mac, {}, { get, now: 1000 });
+  expect(a.found).toHaveLength(1);
+  expect(a.problems.map((p: { text: string }) => p.text)).toEqual(["tenhle inzerát nejde přečíst: https://pc.bazos.cz/inzerat/2/x.php"]);
+  expect((await w.run(mac, a.state, { get, now: 2000 })).problems).toEqual([]);
+  // Readable later: it is still found.
+  expect((await w.run(mac, a.state, { get: site.get, now: 2000 })).found).toMatchObject([{ title: broken.title }]);
+  const list = async (u: string) => u.includes("rss.php") ? `<item><title>x</title></item>${await site.get(u)}` : get(u);
+  expect((await w.run(mac, {}, { get: list, now: 1000 })).found).toHaveLength(1);
+  // 429 comes from the real reader; the run ends there and asks no more.
+  let asked = 0;
+  const real = w.reader(async (u: string) => u.endsWith("robots.txt") ? new Response("") : u.includes("rss.php") ? new Response(await site.get(u)) : (asked++, new Response("", { status: 429 })), 0);
+  const stopped = await w.run(mac, {}, { get: real, now: 1000 });
+  expect(asked).toBe(1);
+  expect(stopped.problems[0].text).toContain("answered 429");
+});
+
+test("adding never replaces a watch, changing is a command of its own", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watches-"));
+  const cli = async (cmd: string, input: unknown) => {
+    const p = Bun.spawn(["node", join(import.meta.dir, "orca-watch"), cmd], { env: { ...process.env, WATCH_ROOT: root }, stdin: new Blob([JSON.stringify(input)]), stdout: "pipe", stderr: "pipe" });
+    return { code: await p.exited, out: await new Response(p.stdout).text() };
+  };
+  expect((await cli("change", mac)).code).toBe(1);
+  expect((await cli("add", mac)).code).toBe(0);
+  expect((await cli("add", { ...mac, maxPrice: 1 })).code).toBe(45);
+  expect(JSON.parse((await cli("list", null)).out)).toMatchObject([{ maxPrice: 15000, paused: false }]);
+  expect(JSON.parse((await cli("change", { ...mac, maxPrice: 9000 })).out)).toMatchObject({ was: { maxPrice: 15000 }, now: { maxPrice: 9000 } });
+  rmSync(root, { recursive: true, force: true });
+});

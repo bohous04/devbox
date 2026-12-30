@@ -118,7 +118,8 @@ in devd's environment opens two things (`devd/src/assistant.ts`):
 - **Work handed over.** `orca-handoff task AREA "TITLE" < text` in the assistant's area files a request; areas are listed in
   `handoff` of its entry in `/etc/devd/orca-projects.json`. The owner sees the exact text, and only the key behind Face ID, signing
   the digest of that text, lets it out to the area's dispatcher. Back come two words, the state of the request and of the dispatcher.
-  A refused text, or one older than 24 hours, is deleted.
+  A refused text, or one that waited 24 hours, is deleted, a delivered one after 30 days. When it is not known whether a text arrived,
+  the state is `unknown` and nothing repeats it by itself.
 
 **Watches** ("tell me about new …") run elsewhere, in an area with the web and without the memory. `orca-watch` is a plain script without
 a model: criteria in, new and cheaper listings out, and `doubts` where it cannot tell. `orca-handoff watch AREA "TITLE" < criteria.json`

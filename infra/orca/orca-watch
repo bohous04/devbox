@@ -3,11 +3,12 @@
 // them and says what is new or cheaper. No model and no private data here; it runs in an area with the open web and knows
 // only the criteria. What it could not decide by itself carries `doubts` for a person or a model.
 // All text from listings is untrusted: it is printed as data and never means anything to this script.
-//   orca-watch add < criteria.json | list | pause ID | resume ID | delete ID | run ID [--dry] [--pages N]
+//   orca-watch add|change < criteria.json | list | pause ID | resume ID | delete ID | run ID [--dry] [--pages N]
 "use strict";
 const fs = require("node:fs"), path = require("node:path");
 const ROOT = process.env.WATCH_ROOT || path.join(process.env.HOME || ".", "watches");
 const AGENT = "Mozilla/5.0 (compatible; personal-watch/1.0)", PAUSE_MS = 1500, DETAILS = 60;
+const MAX_BYTES = 5e6, MAX_RUN_MS = 10 * 60_000;
 const HOSTS = new Set(["www.bazos.cz", "pc.bazos.cz", "www.macbookarna.cz"]);
 
 // --- criteria -------------------------------------------------------------------------------------------------------
@@ -107,48 +108,92 @@ function suspicious(found) {
 // --- sources --------------------------------------------------------------------------------------------------------
 const entities = (s) => s.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos|nbsp));/gi, (_, d, x, n) =>
   n ? { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " }[n.toLowerCase()] : String.fromCodePoint(Math.min(d ? +d : parseInt(x, 16), 0x10ffff)));
-const strip = (s) => entities(s.replace(/<[^>]*>/g, " "));
+const strip = (s) => entities(s.replace(/<[^<>]*>/g, " "));
+/** Everything between two marks. Not a lazy regex: with many openings and no end that takes the square of the length. */
+function* between(s, open, close) {
+  for (let i = s.indexOf(open); i >= 0;) {
+    const from = i + open.length, end = s.indexOf(close, from); if (end < 0) return;
+    yield s.slice(from, end); i = s.indexOf(open, end + close.length);
+  }
+}
+const first = (s, open, close) => between(s, open, close).next().value ?? null;
+/** One advertisement of a list has no more than this; patterns below then have little to go through. */
+const blocks = (s, mark) => s.split(mark).slice(1).map((b) => b.slice(0, 20_000));
+/** One listing that cannot be read is left out and counted, it does not take the others with it. */
+function readable(parts, one) {
+  const items = []; let bad = 0;
+  for (const p of parts) try { const i = one(p); if (i) items.push(i); } catch { bad++; }
+  return Object.assign(items, { bad });
+}
 const money = (s) => { const m = /^\D{0,3}(\d[\d\s\u00a0]*)/.exec(s ?? ""); return m ? +m[1].replace(/\D/g, "") || null : null; };
 
+/** Does a path fit a rule of robots.txt, where * is anything and $ the end? */
+function fits(rule, target) {
+  const end = rule.endsWith("$"), parts = (end ? rule.slice(0, -1) : rule).split("*");
+  if (!target.startsWith(parts[0])) return false;
+  if (parts.length === 1) return !end || target === parts[0];
+  let at = parts[0].length;
+  for (const p of parts.slice(1, -1)) { const i = target.indexOf(p, at); if (i < 0) return false; at = i + p.length; }
+  const last = parts.at(-1);
+  return end ? target.endsWith(last) && target.length - last.length >= at : target.indexOf(last, at) >= 0;
+}
 /** robots.txt, the group for everybody. A site that closes a path stops the watch, and the watch says so. */
 function allowed(robots, url) {
   const u = new URL(url), target = u.pathname + u.search; let mine = false, agents = true, best = { length: -1, allow: true };
   for (const raw of robots.split(/\r?\n/)) {
-    const m = /^\s*(user-agent|allow|disallow)\s*:\s*(.*?)\s*(#.*)?$/i.exec(raw); if (!m) continue;
-    const key = m[1].toLowerCase(), v = m[2];
+    const line = raw.split("#", 1)[0], colon = line.indexOf(":"); if (colon < 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase(), v = line.slice(colon + 1).trim();
     if (key === "user-agent") { if (!agents) { mine = false; agents = true; } if (v === "*") mine = true; continue; }
+    if (key !== "allow" && key !== "disallow") continue;
     agents = false; if (!mine || !v) continue;
-    const re = new RegExp("^" + v.replace(/[.+?^{}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\\?\$$/, (e) => e === "$" ? "$" : e));
-    if (re.test(target) && (v.length > best.length || (v.length === best.length && key === "allow"))) best = { length: v.length, allow: key === "allow" };
+    if (fits(v, target) && (v.length > best.length || (v.length === best.length && key === "allow"))) best = { length: v.length, allow: key === "allow" };
   }
   return best.allow;
 }
-function reader(fetcher = fetch, pause = PAUSE_MS) {
-  const robots = new Map();
+/** The site refused, or time ran out: the whole source stops, unlike with one listing that cannot be read. */
+class Stop extends Error {}
+async function body(res, host) {
+  const parts = []; let size = 0;
+  for await (const p of res.body ?? []) {
+    size += p.byteLength;
+    if (size > MAX_BYTES) throw new Stop(`${host} sent too much`); // leaving the loop closes the connection
+    parts.push(p);
+  }
+  return Buffer.concat(parts).toString("utf8");
+}
+/** One reader is one run of a watch, with one limit of time for all its pages. */
+function reader(fetcher = fetch, pause = PAUSE_MS, limit = MAX_RUN_MS) {
+  const robots = new Map(), until = Date.now() + limit;
   const get = async (url) => {
-    if (!HOSTS.has(new URL(url).host)) throw new Error("this address is not a known source");
+    const { host } = new URL(url);
+    if (!HOSTS.has(host)) throw new Error("this address is not a known source");
     await new Promise((r) => setTimeout(r, pause));
-    const res = await fetcher(url, { headers: { "user-agent": AGENT }, redirect: "error", signal: AbortSignal.timeout(20_000) });
-    if (!res.ok) throw new Error(`${new URL(url).host} answered ${res.status}`);
-    const text = await res.text();
-    if (text.length > 5e6) throw new Error(`${new URL(url).host} sent too much`);
-    return text;
+    const left = until - Date.now();
+    if (left <= 0) throw new Stop("běh trval moc dlouho, zbytek přijde příště");
+    try {
+      const res = await fetcher(url, { headers: { "user-agent": AGENT }, redirect: "error", signal: AbortSignal.timeout(Math.min(left, 20_000)) });
+      if (res.status === 404 || res.status === 410) throw Object.assign(new Error(`${host} answered ${res.status}`), { gone: true });
+      if (!res.ok) throw new Stop(`${host} answered ${res.status}`);
+      return await body(res, host);
+    } catch (e) { if (e instanceof Stop || e.gone) throw e; throw new Stop(`${host}: ${e?.message ?? e}`); }
   };
   return async (url) => {
     const { origin } = new URL(url);
     if (!robots.has(origin)) robots.set(origin, await get(`${origin}/robots.txt`));
-    if (!allowed(robots.get(origin), url)) throw new Error(`${origin} no longer allows reading ${new URL(url).pathname}`);
+    if (!allowed(robots.get(origin), url)) throw new Stop(`${origin} no longer allows reading ${new URL(url).pathname}`);
     return get(url);
   };
 }
 const BAZOS_AD = /^https:\/\/pc\.bazos\.cz\/inzerat\/(\d+)\/[a-z0-9-]+\.php$/;
 function facebookMail(eml) {
-  const [head, ...body] = eml.split(/\r?\n\r?\n/);
+  const [head, ...rest] = eml.slice(0, 1_000_000).split(/\r?\n\r?\n/);
   if (!/^from:.*@(facebookmail|facebook)\.com>?\s*$/im.test(head)) return [];
-  let html = body.join("\n\n");
+  let html = rest.join("\n\n");
   if (/quoted-printable/i.test(eml)) html = Buffer.from(html.replace(/=\r?\n/g, "").replace(/=([0-9A-F]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))), "latin1").toString("utf8");
   const items = new Map();
-  for (const [, href, inner] of html.matchAll(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)) {
+  for (const a of between(html, "<a ", "</a>")) {
+    const m = /^[^<>]*?href="([^"<>]+)"[^<>]*>/.exec(a.slice(0, 5000)); if (!m) continue;
+    const href = m[1], inner = a.slice(m[0].length, 5000);
     // Only the number is taken from the link; the rest could lead elsewhere.
     const id = /facebook\.com(?:%2F|\/)marketplace(?:%2F|\/)item(?:%2F|\/)(\d{5,25})/i.exec(entities(href))?.[1]; if (!id) continue;
     const text = clean(strip(inner), 300), price = /(\d[\d\s\u00a0.,]*)\s?(?:Kč|CZK)|CZK\s?(\d[\d\s\u00a0.,]*)/.exec(text);
@@ -163,28 +208,30 @@ const SOURCES = {
     window: true,
     async list(get, pages) {
       const xml = await get("https://www.bazos.cz/rss.php?rub=pc&cat=10");
-      const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].flatMap(([, i]) => {
-        const f = (n) => strip((new RegExp(`<${n}>([\\s\\S]*?)</${n}>`).exec(i)?.[1] ?? "").replace(/^\s*<!\[CDATA\[|\]\]>\s*$/g, ""));
-        const link = f("link").trim(), id = BAZOS_AD.exec(link)?.[1]; if (!id) return [];
+      const items = readable(between(xml, "<item>", "</item>"), (i) => {
+        const f = (n) => strip((first(i, `<${n}>`, `</${n}>`) ?? "").trim().replace(/^<!\[CDATA\[/, "").replace(/\]\]>$/, "")).slice(0, 20_000);
+        const link = f("link").trim(), id = BAZOS_AD.exec(link)?.[1]; if (!id) throw new Error("no link");
         const m = /^(.*): ([^:]*)$/s.exec(f("title").trim());
-        return [{ key: `bazos-${id}`, url: link, title: m ? m[1] : f("title"), price: money(m?.[2]), text: f("description"), at: Date.parse(f("pubDate")), partial: true }];
+        return { key: `bazos-${id}`, url: link, title: m ? m[1] : f("title"), price: money(m?.[2]), text: f("description"), at: Date.parse(f("pubDate")), partial: true };
       });
       for (let p = 0; p < pages; p++) {
         const html = await get(`https://pc.bazos.cz/notebook/${p ? `${p * 20}/` : ""}`);
-        for (const b of html.split('<div class="inzeraty inzeratyflex">').slice(1)) {
+        const more = readable(blocks(html, '<div class="inzeraty inzeratyflex">'), (b) => {
           const href = /<h2 class=["']?nadpis["']?><a href="([^"]+)">([\s\S]*?)<\/a>/.exec(b), link = href && new URL(href[1], "https://pc.bazos.cz").href, id = link && BAZOS_AD.exec(link)?.[1];
-          if (!id || items.some((x) => x.key === `bazos-${id}`)) continue;
-          items.push({ key: `bazos-${id}`, url: link, title: strip(href[2]), price: money(strip(/class="inzeratycena"[^>]*>([\s\S]*?)<\/div>/.exec(b)?.[1] ?? "")), text: strip(/class=["']?popis["']?>([\s\S]*?)<\/div>/.exec(b)?.[1] ?? ""), at: null, partial: true });
-        }
+          if (!id) throw new Error("no link");
+          if (items.some((x) => x.key === `bazos-${id}`)) return null;
+          return { key: `bazos-${id}`, url: link, title: strip(href[2]), price: money(strip(/class="inzeratycena"[^>]*>([\s\S]*?)<\/div>/.exec(b)?.[1] ?? "")), text: strip(/class=["']?popis["']?>([\s\S]*?)<\/div>/.exec(b)?.[1] ?? ""), at: null, partial: true };
+        });
+        items.push(...more); items.bad += more.bad;
       }
       return items;
     },
     async detail(get, item) {
-      const html = await get(item.url), text = /<div class=["']?popisdetail["']?>([\s\S]*?)<\/div>/.exec(html);
-      if (!text) throw new Error("bazos.cz: an advertisement has no description, the page has changed");
-      const about = entities(/<meta property="og:description" content="([^"]*)"/.exec(html)?.[1] ?? "");
+      const html = await get(item.url), text = first(html, "<div class=popisdetail>", "</div>") ?? first(html, '<div class="popisdetail">', "</div>");
+      if (text === null) throw new Error("bazos.cz: an advertisement has no description, the page has changed");
+      const about = entities(first(html, '<meta property="og:description" content="', '"') ?? "").slice(0, 2000);
       const picture = /<meta property="og:image" content="(https:\/\/www\.bazos\.cz\/img\/[\w/.?=]+)"/.exec(html)?.[1] ?? null;
-      return { ...item, text: strip(text[1]), place: /, Lokalita: ([^.]*)\./.exec(about)?.[1] ?? null, price: money(/, Cena: ([^,]*),/.exec(about)?.[1]) ?? item.price, picture };
+      return { ...item, text: strip(text).slice(0, 20_000), place: /, Lokalita: ([^.]*)\./.exec(about)?.[1] ?? null, price: money(/, Cena: ([^,]*),/.exec(about)?.[1]) ?? item.price, picture };
     },
   },
   // Optional. Alerts for a saved search that Facebook itself mails to the agent's own account; this never opens Facebook.
@@ -202,15 +249,16 @@ const SOURCES = {
   },
   macbookarna: {
     async list(get) {
-      const items = [];
+      const items = Object.assign([], { bad: 0 });
       for (const page of ["macbook-air", "macbook-pro"]) {
         const html = await get(`https://www.macbookarna.cz/${page}`);
-        for (const b of html.split('data-selector="product"').slice(1)) {
-          if (!b.includes('data-list="Category"')) continue;
-          if (/vyprodáno/i.test(b.slice(0, 6000))) continue;
-          const a = /<a data-link="product" href="(\/[a-z0-9/-]+)"[^>]*title="([^"]*)"/.exec(b), img = /<img src="(\/[\w./-]+)"/.exec(b); if (!a) continue;
-          items.push({ key: `macbookarna-${a[1].slice(1)}`, url: `https://www.macbookarna.cz${a[1]}`, title: entities(a[2]), price: money(/data-price="(\d+)"/.exec(b)?.[1]), text: "", at: null, place: "e-shop, záruka 1 rok", eshop: true, picture: img ? `https://www.macbookarna.cz${img[1]}` : null });
-        }
+        const more = readable(blocks(html, 'data-selector="product"'), (b) => {
+          if (!b.includes('data-list="Category"')) return null;
+          if (/vyprodáno/i.test(b.slice(0, 6000))) return null;
+          const a = /<a data-link="product" href="(\/[a-z0-9/-]+)"[^>]*title="([^"]*)"/.exec(b), img = /<img src="(\/[\w./-]+)"/.exec(b); if (!a) throw new Error("no link");
+          return { key: `macbookarna-${a[1].slice(1)}`, url: `https://www.macbookarna.cz${a[1]}`, title: entities(a[2]), price: money(/data-price="(\d+)"/.exec(b)?.[1]), text: "", at: null, place: "e-shop, záruka 1 rok", eshop: true, picture: img ? `https://www.macbookarna.cz${img[1]}` : null };
+        });
+        items.push(...more); items.bad += more.bad;
       }
       return items;
     },
@@ -221,22 +269,25 @@ const SOURCES = {
 /** What is new or cheaper than in `state`, and the state to save once the owner really got it. */
 async function run(c, state, { get, pages = 0, now = Date.now() }) {
   let elsewhere = 0;
-  const found = [], problems = [], next = { ...state, seen: { ...state.seen }, ran: { ...state.ran }, failed: { ...state.failed } };
+  const found = [], problems = [], next = { ...state, seen: { ...state.seen }, ran: { ...state.ran }, failed: { ...state.failed }, bad: { ...state.bad } };
+  // Said once a day for each thing; tried again in every run.
+  const unreadable = (name, key, text) => { if (!next.bad[key] || now - next.bad[key] >= 86_400_000) { next.bad[key] = now; problems.push({ source: name, text }); } };
   for (const name of c.sources) {
     const source = SOURCES[name];
     try {
       const all = await source.list(get, pages);
       if (!all.length) throw new Error("no listings at all, the page has probably changed");
       const oldest = Math.min(...all.filter((i) => i.at).map((i) => i.at));
-      if (source.window && !pages && state.ran?.[name] && oldest > state.ran[name]) problems.push({ source: name, text: "mezi dvěma běhy byla mezera, nějaké inzeráty hlídka neviděla" });
-      let details = 0;
-      for (let item of all) {
+      if (source.window && !pages && state.ran?.[name] && Number.isFinite(oldest) && oldest > state.ran[name]) problems.push({ source: name, text: "mezi dvěma běhy byla mezera, nějaké inzeráty hlídka neviděla" });
+      if (all.bad) unreadable(name, `${name}-list`, `v seznamu nejde přečíst ${all.bad} z ${all.length + all.bad}`);
+      let details = 0, read = 0, lost = 0;
+      for (let item of all) try {
         if (judge(item.partial ? { ...c, places: undefined } : c, item).no) continue;
         const before = next.seen[item.key];
         if (before && item.price !== null && before.price !== null && item.price >= before.price) continue;
         if (item.partial) {
           if (++details > DETAILS) { problems.push({ source: name, text: `víc než ${DETAILS} nových shod najednou, zbytek přijde příště` }); break; }
-          item = await source.detail(get, item);
+          item = await source.detail(get, item); read++; delete next.bad[item.key];
         }
         const j = judge(c, item);
         if (j.no === "place") elsewhere++;
@@ -248,7 +299,12 @@ async function run(c, state, { get, pages = 0, now = Date.now() }) {
         next.seen[item.key] = { price: item.price, at: now, twin };
         if (before && !cheaper) continue;
         found.push({ source: name, title: clean(item.title, 120), price: item.price, ...(cheaper ? { was: before.price } : {}), place: item.place ? clean(item.place, 60) : null, picture: item.picture ?? null, url: item.url, ...j.facts, doubts: j.doubts });
+      } catch (e) {
+        if (e instanceof Stop) throw e;
+        if (e.gone) continue; // taken down between the list and now
+        lost++; unreadable(name, item.key, `tenhle inzerát nejde přečíst: ${item.url}`);
       }
+      if (lost > 2 && !read) throw new Error("no advertisement can be read, the page has probably changed");
       next.ran[name] = now; delete next.failed[name];
     } catch (e) {
       const f = state.failed?.[name];
@@ -258,6 +314,7 @@ async function run(c, state, { get, pages = 0, now = Date.now() }) {
     }
   }
   suspicious(found);
+  for (const [k, at] of Object.entries(next.bad)) if (now - at > 30 * 86_400_000) delete next.bad[k];
   for (const [k, s] of Object.entries(next.seen)) if (now - s.at > 200 * 86_400_000) delete next.seen[k];
   found.sort((a, b) => a.doubts.length - b.doubts.length || (a.price ?? Infinity) - (b.price ?? Infinity));
   return { found, elsewhere, problems, state: next };
@@ -265,17 +322,23 @@ async function run(c, state, { get, pages = 0, now = Date.now() }) {
 
 // --- files ----------------------------------------------------------------------------------------------------------
 const file = (id, kind) => { if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(id ?? "")) throw new Error("bad id"); return path.join(ROOT, `${id}.${kind}.json`); };
-const load = (f, missing) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) { if (e.code === "ENOENT" && missing) return missing; throw e; } };
+const load = (f, missing) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) { if (e.code === "ENOENT" && missing !== undefined) return missing; throw e; } };
 const save = (f, v) => { fs.mkdirSync(ROOT, { recursive: true, mode: 0o700 }); fs.writeFileSync(`${f}.new`, JSON.stringify(v, null, 1), { mode: 0o600 }); fs.renameSync(`${f}.new`, f); };
 async function main([cmd, id, ...rest]) {
-  if (cmd === "add") { const c = criteria(JSON.parse(fs.readFileSync(0, "utf8"))); save(file(c.id, "watch"), { ...c, paused: false }); return c; }
+  if (cmd === "add" || cmd === "change") {
+    const c = criteria(JSON.parse(fs.readFileSync(0, "utf8"))), f = file(c.id, "watch"), old = load(f, null);
+    // What the owner approved as a new watch must not replace another one.
+    if (cmd === "add") { if (old) throw Object.assign(new Error(`a watch ${c.id} already exists`), { exit: 45 }); save(f, { ...c, paused: false }); return c; }
+    if (!old) throw new Error(`there is no watch ${c.id}`);
+    save(f, { ...c, paused: old.paused }); return { was: old, now: c };
+  }
   if (cmd === "list") return !fs.existsSync(ROOT) ? [] : fs.readdirSync(ROOT).filter((f) => f.endsWith(".watch.json")).map((f) => {
     const w = load(path.join(ROOT, f)), s = load(file(w.id, "state"), {}); return { ...w, ran: s.ran ?? {}, failed: s.failed ?? {} };
   });
   const f = file(id, "watch"), w = load(f);
   if (cmd === "pause" || cmd === "resume") { save(f, { ...w, paused: cmd === "pause" }); return { id, paused: cmd === "pause" }; }
   if (cmd === "delete") { for (const k of ["watch", "state"]) fs.rmSync(file(id, k), { force: true }); return { id, deleted: true }; }
-  if (cmd !== "run") throw new Error("add, list, pause, resume, delete or run");
+  if (cmd !== "run") throw new Error("add, change, list, pause, resume, delete or run");
   const dry = rest.includes("--dry"), pages = rest.includes("--pages") ? Number(rest[rest.indexOf("--pages") + 1]) : 0;
   if (!Number.isInteger(pages) || pages < 0 || pages > 20) throw new Error("--pages: 0 to 20");
   if (w.paused && !dry) return { paused: true };
@@ -284,5 +347,5 @@ async function main([cmd, id, ...rest]) {
   process.stdout.write(JSON.stringify({ watch: id, found: out.found, elsewhere: out.elsewhere, problems: out.problems }, null, 1) + "\n");
   if (!dry) save(file(id, "state"), out.state);
 }
-module.exports = { facebookMail, criteria, judge, read, allowed, reader, run, SOURCES };
-if (require.main === module) main(process.argv.slice(2)).then((v) => { if (v !== undefined) console.log(JSON.stringify(v, null, 1)); }, (e) => { console.error(String(e?.message ?? e)); process.exit(1); });
+module.exports = { facebookMail, main, criteria, judge, read, allowed, reader, run, SOURCES };
+if (require.main === module) main(process.argv.slice(2)).then((v) => { if (v !== undefined) console.log(JSON.stringify(v, null, 1)); }, (e) => { console.error(String(e?.message ?? e)); process.exit(e?.exit ?? 1); });

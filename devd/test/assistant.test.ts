@@ -17,7 +17,7 @@ const PHONE = "100.64.0.5", SECRET = "soukromá poznámka";
 async function harness() {
   const calls: { cmd: string[]; stdin?: string }[] = [], notes: string[] = [];
   const projects: Record<string, OrcaProject> = { helper: { servers: [], apps: [], handoff: ["web"] }, web: { servers: [], apps: [] } };
-  let answer = (_cmd: string[]) => ({ code: 0, stdout: '{"ok":true,"result":{"requestId":"r1"}}' });
+  let answer: (cmd: string[]) => { code: number; stdout: string; timedOut?: boolean } = () => ({ code: 0, stdout: '{"ok":true,"result":{"requestId":"r1"}}' });
   const deps = fakeDeps({
     remoteAddr: (c) => (c.env as { from?: string } | undefined)?.from,
     orcaProject: (n) => projects[n], notify: (t, m) => { notes.push(`${t} | ${m}`); },
@@ -178,4 +178,57 @@ test("hints and the setting", () => {
 test("without the setting the routes do not exist", async () => {
   const deps = fakeDeps({ remoteAddr: () => PHONE }); cleanup.push(() => deps.db.close());
   expect((await createApp(deps).request("/api/assistant/messages")).status).toBe(404);
+});
+
+test("nothing invisible or misleading passes: Unicode's ignorable characters, odd spaces, trailing spaces, other forms", async () => {
+  const h = await harness();
+  const bad = ["\u034f", "\u17b4", "\u17b5", "\u00ad", "\u061c", "\u180e", "\u2060", "\u3164", "\ufff0", "\u{1d173}", "\u{e0100}", "\u00a0", "\u2003", "\u202f", "\u3000", "\u1680"];
+  for (const x of bad) for (const over of [{ text: `a${x}b` }, { title: `a${x}b` }]) expect([x.codePointAt(0)!.toString(16), (await h.propose(over)).status]).toEqual([x.codePointAt(0)!.toString(16), 400]);
+  for (const text of ["konec ", "řádek \ndalší", "e\u0301", "\t"]) expect((await h.propose({ text })).status).toBe(400);
+  expect((await h.propose({ title: "název " })).status).toBe(400);
+  // The same inside a watch, also written as an escape in its JSON.
+  expect((await h.propose({ kind: "watch", text: '{"id":"a","name":"x\\u034fy"}' })).status).toBe(400);
+  expect((await h.propose({ text: "Žluťoučký kůň:\n  - odsazený řádek, 5 000 Kč\n\nkonec" })).status).toBe(200);
+});
+
+test("a hand-over that may have arrived is unknown, is not repeated silently, and the owner sees it", async () => {
+  const h = await harness();
+  const list = async () => await (await h.by("chat", "GET", "/api/assistant/handoffs")).json() as { id: number; status: string; repeats: boolean; digest: string; error: string | null }[];
+  const send = async (over: Record<string, unknown> = {}) => {
+    const { id } = await (await h.propose(over)).json() as { id: number }, digest = (await list()).find((x) => x.id === id)!.digest;
+    const r = await h.by("confirm", "POST", `/api/assistant/handoffs/${id}/approve`, { digest });
+    return { id, http: r.status, status: (await r.json() as { status: string }).status };
+  };
+  h.setAnswer(() => ({ code: 0, stdout: '{"ok":false}' }));
+  expect(await send({ title: "odmítnuto" })).toMatchObject({ http: 502, status: "failed" });
+  h.setAnswer(() => ({ code: 44, stdout: "" }));
+  expect(await send({ title: "chat není" })).toMatchObject({ status: "failed" });
+  h.setAnswer(() => ({ code: 1, stdout: "" }));
+  expect(await send({ kind: "watch", text: '{"id":"x"}' })).toMatchObject({ status: "failed" });
+  h.setAnswer(() => ({ code: 137, stdout: "", timedOut: true }));
+  const lost = await send();
+  expect(lost).toMatchObject({ http: 502, status: "unknown" });
+  expect((await list())[0]).toMatchObject({ id: lost.id, status: "unknown", error: "Orca did not answer in time" });
+  const again = await h.propose();
+  expect(again.status).toBe(409);
+  expect(await again.json()).toMatchObject({ id: lost.id, status: "unknown" });
+  // Reworded, or filed again on purpose: allowed, but marked for the owner.
+  const reworded = await (await h.propose({ title: "Oprav tu hlavičku" })).json() as { id: number }, repeated = await (await h.propose({ again: true })).json() as { id: number };
+  const rows = await list();
+  for (const { id } of [reworded, repeated]) expect(rows.find((x) => x.id === id)).toMatchObject({ status: "pending", repeats: true });
+});
+
+test("texts are gone 30 days after the decision, also when nobody asks", async () => {
+  const h = await harness(), row = (id: number) => h.deps.db.query("SELECT status, title, text, digest FROM handoffs WHERE id=?").get(id);
+  const put = (status: string, days: number) => Number(h.deps.db.query("INSERT INTO handoffs (ts, session_id, kind, target, title, text, digest, status, decided_at) VALUES (1,'orca-helper','task','web','t','x','d',?,?)").run(status, Date.now() - days * 86_400_000).lastInsertRowid);
+  const old = put("delivered", 31), unknown = put("unknown", 31), fresh = put("delivered", 29);
+  const { Hono } = await import("hono"), { registerAssistant } = await import("../src/assistant");
+  registerAssistant(new Hono(), { db: h.deps.db, config: { project: "helper", chat: "x" }, project: () => undefined, run: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }), notify: () => {}, approvalGate: () => null, sweepMs: 5 });
+  await Bun.sleep(30);
+  expect(row(old)).toEqual({ status: "delivered", title: "", text: null, digest: "" });
+  expect(row(unknown)).toEqual({ status: "unknown", title: "", text: null, digest: "" });
+  expect(row(fresh)).toEqual({ status: "delivered", title: "t", text: "x", digest: "d" });
+  const later = put("delivered", 31);
+  await Bun.sleep(30);
+  expect(row(later)).toMatchObject({ text: null });
 });
