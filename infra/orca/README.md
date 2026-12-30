@@ -8,8 +8,8 @@ Each project has three containers on a network of its own:
 | Container | What it does |
 |---|---|
 | `orca-NAME-net` | owns the network and the published ports |
-| `orca-NAME` | Orca and the agents: no capabilities, read-only system, 8 GB |
-| `orca-NAME-docker` | rootless Docker, 6 GB; its ports are on the agents' `localhost` |
+| `orca-NAME` | Orca and the agents: no capabilities, read-only system, up to 20 GB |
+| `orca-NAME-docker` | rootless Docker, up to 12 GB; its ports are on the agents' `localhost` |
 
 Agents reach the internet but neither the host nor private networks (`isolate()`).
 

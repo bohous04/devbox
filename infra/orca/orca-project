@@ -230,7 +230,7 @@ up() {
     --memory 128m --pids-limit 512 --read-only --cap-drop ALL --security-opt no-new-privileges \
     -p "$BIND_IP:$PORT:$PORT" -p "$BIND_IP:$PREVIEW-$((PREVIEW + 4)):3000-3004" -v "$GATE_DIR/$AREA:/run/devd:ro" "$IMAGE" gate-forward >/dev/null
   docker run -d --name "$N-docker" --network "container:$N-net" --label "orca.project=$1" --restart on-failure:3 \
-    --memory 6g --memory-swap 6g --cpus 4 --pids-limit 4096 \
+    --memory 12g --memory-swap 12g --cpus 4 --pids-limit 4096 \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
     --device /dev/net/tun --log-opt max-size=10m -e DOCKER_TLS_CERTDIR= \
     --read-only --tmpfs /tmp:size=256m,mode=1777 --tmpfs /run:size=64m,mode=755 --tmpfs /run/user/1000:size=64m,uid=1000,gid=1000,mode=700 \
@@ -238,7 +238,7 @@ up() {
     -v "$B/docker/data:/home/rootless/.local/share/docker" -v "$H:/home/dev" \
     "$DOCKER_IMAGE" dockerd --host=unix:///home/dev/.docker-run/docker.sock >/dev/null
   docker run -d --name "$N" --init --network "container:$N-net" --label "orca.project=$1" --restart on-failure:3 \
-    --memory 8g --memory-swap 8g --cpus 6 --pids-limit 4096 \
+    --memory 20g --memory-swap 20g --cpus 6 --pids-limit 4096 \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
     --tmpfs /run:size=64m --log-opt max-size=10m --log-opt max-file=2 \
     -v "$H:/home/dev" -v "$B/data/tmp:/tmp" -v "$GATE_DIR/$AREA:/run/devd:ro" -w /home/dev \
