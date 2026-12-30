@@ -60,3 +60,14 @@ test("another area's whole owner, a shared line and a long file", () => {
   const long = areas({ web: WEB, money: TAXES + "https://github.com/acme/another-repository.git\n".repeat(6000) });
   expect(long.ask("web", "https://github.com/acme/taxes")).toBe("refused");
 });
+
+// The server has GNU tar; macOS has another one without its options.
+const gnuTar = Bun.spawnSync(["tar", "--version"]).stdout.toString().includes("GNU tar");
+test.skipIf(!gnuTar)("the backup leaves out Orca's lock, which would stop a restored one", () => {
+  const archive = script.match(/^archive\(\) \{[\s\S]*?^\}/m)![0];
+  const run = Bun.spawnSync(["bash", "-c", `set -e; cd "$AREAS"; mkdir -p data/home/.config/orca; touch data/home/.config/orca/orcad.lock data/home/.config/orca/kept
+    B=$PWD; HOME_GB=1; ${archive}; archive "$PWD/home.tar" home; tar -tf home.tar`], { env: { ...process.env, AREAS: areas({}).dir } });
+  const files = run.stdout.toString();
+  expect(files).toContain("home/.config/orca/kept");
+  expect(files).not.toContain("orcad.lock");
+});

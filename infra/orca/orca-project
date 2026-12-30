@@ -585,9 +585,10 @@ check() {
 }
 
 # --sparse and the size limit (the disk's own size): a huge empty file must not fill the host.
+# Without orcad.lock: a restored Orca would take the old process for a running one and refuse to start.
 archive() {
   local out=$1 rc=0; shift
-  (ulimit -f $(((HOME_GB + 1) * 1024 * 1024)); exec tar -C "$B/data" --sparse --one-file-system --exclude=node_modules --exclude=.cache --exclude='*.sock' \
+  (ulimit -f $(((HOME_GB + 1) * 1024 * 1024)); exec tar -C "$B/data" --sparse --one-file-system --exclude=node_modules --exclude=.cache --exclude='*.sock' --exclude=home/.config/orca/orcad.lock \
     --warning=no-file-changed -cf "$out.new" "$@") || rc=$?
   # 1 = a file changed while being read, the archive is fine.
   if [ $rc -le 1 ]; then mv "$out.new" "$out"; else rm -f "$out.new"; return 1; fi
