@@ -67,8 +67,10 @@ Install the scripts into `/usr/local/sbin`, `rehearsal.d` into `/usr/local/lib/n
 files above, and only then:
 
 ```bash
-systemctl disable --now devbox-backup.timer
 systemctl enable --now night-conductor.timer night-watch.timer night-morning.timer night-rehearsal.timer
+systemctl disable --now devbox-backup.timer
 ```
 
-Back: the same two commands with `enable` and `disable` swapped. Tests: `bun test infra/night` (Linux).
+The new schedule comes first, so that there is no moment without a backup. Back: `touch
+/var/lib/systemd/timers/stamp-devbox-backup.timer`, then enable the old timer, then disable the new ones. Without the fresh stamp
+systemd would catch up on the backup at once; the same goes for any other timer that you move to another hour. Tests: `bun test infra/night` (Linux).
