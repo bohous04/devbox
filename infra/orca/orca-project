@@ -33,7 +33,7 @@ GATE_FILE=/etc/devd/orca-projects.json
 GATE_DIR=/run/devd-orca
 REQUEST_DIR=/run/orca-requests
 DEVD_CONFIG=/etc/devd/config/config.json
-# NAME.repos: the only repositories its dispatcher may open; NAME.md: more rules for it; NAME.git-credentials;
+# NAME.repos: the only repositories its dispatcher may open, HOST/OWNER/* for all of an owner; NAME.md: more rules for it; NAME.git-credentials;
 # NAME.gitconfig: user.name and user.email of its commits; NAME.mcp: more MCP servers than MCP_SERVERS;
 # NAME.hosts: addresses on private networks it may connect to, one IP:PORT per line.
 AREAS=/etc/orca-areas
@@ -315,12 +315,24 @@ room() {
   free=$(awk '/MemAvailable/{print int($2 / 1048576)}' /proc/meminfo)
   [ "$free" -ge $MIN_FREE_GB ] || die "only $free GB of memory is free, wait for running work to finish"
 }
+# Case does not matter on GitHub and Gitea, and neither does the ending. A line HOST/OWNER/* allows every repository
+# of that owner, new ones too, except those that another area names: they are kept apart on purpose.
+repo_allowed() {
+  local area=$1 url=${2%.git} f
+  [ -e "$AREAS/$area.repos" ] || [ -L "$AREAS/$area.repos" ] || return 0
+  if sed 's/\.git$//' "$AREAS/$area.repos" | grep -qixF -- "$url"; then return 0; fi
+  grep -qixF -- "${url%/*}/*" "$AREAS/$area.repos" || return 1
+  for f in "$AREAS"/*.repos; do
+    [ "$f" != "$AREAS/$area.repos" ] || continue
+    [ -r "$f" ] || return 1
+    if sed 's/\.git$//' "$f" | grep -qixF -- "$url"; then return 1; fi
+  done
+}
 worker() {
   local area=$1 url=$2 i=1 w p all=0 free need
   load "$area"; [ -z "$WORKER_OF" ] || die "$area is a worker itself"
   [[ "$url" =~ ^https?://[A-Za-z0-9.:-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "bad repository address"
-  # Case does not matter on GitHub and Gitea, and neither does the ending.
-  [ ! -e "$AREAS/$area.repos" ] && [ ! -L "$AREAS/$area.repos" ] || sed 's/\.git$//' "$AREAS/$area.repos" | grep -qixF -- "${url%.git}" || die "$url does not belong to $area, the owner can add it to $AREAS/$area.repos"
+  repo_allowed "$area" "$url" || die "$url does not belong to $area, the owner can add it to $AREAS/$area.repos"
   mkdir -p /run/orca-projects; exec 7> "/run/orca-projects/$N.workers"; flock 7
   room "$area"
   for p in $(projects); do if [[ "$p" =~ ^$area-w[0-9]+$ ]]; then all=$((all + 1)); fi; done
@@ -430,7 +442,7 @@ dispatcher() {
   rules=$(
     set -e
     cat "$LIB/dispatcher.md"
-    if [ -e "$AREAS/$1.repos" ]; then printf '\n## Repositories of this area\n\nThe host opens no others. If a task needs another one, tell the owner.\n\n'; sed 's/^/- /' "$AREAS/$1.repos"; fi
+    if [ -e "$AREAS/$1.repos" ]; then printf '\n## Repositories of this area\n\nThe host opens no others. A line that ends in /* means every repository of that owner, also one you have just created,\nexcept those that belong to another area. If a task needs any other, tell the owner.\n\n'; sed 's/^/- /' "$AREAS/$1.repos"; fi
     if [ -e "$AREAS/$1.md" ]; then echo; cat "$AREAS/$1.md"; fi
   )
   docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md state.md' <<< "$rules"
