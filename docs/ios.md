@@ -61,7 +61,8 @@ it on the server, and add to `settings` in `/etc/devd/config.json`:
 
 Another app of the same team can get the same alerts: add `"extraBundleIds": ["com.yourname.other"]` next to
 `bundleId` and restart devd. That app reads `GET /api/push/apps` and, when it is listed, sends its `bundleId` with
-`POST /api/push/register`. Live Activities go only to the app in `bundleId`.
+`POST /api/push/register`. It has to register on every launch: a token that Apple refused, for example after devd ran
+an older version for a while, is deleted. Alerts go out only with `"phoneChannel": "apns"`. Live Activities go only to the app in `bundleId`.
 
 ## Trying the Live Activity without a server
 

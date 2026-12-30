@@ -151,6 +151,11 @@ export function validateConfig(value: unknown): DevConfig {
   // A string "false" would read as on: the off switch must be unambiguous.
   if (autoSwitch !== undefined && typeof autoSwitch !== "boolean")
     throw new ConfigError("config.settings.accountPool.autoSwitchChats must be true or false");
+  const extraApps = s.apns?.extraBundleIds;
+  // A string would be spread into single letters, and an object would throw on every push, so that
+  // the default app got no alerts either.
+  if (extraApps !== undefined && (!Array.isArray(extraApps) || extraApps.some((x) => typeof x !== "string" || !x.trim())))
+    throw new ConfigError("config.settings.apns.extraBundleIds must be an array of bundle ids");
   if (!cfg.folders || typeof cfg.folders !== "object") throw new ConfigError("config.folders must be an object");
   const sshIssues = sshServerIssues(cfg.sshServers);
   if (sshIssues.length > 0) throw new ConfigError(sshIssues[0]);

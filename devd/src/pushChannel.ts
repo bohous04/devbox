@@ -45,9 +45,9 @@ function sessionFromUrl(url?: string): { sessionId?: string; terminal?: boolean;
   }
 }
 
-let warnedNoDevice = false;
+const warnedNoDevice = new Set<string>();
 /** Tests reset the episode between cases — same pattern as `resetApnsWarnings` in apns.ts. */
-export function resetNoDeviceWarning(): void { warnedNoDevice = false; }
+export function resetNoDeviceWarning(): void { warnedNoDevice.clear(); }
 
 /** Sends one notification to all registered devices; a dead token (APNs 410)
  *  is deleted from `push_devices` right away. Sequential (not Promise.all) — there are usually only
@@ -58,13 +58,12 @@ async function pushToAllDevices(d: PushChannelDeps, cfg: ApnsConfig, n: ApnsNoti
   const devices = listPushDevices(d.db).filter((x) => apps.includes(x.bundle_id ?? cfg.bundleId));
   // An empty table otherwise looks exactly like delivery: notify-log says "sent", nothing is logged.
   // It happens after Apple calls the only token dead and the app has not re-registered yet.
-  // Logged once per episode, so an unregistered phone does not log on every notification.
-  if (devices.length === 0) {
-    if (!warnedNoDevice) console.warn(`apns: no registered device — "${n.title}" and later pushes go nowhere until the app registers again`);
-    warnedNoDevice = true;
-    return;
+  // Logged once per app and episode, so an unregistered phone does not log on every notification.
+  for (const app of apps) {
+    if (devices.some((x) => (x.bundle_id ?? cfg.bundleId) === app)) { warnedNoDevice.delete(app); continue; }
+    if (!warnedNoDevice.has(app)) console.warn(`apns: no registered device of ${app} — "${n.title}" and later pushes do not reach it until the app registers again`);
+    warnedNoDevice.add(app);
   }
-  warnedNoDevice = false;
   for (const device of devices) {
     const result = await sendApns({ run: d.run, now: d.now }, { ...cfg, bundleId: device.bundle_id ?? cfg.bundleId }, device.token, n);
     if (result === "gone") deletePushDevice(d.db, device);

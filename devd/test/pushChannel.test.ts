@@ -288,6 +288,23 @@ test("a push with no registered device is logged once per episode, not dropped s
   expect(second.filter((m) => m.includes("no registered device"))).toHaveLength(1);
 });
 
+test("an app without a device is logged even when another app has one", async () => {
+  const db = openDb(":memory:");
+  const c = { ...cfg(await makeKeyFile()), extraBundleIds: ["com.example.second"] };
+  upsertPushDevice(db, { token: "tok2", platform: "ios", bundleId: "com.example.second" });
+  const calls: string[][] = [];
+  const channel = createApnsChannel({ db, run: okRun(calls), now: () => Date.now() }, c);
+  const seen = await captureWarn(async () => {
+    channel.send("devbox", "one");
+    await flush();
+    channel.send("devbox", "two");
+    await flush();
+  });
+  expect(calls).toHaveLength(2);
+  expect(seen.filter((m) => m.includes("no registered device of com.example.app"))).toHaveLength(1);
+  expect(seen.filter((m) => m.includes("com.example.second"))).toHaveLength(0);
+});
+
 const topicOf = (cmd: string[]) => cmd.find((x) => x.startsWith("apns-topic: "))!.slice("apns-topic: ".length);
 const tokenOf = (cmd: string[]) => cmd.at(-1)!.split("/").at(-1)!;
 
