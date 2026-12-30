@@ -7,6 +7,7 @@
 #   orca-project allow|deny NAME server SERVER          a server from devd's config
 #   orca-project allow|deny NAME app INSTANCE/UUID      a Coolify application it may ask to deploy
 #   orca-project allow|deny NAME logs INSTANCE/UUID     a Coolify application whose logs it may read, without asking
+#   orca-project allow|deny NAME coolify INSTANCE       a Coolify instance its agents may read, and ask to change
 #   orca-project dispatcher NAME         rules for a chat or bot that splits the owner's work and starts agents for it
 #   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
 #   orca-project share NAME              the project's files in SHARE_DIR (a network share); `up` does it too
@@ -455,9 +456,10 @@ change_gate() {
     server) list=servers; [[ "$3" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad server name"
       [ "$cmd" = deny ] || jq -e --arg v "$3" 'any(.sshServers[]?; .name==$v)' "$DEVD_CONFIG" >/dev/null || die "devd's config has no server $3" ;;
     app|logs) list=${2/app/apps}; [[ "$3" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9]+$ ]] || die "expected INSTANCE/UUID" ;;
-    *) die "expected server, app or logs" ;;
+    coolify) list=coolify; [[ "$3" =~ ^[A-Za-z0-9._-]+$ ]] || die "expected the name of a Coolify instance" ;;
+    *) die "expected server, app, logs or coolify" ;;
   esac
-  gate ".[\$p] = ({servers: [], apps: [], logs: []} + (.[\$p] // {})) | .[\$p].$list |= (. $4)" "$1" "$3"
+  gate ".[\$p] = ({servers: [], apps: [], logs: [], coolify: []} + (.[\$p] // {})) | .[\$p].$list |= (. $4)" "$1" "$3"
   jq -c --arg p "$1" '.[$p]' "$GATE_FILE"
   # A key opens every server that uses it, so devd gives it out only when all of them are allowed.
   jq -r --arg p "$1" --slurpfile gate "$GATE_FILE" '.sshServers as $all | $gate[0][$p].servers as $ok
@@ -492,10 +494,12 @@ login() {
   fi
   [ ! -e "$AREAS/$AREA.mcp" ] || names="$names $(tr -s '[:space:]' ' ' < "$AREAS/$AREA.mcp")"
   [ -n "${names// }" ] || return 0
-  for key in $names; do jq -e --arg k "$key" '.mcpServers | has($k)' "$RULES_DIR/.claude.json" >/dev/null || echo "$1: $RULES_DIR/.claude.json has no MCP server $key" >&2; done
+  for key in $names; do [ "$key" = coolify ] || jq -e --arg k "$key" '.mcpServers | has($k)' "$RULES_DIR/.claude.json" >/dev/null || echo "$1: $RULES_DIR/.claude.json has no MCP server $key" >&2; done
   have=$(rpc mcpServers.list <<< '{}')
   add=$(jq -c --arg names "$names" --arg session "orca-$AREA" --slurpfile have <(printf '%s' "$have") \
     '($names|split(" ")) as $n | ($have[0]|[.. | objects | .name? | strings]) as $h
+     # Part of the image and without a token, so it needs no definition in RULES_DIR.
+     | .mcpServers.coolify = {type: "stdio", command: "/usr/local/bin/coolify-mcp", args: [], env: {DEVD_URL: "http://127.0.0.1:14300"}}
      | {mcpServers: (.mcpServers | with_entries(select(.key as $k | ($n|index($k)) and ($h|index($k)|not))))}
      # The image has Chromium only; without this the server looks for Google Chrome.
      | if .mcpServers.playwright then .mcpServers.playwright.args += ["--browser", "chromium"] else . end
@@ -619,7 +623,7 @@ cmd=${1:-}; shift || true
 case "$cmd" in
   create) [ $# = 1 ] || [ $# = 2 ] || die "usage: orca-project create NAME [HOME_GB]"; create "$@" ;;
   up|down|login|share) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
-  allow|deny) [ $# = 3 ] || die "usage: orca-project $cmd NAME server|app|logs VALUE"; "$cmd" "$@" ;;
+  allow|deny) [ $# = 3 ] || die "usage: orca-project $cmd NAME server|app|logs|coolify VALUE"; "$cmd" "$@" ;;
   update) [ $# = 2 ] || die "usage: update VERSION SHA256"; update "$@" ;;
   isolate)
     if [ $# = 1 ]; then load "$1"; isolate
@@ -636,5 +640,5 @@ case "$cmd" in
   wake|requests|request|dispatcher) "$cmd" "${1:?}" ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;
-  *) sed -n '2,16s/^# \{0,1\}//p' "$0"; exit 1 ;;
+  *) sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

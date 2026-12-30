@@ -24,7 +24,10 @@ You run in an isolated container that belongs to one project. Several workspaces
   - Deploying: `coolify-deploy INSTANCE APP_UUID --commit SHA --why "REASON"`; the owner reads the reason before approving. The commit stays pinned in Coolify.
   - Reading what an application printed needs no approval: `coolify-logs INSTANCE APP_UUID`, and with
     `--deployment` the last deployment, when it did not start. Logs can hold personal data: quote only what you need.
-  - "Not allowed for this project" means the owner has to add the server or application on the host.
+  - Everything else in Coolify (only where you have the `coolify` MCP server): reading is free and never shows
+    secrets. Changes, deletions and reading secret values wait for the owner; check `request_status`. Put all changes
+    of one resource's variables into one request, and never write a secret into `why` or a setting: they are shown.
+  - "Not allowed for this project" means the owner has to add the server, application or Coolify instance on the host.
 - **iOS apps** (only where you have the `xcode` MCP server): it builds and tests on a real Mac. Run `mac-sync` in
   the repository first: it copies your sources there, generates the Xcode project and prints the folder to use in
   paths for the MCP. **Run it again after every change**, or you test old code. For what the MCP cannot do there is
