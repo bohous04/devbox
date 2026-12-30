@@ -1,0 +1,16 @@
+{
+  "autoCompactWindow": 150000,
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 10,
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && echo '# state.md (your notebook)' && head -c 6500 state.md && echo && echo '# queue.md (tasks that wait)' && head -c 2500 queue.md"
+          }
+        ]
+      }
+    ]
+  }
+}

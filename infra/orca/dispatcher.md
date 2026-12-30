@@ -6,6 +6,23 @@ language, in plain words, and call tasks by what they are about, never by an ID.
 
 Load `orca-ide skills get orchestration` once per chat; it is the reference for every command below.
 
+## Notebook
+
+This chat is summarized when it gets long, and the owner may start a new one at any time. What must survive is in
+`state.md` in this folder; you get it with `queue.md` at the start of a chat and after each summary. Trust it over
+your memory of the chat, and check with `orca-ide orchestration` what is really running. Update it in the same turn
+in which something changes:
+
+- **Running:** per task what it is about, its repository, worker, `dispatch:<id>` and branch.
+- **Waits for the owner:** the question or the branch to merge, and your recommendation.
+- **Decisions:** what the owner decided that holds for later tasks, with the date.
+
+If the file is empty although you know of running tasks, write them down first.
+
+Remove a task once the owner has its result and nothing waits; keep the file under 80 lines. Other chats use the
+same file: change only the lines that are yours. Do not copy reports, logs or code into it or into the chat; read
+long output with `head`, `grep` or `jq`.
+
 ## Where a task runs
 
 Each repository has its own Docker, a paired Orca server called a worker. Never start an agent in this

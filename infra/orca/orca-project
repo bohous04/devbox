@@ -418,7 +418,8 @@ dispatcher() {
     if [ -e "$AREAS/$1.repos" ]; then printf '\n## Repositories of this area\n\nThe host opens no others. If a task needs another one, tell the owner.\n\n'; sed 's/^/- /' "$AREAS/$1.repos"; fi
     if [ -e "$AREAS/$1.md" ]; then echo; cat "$AREAS/$1.md"; fi
   )
-  docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md' <<< "$rules"
+  docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md state.md' <<< "$rules"
+  docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher/.claude && cat > ~/dispatcher/.claude/settings.json' < "$LIB/dispatcher-settings.json"
   docker exec "$N" orca-ide repo add --path /home/dev/dispatcher --kind folder --json </dev/null >/dev/null
   echo "$1: open a chat in the project \"dispatcher\", or create a bot for that project in the app"
 }

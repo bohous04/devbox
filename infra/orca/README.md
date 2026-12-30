@@ -15,10 +15,13 @@ Agents reach the internet but neither the host nor private networks (`isolate()`
 
 ## Dispatcher and workers
 
-`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. A chat
-there (or a bot the owner creates for that project in the app) splits the owner's messages into tasks and
-starts an agent for each. The agents run in **workers**: further Orca servers of the same project, one per
-repository and one more when two big tasks would touch each other's files.
+`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. A
+chat there (or a bot the owner creates for that project in the app) splits the owner's messages into tasks and
+starts an agent for each. It keeps running tasks, open questions and decisions in `state.md` there. Claude
+gets that file at the start of a chat and after each summary of a long one, which `dispatcher-settings.json`
+makes happen at 150,000 tokens, so a chat can go on for good and a new one knows the same. The agents run in
+**workers**: further Orca servers of the same project, one per repository and one more when two big tasks
+would touch each other's files.
 
 - A worker (`NAME-w1`, …) has its own home, Docker, disks and limits. With its project it shares the network,
   the gate to production and the agents' logins, so treat a project and its workers as one zone of trust.
