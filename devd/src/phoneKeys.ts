@@ -60,7 +60,8 @@ export function registerPhones(app: Hono, d: PhoneKeysDeps): Signed {
     d.notify("A phone was connected", `${b.name}: it can confirm in your name.`, { important: true, needsOwner: true });
     return c.json({ id, ...(d.chat ? { chat: d.chat } : {}) });
   });
-  app.get("/api/assistant/devices", (c) => d.approvalGate(c) ?? c.json(d.db.query("SELECT id, name, created_at FROM assistant_devices ORDER BY created_at").all()));
+  // Without an assistant there is no list: the Hub takes 404 here as "no assistant" and hides its chat.
+  app.get("/api/assistant/devices", (c) => d.approvalGate(c) ?? (d.chat === undefined ? c.json({ error: "no assistant" }, 404) : c.json(d.db.query("SELECT id, name, created_at FROM assistant_devices ORDER BY created_at").all())));
   // Taking access away is always allowed from a trusted device; giving it is not.
   app.delete("/api/assistant/devices/:id", (c) => {
     const denied = d.approvalGate(c); if (denied) return denied;

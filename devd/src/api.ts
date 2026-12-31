@@ -940,7 +940,7 @@ export function createApp(d: ApiDeps): Hono {
   };
   app.get("/api/rules", (c) => ownerGate(c) ?? c.json({ rules: rules.list(), suggestions: rules.suggestions(), limits: RULE_LIMITS }));
   app.post("/api/rules", async (c) => {
-    const denied = ownerGate(c) ?? vaultGate(c); if (denied) return denied;
+    const denied = ownerGate(c); if (denied) return denied;
     // An address is not the owner: only the key behind Face ID makes a rule, over everything that the rule will cover.
     const s = await signed(c, "confirm_key"); if (s instanceof Response) return s;
     const id = rules.create(s.body, s.phone);
