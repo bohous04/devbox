@@ -16,11 +16,15 @@ export interface Watch {
   address: string;
   /** The newest deployment before ours, to recognize ours when Coolify's answer got lost. */
   before: string | null;
-  deployment: string | null; return_deployment: string | null; state: WatchState; reason: WatchReason | null; failures: number; since: number; until: number | null; note: string | null; told: number;
+  deployment: string | null; return_deployment: string | null; state: WatchState; reason: WatchReason | null; failures: number; since: number; until: number | null;
+  /** The last good answer while watching. */
+  seen: number | null; note: string | null; told: number;
 }
 const MIN = 60_000, BUILD_LIMIT = 45 * MIN, RETURN_LIMIT = 30 * MIN, APPEAR_LIMIT = 3 * MIN, FAILURES = 3;
 /** Nobody expects a return hours after the approval, whatever kept devd from deciding earlier. */
 const DEADLINE = 120 * MIN;
+/** Longer without a good answer, whatever the reason, and nobody can say that the application kept answering. */
+const GAP = 2 * MIN;
 const TOLD_LOCKED = 1, TOLD_BROKEN = 2;
 
 export interface DeployWatchDeps {
@@ -42,13 +46,13 @@ export function createDeployWatch(d: DeployWatchDeps) {
   d.db.run(`CREATE TABLE IF NOT EXISTS deploy_watches (
     operation_id INTEGER PRIMARY KEY, project TEXT NOT NULL, instance TEXT NOT NULL, application TEXT NOT NULL, app TEXT NOT NULL, commit_sha TEXT NOT NULL,
     previous_sha TEXT NOT NULL, address TEXT NOT NULL, before TEXT, deployment TEXT, return_deployment TEXT, state TEXT NOT NULL, reason TEXT,
-    failures INTEGER NOT NULL DEFAULT 0, since INTEGER NOT NULL, until INTEGER, note TEXT, told INTEGER NOT NULL DEFAULT 0)`);
+    failures INTEGER NOT NULL DEFAULT 0, since INTEGER NOT NULL, until INTEGER, seen INTEGER, note TEXT, told INTEGER NOT NULL DEFAULT 0)`);
   /** Being sent to Coolify by this process right now. After a restart it is empty and the rows are looked up instead. */
   const sending = new Set<number>();
   const set = (w: Watch, x: Partial<Watch>): void => {
     Object.assign(w, x);
-    d.db.query("UPDATE deploy_watches SET state=?, reason=?, failures=?, until=?, note=?, told=?, deployment=?, return_deployment=?, previous_sha=? WHERE operation_id=?")
-      .run(w.state, w.reason, w.failures, w.until, w.note, w.told, w.deployment, w.return_deployment, w.previous_sha, w.operation_id);
+    d.db.query("UPDATE deploy_watches SET state=?, reason=?, failures=?, until=?, seen=?, note=?, told=?, deployment=?, return_deployment=?, previous_sha=? WHERE operation_id=?")
+      .run(w.state, w.reason, w.failures, w.until, w.seen, w.note, w.told, w.deployment, w.return_deployment, w.previous_sha, w.operation_id);
   };
   const say = (w: Pick<Watch, "app" | "operation_id">, title: string, message: string, urgent = false) => d.notify(title, `${w.app}: ${message}`, { operation: w.operation_id, urgent });
   const end = (w: Watch, state: WatchState, note: string, o: { title?: string; urgent?: boolean; reason?: WatchReason } = {}): void => {
@@ -110,11 +114,18 @@ export function createDeployWatch(d: DeployWatchDeps) {
     set(w, { failures: ok ? 0 : w.failures + 1 });
     return ok;
   }
+  /** The same while watching. The 15 minutes start again after every gap: devd did not run, Coolify was down, the page was. */
+  async function keeps(w: Watch): Promise<boolean> {
+    const down = w.failures >= FAILURES;
+    if (!await answers(w)) return false;
+    const at = now(), whole = !down && w.seen !== null && at - w.seen <= GAP;
+    set(w, { seen: at, ...(whole ? {} : { until: at + WATCH_MINUTES * MIN }) });
+    return true;
+  }
   const healthy = (w: Watch) => end(w, "healthy", `Answered for ${WATCH_MINUTES} minutes after the deployment.`);
 
   async function late(w: Watch): Promise<void> {
     const ok = await d.probe(w.address);
-    if (ok && w.state === "watching") return healthy(w);
     if (ok) return end(w, "stopped", "devd could not follow the deployment to its end; the application answers now.", { title: "Deployment not verified", reason: "unchecked" });
     end(w, w.previous_sha ? "return_failed" : "broken", "The application does not answer, and it is too late for an automatic return. Look at it now.", { title: "Application does not answer", urgent: true, reason: "late" });
   }
@@ -130,7 +141,11 @@ export function createDeployWatch(d: DeployWatchDeps) {
         if (!(w.told & TOLD_LOCKED)) { set(w, { told: w.told | TOLD_LOCKED }); say(w, "Unlock the vault to follow the deployment", "devd cannot see how it goes, and cannot return it."); }
         return;
       }
-      if (await answers(w)) { if (now() >= w.until!) healthy(w); return; }
+      if (await keeps(w)) {
+        // Somebody may have deployed over it, so the end waits for Coolify.
+        if (now() >= w.until! && !(w.told & TOLD_LOCKED)) { set(w, { told: w.told | TOLD_LOCKED }); say(w, "Unlock the vault to finish the check", "it keeps answering, but devd cannot see whether this version still runs."); }
+        return;
+      }
       if (w.failures >= FAILURES && !(w.told & TOLD_BROKEN)) {
         set(w, { told: w.told | TOLD_BROKEN });
         if (w.reason === "silent_before") say(w, "Application still does not answer", "it did not answer before the deployment either.", true);
@@ -148,7 +163,7 @@ export function createDeployWatch(d: DeployWatchDeps) {
     if (!commit) throw new Error("Coolify does not say which commit the watched deployment has");
     if (commit.toLowerCase() !== (w.return_deployment ? w.previous_sha : w.commit_sha).toLowerCase()) return wrong(w);
     if (w.state === "watching") {
-      if (await answers(w)) { if (now() >= w.until!) healthy(w); return; }
+      if (await keeps(w)) { if (now() >= w.until!) healthy(w); return; }
       if (w.failures >= FAILURES) await putBack(w, inst, "The application stopped answering after the deployment.");
       return;
     }
