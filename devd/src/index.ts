@@ -11,7 +11,10 @@ import { createVault } from "./vault";
 import { createVaultNotifier } from "./vaultNotifier";
 import { createGitProxy } from "./gitProxy";
 import { createPlaceholderStore } from "./placeholders";
-import { createOperationExec, prepareCoolifyDeployment } from "./operationExec";
+import { createOperationExec, deploymentOf, prepareCoolifyDeployment } from "./operationExec";
+import { createPictureStore, inspectDeployment, probeAddress, type Proof } from "./deployProof";
+import { createDeployWatch } from "./deployWatch";
+import { githubApi } from "./github";
 import { createDbTargets } from "./dbTargets";
 import { startDbProxy, type DbProxyDeps } from "./dbProxy";
 import { createOrcaGate, forgetOtherProjects, isOrcaSession, orcaAgentDir, readOrcaProjects } from "./orcaGate";
@@ -1044,6 +1047,16 @@ if (vaultPath && !vault) console.error(`DEVD_VAULT=${vaultPath} does not exist â
 // Operation broker. Credentials are read from `secrets` only on call, i.e. after the vault is unlocked.
 const operationDeps = { coolify: () => secrets.coolify, coolifyInstances: () => coolifyInstancesFromMcp((secrets.mcpServers ?? {}) as Record<string, unknown>) };
 const execOperation = createOperationExec(operationDeps);
+const pictures = createPictureStore(env("DEVD_DEPLOY_PROOFS", "/var/lib/devd/deploy-proofs"), (project) => new Set(
+  (db.query("SELECT params FROM operations WHERE session_id=? AND op='deploy' AND status IN ('pending','approved','running')").all(`orca-${project}`) as { params: string }[])
+    .flatMap(({ params }) => { const { proof } = JSON.parse(params) as { proof?: string }; return proof ? Object.values((JSON.parse(proof) as Proof).pictures) : []; })));
+const deployWatch = createDeployWatch({
+  db, instances: operationDeps.coolifyInstances, probe: (address) => probeAddress(address),
+  allowed: (w) => { try { return readOrcaProjects(orcaProjectsPath).get(w.project)?.returns?.includes(`${w.instance}/${w.application}`) === true; } catch { return false; } },
+  redeploy: async (p) => deploymentOf(await execOperation("deploy", { instance: p.instance, application: p.application, commit: p.commit, previousCommit: p.replaced })),
+  notify: (title, message, o) => notify(title, message, { target: { kind: "operations", id: String(o.operation) }, ...(o.urgent ? { important: true } : {}) }),
+});
+setInterval(guardedTick("deploy watch", () => deployWatch.tick()), 30_000);
 
 // Proxy for prod-db. Requires DEVD_DB_PROXY_PORT; without a working proxy the API returns
 // a configuration error and never sends the real password into the session.
@@ -1134,6 +1147,9 @@ const apiDeps: ApiDeps = {
   dbProxyReady: () => dbProxyReady,
   mysqlProxyHost: mysqlProxyPort ? `${DB_PROXY_BIND}:${mysqlProxyPort}` : undefined,
   mysqlProxyReady: () => mysqlProxyReady,
+  pictures,
+  inspectDeployment: (p, o) => inspectDeployment({ instances: operationDeps.coolifyInstances, github: githubApi }, p, o),
+  deployWatch, probeAddress: (address) => probeAddress(address),
   prepareDeployment: (params) => prepareCoolifyDeployment(operationDeps, params),
   dbOnboardingHost: prodCatalog && opAvailable ? createDbOnboardingHost({
     token: needOpToken, catalog: () => prodCatalog, proxyReady: (engine) => engine === "mariadb" ? mysqlProxyReady : dbProxyReady,
@@ -1320,7 +1336,7 @@ const orcaGate = createOrcaGate({
   sshServers: () => freshCfg().sshServers ?? [],
   killAgent: (session) => sshAgents.kill(session),
   // A missing file is more likely a mistake than the removal of every project; it closes the gate, that is enough.
-  forgetOthers: (names) => existsSync(orcaProjectsPath) && forgetOtherProjects({ db, access: apiDeps.prodDbAccess, accessPath: prodAccessPath, targets: dbTargets }, names),
+  forgetOthers: (names) => { if (!existsSync(orcaProjectsPath)) return; pictures.keepOnly(names); forgetOtherProjects({ db, access: apiDeps.prodDbAccess, accessPath: prodAccessPath, targets: dbTargets }, names); },
 });
 // A new or removed project takes effect without a restart, which would lock the vault.
 setInterval(() => void orcaGate.sync(), 5_000).unref?.();

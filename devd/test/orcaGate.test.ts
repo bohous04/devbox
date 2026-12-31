@@ -7,6 +7,7 @@ import { startDbProxy } from "../src/dbProxy";
 import { createDbTargets } from "../src/dbTargets";
 import { createOrcaGate, forgetOtherProjects, orcaKeyAllowed, readOrcaProjects, type OrcaProject } from "../src/orcaGate";
 import { loadCatalog, readAccessFile } from "../src/prodDb";
+import { createProposal } from "../src/prodWrites";
 import { getApproval, liveGrant } from "../src/sshApprovals";
 import { createScopeGrant } from "../src/sshScopeGrants";
 import type { SshServer } from "../src/sshServers";
@@ -98,7 +99,7 @@ test("every route outside the list is closed, whatever the project claims to be"
   const h = await harness();
   insertSession(h.deps.db, { id: "dev-shop-web", folder: "apps", project: "shop", repo: "web", container: "dev-shop-web", port_base: 40100, status: "running", solo: 0, created_at: 1, last_active_at: 1, important: 0 });
   // The whole route table of the app: a route added later is closed too unless it is listed on purpose.
-  const listed = /^\/api\/(health|op\/ssh-keys|ssh-approvals(\/:id(\/activate)?)?|prod-db\/(catalog|:name\/(url|write)|writes\/:id|requests(\/:id(\/(prepare|resume))?)?)|operations(\/:id)?|coolify\/(instances|:instance\/(applications\/:uuid\/logs|requests|resources\/:kind.*)|requests\/:id\/secrets))$/;
+  const listed = /^\/api\/(health|deploy-proofs\/pictures|op\/ssh-keys|ssh-approvals(\/:id(\/activate)?)?|prod-db\/(catalog|:name\/(url|write)|writes\/:id|requests(\/:id(\/(prepare|resume))?)?)|operations(\/:id)?|coolify\/(instances|:instance\/(applications\/:uuid\/logs|requests|resources\/:kind.*)|requests\/:id\/secrets))$/;
   let closed = 0;
   for (const { method, path } of h.app.routes) {
     if (method === "ALL" || listed.test(path)) continue;
@@ -449,4 +450,140 @@ test("application logs: only the applications on the project's own list, and wit
   expect((await h.alpha("GET", url)).status).toBe(423);
   expect(read).toEqual(["acme/app1:5:true"]);
   expect(h.notes).toEqual([]);
+});
+
+const NEW = "a".repeat(40), OLD = "b".repeat(40);
+async function proofHarness() {
+  const root = mkdtempSync("/tmp/orca-proof-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const s = { running: OLD, settled: true, up: true, answers: [] as boolean[], queue: null as null | (() => Promise<string>), asked: [] as { returns: boolean; claimed?: boolean; sql?: boolean }[], notes: [] as string[] };
+  const { createPictureStore } = await import("../src/deployProof"), { createDeployWatch } = await import("../src/deployWatch");
+  const db = fakeDeps({}).db;
+  const watch = createDeployWatch({ db, instances: () => ({}), allowed: () => true, probe: async () => s.up, redeploy: async () => "x", notify: (t) => { s.notes.push(t); } });
+  const h = await harness({
+    pictures: createPictureStore(root), deployWatch: watch, probePauseMs: 1, probeAddress: async () => s.answers.shift() ?? s.up,
+    prepareDeployment: async (p) => ({ project: p.application!, application: p.application!, instance: p.instance, app: "Shop", commit: p.commit, previousCommit: "HEAD", changes: ["Queue it."] }),
+    inspectDeployment: async (_p, o) => { s.asked.push(o); return { settled: s.settled, newest: "dep0", checks: { running: s.running, relation: "ahead", branches: [], database: "none", address: "https://shop.example.com/", returns: o.returns ? { minutes: 15 } : { no: "not_enabled" } } }; },
+    execOperation: async (_, p) => { if (s.queue) return s.queue(); h.deployed.push(p.commit!); return `deploy Shop queued; application=app1; deployment=dep1; commit=${p.commit}.`; },
+  });
+  h.save({ alpha: { servers: [], apps: ["acme/app1"], returns: ["acme/app1"] }, beta: { servers: [], apps: ["acme/app1"] } });
+  const params = { instance: "acme", application: "app1", commit: NEW, why: "Bigger text" };
+  const verdict = { commit: NEW, result: "ok", tried: "Phone", found: "Nothing" };
+  return { ...h, s, watch, params, verdict };
+}
+
+test("proof: the verdict, the approval and the deployment are about one commit", async () => {
+  const h = await proofHarness();
+  const wrong = await h.alpha("POST", "/api/operations", { op: "deploy", params: h.params, proof: { verdict: { ...h.verdict, commit: OLD } } });
+  expect([wrong.status, wrong.json.code]).toEqual([400, "proof_invalid"]);
+  const op = (await h.alpha("POST", "/api/operations", { op: "deploy", params: h.params, proof: { change: "Text is bigger.", verdict: h.verdict } })).json;
+  const p = JSON.parse(op.params);
+  expect(JSON.parse(p.proof).missing).toContain("beforePhone");
+  expect(JSON.parse(p.checks)).toMatchObject({ running: OLD, returns: { minutes: 15 } });
+  expect(JSON.parse(p.changes).at(-1)).toContain("Approving includes an automatic return");
+  expect((await h.owner("POST", `/api/operations/${op.id}/approve`)).json.status).toBe("executed");
+  expect(h.deployed).toEqual([NEW]);
+  expect(h.watch.get(op.id)?.state).toBe("building");
+  expect((await h.alpha("GET", `/api/operations/${op.id}`)).json.watch.state).toBe("building");
+});
+
+test("proof: an approval is refused when something else runs or is being deployed by then", async () => {
+  const h = await proofHarness();
+  for (const change of [() => { h.s.running = "c".repeat(40); }, () => { h.s.settled = false; }]) {
+    h.s.running = OLD; h.s.settled = true;
+    const { id } = (await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, idempotencyKey: crypto.randomUUID() } })).json;
+    change();
+    const r = await h.owner("POST", `/api/operations/${id}/approve`);
+    expect([r.status, JSON.parse(r.json.error_details).code]).toEqual([502, "deployment_moved"]);
+  }
+  expect(h.deployed).toEqual([]);
+});
+
+test("proof: an agent cannot send devd's own findings or turn the automatic return on", async () => {
+  const h = await proofHarness();
+  const op = (await h.beta("POST", "/api/operations", { op: "deploy", params: { ...h.params, checks: '{"returns":{"minutes":15}}', proof: "{}" } })).json;
+  const p = JSON.parse(op.params);
+  expect(JSON.parse(p.checks).returns).toEqual({ no: "not_enabled" });
+  expect(p.proof).toBeUndefined();
+  await h.owner("POST", `/api/operations/${op.id}/approve`);
+  expect(h.watch.get(op.id)).toBeUndefined();
+});
+
+test("proof: a deployment that waits for SQL counts as a change of the database", async () => {
+  const h = await proofHarness();
+  const write = createProposal(h.deps.db, { session: "orca-alpha", db: "billing", sql: "UPDATE a SET b = 1" });
+  expect((await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, afterWrite: String(write) } })).status).toBe(200);
+  await h.alpha("POST", "/api/operations", { op: "deploy", params: h.params });
+  expect(h.s.asked.map((o) => o.sql)).toEqual([true, false]);
+});
+
+test("proof: pictures come only through a project's socket and are read only by the owner", async () => {
+  const h = await proofHarness();
+  const b = Buffer.alloc(40); b.writeUInt32BE(0x89504e47, 0); b.writeUInt32BE(0x0d0a1a0a, 4); b.writeUInt32BE(390, 16); b.writeUInt32BE(844, 20);
+  const r = await fetch("http://localhost/api/deploy-proofs/pictures", { unix: join(h.root, "alpha", "api.sock"), method: "POST", body: b });
+  const { id } = await r.json() as { id: string };
+  expect(id).toMatch(/^[a-f0-9]{64}$/);
+  expect((await h.owner("GET", `/api/deploy-proofs/pictures/alpha/${id}`)).status).toBe(200);
+  expect((await h.container("GET", `/api/deploy-proofs/pictures/alpha/${id}`)).status).toBe(403);
+  expect((await h.alpha("GET", `/api/deploy-proofs/pictures/alpha/${id}`)).status).toBe(403);
+  expect((await h.owner("POST", "/api/deploy-proofs/pictures", {})).status).toBe(403);
+  // Another project cannot pass it off as its own.
+  expect((await h.beta("POST", "/api/operations", { op: "deploy", params: h.params, proof: { pictures: { afterPhone: id } } })).status).toBe(400);
+  expect((await h.alpha("POST", "/api/operations", { op: "deploy", params: h.params, proof: { pictures: { afterPhone: id } } })).status).toBe(200);
+});
+
+const withStage = (stage: string) => async () => { const { createOperationExec } = await import("../src/operationExec");
+  return createOperationExec({ coolify: () => undefined, coolifyInstances: () => ({ acme: { name: "acme", url: "https://c.example", token: "T", headers: {} } }), fetch: async (r) => {
+    if (stage === "commit" || stage === "unread") {
+      if (r.method === "POST") return Response.json({ deployments: [{ resource_uuid: "app1", deployment_uuid: "dep9" }] });
+      if (r.url.includes("/deployments/")) { if (stage === "unread") throw new Error("timeout"); return Response.json({ commit: OLD }); }
+    } else if (r.method === "POST" || stage === "target") throw new Error("timeout");
+    return Response.json({ uuid: "app1", git_commit_sha: NEW });
+  } })("deploy", { instance: "acme", application: "app1", commit: NEW, previousCommit: "HEAD" }); };
+
+test("proof: a lost answer of Coolify does not lose the promised return", async () => {
+  const h = await proofHarness();
+  const ask = async () => (await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, idempotencyKey: crypto.randomUUID() } })).json.id as number;
+  const lost = await ask(); h.s.queue = withStage("queue");
+  expect((await h.owner("POST", `/api/operations/${lost}/approve`)).json.status).toBe("failed");
+  expect(h.watch.get(lost)?.state).toBe("queueing"); // looked up in Coolify by the watch
+  const never = await ask(); h.s.queue = withStage("target");
+  await h.owner("POST", `/api/operations/${never}/approve`);
+  expect(h.watch.get(never)).toBeUndefined(); // surely nothing was sent
+  // Coolify started it with another commit, because the pin moved between the check and the queue.
+  const other = await ask(); h.s.queue = withStage("commit");
+  const shown = (await h.owner("POST", `/api/operations/${other}/approve`)).json;
+  expect(JSON.parse(shown.error_details)).toMatchObject({ code: "deployment_commit_unverified", deploymentId: "dep9" });
+  expect(h.watch.get(other)?.state).toBe("wrong_version");
+  expect(h.s.notes).toEqual(["Another version was deployed"]);
+  // The id is known but its commit could not be read: followed, and the watch itself checks the commit.
+  const unread = await ask(); h.s.queue = withStage("unread");
+  await h.owner("POST", `/api/operations/${unread}/approve`);
+  expect(h.watch.get(unread)?.state).toBe("building");
+  // The row exists while Coolify is being asked, so a crash there leaves a trace.
+  const crash = await ask(); let during: string | undefined;
+  h.s.queue = async () => { during = h.watch.get(crash)?.state; return "deploy Shop queued; application=app1; deployment=dep1; commit=x."; };
+  await h.owner("POST", `/api/operations/${crash}/approve`);
+  expect([during, h.watch.get(crash)?.state]).toEqual(["queueing", "building"]);
+});
+
+test("proof: one unanswered check before the deployment is tried again; a silent page is said aloud", async () => {
+  const h = await proofHarness();
+  const run = async () => { const { id } = (await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, idempotencyKey: crypto.randomUUID() } })).json; await h.owner("POST", `/api/operations/${id}/approve`); return h.watch.get(id); };
+  h.s.answers = [false, true];
+  expect((await run())?.reason).toBeNull();
+  expect(h.s.notes).toEqual([]);
+  h.s.up = false;
+  expect(await run()).toMatchObject({ state: "building", reason: "silent_before" });
+  expect(h.s.notes).toEqual(["Deploying without an automatic return"]);
+});
+
+test("proof: rights taken away while the request waited hold for its approval", async () => {
+  const h = await proofHarness();
+  for (const left of [{ servers: [], apps: ["acme/app1"], returns: [] }, { servers: [], apps: [], returns: ["acme/app1"] }]) {
+    h.save({ alpha: { servers: [], apps: ["acme/app1"], returns: ["acme/app1"] } });
+    const { id } = (await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, idempotencyKey: crypto.randomUUID() } })).json;
+    h.save({ alpha: left });
+    expect(JSON.parse((await h.owner("POST", `/api/operations/${id}/approve`)).json.error_details).code).toBe("deployment_moved");
+  }
+  expect(h.deployed).toEqual([]);
 });

@@ -7,6 +7,7 @@
 #   orca-project allow|deny NAME server SERVER          a server from devd's config
 #   orca-project allow|deny NAME app INSTANCE/UUID      a Coolify application it may ask to deploy
 #   orca-project allow|deny NAME logs INSTANCE/UUID     a Coolify application whose logs it may read, without asking
+#   orca-project allow|deny NAME return INSTANCE/UUID   an application devd may put back by itself after a deployment that broke it
 #   orca-project allow|deny NAME coolify INSTANCE       a Coolify instance its agents may read, and ask to change
 #   orca-project dispatcher NAME         rules for a chat or bot that splits the owner's work and starts agents for it
 #   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
@@ -482,10 +483,11 @@ change_gate() {
     server) list=servers; [[ "$3" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad server name"
       [ "$cmd" = deny ] || jq -e --arg v "$3" 'any(.sshServers[]?; .name==$v)' "$DEVD_CONFIG" >/dev/null || die "devd's config has no server $3" ;;
     app|logs) list=${2/app/apps}; [[ "$3" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9]+$ ]] || die "expected INSTANCE/UUID" ;;
+    return) list=returns; [[ "$3" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9]+$ ]] || die "expected INSTANCE/UUID" ;;
     coolify) list=coolify; [[ "$3" =~ ^[A-Za-z0-9._-]+$ ]] || die "expected the name of a Coolify instance" ;;
-    *) die "expected server, app, logs or coolify" ;;
+    *) die "expected server, app, logs, return or coolify" ;;
   esac
-  gate ".[\$p] = ({servers: [], apps: [], logs: [], coolify: []} + (.[\$p] // {})) | .[\$p].$list |= (. $4)" "$1" "$3"
+  gate ".[\$p] = ({servers: [], apps: [], logs: [], coolify: [], returns: []} + (.[\$p] // {})) | .[\$p].$list |= (. $4)" "$1" "$3"
   jq -c --arg p "$1" '.[$p]' "$GATE_FILE"
   # A key opens every server that uses it, so devd gives it out only when all of them are allowed.
   jq -r --arg p "$1" --slurpfile gate "$GATE_FILE" '.sshServers as $all | $gate[0][$p].servers as $ok
@@ -650,7 +652,7 @@ cmd=${1:-}; shift || true
 case "$cmd" in
   create) [ $# = 1 ] || [ $# = 2 ] || die "usage: orca-project create NAME [HOME_GB]"; create "$@" ;;
   up|down|login|share) [ $# = 1 ] || die "usage: orca-project $cmd NAME"; "$cmd" "$1" ;;
-  allow|deny) [ $# = 3 ] || die "usage: orca-project $cmd NAME server|app|logs|coolify VALUE"; "$cmd" "$@" ;;
+  allow|deny) [ $# = 3 ] || die "usage: orca-project $cmd NAME server|app|logs|return|coolify VALUE"; "$cmd" "$@" ;;
   update) [ $# = 2 ] || die "usage: update VERSION SHA256"; update "$@" ;;
   isolate)
     if [ $# = 1 ]; then load "$1"; isolate

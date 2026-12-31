@@ -32,6 +32,13 @@ function fail(what: string, r: R): never {
   throw new GithubError(`${what} failed: ${detail || "gh exited with an error"}`);
 }
 
+/** One answer of the GitHub API. PATH is built by devd, never taken from a request. */
+export async function githubApi(path: string, run: Runner = defaultRun): Promise<unknown> {
+  const r = await run(process.cwd(), "gh", "api", path);
+  if (r.code !== 0) fail("gh api", r);
+  try { return JSON.parse(r.stdout); } catch { throw new GithubError("gh api returned invalid JSON"); }
+}
+
 /** Authenticated account first, then its orgs. Shells out to `gh` like tree.ghLister. */
 export async function listOwners(run: Runner = defaultRun): Promise<GithubOwner[]> {
   const u = await run(process.cwd(), "gh", "api", "user", "--jq", "{login,name,avatar_url}");
