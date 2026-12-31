@@ -20,7 +20,8 @@ import { StaticFiles } from "./static";
 import type { Vault } from "./vault";
 import { OPERATIONS, validateParams } from "./operations";
 import type { DbTargets } from "./dbTargets";
-import { createDbRequest, getDbRequest, listDbRequests, serverReady, setDbRequestStatus } from "./dbRequests";
+import { createDbRequest, getDbRequest, listDbRequests, narrowDbRequest, SCOPE_RANK, serverReady, setDbRequestStatus } from "./dbRequests";
+import { createWriteSetup, SetupConflict } from "./writeSetup";
 import { addGrant, grantAccess, reloadCatalog } from "./prodDb";
 import { createDbOnboarding, type OnboardingHost } from "./dbOnboarding";
 import { applicationLogs, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
@@ -177,6 +178,7 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   dbOnboardingAutoApprove?: boolean;
   /** Poll interval for approved operations waiting on the vault/SQL (default 2 s; tests shorten it). */
   operationPollMs?: number;
+  onboardingPollMs?: number;
   dbProxyReady?: () => boolean;
   mysqlProxyHost?: string;
   mysqlProxyReady?: () => boolean;
@@ -710,23 +712,38 @@ export function createApp(d: ApiDeps): Hono {
     const row = getDbRequest(d.db, id);
     return row?.session_id === c.req.header("x-devbox-session") ? null : c.json({ error: "request belongs to another session" }, 403);
   };
-  const requestAccess = (session: string | null, name: string, why: string, scope: "read" | "dml" | "migration" = "read") => {
+  const prepareInBackground = (id: number, session: string | null) => {
+    if (!(d.dbOnboardingAutoApprove ?? true) || !d.dbOnboardingHost || !d.prodCatalog) return;
+    void onboarding.prepare(id).catch(() => logEvent(d.db, session, "db_onboarding_prepare_failed", { requestId: id }));
+  };
+  /** An undecided access request that a waiting write of the same project and database includes: the owner decides about the write. */
+  const coveredBy = (r: { session_id: string | null; wanted: string; status: string }): number | null => r.status !== "pending" || !isOrcaSession(r.session_id) ? null
+    : (d.db.query("SELECT MIN(id) AS id FROM prod_writes WHERE session_id=? AND db=? AND status='blocked'").get(r.session_id, r.wanted) as { id: number | null }).id;
+  const requestView = (id: number) => { const r = onboarding.view(id); return r && { ...r, coveredBy: coveredBy(r) }; };
+  /** `forWrite`: only a waiting write needs it. For an Orca project the owner then decides about that write, not about the access. */
+  const requestAccess = (session: string | null, name: string, why: string, scope: "read" | "dml" | "migration" = "read", forWrite = false) => {
+    const orca = isOrcaSession(session), quiet = orca && forWrite;
     const before = d.db.query("SELECT id,requested_scope FROM db_requests WHERE session_id IS ? AND wanted=? ORDER BY id DESC LIMIT 1").get(session, name) as { id: number; requested_scope: string } | null;
     const id = createDbRequest(d.db, { session, project: session ? prodDbKey(session) : null, wanted: name, why, scope,
       // A devbox session ends, an Orca project stays: a refusal holds for a day, and access taken back can be asked for again.
-      ...(isOrcaSession(session) ? { outdated: (p) => p.status === "rejected" ? (p.decided_at ?? 0) + 24 * 60 * 60_000 <= Date.now()
+      ...(orca ? { supersede: true, outdated: (p) => p.status === "rejected" ? (p.decided_at ?? 0) + 24 * 60 * 60_000 <= Date.now()
         : p.status === "approved" && !entitledDbs(d.prodDbAccess ?? {}, prodDbKey(session!), scope === "read" ? "read" : "write").includes(name) } : {}) });
     if (before?.id !== id) {
       logEvent(d.db, session, "db_request", { id, wanted: name });
+    }
+    if (orca && !forWrite) {
+      const row = getDbRequest(d.db, id)!;
+      if (row.status === "pending" && (!row.own_scope || SCOPE_RANK[row.own_scope] < SCOPE_RANK[scope])) d.db.query("UPDATE db_requests SET own_scope=?,own_why=? WHERE id=?").run(scope, why, id);
+    }
+    if (before?.id !== id && !quiet) {
       d.notify(sharedTitle("Database access requested", session), `#${id}: ${name} — ${why.slice(0, 100)}`, { target: { kind: "prodWrites" }, blocked: true });
       void d.listener.dbRequest({ id, wanted: name, why, project: session ? prodDbKey(session) : null, session, ...(fromShared(session) ? { shared: true } : {}) }, () => { try { onboarding.reject(id); } catch {} });
     }
     const result = onboarding.view(id)!;
-    if ((d.dbOnboardingAutoApprove ?? true) && d.dbOnboardingHost && d.prodCatalog && result.state === "pending") {
-      void onboarding.prepare(id).catch(() => logEvent(d.db, session, "db_onboarding_prepare_failed", { requestId: id }));
-    }
-    if (before?.id === id && before.requested_scope !== result.requested_scope) {
-      logEvent(d.db, session, "db_request_scope_changed", { id, from: before.requested_scope, to: result.requested_scope });
+    const widened = before?.id === id && before.requested_scope !== result.requested_scope;
+    if (result.state === "pending" || orca && widened) prepareInBackground(id, session);
+    if (widened) logEvent(d.db, session, "db_request_scope_changed", { id, from: before.requested_scope, to: result.requested_scope });
+    if (widened && !quiet) {
       d.notify(sharedTitle("Database access scope updated", session), `#${id}: ${name} — ${result.requested_scope}. Review the updated setup plan.`, { target: { kind: "prodWrites" }, blocked: true });
     }
     return result;
@@ -745,11 +762,11 @@ export function createApp(d: ApiDeps): Hono {
   app.get("/api/prod-db/requests", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
     const all = isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []);
-    return c.json(onboarding.list().filter((r) => all || r.session_id === c.req.header("x-devbox-session")));
+    return c.json(onboarding.list().filter((r) => all || r.session_id === c.req.header("x-devbox-session")).map((r) => ({ ...r, coveredBy: coveredBy(r) })));
   });
   app.get("/api/prod-db/requests/:id", (c) => {
     const id = Number(c.req.param("id")), denied = requestGate(c, id); if (denied) return denied;
-    const row = onboarding.view(id); return row ? c.json(row) : c.json({ error: "unknown request" }, 404);
+    const row = requestView(id); return row ? c.json(row) : c.json({ error: "unknown request" }, 404);
   });
   app.get("/api/prod-db/requests/:id/discovery", async (c) => {
     const id = Number(c.req.param("id")), denied = requestGate(c, id); if (denied) return denied;
@@ -860,7 +877,9 @@ export function createApp(d: ApiDeps): Hono {
   });
   // Rechecks read-only prerequisites and continues the same approved plan after a
   // temporary outage/manual 1Password step, even when the dashboard is closed.
-  const onboardingTimer = setInterval(() => { void onboarding.tick().catch(() => {}); }, 15_000);
+  // With a locked vault every check fails and only uses up the pause before the next one, so a setup
+  // interrupted by a restart would continue long after the vault was unlocked.
+  const onboardingTimer = setInterval(() => { if (!d.vault?.isLocked()) void onboarding.tick().catch(() => {}); }, d.onboardingPollMs ?? 15_000);
   onboardingTimer.unref();
 
   /** The owner approved what `checks` said; when that no longer holds, nothing is deployed. Returns what to watch afterwards. */
@@ -961,6 +980,7 @@ export function createApp(d: ApiDeps): Hono {
     try {
       coolify.sweep(); // also with a locked vault: waiting requests hold values in memory
       rules.tick().catch(() => {}); // also with a locked vault: then it asks the owner
+      syncWrites(); // also with a locked vault: an approval can run out
       if (d.vault?.isLocked()) return;
       for (const op of listOperations(d.db, { status: "approved" })) if (op.op !== "db-onboard") void executeQueuedOperation(op.id);
     } catch (e) {
@@ -1174,8 +1194,75 @@ export function createApp(d: ApiDeps): Hono {
   const notifyWriteReady = (w: NonNullable<ReturnType<typeof getProposal>>) => {
     d.notify(sharedTitle("Production SQL awaiting approval", w.session_id), `#${w.id}: ${w.db} — ${w.scope}. Review the exact SQL in Operations.`, { target: { kind: "prodWrites", id: String(w.id) }, blocked: true });
   };
+  const newestRequest = (w: { session_id: string | null; db: string }) =>
+    (d.db.query("SELECT id FROM db_requests WHERE session_id IS ? AND wanted=? ORDER BY id DESC LIMIT 1").get(w.session_id, w.db) as { id: number } | null)?.id;
+  /** Runs an approved write. The claim makes it start at most once; a restart meanwhile marks it as failed (above). */
+  const runWrite = async (id: number, from: "pending" | "blocked"): Promise<{ status: 200 | 409 | 502; body: object }> => {
+    if (!d.db.query("UPDATE prod_writes SET status='approved',decided_at=? WHERE id=? AND status=?").run(Date.now(), id, from).changes) return { status: 409, body: { error: "write already decided" } };
+    const w = getProposal(d.db, id)!;
+    try {
+      const entry = dbEntry(d.prodCatalog!, w.db)!;
+      const res = await d.execProdWrite!({ entry, server: d.prodCatalog!.servers[entry.server], sql: w.sql, preview: false, scope: w.scope });
+      setStatus(d.db, id, "executed", { result: res.note }); logEvent(d.db, w.session_id, "prod_write_executed", { id, scope: w.scope });
+      return { status: 200, body: res };
+    } catch (e) {
+      const message = /^(ddl_permission_denied|write_permission_denied|database_write_failed|migration_credentials_missing|write_credentials_missing)/.test((e as Error).message)
+        ? (e as Error).message : "write_execution_failed: inspect host diagnostics; do not retry through SSH";
+      setStatus(d.db, id, "failed", { error: message });
+      logEvent(d.db, w.session_id, "prod_write_failed", { id, scope: w.scope });
+      return { status: 502, body: { error: message, id } };
+    }
+  };
+  const tellWrite = (w: { id: number; session_id: string | null }, title: string, message: string) =>
+    d.notify(sharedTitle(title, w.session_id), message, { target: { kind: "prodWrites", id: String(w.id) }, blocked: true });
+  const setups = createWriteSetup({
+    db: d.db, catalog: d.prodCatalog, onboarding, requestOf: newestRequest, blocked: blockedWrite, notify: tellWrite,
+    projectExists: (session) => isOrcaSession(session) && !!d.orcaProject?.(session!.replace(/^orca-/, "")),
+    locked: () => d.vault?.isLocked() ?? false,
+    run: async (id) => {
+      const w = getProposal(d.db, id)!, { status, body } = await runWrite(id, "blocked");
+      // Nobody waits for this answer on the phone any more.
+      if (status === 502) tellWrite(w, "Approved SQL failed", `#${id}: ${w.db} — ${(body as { error: string }).error}`);
+    },
+  });
+  /** Moves waiting writes of Orca projects on without anybody polling them, and asks the owner once when one can be approved. */
+  const syncWrites = () => {
+    if (d.execProdWrite) setups.tick();
+    for (const { id } of d.db.query("SELECT id FROM prod_writes WHERE status='blocked' AND setup_approved_at IS NULL AND session_id LIKE 'orca-%'").all() as { id: number }[]) {
+      const request = newestRequest(getProposal(d.db, id)!);
+      if (request !== undefined && getDbRequest(d.db, request)?.status === "rejected") continue; // the owner's refusal stands
+      const w = writeView(id)!;
+      if (w.status !== "blocked") continue;
+      const problem = w.access?.state === "blocked" ? w.access.blocks.find((b) => b.code !== "scope_changed") : undefined;
+      const asked = w.setup ? "ready" : problem ? "blocked" : null;
+      if (!asked || w.asked === asked || w.asked === "ready") continue;
+      d.db.query("UPDATE prod_writes SET asked=? WHERE id=?").run(asked, id);
+      if (w.setup) notifyWriteReady(w); else tellWrite(w, "Production SQL cannot be approved yet", `#${id}: ${w.db} — ${problem!.message} ${problem!.action}`);
+    }
+  };
+  /** After a refusal: the access that only this write needed is not asked for any more. */
+  const releaseAccess = (w: NonNullable<ReturnType<typeof getProposal>>) => {
+    const id = isOrcaSession(w.session_id) ? newestRequest(w) : undefined, r = id === undefined ? undefined : getDbRequest(d.db, id);
+    if (!r || r.status !== "pending") return;
+    const left = d.db.query("SELECT id,scope FROM prod_writes WHERE session_id=? AND db=? AND status='blocked'").all(w.session_id, w.db) as { id: number; scope: WriteScope }[];
+    const needs = [...(r.own_scope ? [{ scope: r.own_scope, why: r.own_why ?? r.why }] : []), ...left.map((x) => ({ scope: x.scope, why: `Needed for SQL proposal #${x.id}` }))]
+      .sort((a, b) => SCOPE_RANK[b.scope] - SCOPE_RANK[a.scope]);
+    if (!needs.length) {
+      try { onboarding.reject(r.id); } catch { return; } // already approved and running
+      d.db.query("UPDATE db_requests SET decided_at=0 WHERE id=?").run(r.id); // 0: the refusal was about the SQL, access may be asked again at once
+    } else if (!["approved", "failed"].includes(getOperation(d.db, onboarding.view(r.id)?.operationId ?? 0)?.status ?? "") && narrowDbRequest(d.db, r.id, needs[0]!.scope, needs[0]!.why)) {
+      prepareInBackground(r.id, w.session_id);
+    }
+  };
   const writeView = (id: number) => {
     let w = getProposal(d.db, id); if (!w) return null;
+    // Approved together with its setup: only the runner moves it on.
+    if (w.status === "blocked" && w.setup_approved_at) {
+      const request = newestRequest(w), access = request === undefined ? undefined : onboarding.view(request);
+      return { ...w, code: "access_setup_running", requestId: request ?? null, setup: setups.view(w),
+        access: access ? { state: access.state, engine: access.plan?.entry.engine ?? null, blocks: access.blocks, nextAction: access.nextAction } : null,
+        nextAction: d.vault?.isLocked() ? "Approved. Continues after the owner unlocks the vault; poll this write ID." : "Approved. The access is being set up, then this exact SQL runs; poll this write ID." };
+    }
     const reason = blockedWrite(w);
     if (w.status === "blocked" && !reason) { setStatus(d.db, id, "pending"); w = getProposal(d.db, id)!; notifyWriteReady(w); }
     const writeSession = w.session_id, writeDb = w.db;
@@ -1185,14 +1272,15 @@ export function createApp(d: ApiDeps): Hono {
       // A prior immutable read setup may have completed while this SQL waited.
       // Polling the durable write creates/reuses its scoped access extension;
       // it never changes the previous plan or grants SQL approval.
-      request = requestAccess(w.session_id, w.db, `Prepare ${w.scope} proposal #${w.id}; SQL approval remains separate`, w.scope);
+      request = requestAccess(w.session_id, w.db, isOrcaSession(w.session_id) ? `Needed for SQL proposal #${w.id}` : `Prepare ${w.scope} proposal #${w.id}; SQL approval remains separate`, w.scope, true);
     }
+    const setup = isOrcaSession(w.session_id) ? setups.view(w) : null;
     const access = request ? onboarding.view(request.id) : undefined;
     const waiting = ["pending", "blocked"].includes(w.status);
-    return { ...w, code: waiting ? reason : null, requestId: request?.id ?? null,
+    return { ...w, code: waiting ? reason : null, requestId: request?.id ?? null, setup,
       access: access ? { state: access.state, engine: access.plan?.entry.engine ?? null,
         blocks: access.blocks, nextAction: access.nextAction } : null,
-      nextAction: reason && waiting ? access?.nextAction ?? "Prepare database access in Operations, then poll this same write ID."
+      nextAction: setup ? "The owner approves this exact SQL together with the access setup in the Hub app; poll this write ID." : reason && waiting ? access?.nextAction ?? "Prepare database access in Operations, then poll this same write ID."
         : w.status === "pending" ? "Approve this exact SQL and scope in Operations." : "Poll this write ID for its execution result." };
   };
   app.get("/api/prod-db/catalog", (c) => {
@@ -1276,6 +1364,7 @@ export function createApp(d: ApiDeps): Hono {
     const id = Number(c.req.param("id")), w = getProposal(d.db, id);
     if (!w || !["pending", "blocked"].includes(w.status)) return c.json({ error: "write is not awaiting a decision" }, 409);
     setStatus(d.db, id, "rejected"); logEvent(d.db, w.session_id, "prod_write_rejected", { id });
+    releaseAccess(w);
     return c.json({ ok: true });
   });
   app.get("/api/prod-db/writes/:id/preview", (c) => {
@@ -1292,23 +1381,19 @@ export function createApp(d: ApiDeps): Hono {
     // getProposal, not writeView: writeView can flip blocked/pending and notify, and a refused call must change nothing.
     const self = macSelfApproval(c, getProposal(d.db, Number(c.req.param("id")))?.session_id); if (self) return self;
     const id = Number(c.req.param("id")), w = writeView(id);
+    if (w?.setup?.state === "offered") {
+      if (!d.execProdWrite || !d.prodCatalog) return c.json({ error: "write executor unavailable" }, 503);
+      const shown = await c.req.json().catch(() => null) as { setup?: unknown; sql?: unknown } | null;
+      try { setups.approve(id, { setup: shown?.setup, sql: shown?.sql }); }
+      catch (e) { if (!(e instanceof SetupConflict)) throw e; return c.json({ error: e.message, code: "setup_changed", write: writeView(id) }, 409); }
+      return c.json(writeView(id), 202);
+    }
     if (!w || w.status !== "pending") return c.json({ error: "write is not ready for approval", write: w }, 409);
     const reason = blockedWrite(w); if (reason) return c.json({ error: reason, write: w }, 409);
     if (!d.execProdWrite || !d.prodCatalog) return c.json({ error: "write executor unavailable" }, 503);
-    if (!d.db.query("UPDATE prod_writes SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) return c.json({ error: "write already decided" }, 409);
     logEvent(d.db, w.session_id, "prod_write_approved", { id, db: w.db, scope: w.scope, exception: w.exception });
-    try {
-      const entry = dbEntry(d.prodCatalog, w.db)!;
-      const res = await d.execProdWrite({ entry, server: d.prodCatalog.servers[entry.server], sql: w.sql, preview: false, scope: w.scope });
-      setStatus(d.db, id, "executed", { result: res.note }); logEvent(d.db, w.session_id, "prod_write_executed", { id, scope: w.scope });
-      return c.json(res);
-    } catch (e) {
-      const message = /^(ddl_permission_denied|write_permission_denied|database_write_failed|migration_credentials_missing|write_credentials_missing)/.test((e as Error).message)
-        ? (e as Error).message : "write_execution_failed: inspect host diagnostics; do not retry through SSH";
-      setStatus(d.db, id, "failed", { error: message });
-      logEvent(d.db, w.session_id, "prod_write_failed", { id, scope: w.scope });
-      return c.json({ error: message, id }, 502);
-    }
+    const done = await runWrite(id, "pending");
+    return c.json(done.body, done.status);
   });
 
   // To each repo we attach the remembered agent choice (repo_prefs). The merge IS HERE,

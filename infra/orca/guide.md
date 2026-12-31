@@ -20,7 +20,8 @@ You run in an isolated container that belongs to one project. Several workspaces
     `prod-db connect DB -c "SELECT …"` or `prod-db url DB`. The URL works only inside this container, not in
     Docker containers on their own network.
   - Changing data: `prod-db write DB --sql "…"` (`--scope migration` for schema). The owner approves that
-    exact statement. To run the same statement again, add a new `--idempotency-key`.
+    exact statement. Do not ask for write access first: the same approval sets it up. When it ends as failed with
+    `access_setup_…`, the statement did not run; say what failed and propose it again. To run the same statement again, add a new `--idempotency-key`.
   - Deploying: `coolify-deploy INSTANCE APP_UUID --commit SHA --why "REASON"`; the owner reads the reason before approving. The commit stays pinned in Coolify.
     Add `--proof DIR` whenever people can see the change: the owner decides by it, and what is missing is named to them.
     `coolify-deploy status ID` later says whether the application kept answering or devd put the previous version back.

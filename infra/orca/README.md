@@ -71,7 +71,7 @@ devbox sessions (read access to a database, deployments):
 |---|---|---|
 | `srv` | servers from `orca-project allow NAME server SERVER` | the key stays in an ssh-agent on the host, for a minute or as long as the owner chose |
 | `db-request`, `prod-db` | databases the owner approved for this project | reading through devd's proxy; the password stays on the host |
-| `prod-db write` | databases approved for writing | devd runs that exact statement |
+| `prod-db write` | databases of this project | devd sets up the write access when it is missing (the same approval), then runs that exact statement |
 | `coolify-deploy` | applications from `orca-project allow NAME app INSTANCE/UUID` | devd queues the deployment |
 | `coolify` MCP server | instances from `orca-project allow NAME coolify INSTANCE` | devd makes exactly the change that was shown |
 

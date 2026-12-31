@@ -146,19 +146,22 @@ export function createDbOnboarding(d: OnboardingDeps) {
   }
   const planScope = (plan: OnboardingPlan): DbRequestScope => plan.requestedScope ?? (plan.migrations ? "migration" : plan.write ? "dml" : "read");
   const scopeIncreased = (plan: OnboardingPlan, row: DbRequestRow) => ({ read: 0, dml: 1, migration: 2 }[row.requested_scope ?? "read"] > { read: 0, dml: 1, migration: 2 }[planScope(plan)]);
-  const priorInput = (plan: OnboardingPlan): Record<string, unknown> => ({ ...plan.input, server: plan.entry.server });
+  /** The plan was made for another scope than the request has now; refusing a write also lowers it. */
+  const scopeMoved = (plan: OnboardingPlan, row: DbRequestRow) => scopeIncreased(plan, row) || !!plan.requestedScope && plan.requestedScope !== (row.requested_scope ?? "read");
+  /** A catalogued target stays the catalog's: naming its server and container again would send it through discovery. */
+  const priorInput = (plan: OnboardingPlan): Record<string, unknown> => plan.previousEntry?.container ? { ...plan.input, container: undefined } : { ...plan.input, server: plan.entry.server };
   async function readyPlan(id: number, plan: OnboardingPlan): Promise<RequestView> {
     const current = getDbRequest(d.db, id)!;
     if (current.status === "rejected") return view(id)!;
-    if (scopeIncreased(plan, current)) return buildPlan(id, priorInput(plan));
+    if (scopeMoved(plan, current)) return buildPlan(id, priorInput(plan));
     const blocks = await checks(plan);
     // Discovery/preflight await external I/O. A later migration request can raise
     // the unapproved scope during either await; never publish the stale read plan.
     const latest = getDbRequest(d.db, id)!;
     if (latest.status === "rejected") return view(id)!;
-    if (scopeIncreased(plan, latest)) return buildPlan(id, priorInput(plan));
+    if (scopeMoved(plan, latest)) return buildPlan(id, priorInput(plan));
     if (blocks.length) { save(id, "blocked", plan, blocks); return view(id)!; }
-    const operationId = proposeOperation(d.db, { session: latest.session_id, op: "db-onboard",
+    const operationId = proposeOperation(d.db, { session: latest.session_id, op: "db-onboard", renew: true,
       params: { requestId: String(id), fingerprint: plan.fingerprint, server: plan.entry.server, database: plan.entry.db, access: plan.migrations ? "read + approved DML/DDL" : plan.write ? "read + approved DML" : "read only" } });
     save(id, "awaiting_approval", plan, [], operationId);
     logEvent(d.db, latest.session_id, "db_onboarding_prepared", { requestId: id, operationId, fingerprint: plan.fingerprint });
@@ -189,7 +192,7 @@ export function createDbOnboarding(d: OnboardingDeps) {
         return view(id)!;
       }
       if (current.plan && Object.keys(raw).length === 0) {
-        if (scopeIncreased(current.plan, row)) raw = priorInput(current.plan);
+        if (scopeMoved(current.plan, row)) raw = priorInput(current.plan);
         else if (!currentEntry || JSON.stringify(currentEntry) === JSON.stringify(current.plan.previousEntry) || JSON.stringify(currentEntry) === JSON.stringify(current.plan.entry)) return readyPlan(id, current.plan);
       }
       const directName = trim(raw.server) || (!trim(raw.candidateId) && !trim(raw.container) ? currentEntry?.server ?? "" : "");
@@ -375,6 +378,15 @@ export function createDbOnboarding(d: OnboardingDeps) {
     logEvent(d.db, r.session_id, "db_onboarding_approved", { requestId: id, operationId, fingerprint: r.plan!.fingerprint });
     void run(id).catch(() => {}); return view(id)!;
   }
+  /** The owner approved the setup that failed once more; the same plan runs again. */
+  function retry(operationId: number) {
+    const op = getOperation(d.db, operationId), id = op?.op === "db-onboard" ? Number(JSON.parse(op.params).requestId) : 0, r = view(id);
+    if (r?.operationId !== operationId || r.state !== "failed") throw new Error("Setup has not failed");
+    if (!d.db.query("UPDATE operations SET status='approved',decided_at=?,error=NULL WHERE id=? AND status='failed'").run(Date.now(), operationId).changes) throw new Error("Operation already decided");
+    save(id, "executing", r.plan, [], operationId, "Approval received");
+    logEvent(d.db, r.session_id, "db_onboarding_approved", { requestId: id, operationId, fingerprint: r.plan!.fingerprint });
+    void run(id).catch(() => {});
+  }
   function reject(id: number) {
     const r = view(id); if (!r) throw new Error("Unknown database request");
     if (["ready", "executing", "verifying"].includes(r.state) || r.operationId && getOperation(d.db, r.operationId)?.status === "approved") throw new Error("An approved setup cannot be rejected while it is executing");
@@ -405,7 +417,7 @@ export function createDbOnboarding(d: OnboardingDeps) {
       else await prepare(r.request_id);
     }
   }
-  return { view, list: () => listDbRequests(d.db).map((r) => view(r.id)!), discover: d.discover, prepare, approve, reject, resume: run, tick,
+  return { view, list: () => listDbRequests(d.db).map((r) => view(r.id)!), discover: d.discover, prepare, approve, retry, reject, resume: run, tick,
     async settled(id: number) { await working.get(id); } };
 }
 export type DbOnboarding = ReturnType<typeof createDbOnboarding>;

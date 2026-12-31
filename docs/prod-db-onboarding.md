@@ -74,7 +74,28 @@ ports, roles and items have conflict checks. A partially completed approved setu
 can be resumed; a change of the approved target or scope requires a new decision.
 If a migration proposal arrives after a read request, a plan not yet submitted is extended
 with the required scope. An already submitted plan does not change; after it completes, polling
-the same SQL proposal creates one separate access-extension request.
+the same SQL proposal creates one separate access-extension request. Orca projects differ, see below.
+
+## One approval for a write of an Orca project
+
+An Orca project's access always waits for the owner, so a write whose database has no write access yet
+would need two approvals. `GET /api/prod-db/writes/:id` therefore returns `setup` with the prepared access
+(`state: "offered"`, server, database, `access`, `fingerprint`), and the owner approves both at once:
+
+`POST /api/prod-db/writes/:id/approve` with `{ "setup": FINGERPRINT, "sql": SHA256_OF_THE_SQL }`
+
+Without those two values, or when either no longer matches, the answer is 409 `setup_changed` and nothing starts.
+The status stays `blocked` (`setup.state: "running"`) until the access is verified. Then devd compares the target
+with the approved plan and runs that SQL once (`devd/src/writeSetup.ts`). Every later statement is approved on its own.
+
+- A failed or changed setup ends the write as `failed` with an error starting `access_setup_`; the SQL did not run, the
+  owner is notified, and the same SQL can be proposed again. After a failure its approval retries the same setup.
+- The approval holds for an hour. A restart of devd continues the setup after the vault is unlocked; SQL that
+  was already running is never started again.
+- An undecided access request of the same project and database belongs to the write (`coveredBy`). A read plan the owner
+  has not approved is replaced by one with write access and its approval is void. Refusing the write takes back
+  what only it needed; the project's own request goes back to its own scope.
+- Approving a read request never gives write access.
 
 ## Explicit access scopes
 
