@@ -79,15 +79,21 @@ A `coolify-deploy` request can carry a proof (pictures, a verdict, a sentence; `
 out itself: what runs now, whether the change touches a database, and whether pushing deploys past any approval. It refuses the
 deployment when another version runs by the time of the approval. For applications from
 `orca-project allow NAME return INSTANCE/UUID` devd then watches the public address for 15 minutes and deploys the previous
-version once when it stops answering (`devd/src/deployWatch.ts`), but only when every changed file is plainly static, because
-devd cannot rule out that code touches a database.
+version once when it stops answering (`devd/src/deployWatch.ts`; the 15 minutes start again
+after every gap of more than two minutes, and a watch not finished two hours after the approval ends as unverified), but only when
+every changed file is plainly static, because devd cannot rule out that code touches a database.
 
 One approval covers the deployment and the merge (`devd/src/deployMerge.ts`; `--no-merge` leaves it out). After a watch that ended well
 devd moves the repository's default branch forward to the approved commit, with its own `gh` login, and only when the branch is still
 where the owner saw it. There is never a merge commit. A deployment that failed or was returned is not merged; when only the merge
 fails, the approved version runs, the branch stays, the owner is told and the agent has to ask with a new version. It is not offered
-while Coolify deploys by itself after a push, because the merge would start another deployment. Other applications built from the
-same branch are not looked at: turn automatic deployment off for them too.
+while Coolify deploys by itself after a push, because the merge would start another deployment. Nor is it
+offered when any other application in any Coolify of devd's configuration deploys by itself from the same branch, or when devd could
+not read all of them. What devd does not see: applications outside the reach of its Coolify tokens, and GitHub Actions or other
+services that do something after a push to the main branch. The state of CI is neither checked nor shown.
+
+A request with a merge can be approved only with the phone's signature (Hub app), also when it is approved alone; the dashboard and
+older apps can only reject it. `--no-merge` makes a request that they can approve.
 
 Several requests can be approved at once from the owner's phone (`devd/src/approveTogether.ts`); each runs and ends on its own. Rules
 (`devd/src/rules.ts`) can approve restarts only, never a deployment or a merge.

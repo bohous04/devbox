@@ -38,6 +38,35 @@ test("an application that keeps answering is left alone and nobody is told", asy
   expect(h.said).toEqual([]); expect(h.redeployed).toEqual([]);
 });
 
+test("only 15 minutes without a gap count as watched, whatever the gap was", async () => {
+  type H = ReturnType<typeof harness>;
+  const gaps: [string, (h: H) => Promise<void>][] = [
+    ["Coolify unreachable the whole time", async (h) => { h.s.coolify = false; await h.tick(32); h.s.coolify = true; }],
+    ["devd down for 20 minutes", async (h) => { h.s.now += 20 * MIN; h.restart(); }],
+    ["vault locked and the page down for 14.5 minutes", async (h) => { h.s.locked = true; h.s.up = false; await h.tick(29); h.s.up = true; }],
+    ["vault locked and the page down for three checks", async (h) => { h.s.locked = true; await h.tick(25); h.s.up = false; await h.tick(3); h.s.up = true; await h.tick(); h.s.locked = false; }],
+  ];
+  for (const [what, gap] of gaps) {
+    const h = harness(); h.start(); await h.tick(); await gap(h); h.s.locked = false; await h.tick();
+    expect([what, h.state()]).toEqual([what, "watching"]);
+    await h.tick(28); expect([what, h.state()]).toEqual([what, "watching"]);
+    await h.tick(3); expect([what, h.state()]).toEqual([what, "healthy"]);
+  }
+  // Two missed answers are not a gap yet.
+  const g = harness(); g.start(); await g.tick(20); g.s.up = false; await g.tick(2); g.s.up = true; await g.tick(10); expect(g.state()).toBe("healthy");
+});
+
+test("a watch that devd could not finish in two hours is unverified, not healthy", async () => {
+  const h = harness(); h.start(); await h.tick(); h.s.now += 180 * MIN; h.restart(); await h.tick();
+  expect([h.state(), h.reason(), h.said]).toEqual(["stopped", "unchecked", ["Deployment not verified"]]);
+});
+
+test("with a locked vault the watch does not end before Coolify was read, because somebody could have deployed over it", async () => {
+  const locked = async () => { const h = harness(); h.start(); await h.tick(); h.s.locked = true; await h.tick(40); expect([h.state(), h.said]).toEqual(["watching", ["Unlock the vault to finish the check"]]); return h; };
+  const h = await locked(); h.s.locked = false; await h.tick(); expect(h.state()).toBe("healthy");
+  const g = await locked(); g.s.deployments.unshift(dep("theirs", "finished", "c".repeat(40))); g.s.locked = false; await g.tick(); expect([g.state(), g.reason()]).toEqual(["stopped", "superseded"]);
+});
+
 test("three failures in a row return the previous version, once", async () => {
   const h = harness(); h.start(); await h.tick();
   h.s.up = false; await h.tick(2); h.s.up = true; await h.tick(); h.s.up = false; await h.tick(2);
