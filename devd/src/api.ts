@@ -977,6 +977,9 @@ export function createApp(d: ApiDeps): Hono {
   app.post("/api/rules/suggestions/:key/dismiss", (c) => ownerGate(c) ?? (rules.dismiss(c.req.param("key")) ? c.body(null, 204) : c.json({ error: "unknown suggestion" }, 404)));
   app.post("/api/rules/:id/revoke", (c) => ownerGate(c) ?? (rules.revoke(Number(c.req.param("id"))) ? c.body(null, 204) : c.json({ error: "unknown rule" }, 404)));
   d.db.query("UPDATE operations SET status='failed',error='Host restarted during execution; verify external result before creating another operation.' WHERE status='running'").run();
+  // The result of SQL that was running is unknown, so what the owner approved after it asks them again (as writeSetup.ts giveBack).
+  d.db.query(`UPDATE prod_writes SET setup_operation=NULL, setup_plan=NULL, setup_approved_at=NULL, asked=NULL WHERE status='blocked' AND setup_approved_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM prod_writes i WHERE i.status='approved' AND i.session_id IS prod_writes.session_id AND i.db=prod_writes.db)`).run();
   const interrupted = d.db.query("UPDATE prod_writes SET status='failed',error='Host restarted during SQL execution; transaction result must be verified before any new proposal.' WHERE status='approved' RETURNING id,session_id,db").all() as { id: number; session_id: string | null; db: string }[];
   const operationTimer = setInterval(() => {
     // A synchronous throw in setInterval is an uncaught exception (crashes the process);
@@ -1212,7 +1215,7 @@ export function createApp(d: ApiDeps): Hono {
     } catch (e) {
       const message = /^(ddl_permission_denied|write_permission_denied|database_write_failed|migration_credentials_missing|write_credentials_missing)/.test((e as Error).message)
         ? (e as Error).message : "write_execution_failed: inspect host diagnostics; do not retry through SSH";
-      setStatus(d.db, id, "failed", { error: message });
+      d.db.transaction(() => { setStatus(d.db, id, "failed", { error: message }); setups.giveBack(w); })();
       logEvent(d.db, w.session_id, "prod_write_failed", { id, scope: w.scope });
       return { status: 502, body: { error: message, id } };
     }

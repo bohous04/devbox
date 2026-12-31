@@ -74,6 +74,12 @@ export function createWriteSetup(d: {
   /** The time of an approval is also its place in the order, so no two have the same. */
   const stamp = (): number => Math.max(Date.now(), ((d.db.query("SELECT MAX(setup_approved_at) AS last FROM prod_writes").get() as { last: number | null }).last ?? 0) + 1);
 
+  /** After a failure the data may not be what the owner counted with, so whatever was approved after `w` asks them again. */
+  function giveBack(w: WriteRow): void {
+    d.db.query(`UPDATE prod_writes SET setup_operation=NULL,setup_plan=NULL,setup_approved_at=NULL,asked=NULL
+      WHERE session_id IS ?1 AND db=?2 AND status='blocked' AND setup_approved_at IS NOT NULL AND (?3 IS NULL OR setup_approved_at>?3)`).run(w.session_id, w.db, w.setup_approved_at);
+  }
+
   /** Approved, but an earlier one is not over. */
   function enqueue(w: WriteRow): boolean {
     return d.db.query("UPDATE prod_writes SET status='blocked',setup_plan=?,setup_approved_at=? WHERE id=? AND status='pending'").run(place(w.db), stamp(), w.id).changes > 0;
@@ -109,14 +115,19 @@ export function createWriteSetup(d: {
   }
 
   function tick(): void {
-    for (const w of d.db.query("SELECT * FROM prod_writes WHERE status='blocked' AND setup_approved_at IS NOT NULL ORDER BY setup_approved_at").all() as WriteRow[]) {
+    for (const { id } of d.db.query("SELECT id FROM prod_writes WHERE status='blocked' AND setup_approved_at IS NOT NULL ORDER BY setup_approved_at").all() as { id: number }[]) {
+      const w = getProposal(d.db, id)!;
+      if (w.status !== "blocked" || !w.setup_approved_at) continue; // given back in this round
       const step = next(w);
       if (step === "wait") continue;
       if (step === "run") { void d.run(w.id); continue; }
-      if (!d.db.query("UPDATE prod_writes SET status='failed',decided_at=?,error=? WHERE id=? AND status='blocked'").run(Date.now(), step, w.id).changes) continue;
+      d.db.transaction(() => {
+        d.db.query("UPDATE prod_writes SET status='failed',decided_at=?,error=? WHERE id=?").run(Date.now(), step, w.id);
+        if (!step.startsWith(`${SETUP_ERROR}expired`)) giveBack(w);
+      })();
       logEvent(d.db, w.session_id, "prod_write_failed", { id: w.id, scope: w.scope, setup: true });
       d.notify(w, "Approved SQL was not run", `#${w.id}: ${w.db} — ${step.slice(SETUP_ERROR.length)}`);
     }
   }
-  return { view, target, earlier, enqueue, approve, tick };
+  return { view, target, earlier, enqueue, giveBack, approve, tick };
 }

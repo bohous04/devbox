@@ -415,17 +415,94 @@ test("a write approved later waits until the SQL of an earlier one ends, not onl
   expect(h.ran()).toHaveLength(2);
 });
 
-test("an earlier write that fails, expires or is refused does not block the later one", async () => {
-  for (const how of ["failed", "expired", "refused"]) {
-    const { h, slow, quick, hold } = await queued();
+test("an earlier write that expires or is refused does not block the later one", async () => {
+  for (const how of ["expired", "refused"]) {
+    const { h, slow, quick } = await queued();
     await h.approve(quick, waits);
-    if (how === "failed") { h.host.fail = down; hold.release(); }
-    else if (how === "expired") h.deps.db.query("UPDATE prod_writes SET setup_approved_at=setup_approved_at-? WHERE id=?").run(SETUP_APPROVAL_MS, slow.id);
+    if (how === "expired") h.deps.db.query("UPDATE prod_writes SET setup_approved_at=setup_approved_at-? WHERE id=?").run(SETUP_APPROVAL_MS, slow.id);
     else expect((await h.call("POST", `/api/prod-db/writes/${slow.id}/reject`)).status).toBe(200);
     expect((await h.ended(quick.id)).status).toBe("executed");
     expect((await h.read(slow.id)).status).toBe(how === "refused" ? "rejected" : "failed");
     expect(h.ran()).toEqual([`sql ${purge}`]);
   }
+});
+
+test("when an earlier write fails, the later ones go back to the owner and run only after a new approval", async () => {
+  for (const how of ["the setup", "the SQL"]) {
+    const { h, slow, quick, hold } = await queued();
+    await h.approve(quick, waits);
+    if (how === "the setup") h.host.fail = down; else h.host.sql = async () => { throw new Error("database_write_failed: SQLSTATE 42601"); };
+    h.notes.length = 0;
+    hold.release();
+    expect((await h.ended(slow.id)).status).toBe("failed");
+    await until(() => h.notes.includes("Production SQL awaiting approval"));
+    await settle();
+    expect(await h.read(quick.id)).toMatchObject({ status: "pending", setup_approved_at: null });
+    expect(h.ran()).toEqual(how === "the setup" ? [] : [`sql ${alter}`]);
+    expect(h.notes.filter((n) => n === "Production SQL awaiting approval")).toHaveLength(1);
+    h.host.sql = async () => ({ rows: 1, note: "1 rows written" });
+    expect((await h.approve(quick, waits)).status).toBe(200);
+    expect(h.ran().at(-1)).toBe(`sql ${purge}`);
+  }
+});
+
+test("SQL approved directly that fails returns the later ones as well, but not those of another project", async () => {
+  const h = harness();
+  for (const p of ["alpha", "beta"]) {
+    const { id } = (await h.call("POST", "/api/prod-db/billing/write", { sql: SQL }, p)).json;
+    await h.approve(await h.offered(id)); expect((await h.ended(id)).status).toBe("executed");
+  }
+  const ends: Record<string, (ok: boolean) => void> = {};
+  h.deps.execProdWrite = ({ sql }) => new Promise((yes, no) => { ends[sql] = (ok) => ok ? yes({ rows: 1, note: "1 rows written" }) : no(new Error("database_write_failed: SQLSTATE 42601")); });
+  const propose = async (sql: string, p: string) => (await h.call("POST", "/api/prod-db/billing/write", { sql }, p)).json;
+  const a1 = await propose("A1", "alpha"), a2 = await propose("A2", "alpha"), b1 = await propose("B1", "beta"), b2 = await propose("B2", "beta");
+  const runs = [h.approve(a1, waits), h.approve(b1, waits)];
+  await until(() => !!ends.A1 && !!ends.B1);
+  for (const w of [a2, b2]) expect((await h.approve(w, waits)).status).toBe(202);
+  ends.A1!(false); expect((await runs[0]!).status).toBe(502);
+  await settle();
+  expect((await h.read(a2.id)).status).toBe("pending");
+  expect((await h.read(b2.id)).code).toBe("waiting_for_earlier_write");
+  ends.B1!(true); await runs[1];
+  await until(() => !!ends.B2); ends.B2!(true);
+  expect((await h.ended(b2.id)).status).toBe("executed");
+  expect(ends.A2).toBeUndefined();
+});
+
+test("a restart in the middle of the SQL returns the writes approved after it to the owner", async () => {
+  const { h, slow, quick, hold } = await queued();
+  await h.approve(quick, waits);
+  h.host.sql = () => new Promise(() => {});
+  hold.release();
+  await until(() => h.ran().length === 1);
+  h.host.sql = async () => ({ rows: 1, note: "1 rows written" });
+  h.notes.length = 0;
+  const after = h.restart(h);
+  h.deps.db.query("UPDATE prod_writes SET status='rejected' WHERE status='blocked'").run(); // the old process is gone
+  await until(() => h.notes.includes("Production SQL awaiting approval"));
+  await settle();
+  expect(h.notes).toEqual(["Result of approved SQL is unknown", "Production SQL awaiting approval"]);
+  expect((await after.read(slow.id)).error).toStartWith("Host restarted during SQL execution");
+  expect((await after.read(quick.id)).status).toBe("pending");
+  expect(h.ran()).toEqual([`sql ${alter}`]);
+  expect((await after.approve(quick, waits)).status).toBe(200);
+  expect(h.ran()).toHaveLength(2);
+});
+
+test("a returned write that still needs its access setup is offered and announced again", async () => {
+  const h = harness();
+  const first = await h.offered((await h.write()).json.id), second = await h.offered((await h.write(purge)).json.id);
+  await until(async () => (await h.read(second.id)).asked === "ready");
+  // As devd leaves it when it stops while the first SQL runs.
+  h.deps.db.query("UPDATE prod_writes SET status='approved' WHERE id=?").run(first.id);
+  h.deps.db.query("UPDATE prod_writes SET setup_approved_at=1,setup_operation=999,setup_plan='x' WHERE id=?").run(second.id);
+  h.notes.length = 0;
+  const after = h.restart(h);
+  h.deps.db.query("UPDATE prod_writes SET status='rejected' WHERE status='blocked'").run(); // the old process is gone
+  await after.offered(second.id);
+  await until(() => h.notes.length === 2);
+  expect(h.notes).toEqual(["Result of approved SQL is unknown", "Production SQL awaiting approval"]);
+  expect(h.ran()).toEqual([]);
 });
 
 test("a queued write survives a restart, can be refused, expires, and never runs on another target", async () => {

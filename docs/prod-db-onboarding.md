@@ -99,11 +99,12 @@ database, which can differ from the name the agent used.
   what only it needed; the project's own request goes back to its own scope.
 - Approving a read request never gives write access.
 - Approved writes of one project and database run in the order of their approval. One approved while an earlier one is not
-  over gets 202 and `code: "waiting_for_earlier_write"`, and runs by itself afterwards, also when the earlier one failed,
-  expired or was refused. The caller has to send `{ "wait": true }`; without it the answer is 409 `earlier_write`,
+  over gets 202 and `code: "waiting_for_earlier_write"`, and runs by itself afterwards, also when the earlier one expired
+  or was refused. When the earlier one failed (its SQL or its access setup), or a restart of devd left its result unknown,
+  the later ones do not run: they go back to the owner, who is notified and approves each again. The caller has to send `{ "wait": true }`; without it the answer is 409 `earlier_write`,
   because an older client would show the 202 as done.
 - When devd restarts while SQL runs, the write ends as `failed`, the owner is notified that its result is unknown and has to
-  be checked, and it is not run again. A write approved after it still runs.
+  be checked, and it is not run again.
 - The access stays allowed when the SQL fails, expires or is refused after the approval. A setup that was approved and then
   held up can also finish later by itself; it cannot be refused any more (409 `setup_approved`). The SQL does not run then.
 
