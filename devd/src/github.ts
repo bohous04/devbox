@@ -39,6 +39,12 @@ export async function githubApi(path: string, run: Runner = defaultRun): Promise
   try { return JSON.parse(r.stdout); } catch { throw new GithubError("gh api returned invalid JSON"); }
 }
 
+/** Moves a branch forward to a commit that follows it; GitHub refuses anything else without `force`. */
+export async function moveBranch(repo: string, branch: string, commit: string, run: Runner = defaultRun): Promise<void> {
+  const r = await run(process.cwd(), "gh", "api", "-X", "PATCH", `repos/${repo}/git/refs/heads/${branch}`, "-f", `sha=${commit}`, "-F", "force=false");
+  if (r.code !== 0) fail("gh api", r);
+}
+
 /** Authenticated account first, then its orgs. Shells out to `gh` like tree.ghLister. */
 export async function listOwners(run: Runner = defaultRun): Promise<GithubOwner[]> {
   const u = await run(process.cwd(), "gh", "api", "user", "--jq", "{login,name,avatar_url}");

@@ -1,7 +1,9 @@
 import type { AgentUpkeepResult, AgentUpkeepStatus, UpkeepProvider } from "../../shared/agentUpkeep";
 import { createCodexResetReader } from "./codexResets";
 import { buildWeeklyUsage, weeklyUsageRange } from "./weeklyUsage";
-import { createRules, RULE_LIMITS, type Build } from "./rules";
+import { compare, parseItems } from "./approveTogether";
+import type { DeployMerge } from "./deployMerge";
+import { createRules, RULE_LIMITS, RULE_OP, type Build } from "./rules";
 import { deploymentMoved, deploymentOf, safeOperationError, sentDeployment } from "./operationExec";
 import { RemoteRestoreError } from "../../infra/codex-remote/restoreSession";
 import { Hono, type Context } from "hono";
@@ -153,7 +155,7 @@ export function reportPrunedFirstPrompts(d: Parameters<typeof reportFirstPromptF
   }
 }
 
-export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; root: string; tree: () => Promise<TreeProject[]>; listener: ListenerClient; notify: NotifyFn; stats: () => unknown; resources?: () => unknown; cloneQueue: CloneQueue; configRepo: ConfigRepo; dashboardDir?: string; previewHost?: string; backup: { build: () => Promise<string>; restore: (tarPath: string) => Promise<void> }; github?: { owners: () => GithubOwner[] | Promise<GithubOwner[]>; repos: (owner: string) => GithubRepo[] | Promise<GithubRepo[]>; sharedRepos?: () => GithubRepo[] | Promise<GithubRepo[]> }; gitea?: GiteaApi; opToken?: string; vault?: Vault; gitProxy?: Hono; prodCatalogPath?: string; prodAccessPath?: string; sshKeyTitles?: () => Promise<string[]>; coolifyInstances?: () => Record<string, CoolifyInstance>; execOperation?: (op: string, params: Record<string, string>, begin?: () => void) => Promise<string>; dbTargets?: DbTargets; dbProxyHost?: string; agentEvents?: AgentEventHub; spawnPty?: SpawnPty; macPty?: (sessionId: string) => SpawnPty; scheduler?: { fireNow: (id: string) => Promise<boolean> }; prodCatalog?: Catalog; prodDbAccess?: Record<string, Access>; readProdSecret?: (opItem: string) => string | Promise<string>; execProdWrite?: (opts: { entry: DbEntry; server: ServerRef; sql: string; preview: boolean; scope?: WriteScope }) => Promise<{ rows: number; note: string }>; tmuxProbe?: (containers: string[], now?: number) => Promise<Record<string, TmuxSession[]>>; onConfigWritten?: () => void;
+export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; root: string; tree: () => Promise<TreeProject[]>; listener: ListenerClient; notify: NotifyFn; stats: () => unknown; resources?: () => unknown; cloneQueue: CloneQueue; configRepo: ConfigRepo; dashboardDir?: string; previewHost?: string; backup: { build: () => Promise<string>; restore: (tarPath: string) => Promise<void> }; github?: { owners: () => GithubOwner[] | Promise<GithubOwner[]>; repos: (owner: string) => GithubRepo[] | Promise<GithubRepo[]>; sharedRepos?: () => GithubRepo[] | Promise<GithubRepo[]> }; gitea?: GiteaApi; opToken?: string; vault?: Vault; gitProxy?: Hono; prodCatalogPath?: string; prodAccessPath?: string; sshKeyTitles?: () => Promise<string[]>; coolifyInstances?: () => Record<string, CoolifyInstance>; execOperation?: (op: string, params: Record<string, string>) => Promise<string>; dbTargets?: DbTargets; dbProxyHost?: string; agentEvents?: AgentEventHub; spawnPty?: SpawnPty; macPty?: (sessionId: string) => SpawnPty; scheduler?: { fireNow: (id: string) => Promise<boolean> }; prodCatalog?: Catalog; prodDbAccess?: Record<string, Access>; readProdSecret?: (opItem: string) => string | Promise<string>; execProdWrite?: (opts: { entry: DbEntry; server: ServerRef; sql: string; preview: boolean; scope?: WriteScope }) => Promise<{ rows: number; note: string }>; tmuxProbe?: (containers: string[], now?: number) => Promise<Record<string, TmuxSession[]>>; onConfigWritten?: () => void;
   liveActivities?: LiveActivities;
   /** Sessions on the owner's Mac (macHost.ts); absent = Mac sessions are not set up here. */
   mac?: MacHost;
@@ -184,8 +186,9 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   coolifyFetch?: (req: Request) => Promise<Response>;
   /** Proof of a deployment (deployProof.ts) and the watch after it (deployWatch.ts), only for Orca projects. */
   pictures?: PictureStore;
-  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }) => Promise<{ checks: Checks; settled: boolean; newest?: string; looks?: boolean }>;
+  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean; merge?: boolean }) => Promise<{ checks: Checks; settled: boolean; newest?: string }>;
   deployWatch?: DeployWatch;
+  deployMerge?: DeployMerge;
   probeAddress?: (address: string) => Promise<boolean>;
   probePauseMs?: number;
   /** Whether Coolify would bring up the version that ran last (deployProof.ts). Without it no rule covers a restart. */
@@ -564,9 +567,9 @@ export function createApp(d: ApiDeps): Hono {
   /** The owner's phone and other devices, but not the Mac: agents of Mac sessions call from its address. */
   const ownersDevice = (c: Context): boolean => orcaCaller(c) === null && isTailnet(d.remoteAddr?.(c)) && macAddrs.ok && !isMacAddress(d.remoteAddr?.(c), macAddrs.addrs);
   const withWatch = (c: Context, row: OpRow) => {
-    const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined, about = rules.about(row.id), rule = ownersDevice(c) ? about : undefined;
+    const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined, merge = row.op === "deploy" ? d.deployMerge?.get(row.id) : undefined, about = rules.about(row.id), rule = ownersDevice(c) ? about : undefined;
     // Until its first change a rule can still hand it back, and then it was pending all the time.
-    return { ...row, ...(about?.state === "waiting" && row.status === "running" ? { status: "pending" as const } : {}), ...(watch ? { watch } : {}), ...(rule ? { rule } : {}) };
+    return { ...row, ...(about?.state === "waiting" && row.status === "running" ? { status: "pending" as const } : {}), ...(watch ? { watch } : {}), ...(merge ? { merge } : {}), ...(rule ? { rule } : {}) };
   };
   const askOwner = (row: OpRow) => {
     const p = JSON.parse(row.params) as Record<string, string>, target = { target: { kind: "operations" as const, id: String(row.id) }, blocked: true };
@@ -585,6 +588,8 @@ export function createApp(d: ApiDeps): Hono {
       try { v.params.proof = JSON.stringify(parseProof(body.proof, v.params.commit, (id) => d.pictures!.has(orcaName, id))); }
       catch (e) { if (e instanceof ProofError) return c.json({ error: e.message, code: "proof_invalid" }, 400); throw e; }
     }
+    // Sessions of the devbox deploy without an approval, so nothing of theirs may reach a main branch this way.
+    if (v.params.merge && (orcaName === null || !v.params.commit || !d.deployMerge)) return c.json({ error: "a merge belongs to a deployment of one exact commit of an Orca project" }, 400);
     const intent = JSON.stringify(v.params);
     const earlier = listOperations(d.db, { limit: 500 }).find((row) => {
       if (row.session_id !== session || row.op !== body.op) return false;
@@ -596,7 +601,6 @@ export function createApp(d: ApiDeps): Hono {
       return c.json(withWatch(c, earlier));
     }
     const orca = orcaProject(c);
-    let looksOnly = false;
     if (orcaCaller(c) !== null && (body.op !== "deploy" || !orca?.apps.includes(`${v.params.instance}/${v.params.application}`))) {
       return c.json({ error: "this project may deploy only its own Coolify applications (instance + application)", code: "application_not_allowed" }, 403);
     }
@@ -613,10 +617,9 @@ export function createApp(d: ApiDeps): Hono {
           if (orcaName !== null && v.params.commit && d.inspectDeployment) {
             const target = `${v.params.instance}/${v.params.application}`, proof = v.params.proof ? JSON.parse(v.params.proof) as Proof : undefined;
             // After an approved SQL the previous code may no longer fit the database.
-            const { checks, looks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, claimed: proof?.database, sql: !!v.params.afterWrite });
-            looksOnly = looks === true;
+            const { checks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, claimed: proof?.database, sql: !!v.params.afterWrite, merge: !!v.params.merge });
             v.params.checks = JSON.stringify(checks);
-            v.params.changes = JSON.stringify([...JSON.parse(v.params.changes) as string[], describeChecks(checks)]);
+            v.params.changes = JSON.stringify([...JSON.parse(v.params.changes) as string[], ...describeChecks(checks, v.params.commit)]);
           }
         } catch (e) { const detail = safeOperationError(e); return c.json({ ...detail, error: detail.message }, 409); }
       } else if (v.params.application || v.params.commit || !v.params.project) return c.json({ error: "deployment preflight unavailable" }, 503);
@@ -626,8 +629,7 @@ export function createApp(d: ApiDeps): Hono {
     logEvent(d.db, session, "operation_proposed", { op: body.op, id });
     if (isOrcaSession(session)) {
       const row = getOperation(d.db, id)!;
-      if (body.op === "deploy") rules.saw(id, looksOnly);
-      if (!rules.take(row)) askOwner(row);
+      askOwner(row);
     } else if (!OPERATIONS[body.op!]!.needsApproval &&
         d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) {
       logEvent(d.db, session, "operation_approved", { id, op: body.op, automatic: true });
@@ -870,21 +872,24 @@ export function createApp(d: ApiDeps): Hono {
     const returns = "minutes" in shown.returns, project = row.session_id!.replace(/^orca-/, ""), rights = d.orcaProject?.(project), key = `${target.instance}/${target.application}`;
     if (!rights?.apps.includes(key)) throw deploymentMoved("The project may no longer deploy this application.");
     if (returns && !rights.returns?.includes(key)) throw deploymentMoved("The automatic return shown to the owner was turned off.");
-    const { checks, settled, newest } = await d.inspectDeployment(target, { returns });
+    const merge = shown.merge && "repo" in shown.merge ? shown.merge : undefined;
+    const { checks, settled, newest } = await d.inspectDeployment(target, { returns, merge: !!merge });
     if (!settled) throw deploymentMoved("Another deployment of this application is in progress.");
     if (checks.running !== shown.running) throw deploymentMoved("Another version runs now than when the owner was asked.");
-    if (!shown.address || !returns && (shown.returns as { no: string }).no === "not_enabled") return null;
+    // The owner approved both halves; when the second one is no longer possible, the first one does not start either.
+    if (merge && (!d.deployMerge || JSON.stringify(checks.merge) !== JSON.stringify(merge))) throw deploymentMoved("The main branch has changed since the owner was asked, or devd cannot check it.");
+    if (!shown.address || !returns && !merge && (shown.returns as { no: string }).no === "not_enabled") return null;
     if (!d.deployWatch || !d.probeAddress) throw deploymentMoved("The promised check after the deployment is not available.");
     if (checks.address !== shown.address) throw deploymentMoved("The application's address has changed.");
     // One lost answer must not cost the owner the return they are approving.
     let answered = false;
     for (let i = 0; i < 3 && !answered; i++) { if (i) await Bun.sleep(d.probePauseMs ?? 3000); answered = await d.probeAddress(shown.address); }
-    return { operation_id: row.id, project, before: newest ?? null, instance: target.instance, application: target.application, app: params.app ?? target.application, commit_sha: target.commit, previous_sha: returns ? shown.running! : "", address: shown.address, answered };
+    return { operation_id: row.id, project, before: newest ?? null, instance: target.instance, application: target.application, app: params.app ?? target.application, commit_sha: target.commit, previous_sha: returns ? shown.running! : "", address: shown.address, answered, merge };
   };
-  /** Runs an approved operation. With `begin` a pending one, for a rule (rules.ts): then the answer false means that nothing was
+  /** Runs an approved operation. With `begin` a pending restart, for a rule (rules.ts): then the answer false means that nothing was
    *  changed and it is pending again, and no reason is kept, because the agent that asked could read it. */
   const executeQueuedOperation = async (id: number, begin?: () => void): Promise<boolean> => {
-    const from = begin ? "pending" : "approved", row = getOperation(d.db, id); if (!row || row.status !== from || !d.execOperation || d.vault?.isLocked()) return false;
+    const from = begin ? "pending" : "approved", row = getOperation(d.db, id); if (!row || row.status !== from || begin && row.op !== RULE_OP || !d.execOperation || d.vault?.isLocked()) return false;
     const params = JSON.parse(row.params) as Record<string, string>;
     if (params.afterWrite) {
       const write = getProposal(d.db, Number(params.afterWrite));
@@ -897,17 +902,15 @@ export function createApp(d: ApiDeps): Hono {
     let begun = !begin;
     try {
       const watch = await readyToDeploy(row, params);
-      // The owner allowed the rule because devd would put the previous version back.
-      if (begin && row.op === "deploy" && !(watch?.answered && watch.previous_sha)) throw deploymentMoved("The automatic return is not possible now.");
-      const prepare = () => { if (watch) d.deployWatch!.prepare(watch, watch.answered); };
-      const start = begin && (() => { begin(); d.db.query("UPDATE operations SET decided_at=? WHERE id=?").run(Date.now(), id); logEvent(d.db, row.session_id, "operation_approved", { id, op: row.op }); begun = true; prepare(); });
-      if (!start) prepare();
+      if (watch) d.deployWatch!.prepare(watch, watch.answered);
+      if (watch?.merge) d.deployMerge!.prepare({ operation_id: id, project: watch.project, target: `${watch.instance}/${watch.application}`, app: watch.app, commit_sha: watch.commit_sha, plan: watch.merge });
+      const start = begin && (() => { begin(); d.db.query("UPDATE operations SET decided_at=? WHERE id=?").run(Date.now(), id); logEvent(d.db, row.session_id, "operation_approved", { id, op: row.op }); begun = true; });
       let result: string;
       try {
-        result = isCoolifyOp(row.op) ? await coolify.execute(row, start) : await d.execOperation(row.op, params, start);
+        result = isCoolifyOp(row.op) ? await coolify.execute(row, start) : await d.execOperation(row.op, params);
         if (watch) d.deployWatch!.settle(id, { deployment: deploymentOf(result) });
       } catch (e) {
-        if (watch && begun) d.deployWatch!.settle(id, sentDeployment(e));
+        if (watch) d.deployWatch!.settle(id, sentDeployment(e));
         throw e;
       }
       setOperationStatus(d.db, id, "executed", { result });
@@ -929,9 +932,7 @@ export function createApp(d: ApiDeps): Hono {
     failed: (row) => d.notify("A rule stopped working", `#${row.id}: ${row.error ?? "failed"} The rule is suspended.`, { target: { kind: "operations", id: String(row.id) }, phoneOnly: true }),
     ready: async (row) => {
       const p = JSON.parse(row.params) as Record<string, string>;
-      if (row.op !== "deploy") return await d.sameCode?.({ instance: p.instance!, application: p.resource! }) ? undefined : "other_code";
-      const watch = await readyToDeploy(row, p);
-      return watch?.answered && watch.previous_sha ? undefined : "no_return";
+      return await d.sameCode?.({ instance: p.instance!, application: p.resource! }) ? undefined : "other_code";
     },
   });
   const ownerGate = (c: Context): Response | null => {
@@ -989,6 +990,29 @@ export function createApp(d: ApiDeps): Hono {
     await executeQueuedOperation(id);
     const current = getOperation(d.db, id)!;
     return c.json(current, current.status === "approved" ? 202 : current.status === "failed" ? 502 : 200);
+  });
+
+  // Several at once. The signature covers exactly what the phone showed (approveTogether.ts); one that fails says so by name.
+  app.post("/api/operations/approve-together", async (c) => {
+    const denied = approvalGate(c); if (denied) return denied;
+    const locked = vaultGate(c); if (locked) return locked;
+    const s = await signed(c, "confirm_key"); if (s instanceof Response) return s;
+    const items = parseItems(s.body);
+    if (!items) return c.json({ error: "expected a list of 1 to 20 different requests" }, 400);
+    if (!d.execOperation) return c.json({ error: "broker is not configured" }, 503);
+    const now = Date.now(), decided = d.db.transaction(() => compare(items, (id) => getOperation(d.db, id)).map((x) => {
+      if (!x.no) d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(now, x.item.id);
+      return x;
+    }))();
+    const approved = decided.filter((x) => !x.no);
+    for (const { row } of approved) logEvent(d.db, row!.session_id, "operation_approved", { id: row!.id, op: row!.op });
+    console.log(`approved together from ${s.phone}: ${approved.map((x) => `#${x.item.id}`).join(", ") || "nothing"}`);
+    // Each on its own: one that throws must not hide the others.
+    await Promise.allSettled(approved.map((x) => executeQueuedOperation(x.item.id)));
+    return c.json({ items: decided.map((x) => {
+      const row = getOperation(d.db, x.item.id), p = row ? JSON.parse(row.params) as Record<string, string> : {};
+      return { id: x.item.id, ...(row ? { name: p.app ?? `${p.instance}/${p.application ?? p.resource}` } : {}), ...(x.no ? { no: x.no } : { status: row!.status, ...(row!.error ? { error: row!.error } : {}) }) };
+    }) });
   });
 
   app.post("/api/operations/:id/reject", (c) => {

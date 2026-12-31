@@ -1,20 +1,21 @@
 #!/bin/bash
-# coolify-deploy INSTANCE APP_UUID --why "REASON" [--commit SHA] [--proof DIR] [--after-write ID]   ask for a deployment, wait for the owner and its start
+# coolify-deploy INSTANCE APP_UUID --why "REASON" [--commit SHA] [--proof DIR] [--after-write ID] [--no-merge]   ask for a deployment, wait for the owner and its start
 # coolify-deploy status ID
 set -euo pipefail
 usage() { sed -n '2,3s/^# //p' "$0" >&2; exit 2; }
 api() { curl -sS -m 60 -H 'content-type: application/json' "$@"; }
-show() { jq -r '"#\(.id) \(.status)" + (if .result then ": \(.result)" elif .error then ": \(.error)" else "" end) + (if .watch then "\nafter the deployment: \(.watch.state)" + (if .watch.note then ", \(.watch.note)" else "" end) else "" end)' <<< "$1"; }
+show() { jq -r '"#\(.id) \(.status)" + (if .result then ": \(.result)" elif .error then ": \(.error)" else "" end) + (if .watch then "\nafter the deployment: \(.watch.state)" + (if .watch.note then ", \(.watch.note)" else "" end) else "" end) + (if .merge then "\nmerge into \(.merge.branch): \(.merge.state)" + (if .merge.reason then ", \(.merge.reason)" else "" end) else "" end)' <<< "$1"; }
 if [ "${1:-}" = status ]; then
   [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || usage
   show "$(api "$DEVD_URL/api/operations/$2")"; exit
 fi
 [ $# -ge 2 ] || usage
-instance=$1 application=$2 commit='' after='' why='' proof=''; shift 2
+instance=$1 application=$2 commit='' after='' why='' proof='' merge=1; shift 2
 while [ $# -gt 0 ]; do case "$1" in
   --commit) commit=${2:?}; shift 2 ;;
   --after-write) after=${2:?}; shift 2 ;;
   --proof) proof=${2:?}; shift 2 ;;
+  --no-merge) merge=''; shift ;;
   --why) why=${2:?}; shift 2 ;;
   *) usage ;;
 esac; done
@@ -35,8 +36,8 @@ if [ -n "$proof" ]; then
   done
 fi
 # A new key per call: without it devd would return the previous identical request instead of asking again.
-op=$(jq -nc --arg i "$instance" --arg a "$application" --arg c "$commit" --arg w "$after" --arg y "$why" --arg k "$(cat /proc/sys/kernel/random/uuid)" --argjson p "$claims" \
-  '{op:"deploy",params:({instance:$i,application:$a,why:$y,idempotencyKey:$k} + (if $c=="" then {} else {commit:$c} end) + (if $w=="" then {} else {afterWrite:$w} end))} + (if $p==null then {} else {proof:$p} end)' \
+op=$(jq -nc --arg i "$instance" --arg a "$application" --arg c "$commit" --arg w "$after" --arg y "$why" --arg k "$(cat /proc/sys/kernel/random/uuid)" --arg m "${commit:+$merge}" --argjson p "$claims" \
+  '{op:"deploy",params:({instance:$i,application:$a,why:$y,idempotencyKey:$k} + (if $c=="" then {} else {commit:$c} end) + (if $w=="" then {} else {afterWrite:$w} end) + (if $m=="" then {} else {merge:$m} end))} + (if $p==null then {} else {proof:$p} end)' \
   | api -X POST -d @- "$DEVD_URL/api/operations")
 id=$(jq -r '.id // empty' <<< "$op")
 [ -n "$id" ] || { jq -r '.error // .' <<< "$op" >&2; exit 1; }

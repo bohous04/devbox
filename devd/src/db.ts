@@ -357,14 +357,14 @@ export function openDb(path: string): Database {
     op TEXT NOT NULL, params TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
     decided_at INTEGER, result TEXT, error TEXT)`);
   if (!(db.query("PRAGMA table_info(operations)").all() as { name: string }[]).some((c) => c.name === "error_details")) db.run("ALTER TABLE operations ADD COLUMN error_details TEXT");
-  // Rules made from the owner's own approvals (rules.ts) and what they were used for.
+  // Rules for restarts made from the owner's own approvals (rules.ts) and what they were used for.
   db.run(`CREATE TABLE IF NOT EXISTS rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, op TEXT NOT NULL, instance TEXT NOT NULL, resource TEXT NOT NULL, app TEXT NOT NULL,
-    fields TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, phone TEXT NOT NULL)`);
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, phone TEXT NOT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS rule_uses (
     operation_id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL, due INTEGER NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, note TEXT)`);
-  // What devd found out for rules about an operation; kept out of its params, which the agent can read.
-  db.run("CREATE TABLE IF NOT EXISTS rule_facts (operation_id INTEGER PRIMARY KEY, looks INTEGER, build TEXT)");
+  // How the build after a restart ended.
+  db.run("CREATE TABLE IF NOT EXISTS rule_facts (operation_id INTEGER PRIMARY KEY, build TEXT NOT NULL)");
   // Approvals before this moment do not count towards a suggestion; the key is a suggestion or a whole project.
   db.run("CREATE TABLE IF NOT EXISTS rule_since (key TEXT PRIMARY KEY, at INTEGER NOT NULL)");
   db.run(`CREATE TABLE IF NOT EXISTS assistant_devices (

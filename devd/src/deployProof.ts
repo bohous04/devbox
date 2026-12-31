@@ -7,6 +7,7 @@ import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 import { join } from "node:path";
 import { CoolifyError, coolifyJson, rowsOf, type CoolifyInstance } from "./coolify";
+import { describeMerge, planMerge, type MergePlan } from "./deployMerge";
 import type { Build } from "./rules";
 
 type Row = Record<string, any>;
@@ -156,6 +157,8 @@ export interface Checks {
   address?: string;
   /** Minutes the application is watched before devd stops being ready to return it. */
   returns: { minutes: number } | { no: NoReturn };
+  /** Only when the request asked for it. */
+  merge?: MergePlan;
 }
 export const WATCH_MINUTES = 15;
 
@@ -186,29 +189,6 @@ export function databaseChange(files: unknown): Pick<Checks, "database" | "datab
   }
   if (found.length) return { database: "found", databaseFiles: found.slice(0, 5).map((f) => f.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").slice(0, 120)) };
   return { database: unknown ? "unknown" : "none" };
-}
-
-const PICTURE_PATH = /\.(png|jpe?g|gif|webp|avif|ico)$/i, PLAIN_PATH = /^[\w./ -]+$/;
-const CSS_RULES = /^(media|supports|container|layer|font-face|page|(-webkit-)?keyframes)$/i;
-/** A picture from the same site. Everything else in `url()` could lead elsewhere. */
-const CSS_URL = /url\(\s*(["']?)(?!\/\/)[\w./-]+\.(png|jpe?g|gif|webp|avif)\1\s*\)/gi;
-/** Text that could bring anything from outside, run something, or hide such a thing from this check. An address needs `//` or
- *  its scheme, an escape a backslash, and browsers drop tabs inside an address. */
-const CSS_FOREIGN = /\\|\/\/|https?:|url\(|src\(|expression\(|javascript|data:|composes|</i;
-/** Whether the change only alters how pages look: style sheets without anything from outside and pictures of the site. Decided from
- *  the difference itself and only by what is known to be harmless; a rule approves without anybody looking (rules.ts). */
-export function looksOnly(files: unknown): boolean {
-  return Array.isArray(files) && files.length > 0 && files.length < 300 && files.every((f) => {
-    if (!isRow(f) || typeof f.filename !== "string" || !PLAIN_PATH.test(f.filename) || TEMPLATE_PATH.test(f.filename) || !["added", "modified"].includes(f.status)) return false;
-    // A picture has no text. One that has some is something else, for example a link to a file of the server.
-    if (PICTURE_PATH.test(f.filename)) return !f.patch && f.changes === 0;
-    if (!/\.css$/i.test(f.filename) || typeof f.patch !== "string" || !f.patch) return false;
-    const added = f.patch.split("\n").filter((l) => l.startsWith("+")).map((l) => l.slice(1)), text = added.join("\n");
-    // A file of one line can also be a link to another file, which looks the same here.
-    if (/^@@ \S+ \+1 @@/m.test(f.patch)) return false;
-    return !CSS_FOREIGN.test(text.replace(CSS_URL, "")) && !TEMPLATE_CODE.test(text) && !added.some((l) => /\S.*\t/.test(l)) && !/[^\P{C}\n\t]/u.test(text)
-      && [...text.matchAll(/@([\w-]*)/g)].every(([, name]) => CSS_RULES.test(name!));
-  });
 }
 
 const PRIVATE = new BlockList();
@@ -308,7 +288,7 @@ export interface ChecksDeps {
   github: (path: string) => Promise<unknown>;
 }
 /** Facts for the owner. `settled` is false while a deployment is in progress: then nobody can say what runs. */
-export async function inspectDeployment(d: ChecksDeps, p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }): Promise<{ checks: Checks; settled: boolean; newest?: string; looks: boolean }> {
+export async function inspectDeployment(d: ChecksDeps, p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean; merge?: boolean }): Promise<{ checks: Checks; settled: boolean; newest?: string }> {
   const inst = Object.hasOwn(d.instances(), p.instance) ? d.instances()[p.instance] : undefined;
   if (!inst) throw bad("this Coolify instance is not in devd's configuration");
   const app = await coolifyJson(inst, `/applications/${encodeURIComponent(p.application)}`, d.fetch) as Row;
@@ -324,22 +304,24 @@ export async function inspectDeployment(d: ChecksDeps, p: { instance: string; ap
   const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) ? v : undefined;
   const db: Pick<Checks, "database" | "databaseFiles"> = status === "identical" ? { database: "none" } : status === "ahead" ? databaseChange((diff as Row).files) : { database: "unknown" };
   const address = firstAddress(app?.fqdn), auto = app?.settings?.is_auto_deploy_enabled;
+  const merge = o.merge ? await planMerge(d.github, { ...(github ? { repo } : {}), ...(typeof auto === "boolean" ? { autoDeploy: auto } : {}), ...(address ? { address } : {}) }, p.commit) : undefined;
   const no: NoReturn | undefined = !o.returns ? "not_enabled" : o.sql ? "sql" : o.claimed ? "database_claimed" : !running ? "no_previous" : status === "identical" ? "same_version" : db.database === "found" ? "database"
     : status === "behind" || status === "diverged" ? "not_newer" : db.database === "unknown" ? "database_unknown" : !address ? "no_address" : undefined;
   return {
-    looks: status === "ahead" && looksOnly((diff as Row).files), settled: !history.some(inProgress), ...(known && history[0] ? { newest: history[0].id } : {}),
+    settled: !history.some(inProgress), ...(known && history[0] ? { newest: history[0].id } : {}),
     checks: {
       ...(running ? { running } : {}), relation: status,
       ...(isRow(diff) ? { commits: count(diff.ahead_by), lost: count(diff.behind_by), files: Array.isArray(diff.files) ? diff.files.length : undefined } : {}),
       branches: (Array.isArray(heads) ? heads : []).flatMap((h) => isRow(h) && typeof h.name === "string" && /^[\w./-]{1,100}$/.test(h.name) ? [h.name] : []).slice(0, 3),
       ...db, ...(typeof auto === "boolean" ? { autoDeploy: auto } : {}), ...(address ? { address } : {}),
-      returns: no ? { no } : { minutes: WATCH_MINUTES },
+      returns: no ? { no } : { minutes: WATCH_MINUTES }, ...(merge ? { merge } : {}),
     },
   };
 }
 
 /** The same in words, for every screen that shows only the plan. */
-export function describeChecks(c: Checks): string {
+export const describeChecks = (c: Checks, commit: string): string[] => [describeReturn(c), ...(c.merge ? [describeMerge(c.merge, commit)] : [])];
+function describeReturn(c: Checks): string {
   if ("minutes" in c.returns) return `Approving includes an automatic return: if ${c.address} stops answering within ${c.returns.minutes} minutes after the deployment, devd deploys the previous version ${c.running} again, once and without asking.`;
   return `There is no automatic return: ${{
     not_enabled: "it is not turned on for this application", database: "the change touches the database", database_claimed: "the agent says that the change alters the database", sql: "it waits for an approved SQL, and the previous version may not fit the database after it", database_unknown: "devd could not rule out a change of the database",

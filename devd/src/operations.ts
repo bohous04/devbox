@@ -32,6 +32,8 @@ export const OPERATIONS: Record<string, OperationDef> = {
       commit: { required: false, pattern: /^[a-f0-9]{40}$/ },
       afterWrite: { required: false, pattern: /^[1-9][0-9]*$/ },
       idempotencyKey: { required: false, pattern: /^[A-Za-z0-9._:-]{1,128}$/ },
+      // Asks that approving also moves the main branch to the deployed commit (deployMerge.ts); only for Orca projects.
+      merge: { required: false, pattern: /^1$/ },
       // The agent's reason, only shown to the owner and never executed. One line: no control or text-direction characters.
       why: { required: false, pattern: /^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{1,500}$/u },
     },

@@ -14,7 +14,8 @@ import { createPlaceholderStore } from "./placeholders";
 import { createOperationExec, deploymentOf, prepareCoolifyDeployment } from "./operationExec";
 import { buildOf, createPictureStore, inspectDeployment, probeAddress, sameCode, type Proof } from "./deployProof";
 import { createDeployWatch } from "./deployWatch";
-import { githubApi } from "./github";
+import { createDeployMerge } from "./deployMerge";
+import { githubApi, moveBranch } from "./github";
 import { createDbTargets } from "./dbTargets";
 import { startDbProxy, type DbProxyDeps } from "./dbProxy";
 import { createOrcaGate, forgetOtherProjects, isOrcaSession, orcaAgentDir, readOrcaProjects } from "./orcaGate";
@@ -1058,7 +1059,12 @@ const deployWatch = createDeployWatch({
   redeploy: async (p) => deploymentOf(await execOperation("deploy", { instance: p.instance, application: p.application, commit: p.commit, previousCommit: p.replaced })),
   notify: (title, message, o) => notify(title, message, { target: { kind: "operations", id: String(o.operation) }, ...(o.urgent ? { important: true } : {}) }),
 });
-setInterval(guardedTick("deploy watch", () => deployWatch.tick()), 30_000);
+const mayDeploy = (project: string, target: string): boolean => { try { return readOrcaProjects(orcaProjectsPath).get(project)?.apps.includes(target) === true; } catch { return false; } };
+const deployMerge = createDeployMerge({
+  db, watch: (id) => deployWatch.get(id), github: githubApi, move: moveBranch, allowed: (m) => mayDeploy(m.project, m.target),
+  notify: (title, message, operation) => notify(title, message, { target: { kind: "operations", id: String(operation) }, needsOwner: true }),
+});
+setInterval(guardedTick("deploy watch", async () => { await deployWatch.tick(); await deployMerge.tick(); }), 30_000);
 
 // Proxy for prod-db. Requires DEVD_DB_PROXY_PORT; without a working proxy the API returns
 // a configuration error and never sends the real password into the session.
@@ -1151,7 +1157,7 @@ const apiDeps: ApiDeps = {
   mysqlProxyReady: () => mysqlProxyReady,
   pictures,
   inspectDeployment: (p, o) => inspectDeployment({ instances: operationDeps.coolifyInstances, github: githubApi }, p, o),
-  deployWatch, probeAddress: (address) => probeAddress(address), sameCode: (p) => sameCode({ instances: operationDeps.coolifyInstances }, p), buildOf: (p) => buildOf({ instances: operationDeps.coolifyInstances }, p),
+  deployWatch, deployMerge, probeAddress: (address) => probeAddress(address), sameCode: (p) => sameCode({ instances: operationDeps.coolifyInstances }, p), buildOf: (p) => buildOf({ instances: operationDeps.coolifyInstances }, p),
   prepareDeployment: (params) => prepareCoolifyDeployment(operationDeps, params),
   dbOnboardingHost: prodCatalog && opAvailable ? createDbOnboardingHost({
     token: needOpToken, catalog: () => prodCatalog, proxyReady: (engine) => engine === "mariadb" ? mysqlProxyReady : dbProxyReady,

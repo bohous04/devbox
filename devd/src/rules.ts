@@ -1,10 +1,9 @@
-// Rules: what the owner kept approving in the same way may for a while be approved without asking. Everything is decided
-// here. A rule can only come from the owner's own past approvals and their confirmation; agents have no route to rules, and
+// Rules: a restart that the owner kept approving may for a while be approved without asking, and nothing else ever can: no
+// deployment, no merge. Everything is decided here. A rule can only come from the owner's own past approvals and their confirmation; agents have no route to rules, and
 // nothing they read (operations, events, errors) says that one exists: a request answers "pending" as always and is decided
 // a little later, as by a person.
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import type { Checks, Proof } from "./deployProof";
 import { getOperation, type OpRow } from "./operationStore";
 
 const HOUR = 60 * 60_000, DAY = 24 * HOUR;
@@ -18,43 +17,30 @@ const FINE = ["healthy"], RUNNING = ["queueing", "building", "watching", "return
 const PRAGUE = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", hourCycle: "h23", timeZone: "Europe/Prague" });
 /** Coolify answers these with a build that it finishes, or does not, long after the operation is done. */
 const BUILDS = ["coolify-restart", "coolify-start"];
+/** The only action a rule can cover. */
+export const RULE_OP = "coolify-restart";
 
 /** What a rule is about. A request must match all of it. */
-export interface Scope { session: string; op: string; instance: string; resource: string; fields: string[] }
+export interface Scope { session: string; op: string; instance: string; resource: string }
 export interface RuleRow {
-  id: number; session: string; op: string; instance: string; resource: string; app: string; fields: string;
+  id: number; session: string; op: string; instance: string; resource: string; app: string;
   created_at: number; expires_at: number; revoked_at: number | null;
   /** The phone whose key confirmed it. */
   phone: string;
 }
 interface UseRow { operation_id: number; rule_id: number; due: number; state: "waiting" | "used" | "passed"; at: number; note: string | null }
-/** `note`: why the owner was asked after all: owner, locked, not_covered, not_ready, no_return, other_code. */
+/** `note`: why the owner was asked after all: owner, locked, not_covered, not_ready, other_code. */
 export type RuleState = "active" | "revoked" | "expired" | "suspended";
 
-/** The only actions a rule can cover, each with its conditions. Anything else, also an action added later, always asks. */
-const ALLOWED: Record<string, (p: Record<string, string>) => string[] | undefined> = {
-  deploy: (p) => {
-    if (!p.commit || !p.instance || !p.application || p.afterWrite || !p.proof || !p.checks) return undefined;
-    const proof = JSON.parse(p.proof) as Proof, checks = JSON.parse(p.checks) as Checks;
-    // Also stops when the agent itself says that the database changes, because devd then promises no return.
-    const safe = proof.missing.length === 0 && proof.verdict?.result === "ok" && proof.verdict.commit === p.commit && !proof.database
-      && checks.database === "none" && checks.relation === "ahead" && "minutes" in checks.returns;
-    // `why` is only text for the owner and changes nothing about what runs.
-    return safe ? Object.keys(JSON.parse(p.intent ?? "{}") as object).filter((k) => k !== "why" && k !== "idempotencyKey").sort() : undefined;
-  },
-  // Only applications (`kind` is stored in quotes, as shown to the owner): restarting a database or a service stops everybody who uses it.
-  "coolify-restart": (p) => p.kind === '"application"' && p.instance && p.resource && !p.irreversible ? ["kind", "uuid"] : undefined,
-  "coolify-start": (p) => p.kind === '"application"' && p.instance && p.resource && !p.irreversible ? ["kind", "uuid"] : undefined,
-};
-
-/** Undefined when no rule may ever cover this request. */
+/** Undefined when no rule may ever cover this request. Only an application (`kind` is stored in quotes, as shown to the owner):
+ *  restarting a database or a service stops everybody who uses it. */
 export function scopeOf(row: Pick<OpRow, "session_id" | "op" | "params">): Scope | undefined {
-  if (!row.session_id?.startsWith("orca-") || !Object.hasOwn(ALLOWED, row.op)) return undefined;
-  const p = JSON.parse(row.params) as Record<string, string>, fields = ALLOWED[row.op]!(p);
-  return fields && { session: row.session_id, op: row.op, instance: p.instance!, resource: (p.application ?? p.resource)!, fields };
+  if (!row.session_id?.startsWith("orca-") || row.op !== RULE_OP) return undefined;
+  const p = JSON.parse(row.params) as Record<string, string>;
+  return p.kind === '"application"' && p.instance && p.resource && !p.irreversible ? { session: row.session_id, op: row.op, instance: p.instance, resource: p.resource } : undefined;
 }
 const target = (s: Scope | RuleRow) => JSON.stringify([s.session, s.op, s.instance, s.resource]);
-const keyOf = (s: Scope): string => createHash("sha256").update(JSON.stringify([target(s), s.fields])).digest("hex").slice(0, 32);
+const keyOf = (s: Scope): string => createHash("sha256").update(target(s)).digest("hex").slice(0, 32);
 /** The action and its target, whatever else the request holds; for refusals, which count even when no rule would fit. */
 function targetOf(row: OpRow): string | undefined {
   const p = JSON.parse(row.params) as Record<string, string>, resource = p.application ?? p.resource;
@@ -76,7 +62,7 @@ export interface RulesDeps {
   db: Database;
   /** How the watch after a deployment ended; undefined when there was none. */
   watch: (operation: number) => { state: string; reason: string | null } | undefined;
-  /** Everything that must hold right now besides the rule, for example that the page answers. Returns why not, as a word for the app. */
+  /** Everything that must hold right now besides the rule, for example that Coolify would bring up the same version. Returns why not, as a word for the app. */
   ready: (row: OpRow) => Promise<string | undefined>;
   locked: () => boolean;
   /** Runs a pending operation. Calls `begin` right before the first change outside; when that throws, or anything fails before
@@ -103,9 +89,7 @@ export function createRules(d: RulesDeps) {
   const uses = (rule: number) => d.db.query("SELECT * FROM rule_uses WHERE rule_id=? ORDER BY at DESC").all(rule) as UseRow[];
   const used = (id: number) => d.db.query("SELECT * FROM rule_uses WHERE operation_id=?").get(id) as UseRow | null;
 
-  const facts = (id: number) => d.db.query("SELECT looks, build FROM rule_facts WHERE operation_id=?").get(id) as { looks: number | null; build: Build | null } | null;
-  /** What a rule could be about; for a deployment only when devd read the whole difference and it changes nothing but looks. */
-  const scope = (row: OpRow): Scope | undefined => row.op !== "deploy" || facts(row.id)?.looks ? scopeOf(row) : undefined;
+  const facts = (id: number) => d.db.query("SELECT build FROM rule_facts WHERE operation_id=?").get(id) as { build: Build } | null;
   const builds = (row: OpRow): boolean => BUILDS.includes(row.op) && row.status === "executed" && (JSON.parse(row.params) as { kind?: string }).kind === '"application"';
   /** Not known yet how it ends. */
   const open = (row: OpRow): boolean => ["approved", "running"].includes(row.status) || RUNNING.includes(d.watch(row.id)?.state ?? "") || builds(row) && !facts(row.id)?.build;
@@ -139,11 +123,11 @@ export function createRules(d: RulesDeps) {
 
   /** The rule that covers the request now, not counting the request's own use. */
   function covering(row: OpRow): RuleRow | undefined {
-    const s = scope(row);
+    const s = scopeOf(row);
     // One at a time, also after the owner's own approval: the next one waits until it is known how the last one ended.
     if (!s || !awake() || busy(place(s), row.id)) return undefined;
     return all().find((r) => {
-      if (target(r) !== target(s) || !s.fields.every((f) => (JSON.parse(r.fields) as string[]).includes(f)) || state(r).state !== "active") return false;
+      if (target(r) !== target(s) || state(r).state !== "active") return false;
       const others = uses(r.id).filter((u) => u.operation_id !== row.id && u.state !== "passed");
       return !others.some((u) => u.state === "waiting") && others.filter((u) => u.at > now() - DAY).length < PER_DAY;
     });
@@ -153,7 +137,7 @@ export function createRules(d: RulesDeps) {
     const since = (key: string) => (d.db.query("SELECT at FROM rule_since WHERE key=?").get(key) as { at: number } | null)?.at ?? 0;
     const rules = all(), rows = d.db.query("SELECT * FROM operations WHERE COALESCE(decided_at, ts) >= ? ORDER BY id").all(now() - WINDOW) as OpRow[], groups = new Map<string, { scope: Scope; app: string; rows: OpRow[] }>();
     for (const row of rows) {
-      const s = row.status === "executed" && used(row.id)?.state !== "used" ? scope(row) : undefined;
+      const s = row.status === "executed" && used(row.id)?.state !== "used" ? scopeOf(row) : undefined;
       if (!s || trouble(row)) continue;
       const key = keyOf(s), app = (JSON.parse(row.params) as { app?: string }).app ?? s.resource;
       const g = groups.get(key) ?? { scope: s, app, rows: [] };
@@ -204,14 +188,14 @@ export function createRules(d: RulesDeps) {
   const looked = new Map<number, number>();
   async function follow(): Promise<void> {
     if (d.locked()) return;
-    for (const row of d.db.query(`SELECT * FROM operations WHERE op IN (${BUILDS.map(() => "?").join()}) AND status='executed' AND decided_at>=? AND id NOT IN (SELECT operation_id FROM rule_facts WHERE build IS NOT NULL)`).all(...BUILDS, now() - WINDOW) as OpRow[]) {
+    for (const row of d.db.query(`SELECT * FROM operations WHERE op IN (${BUILDS.map(() => "?").join()}) AND status='executed' AND decided_at>=? AND id NOT IN (SELECT operation_id FROM rule_facts)`).all(...BUILDS, now() - WINDOW) as OpRow[]) {
       if (!builds(row) || (looked.get(row.id) ?? 0) > now() - LOOK) continue;
       looked.set(row.id, now());
       let build: Build;
       try { build = await d.build(row); } catch { continue; }
       if (build === "running") continue;
       const stopped = build === "finished" ? [] : all().filter((r) => place(r) === placeOf(row) && state(r).state === "active");
-      d.db.query("INSERT INTO rule_facts (operation_id, build) VALUES (?,?) ON CONFLICT(operation_id) DO UPDATE SET build=excluded.build").run(row.id, build);
+      d.db.query("INSERT INTO rule_facts (operation_id, build) VALUES (?,?)").run(row.id, build);
       looked.delete(row.id);
       if (stopped.some((r) => state(r).state === "suspended")) d.failed({ ...row, error: "The build after the restart did not succeed." });
     }
@@ -224,8 +208,6 @@ export function createRules(d: RulesDeps) {
     }
   }
   return {
-    /** Written with the request, before `take`: whether devd read the whole difference and it changes nothing but looks. */
-    saw: (id: number, looks: boolean): void => { d.db.query("INSERT INTO rule_facts (operation_id, looks) VALUES (?,?) ON CONFLICT(operation_id) DO UPDATE SET looks=excluded.looks").run(id, looks ? 1 : 0); },
     /** A new request. True when a rule will decide about it, so the owner need not be asked now. */
     take(row: OpRow): boolean {
       const r = row.status === "pending" && !used(row.id) ? covering(row) : undefined;
@@ -239,15 +221,15 @@ export function createRules(d: RulesDeps) {
     /** For the owner's devices only. */
     about: (id: number): { id: number; state: UseRow["state"]; note: string | null } | undefined => { const u = used(id); return u ? { id: u.rule_id, state: u.state, note: u.note } : undefined; },
     suggestions,
-    list: () => all().map((r) => ({ ...r, fields: JSON.parse(r.fields) as string[], ...state(r),
+    list: () => all().map((r) => ({ ...r, ...state(r),
       uses: uses(r.id).map((u) => ({ operation: u.operation_id, state: u.state, at: u.at, note: u.note })) })),
     /** Only from a suggestion that still stands and is exactly what the owner confirmed. */
     create(want: Partial<Record<keyof NewRule, unknown>>, phone: string): number | undefined {
       const s = suggestions().find((x) => x.key === want.key), days = want.days as number;
       if (!s || !(RULE_DAYS as readonly number[]).includes(days)) return undefined;
-      if ((["session", "op", "instance", "resource", "app", "fields"] as const).some((k) => JSON.stringify(s[k]) !== JSON.stringify(want[k]))) return undefined;
-      return (d.db.query("INSERT INTO rules (session, op, instance, resource, app, fields, created_at, expires_at, phone) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id")
-        .get(s.session, s.op, s.instance, s.resource, s.app, JSON.stringify(s.fields), now(), now() + days * DAY, phone) as { id: number }).id;
+      if ((["session", "op", "instance", "resource", "app"] as const).some((k) => s[k] !== want[k])) return undefined;
+      return (d.db.query("INSERT INTO rules (session, op, instance, resource, app, created_at, expires_at, phone) VALUES (?,?,?,?,?,?,?,?) RETURNING id")
+        .get(s.session, s.op, s.instance, s.resource, s.app, now(), now() + days * DAY, phone) as { id: number }).id;
     },
     revoke: (id: number): boolean => d.db.query("UPDATE rules SET revoked_at=? WHERE id=? AND revoked_at IS NULL").run(now(), id).changes > 0,
     /** Not now: five more approvals before it is offered again. */

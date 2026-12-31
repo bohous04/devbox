@@ -80,7 +80,19 @@ out itself: what runs now, whether the change touches a database, and whether pu
 deployment when another version runs by the time of the approval. For applications from
 `orca-project allow NAME return INSTANCE/UUID` devd then watches the public address for 15 minutes and deploys the previous
 version once when it stops answering (`devd/src/deployWatch.ts`), but only when every changed file is plainly static, because
-devd cannot rule out that code touches a database. Turn off automatic
+devd cannot rule out that code touches a database.
+
+One approval covers the deployment and the merge (`devd/src/deployMerge.ts`; `--no-merge` leaves it out). After a watch that ended well
+devd moves the repository's default branch forward to the approved commit, with its own `gh` login, and only when the branch is still
+where the owner saw it. There is never a merge commit. A deployment that failed or was returned is not merged; when only the merge
+fails, the approved version runs, the branch stays, the owner is told and the agent has to ask with a new version. It is not offered
+while Coolify deploys by itself after a push, because the merge would start another deployment. Other applications built from the
+same branch are not looked at: turn automatic deployment off for them too.
+
+Several requests can be approved at once from the owner's phone (`devd/src/approveTogether.ts`); each runs and ends on its own. Rules
+(`devd/src/rules.ts`) can approve restarts only, never a deployment or a merge.
+
+Turn off automatic
 deployment in Coolify for such an application, otherwise a push skips all of this.
 
 `coolify-logs` is the exception: it reads the output or the last deployment of the applications from
