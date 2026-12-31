@@ -360,9 +360,11 @@ export function openDb(path: string): Database {
   // Rules made from the owner's own approvals (rules.ts) and what they were used for.
   db.run(`CREATE TABLE IF NOT EXISTS rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, op TEXT NOT NULL, instance TEXT NOT NULL, resource TEXT NOT NULL, app TEXT NOT NULL,
-    fields TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER)`);
+    fields TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, phone TEXT NOT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS rule_uses (
     operation_id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL, due INTEGER NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, note TEXT)`);
+  // What devd found out for rules about an operation; kept out of its params, which the agent can read.
+  db.run("CREATE TABLE IF NOT EXISTS rule_facts (operation_id INTEGER PRIMARY KEY, looks INTEGER, build TEXT)");
   // Approvals before this moment do not count towards a suggestion; the key is a suggestion or a whole project.
   db.run("CREATE TABLE IF NOT EXISTS rule_since (key TEXT PRIMARY KEY, at INTEGER NOT NULL)");
   db.run(`CREATE TABLE IF NOT EXISTS assistant_devices (

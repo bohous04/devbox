@@ -225,3 +225,16 @@ test("queued deployment ID survives permission, transport, malformed and commit-
     expect(posts).toBe(1);
   }
 });
+
+test("begin is called once, right before the first change, and stops it by throwing", async () => {
+  const params = { project: "shop", commit: sha, previousCommit: "HEAD" }, methods = (f: ReturnType<typeof fixture>) => f.requests.map((r) => r.method);
+  const f = fixture(), at: string[][] = [];
+  await createOperationExec(f)("deploy", params, () => { at.push(methods(f)); });
+  expect(at).toEqual([["GET"]]);
+  expect(methods(f).filter((m) => m !== "GET")).toEqual(["PATCH", "POST"]);
+  for (const p of [params, { project: "shop" }]) {
+    const g = fixture();
+    await expect(createOperationExec(g)("deploy", p, () => { throw new Error("no"); })).rejects.toThrow();
+    expect(methods(g)).toEqual(["GET"]);
+  }
+});

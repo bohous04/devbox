@@ -19,7 +19,9 @@ export interface NotifyExtra {
   sound?: boolean; session?: NotifySession; important?: boolean; target?: NotifyTarget; blocked?: boolean;
   /** Only the owner can act on it (an exhausted account, a refused bridge): sent even when the session is muted or shared. */
   needsOwner?: boolean;
-  /** Only for information: no sound, and only on the phone, not on the Mac where agents run. */
+  /** Only on the phone, not on the Mac where agents run. */
+  phoneOnly?: boolean;
+  /** The same, and only for information: no sound. */
   quiet?: boolean;
 }
 export type NotifyFn = (title: string, message: string, extra?: NotifyExtra) => void;

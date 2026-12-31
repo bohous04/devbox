@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -589,21 +590,22 @@ test("proof: rights taken away while the request waited hold for its approval", 
 });
 
 test("rules: only the owner's phone sees and makes them, and an agent cannot tell that one decided", async () => {
-  const s = { quiet: [] as string[], loud: [] as string[] }, PHONE = "100.100.1.1", MAC = "100.100.1.2";
+  const s = { quiet: [] as string[], loud: [] as string[], phoneOnly: [] as string[], looks: true, last: () => {} }, PHONE = "100.100.1.1", MAC = "100.100.1.2";
   const root = mkdtempSync("/tmp/orca-rules-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const { createPictureStore } = await import("../src/deployProof"), { createDeployWatch } = await import("../src/deployWatch");
   const db = fakeDeps({}).db;
+  const vault = { locked: false, isLocked: () => vault.locked, unlock() {}, lock() {}, secrets: () => ({}) as never, update() {}, verify: (p: string) => p === "right phrase" };
   const h: Awaited<ReturnType<typeof harness>> = await harness({
-    db, pictures: createPictureStore(root), macAddresses: { ok: true, addrs: [MAC] }, ruleDelay: () => 0, ruleHour: () => 12, probePauseMs: 1, probeAddress: async () => true,
+    db, vault, pictures: createPictureStore(root), macAddresses: { ok: true, addrs: [MAC] }, ruleDelay: () => 0, ruleHour: () => 12, probePauseMs: 1, probeAddress: async () => true,
     deployWatch: createDeployWatch({ db, instances: () => ({}), allowed: () => true, probe: async () => true, redeploy: async () => "x", notify: () => {} }),
-    notify: (title, _m, x) => { (x?.quiet ? s.quiet : s.loud).push(title); },
+    notify: (title, _m, x) => { (x?.quiet ? s.quiet : x?.phoneOnly ? s.phoneOnly : s.loud).push(title); },
     prepareDeployment: async (p) => ({ project: p.application!, application: p.application!, instance: p.instance, app: "Shop", commit: p.commit, previousCommit: "HEAD", changes: ["Queue it."] }),
-    inspectDeployment: async (_p, o) => ({ settled: true, newest: "dep0", checks: { running: OLD, relation: "ahead", branches: [], database: "none", address: "https://shop.example.com/", returns: o.returns ? { minutes: 15 } : { no: "not_enabled" } } }),
-    execOperation: async (_, p) => `deploy Shop queued; application=app1; deployment=dep1; commit=${p.commit}.`,
+    inspectDeployment: async (_p, o) => ({ looks: s.looks, settled: true, newest: "dep0", checks: { running: OLD, relation: "ahead", branches: [], database: "none", address: "https://shop.example.com/", returns: o.returns ? { minutes: 15 } : { no: "not_enabled" } } }),
+    execOperation: async (_, p, begin) => { s.last(); begin?.(); return `deploy Shop queued; application=app1; deployment=dep1; commit=${p.commit}.`; },
   });
   h.save({ alpha: { servers: [], apps: ["acme/app1"], returns: ["acme/app1"] } });
-  const call = (addr: string) => async (method: string, path: string, body?: unknown) => {
-    const r = await h.app.request(path, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }, { from: addr }), t = await r.text();
+  const call = (addr: string) => async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const r = await h.app.request(path, { method, headers: { "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }, { from: addr }), t = await r.text();
     let json: any = t; try { json = JSON.parse(t); } catch {}
     return { status: r.status, json };
   };
@@ -615,12 +617,29 @@ test("rules: only the owner's phone sees and makes them, and an agent cannot tel
   for (let i = 0; i < 5; i++) { const { id } = await ask(); expect((await phone("POST", `/api/operations/${id}/approve`)).json.status).toBe("executed"); db.run("UPDATE deploy_watches SET state='healthy'"); }
   const { suggestions } = (await phone("GET", "/api/rules")).json;
   expect(suggestions.length).toBe(1);
-  const key = suggestions[0].key;
+  const key = suggestions[0].key, { count: _, first: __, ...about } = suggestions[0], want = { ...about, days: 30 };
+  // A key pair as the phone makes it; the vault's passphrase connects it, without any assistant configured.
+  const pair = () => { const k = generateKeyPairSync("ec", { namedCurve: "P-256" }), j = k.publicKey.export({ format: "jwk" }); return { k: k.privateKey, raw: Buffer.concat([Buffer.from(j.x!, "base64url"), Buffer.from(j.y!, "base64url")]).toString("base64") }; };
+  const chat = pair(), face = pair();
+  let device = "nobody", t = Date.now();
+  const signed = (body: object, o: { by?: "chat" | "confirm"; over?: object } = {}) => {
+    const by = o.by ?? "confirm", at = String(++t), m = ["hub1", by, "POST", "/api/rules", at, createHash("sha256").update(JSON.stringify(o.over ?? body)).digest("hex")].join("\n");
+    return phone("POST", "/api/rules", body, { "x-hub-device": device, "x-hub-time": at, "x-hub-signature": sign("sha256", Buffer.from(m), { key: (by === "chat" ? chat : face).k, dsaEncoding: "ieee-p1363" }).toString("base64") });
+  };
+  expect((await signed(want)).status).toBe(401); // no phone is connected
+  device = (await phone("POST", "/api/assistant/devices", { name: "iPhone", chatKey: chat.raw, confirmKey: face.raw, passphrase: "right phrase" })).json.id;
   // Orca projects, containers, the host itself and agents of Mac sessions, for every route of rules.
   for (const who of [h.alpha, h.container, h.owner, mac]) for (const [m, p, b] of [["GET", "/api/rules"], ["POST", "/api/rules", { key, days: 30 }], ["POST", `/api/rules/suggestions/${key}/dismiss`, {}], ["POST", "/api/rules/1/revoke", {}]] as const) expect((await who(m, p, b)).status).toBe(403);
-  expect((await phone("POST", "/api/rules", { key: "x", days: 30 })).status).toBe(409);
+  // An address is not enough, nor the key without Face ID, nor a signature over something else.
+  expect((await phone("POST", "/api/rules", want)).status).toBe(401);
+  expect((await signed(want, { by: "chat" })).status).toBe(401);
+  expect((await signed(want, { over: { ...want, days: 7 } })).status).toBe(401);
+  for (const x of [{ key: "x" }, { days: 31 }, { resource: "app2" }]) expect((await signed({ ...want, ...x })).status).toBe(409);
+  expect((await phone("GET", "/api/rules")).json.rules).toEqual([]);
   await Bun.sleep(2);
-  expect((await phone("POST", "/api/rules", { key, days: 30 })).json).toEqual({ id: 1 });
+  expect((await signed(want)).json).toEqual({ id: 1 });
+  expect(s.phoneOnly).toEqual(["A rule was made"]);
+  expect((await phone("GET", "/api/rules")).json.rules[0]).toMatchObject({ phone: "iPhone", state: "active" });
   s.loud = [];
   const op = await ask();
   expect(op.status).toBe("pending");
@@ -635,8 +654,27 @@ test("rules: only the owner's phone sees and makes them, and an agent cannot tel
   expect(new Set(events.filter((e) => e.type === "operation_approved").map((e) => Object.keys(typeof e.data === "string" ? JSON.parse(e.data) : e.data).join())).size).toBe(1);
   expect((await mac("GET", "/api/operations")).json.some((r: object) => "rule" in r)).toBe(false);
   expect((await phone("GET", `/api/operations/${op.id}`)).json.rule).toMatchObject({ id: 1, state: "used" });
-  // One tap, and the next one rings again.
+  // The last look is right before Coolify is asked: a locked vault or a revoked rule there leaves it to the owner, and the agent
+  // sees a request that was pending all the time. Nothing stays approved to run later.
   db.run("UPDATE deploy_watches SET state='healthy'");
+  const pending = async (last: () => void) => {
+    let seen: any;
+    s.loud = []; s.last = () => { seen = h.alpha("GET", `/api/operations/${db.query("SELECT MAX(id) id FROM operations").get() ? (db.query("SELECT MAX(id) id FROM operations").get() as { id: number }).id : 0}`); last(); };
+    const { id } = await ask();
+    await until(() => s.loud.length > 0);
+    s.last = () => {}; vault.locked = false; await Bun.sleep(50);
+    expect((await seen).json.status).toBe("pending");
+    expect((await h.alpha("GET", `/api/operations/${id}`)).json).toMatchObject({ status: "pending", error: null, error_details: null, decided_at: null });
+    expect([h.deps.deployWatch!.get(id), s.loud]).toEqual([undefined, ["Deployment awaiting approval (orca-alpha)"]]);
+    return id;
+  };
+  await pending(() => { vault.locked = true; });
+  await pending(() => { db.run("UPDATE rules SET expires_at=1"); });
+  db.run(`UPDATE rules SET expires_at=${Date.now() + 86_400_000}`);
+  // More than looks: the owner's, at once.
+  s.looks = false; s.loud = []; await ask(); expect(s.loud).toEqual(["Deployment awaiting approval (orca-alpha)"]); s.looks = true;
+  // One tap, and the next one rings again.
+  s.loud = [];
   expect((await phone("POST", "/api/rules/1/revoke")).status).toBe(204);
   await ask();
   expect(s.loud).toEqual(["Deployment awaiting approval (orca-alpha)"]);

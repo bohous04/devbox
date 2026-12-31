@@ -102,7 +102,7 @@ export async function prepareCoolifyDeployment(d: OperationExecDeps, input: Reco
 
 export function createOperationExec(d: OperationExecDeps) {
   const inFlight = new Map<string, Promise<unknown>>();
-  async function runOperation(op: string, input: Record<string, string>): Promise<string> {
+  async function runOperation(op: string, input: Record<string, string>, begin: () => void): Promise<string> {
     let stage: OperationStage = "target_validation", deploymentId: string | undefined;
     try {
       if (op !== "deploy" && op !== "restart-app") throw failure("operation_unsupported", "configuration", `operation ${op} has no implementation`);
@@ -119,7 +119,7 @@ export function createOperationExec(d: OperationExecDeps) {
           if (app.commit !== params.previousCommit) throw failure("deployment_plan_stale", "decision", "The commit configuration changed since approval; prepare a new deploy plan.");
           // /deploy has no commit parameter. Persist the approved pin before queueing; do not
           // restore it silently: the approved plan explicitly records persistent pinning.
-          stage = "commit_pin";
+          stage = "commit_pin"; begin();
           await coolifyJson(t.inst, `/applications/${encodeURIComponent(t.application)}`, d.fetch, {
             method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ git_commit_sha: commit }),
           });
@@ -127,7 +127,7 @@ export function createOperationExec(d: OperationExecDeps) {
           if ((await readApplication(d, t)).commit.toLowerCase() !== commit) throw failure("commit_pin_unverified", "connection", "Coolify did not confirm pinning the approved commit; the deploy was not started.");
         }
       }
-      stage = "queue";
+      stage = "queue"; begin();
       const value = await coolifyJson(t.inst, op === "deploy" ? "/deploy" : `/applications/${encodeURIComponent(t.application)}/restart`, d.fetch, {
         method: "POST", headers: { "content-type": "application/json" }, ...(op === "deploy" ? { body: JSON.stringify({ uuid: t.application }) } : {}),
       });
@@ -145,12 +145,13 @@ export function createOperationExec(d: OperationExecDeps) {
       return `${op === "deploy" ? "deploy" : "restart"} ${t.project} queued; application=${t.application}; deployment=${deployment}${params.commit ? `; commit=${params.commit.toLowerCase()}` : ""}. Verify completion and application health by the deployment ID.`;
     } catch (error) { throw atStage(error, stage, deploymentId); }
   }
-  return function execOperation(op: string, input: Record<string, string>): Promise<string> {
+  /** `begin` is called once, right before the first change; when it throws, nothing is changed. */
+  return function execOperation(op: string, input: Record<string, string>, begin?: () => void): Promise<string> {
     if (op !== "deploy" && op !== "restart-app") return Promise.reject(atStage(failure("operation_unsupported", "configuration", `operation ${op} has no implementation`), "target_validation"));
     let key: string;
     try { const t = target(d, trimmed(input)); key = `${t.inst.url}:${t.application}`; }
     catch (error) { return Promise.reject(atStage(error, "target_validation")); }
-    const pending = (inFlight.get(key) ?? Promise.resolve()).catch(() => {}).then(() => runOperation(op, input));
+    const pending = (inFlight.get(key) ?? Promise.resolve()).catch(() => {}).then(() => { let begun = false; return runOperation(op, input, () => { if (!begun) begin?.(); begun = true; }); });
     inFlight.set(key, pending);
     void pending.finally(() => { if (inFlight.get(key) === pending) inFlight.delete(key); }).catch(() => {});
     return pending;

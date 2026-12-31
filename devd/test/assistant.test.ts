@@ -223,7 +223,7 @@ test("texts are gone 30 days after the decision, also when nobody asks", async (
   const put = (status: string, days: number) => Number(h.deps.db.query("INSERT INTO handoffs (ts, session_id, kind, target, title, text, digest, status, decided_at) VALUES (1,'orca-helper','task','web','t','x','d',?,?)").run(status, Date.now() - days * 86_400_000).lastInsertRowid);
   const old = put("delivered", 31), unknown = put("unknown", 31), fresh = put("delivered", 29);
   const { Hono } = await import("hono"), { registerAssistant } = await import("../src/assistant");
-  registerAssistant(new Hono(), { db: h.deps.db, config: { project: "helper", chat: "x" }, project: () => undefined, run: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }), notify: () => {}, approvalGate: () => null, sweepMs: 5 });
+  registerAssistant(new Hono(), { db: h.deps.db, config: { project: "helper", chat: "x" }, project: () => undefined, run: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }), notify: () => {}, signed: async () => new Response(null, { status: 401 }), sweepMs: 5 });
   await Bun.sleep(30);
   expect(row(old)).toEqual({ status: "delivered", title: "", text: null, digest: "" });
   expect(row(unknown)).toEqual({ status: "unknown", title: "", text: null, digest: "" });

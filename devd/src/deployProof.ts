@@ -7,6 +7,7 @@ import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 import { join } from "node:path";
 import { CoolifyError, coolifyJson, rowsOf, type CoolifyInstance } from "./coolify";
+import type { Build } from "./rules";
 
 type Row = Record<string, any>;
 type Fetch = (req: Request) => Promise<Response>;
@@ -187,6 +188,29 @@ export function databaseChange(files: unknown): Pick<Checks, "database" | "datab
   return { database: unknown ? "unknown" : "none" };
 }
 
+const PICTURE_PATH = /\.(png|jpe?g|gif|webp|avif|ico)$/i, PLAIN_PATH = /^[\w./ -]+$/;
+const CSS_RULES = /^(media|supports|container|layer|font-face|page|(-webkit-)?keyframes)$/i;
+/** A picture from the same site. Everything else in `url()` could lead elsewhere. */
+const CSS_URL = /url\(\s*(["']?)(?!\/\/)[\w./-]+\.(png|jpe?g|gif|webp|avif)\1\s*\)/gi;
+/** Text that could bring anything from outside, run something, or hide such a thing from this check. An address needs `//` or
+ *  its scheme, an escape a backslash, and browsers drop tabs inside an address. */
+const CSS_FOREIGN = /\\|\/\/|https?:|url\(|src\(|expression\(|javascript|data:|composes|</i;
+/** Whether the change only alters how pages look: style sheets without anything from outside and pictures of the site. Decided from
+ *  the difference itself and only by what is known to be harmless; a rule approves without anybody looking (rules.ts). */
+export function looksOnly(files: unknown): boolean {
+  return Array.isArray(files) && files.length > 0 && files.length < 300 && files.every((f) => {
+    if (!isRow(f) || typeof f.filename !== "string" || !PLAIN_PATH.test(f.filename) || TEMPLATE_PATH.test(f.filename) || !["added", "modified"].includes(f.status)) return false;
+    // A picture has no text. One that has some is something else, for example a link to a file of the server.
+    if (PICTURE_PATH.test(f.filename)) return !f.patch && f.changes === 0;
+    if (!/\.css$/i.test(f.filename) || typeof f.patch !== "string" || !f.patch) return false;
+    const added = f.patch.split("\n").filter((l) => l.startsWith("+")).map((l) => l.slice(1)), text = added.join("\n");
+    // A file of one line can also be a link to another file, which looks the same here.
+    if (/^@@ \S+ \+1 @@/m.test(f.patch)) return false;
+    return !CSS_FOREIGN.test(text.replace(CSS_URL, "")) && !TEMPLATE_CODE.test(text) && !added.some((l) => /\S.*\t/.test(l)) && !/[^\P{C}\n\t]/u.test(text)
+      && [...text.matchAll(/@([\w-]*)/g)].every(([, name]) => CSS_RULES.test(name!));
+  });
+}
+
 const PRIVATE = new BlockList();
 for (const [net, bits] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 3]] as const) PRIVATE.addSubnet(net, bits, "ipv4");
 const PUBLIC6 = new BlockList(); PUBLIC6.addSubnet("2000::", 3, "ipv6");
@@ -265,6 +289,16 @@ export async function sameCode(d: Pick<ChecksDeps, "instances" | "fetch">, p: { 
   // An image or a Dockerfile kept in Coolify can change without any commit.
   return !!app?.git_repository && app.build_pack !== "dockerimage" && !app.dockerfile && SHA.test(pin) && !history.some(inProgress) && history.find((x) => x.status === "finished")?.commit?.toLowerCase() === pin;
 }
+/** How the build that a restart started ended, read from what the restart returned. */
+export async function buildOf(d: Pick<ChecksDeps, "instances" | "fetch">, p: { instance: string; result: string | null }): Promise<Build> {
+  const inst = Object.hasOwn(d.instances(), p.instance) ? d.instances()[p.instance] : undefined, id = /; deployment_uuid=([A-Za-z0-9_-]+)/.exec(p.result ?? "")?.[1];
+  if (!inst) throw bad("this Coolify instance is not in devd's configuration");
+  if (!id) return "unknown";
+  let status: string;
+  try { status = String((await coolifyJson(inst, `/deployments/${encodeURIComponent(id)}`, d.fetch) as Row | null)?.status ?? ""); }
+  catch (e) { if (e instanceof CoolifyError && / 404\.$/.test(e.message)) return "unknown"; throw e; }
+  return status === "finished" ? "finished" : status === "queued" || status === "in_progress" ? "running" : status ? "failed" : "unknown";
+}
 export const inProgress = (d: Deployment): boolean => d.status === "queued" || d.status === "in_progress";
 
 export interface ChecksDeps {
@@ -274,7 +308,7 @@ export interface ChecksDeps {
   github: (path: string) => Promise<unknown>;
 }
 /** Facts for the owner. `settled` is false while a deployment is in progress: then nobody can say what runs. */
-export async function inspectDeployment(d: ChecksDeps, p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }): Promise<{ checks: Checks; settled: boolean; newest?: string }> {
+export async function inspectDeployment(d: ChecksDeps, p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }): Promise<{ checks: Checks; settled: boolean; newest?: string; looks: boolean }> {
   const inst = Object.hasOwn(d.instances(), p.instance) ? d.instances()[p.instance] : undefined;
   if (!inst) throw bad("this Coolify instance is not in devd's configuration");
   const app = await coolifyJson(inst, `/applications/${encodeURIComponent(p.application)}`, d.fetch) as Row;
@@ -293,7 +327,7 @@ export async function inspectDeployment(d: ChecksDeps, p: { instance: string; ap
   const no: NoReturn | undefined = !o.returns ? "not_enabled" : o.sql ? "sql" : o.claimed ? "database_claimed" : !running ? "no_previous" : status === "identical" ? "same_version" : db.database === "found" ? "database"
     : status === "behind" || status === "diverged" ? "not_newer" : db.database === "unknown" ? "database_unknown" : !address ? "no_address" : undefined;
   return {
-    settled: !history.some(inProgress), ...(known && history[0] ? { newest: history[0].id } : {}),
+    looks: status === "ahead" && looksOnly((diff as Row).files), settled: !history.some(inProgress), ...(known && history[0] ? { newest: history[0].id } : {}),
     checks: {
       ...(running ? { running } : {}), relation: status,
       ...(isRow(diff) ? { commits: count(diff.ahead_by), lost: count(diff.behind_by), files: Array.isArray(diff.files) ? diff.files.length : undefined } : {}),

@@ -483,7 +483,7 @@ export function createCoolifyRequests(d: CoolifyRequestsDeps) {
     return { row: getOperation(d.db, id)!, created: true };
   }
 
-  async function run(row: OpRow): Promise<string> {
+  async function run(row: OpRow, begin?: () => void): Promise<string> {
     const w = waiting.get(row.id);
     waiting.delete(row.id);
     if (!w) throw fail("coolify_request_lost", "decision", RESTARTED);
@@ -496,6 +496,7 @@ export function createCoolifyRequests(d: CoolifyRequestsDeps) {
       revealed.set(row.id, { session: w.session, instance: w.instance, reveal: plan.reveal, until });
       return `Approved. The project can read the values once until ${new Date(until).toISOString()}.`;
     }
+    begin?.();
     let answer: unknown;
     for (const [i, step] of plan.steps.entries()) {
       try { answer = await call(inst, step.path, doFetch, step.method, step.body); }
@@ -512,8 +513,10 @@ export function createCoolifyRequests(d: CoolifyRequestsDeps) {
     return `Done${ids.length ? `; ${ids.join("; ")}` : ""}.${["start", "restart", "deploy", "stop", "delete"].includes(w.action) ? " Coolify works on it in the background; check the result." : ""}`;
   }
   /** One at a time, so that no other request changes the resource between the check and the change. */
-  function execute(row: OpRow): Promise<string> {
-    const next = chain.catch(() => {}).then(() => run(row));
+  function execute(row: OpRow, begin?: () => void): Promise<string> {
+    // With `begin`, called right before the first change, whatever fails before it leaves the request waiting as it was.
+    const w = waiting.get(row.id); let begun = !begin;
+    const next = chain.catch(() => {}).then(() => run(row, begin && (() => { begin(); begun = true; }))).catch((e) => { if (!begun && w) waiting.set(row.id, w); throw e; });
     chain = next.catch(() => {});
     return next;
   }

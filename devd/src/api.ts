@@ -1,7 +1,7 @@
 import type { AgentUpkeepResult, AgentUpkeepStatus, UpkeepProvider } from "../../shared/agentUpkeep";
 import { createCodexResetReader } from "./codexResets";
 import { buildWeeklyUsage, weeklyUsageRange } from "./weeklyUsage";
-import { createRules, RULE_LIMITS } from "./rules";
+import { createRules, RULE_LIMITS, type Build } from "./rules";
 import { deploymentMoved, deploymentOf, safeOperationError, sentDeployment } from "./operationExec";
 import { RemoteRestoreError } from "../../infra/codex-remote/restoreSession";
 import { Hono, type Context } from "hono";
@@ -23,6 +23,7 @@ import { addGrant, grantAccess, reloadCatalog } from "./prodDb";
 import { createDbOnboarding, type OnboardingHost } from "./dbOnboarding";
 import { applicationLogs, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
 import { registerAssistant, type AssistantConfig } from "./assistant";
+import { registerPhones } from "./phoneKeys";
 import { createCoolifyRequests, isCoolifyOp, readCoolify } from "./coolifyRequests";
 import { addDatabase, type Engine } from "./prodDb";
 import { getOperation, listOperations, proposeOperation, setOperationStatus, type OpRow } from "./operationStore";
@@ -152,7 +153,7 @@ export function reportPrunedFirstPrompts(d: Parameters<typeof reportFirstPromptF
   }
 }
 
-export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; root: string; tree: () => Promise<TreeProject[]>; listener: ListenerClient; notify: NotifyFn; stats: () => unknown; resources?: () => unknown; cloneQueue: CloneQueue; configRepo: ConfigRepo; dashboardDir?: string; previewHost?: string; backup: { build: () => Promise<string>; restore: (tarPath: string) => Promise<void> }; github?: { owners: () => GithubOwner[] | Promise<GithubOwner[]>; repos: (owner: string) => GithubRepo[] | Promise<GithubRepo[]>; sharedRepos?: () => GithubRepo[] | Promise<GithubRepo[]> }; gitea?: GiteaApi; opToken?: string; vault?: Vault; gitProxy?: Hono; prodCatalogPath?: string; prodAccessPath?: string; sshKeyTitles?: () => Promise<string[]>; coolifyInstances?: () => Record<string, CoolifyInstance>; execOperation?: (op: string, params: Record<string, string>) => Promise<string>; dbTargets?: DbTargets; dbProxyHost?: string; agentEvents?: AgentEventHub; spawnPty?: SpawnPty; macPty?: (sessionId: string) => SpawnPty; scheduler?: { fireNow: (id: string) => Promise<boolean> }; prodCatalog?: Catalog; prodDbAccess?: Record<string, Access>; readProdSecret?: (opItem: string) => string | Promise<string>; execProdWrite?: (opts: { entry: DbEntry; server: ServerRef; sql: string; preview: boolean; scope?: WriteScope }) => Promise<{ rows: number; note: string }>; tmuxProbe?: (containers: string[], now?: number) => Promise<Record<string, TmuxSession[]>>; onConfigWritten?: () => void;
+export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; root: string; tree: () => Promise<TreeProject[]>; listener: ListenerClient; notify: NotifyFn; stats: () => unknown; resources?: () => unknown; cloneQueue: CloneQueue; configRepo: ConfigRepo; dashboardDir?: string; previewHost?: string; backup: { build: () => Promise<string>; restore: (tarPath: string) => Promise<void> }; github?: { owners: () => GithubOwner[] | Promise<GithubOwner[]>; repos: (owner: string) => GithubRepo[] | Promise<GithubRepo[]>; sharedRepos?: () => GithubRepo[] | Promise<GithubRepo[]> }; gitea?: GiteaApi; opToken?: string; vault?: Vault; gitProxy?: Hono; prodCatalogPath?: string; prodAccessPath?: string; sshKeyTitles?: () => Promise<string[]>; coolifyInstances?: () => Record<string, CoolifyInstance>; execOperation?: (op: string, params: Record<string, string>, begin?: () => void) => Promise<string>; dbTargets?: DbTargets; dbProxyHost?: string; agentEvents?: AgentEventHub; spawnPty?: SpawnPty; macPty?: (sessionId: string) => SpawnPty; scheduler?: { fireNow: (id: string) => Promise<boolean> }; prodCatalog?: Catalog; prodDbAccess?: Record<string, Access>; readProdSecret?: (opItem: string) => string | Promise<string>; execProdWrite?: (opts: { entry: DbEntry; server: ServerRef; sql: string; preview: boolean; scope?: WriteScope }) => Promise<{ rows: number; note: string }>; tmuxProbe?: (containers: string[], now?: number) => Promise<Record<string, TmuxSession[]>>; onConfigWritten?: () => void;
   liveActivities?: LiveActivities;
   /** Sessions on the owner's Mac (macHost.ts); absent = Mac sessions are not set up here. */
   mac?: MacHost;
@@ -183,7 +184,7 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   coolifyFetch?: (req: Request) => Promise<Response>;
   /** Proof of a deployment (deployProof.ts) and the watch after it (deployWatch.ts), only for Orca projects. */
   pictures?: PictureStore;
-  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }) => Promise<{ checks: Checks; settled: boolean; newest?: string }>;
+  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }) => Promise<{ checks: Checks; settled: boolean; newest?: string; looks?: boolean }>;
   deployWatch?: DeployWatch;
   probeAddress?: (address: string) => Promise<boolean>;
   probePauseMs?: number;
@@ -191,6 +192,8 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   sameCode?: (p: { instance: string; application: string }) => Promise<boolean>;
   ruleDelay?: () => number;
   ruleHour?: () => number;
+  /** How the build that a restart started ended. Without it the application counts as busy after a restart. */
+  buildOf?: (p: { instance: string; result: string | null }) => Promise<Build>;
   /** The owner's assistant in Orca (assistant.ts); undefined = its routes do not exist. */
   assistant?: AssistantConfig & { run: Parameters<typeof registerAssistant>[1]["run"] };
   prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
@@ -561,8 +564,9 @@ export function createApp(d: ApiDeps): Hono {
   /** The owner's phone and other devices, but not the Mac: agents of Mac sessions call from its address. */
   const ownersDevice = (c: Context): boolean => orcaCaller(c) === null && isTailnet(d.remoteAddr?.(c)) && macAddrs.ok && !isMacAddress(d.remoteAddr?.(c), macAddrs.addrs);
   const withWatch = (c: Context, row: OpRow) => {
-    const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined, rule = ownersDevice(c) ? rules.about(row.id) : undefined;
-    return { ...row, ...(watch ? { watch } : {}), ...(rule ? { rule } : {}) };
+    const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined, about = rules.about(row.id), rule = ownersDevice(c) ? about : undefined;
+    // Until its first change a rule can still hand it back, and then it was pending all the time.
+    return { ...row, ...(about?.state === "waiting" && row.status === "running" ? { status: "pending" as const } : {}), ...(watch ? { watch } : {}), ...(rule ? { rule } : {}) };
   };
   const askOwner = (row: OpRow) => {
     const p = JSON.parse(row.params) as Record<string, string>, target = { target: { kind: "operations" as const, id: String(row.id) }, blocked: true };
@@ -589,9 +593,10 @@ export function createApp(d: ApiDeps): Hono {
     });
     if (earlier) {
       if (JSON.parse(earlier.params).intent !== intent) return c.json({ error: "Idempotency key belongs to a different operation scope.", code: "idempotency_conflict" }, 409);
-      return c.json(earlier);
+      return c.json(withWatch(c, earlier));
     }
     const orca = orcaProject(c);
+    let looksOnly = false;
     if (orcaCaller(c) !== null && (body.op !== "deploy" || !orca?.apps.includes(`${v.params.instance}/${v.params.application}`))) {
       return c.json({ error: "this project may deploy only its own Coolify applications (instance + application)", code: "application_not_allowed" }, 403);
     }
@@ -608,7 +613,8 @@ export function createApp(d: ApiDeps): Hono {
           if (orcaName !== null && v.params.commit && d.inspectDeployment) {
             const target = `${v.params.instance}/${v.params.application}`, proof = v.params.proof ? JSON.parse(v.params.proof) as Proof : undefined;
             // After an approved SQL the previous code may no longer fit the database.
-            const { checks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, claimed: proof?.database, sql: !!v.params.afterWrite });
+            const { checks, looks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, claimed: proof?.database, sql: !!v.params.afterWrite });
+            looksOnly = looks === true;
             v.params.checks = JSON.stringify(checks);
             v.params.changes = JSON.stringify([...JSON.parse(v.params.changes) as string[], describeChecks(checks)]);
           }
@@ -620,6 +626,7 @@ export function createApp(d: ApiDeps): Hono {
     logEvent(d.db, session, "operation_proposed", { op: body.op, id });
     if (isOrcaSession(session)) {
       const row = getOperation(d.db, id)!;
+      if (body.op === "deploy") rules.saw(id, looksOnly);
       if (!rules.take(row)) askOwner(row);
     } else if (!OPERATIONS[body.op!]!.needsApproval &&
         d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) {
@@ -775,6 +782,8 @@ export function createApp(d: ApiDeps): Hono {
     return c.json({ instances: orcaCaller(c) === null ? names : names.filter((n) => orcaProject(c)?.coolify?.includes(n)) });
   });
   // Coolify for Orca projects (infra/orca/coolify-mcp): reading without secrets, and changes that wait for the owner.
+  // A rule had not changed anything yet when devd stopped, so it can decide again.
+  d.db.query("UPDATE operations SET status='pending' WHERE status='running' AND id IN (SELECT operation_id FROM rule_uses WHERE state='waiting')").run();
   const coolify = createCoolifyRequests({
     db: d.db, instances: () => d.coolifyInstances?.() ?? {}, fetch: d.coolifyFetch,
     allowed: (session, instance) => isOrcaSession(session) && !!d.orcaProject?.(session.replace(/^orca-/, ""))?.coolify?.includes(instance),
@@ -804,7 +813,7 @@ export function createApp(d: ApiDeps): Hono {
         logEvent(d.db, session, "operation_proposed", { op: row.op, id: row.id });
         if (!rules.take(row)) askOwner(row);
       }
-      return c.json(row);
+      return c.json(withWatch(c, row));
     } catch (e) { return coolifyError(c, e); }
   });
   app.post("/api/coolify/requests/:id/secrets", async (c) => {
@@ -872,45 +881,52 @@ export function createApp(d: ApiDeps): Hono {
     for (let i = 0; i < 3 && !answered; i++) { if (i) await Bun.sleep(d.probePauseMs ?? 3000); answered = await d.probeAddress(shown.address); }
     return { operation_id: row.id, project, before: newest ?? null, instance: target.instance, application: target.application, app: params.app ?? target.application, commit_sha: target.commit, previous_sha: returns ? shown.running! : "", address: shown.address, answered };
   };
-  const executeQueuedOperation = async (id: number) => {
-    const row = getOperation(d.db, id); if (!row || row.status !== "approved" || !d.execOperation || d.vault?.isLocked()) return;
+  /** Runs an approved operation. With `begin` a pending one, for a rule (rules.ts): then the answer false means that nothing was
+   *  changed and it is pending again, and no reason is kept, because the agent that asked could read it. */
+  const executeQueuedOperation = async (id: number, begin?: () => void): Promise<boolean> => {
+    const from = begin ? "pending" : "approved", row = getOperation(d.db, id); if (!row || row.status !== from || !d.execOperation || d.vault?.isLocked()) return false;
     const params = JSON.parse(row.params) as Record<string, string>;
     if (params.afterWrite) {
       const write = getProposal(d.db, Number(params.afterWrite));
       if (!write || write.status !== "executed") {
         if (!write || ["failed", "rejected"].includes(write.status)) setOperationStatus(d.db, id, "failed", { error: `Dependent SQL proposal #${params.afterWrite} ${write?.status ?? "is missing"}; deployment was not started.` });
-        return;
+        return false;
       }
     }
-    if (!d.db.query("UPDATE operations SET status='running' WHERE id=? AND status='approved'").run(id).changes) return;
+    if (!d.db.query("UPDATE operations SET status='running' WHERE id=? AND status=?").run(id, from).changes) return false;
+    let begun = !begin;
     try {
       const watch = await readyToDeploy(row, params);
       // The owner allowed the rule because devd would put the previous version back.
-      if (row.op === "deploy" && rules.used(id) && !(watch?.answered && watch.previous_sha)) throw deploymentMoved("The automatic return is not possible now.");
-      if (watch) d.deployWatch!.prepare(watch, watch.answered);
+      if (begin && row.op === "deploy" && !(watch?.answered && watch.previous_sha)) throw deploymentMoved("The automatic return is not possible now.");
+      const prepare = () => { if (watch) d.deployWatch!.prepare(watch, watch.answered); };
+      const start = begin && (() => { begin(); d.db.query("UPDATE operations SET decided_at=? WHERE id=?").run(Date.now(), id); logEvent(d.db, row.session_id, "operation_approved", { id, op: row.op }); begun = true; prepare(); });
+      if (!start) prepare();
       let result: string;
       try {
-        result = isCoolifyOp(row.op) ? await coolify.execute(row) : await d.execOperation(row.op, params);
+        result = isCoolifyOp(row.op) ? await coolify.execute(row, start) : await d.execOperation(row.op, params, start);
         if (watch) d.deployWatch!.settle(id, { deployment: deploymentOf(result) });
       } catch (e) {
-        if (watch) d.deployWatch!.settle(id, sentDeployment(e));
+        if (watch && begun) d.deployWatch!.settle(id, sentDeployment(e));
         throw e;
       }
       setOperationStatus(d.db, id, "executed", { result });
       logEvent(d.db, row.session_id, "operation_executed", { id, op: row.op, afterWrite: params.afterWrite });
     } catch (e) {
+      if (!begun) { d.db.query("UPDATE operations SET status='pending' WHERE id=? AND status='running'").run(id); return false; }
       const detail = safeOperationError(e);
       setOperationStatus(d.db, id, "failed", { error: detail.message, errorDetails: detail });
       logEvent(d.db, row.session_id, "operation_failed", { id, ...detail });
     }
+    return true;
   };
   const rules = createRules({
     db: d.db, watch: (id) => d.deployWatch?.get(id), locked: () => d.vault?.isLocked() ?? false, run: executeQueuedOperation, ask: askOwner, delay: d.ruleDelay, hour: d.ruleHour,
+    build: async (row) => { if (!d.buildOf) throw new Error("devd cannot read builds"); return d.buildOf({ instance: (JSON.parse(row.params) as { instance: string }).instance, result: row.result }); },
     tell: (row) => {
-      logEvent(d.db, row.session_id, "operation_approved", { id: row.id, op: row.op }); // the same as after the owner: containers can read events
       d.notify("Approved by your rule", `#${row.id}: ${(JSON.parse(row.params) as { app?: string }).app ?? row.op} (${row.session_id})`, { target: { kind: "operations", id: String(row.id) }, quiet: true });
     },
-    failed: (row) => d.notify("A rule stopped working", `#${row.id}: ${row.error ?? "failed"} The rule is suspended.`, { target: { kind: "operations", id: String(row.id) } }),
+    failed: (row) => d.notify("A rule stopped working", `#${row.id}: ${row.error ?? "failed"} The rule is suspended.`, { target: { kind: "operations", id: String(row.id) }, phoneOnly: true }),
     ready: async (row) => {
       const p = JSON.parse(row.params) as Record<string, string>;
       if (row.op !== "deploy") return await d.sameCode?.({ instance: p.instance!, application: p.resource! }) ? undefined : "other_code";
@@ -925,9 +941,14 @@ export function createApp(d: ApiDeps): Hono {
   app.get("/api/rules", (c) => ownerGate(c) ?? c.json({ rules: rules.list(), suggestions: rules.suggestions(), limits: RULE_LIMITS }));
   app.post("/api/rules", async (c) => {
     const denied = ownerGate(c) ?? vaultGate(c); if (denied) return denied;
-    const { key, days } = (await c.req.json().catch(() => ({}))) as { key?: unknown; days?: unknown };
-    const id = typeof key === "string" && typeof days === "number" ? rules.create(key, days) : undefined;
-    return id === undefined ? c.json({ error: "this suggestion no longer stands" }, 409) : c.json({ id });
+    // An address is not the owner: only the key behind Face ID makes a rule, over everything that the rule will cover.
+    const s = await signed(c, "confirm_key"); if (s instanceof Response) return s;
+    const id = rules.create(s.body, s.phone);
+    if (id === undefined) return c.json({ error: "this suggestion no longer stands" }, 409);
+    // Not an event: containers can read those.
+    console.log(`rule #${id} made from ${s.phone}: ${s.body.op} of ${s.body.app} (${s.body.instance}/${s.body.resource}) for ${s.body.session}, ${s.body.days} days`);
+    d.notify("A rule was made", `${s.body.app} (${s.body.session}), ${s.body.days} days, from ${s.phone}. If it was not you, revoke it in the Hub.`, { phoneOnly: true, needsOwner: true });
+    return c.json({ id });
   });
   app.post("/api/rules/suggestions/:key/dismiss", (c) => ownerGate(c) ?? (rules.dismiss(c.req.param("key")) ? c.body(null, 204) : c.json({ error: "unknown suggestion" }, 404)));
   app.post("/api/rules/:id/revoke", (c) => ownerGate(c) ?? (rules.revoke(Number(c.req.param("id"))) ? c.body(null, 204) : c.json({ error: "unknown rule" }, 404)));
@@ -1025,11 +1046,9 @@ export function createApp(d: ApiDeps): Hono {
     return c.json({ error: "this network address has no access to SSH approvals" }, 403);
   };
 
-  if (d.assistant) {
-    const vault = d.vault;
-    registerAssistant(app, { db: d.db, config: d.assistant, run: d.assistant.run, project: (name) => d.orcaProject?.(name), notify: d.notify, approvalGate,
-      passphrase: vault?.verify ? (p) => vault.verify!(p) : undefined });
-  }
+  const vault = d.vault;
+  const signed = registerPhones(app, { db: d.db, notify: d.notify, approvalGate, chat: d.assistant?.chat, passphrase: vault?.verify ? (p) => vault.verify!(p) : undefined });
+  if (d.assistant) registerAssistant(app, { db: d.db, config: d.assistant, run: d.assistant.run, project: (name) => d.orcaProject?.(name), notify: d.notify, signed });
 
   const macAddrs = d.macAddresses ?? macAddresses(undefined, undefined);
   /** An agent in a Mac session runs on the Mac, whose tailnet address passes `approvalGate`: without this
