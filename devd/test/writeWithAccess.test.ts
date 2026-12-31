@@ -136,6 +136,21 @@ test("approving a read request never gives write; a write that came meanwhile of
   expect(w.requestId).not.toBe(read.id);
 });
 
+test("a read setup that failed does not hold up a write", async () => {
+  const h = harness();
+  h.host.fail = down;
+  const read = await h.ask();
+  await until(async () => (await h.request(read.id)).state === "awaiting_approval");
+  await h.call("POST", `/api/operations/${(await h.request(read.id)).operationId}/approve`);
+  await until(async () => (await h.request(read.id)).state === "failed");
+  h.host.fail = null;
+  const w = await h.offered((await h.write()).json.id);
+  expect(w.setup).toMatchObject({ access: "dml", retry: false });
+  await h.approve(w);
+  expect((await h.ended(w.id)).status).toBe("executed");
+  expect(h.log).toEqual(["setup read", "setup dml", "verified", `sql ${SQL}`]);
+});
+
 test("an approval counts only for the SQL and the setup that were shown", async () => {
   const h = harness();
   const w = await h.offered((await h.write()).json.id);
