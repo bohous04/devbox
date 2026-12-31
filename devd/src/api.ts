@@ -22,6 +22,7 @@ import { createDbRequest, getDbRequest, listDbRequests, serverReady, setDbReques
 import { addGrant, grantAccess, reloadCatalog } from "./prodDb";
 import { createDbOnboarding, type OnboardingHost } from "./dbOnboarding";
 import { applicationLogs, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
+import { registerAssistant, type AssistantConfig } from "./assistant";
 import { createCoolifyRequests, isCoolifyOp, readCoolify } from "./coolifyRequests";
 import { addDatabase, type Engine } from "./prodDb";
 import { getOperation, listOperations, proposeOperation, setOperationStatus, type OpRow } from "./operationStore";
@@ -190,6 +191,8 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   sameCode?: (p: { instance: string; application: string }) => Promise<boolean>;
   ruleDelay?: () => number;
   ruleHour?: () => number;
+  /** The owner's assistant in Orca (assistant.ts); undefined = its routes do not exist. */
+  assistant?: AssistantConfig & { run: Parameters<typeof registerAssistant>[1]["run"] };
   prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
   /** OpenRouter API key. Deliberately only `hasKey`, not `getKey`: the HTTP layer sees this
    *  object, and whatever can be read from here sooner or later gets returned to someone in a response. */
@@ -1021,6 +1024,12 @@ export function createApp(d: ApiDeps): Hono {
     console.warn(`SSH approval: denied (${c.req.method} ${c.req.path}) — address ${addr ?? "unknown"} is not in the allowlist`);
     return c.json({ error: "this network address has no access to SSH approvals" }, 403);
   };
+
+  if (d.assistant) {
+    const vault = d.vault;
+    registerAssistant(app, { db: d.db, config: d.assistant, run: d.assistant.run, project: (name) => d.orcaProject?.(name), notify: d.notify, approvalGate,
+      passphrase: vault?.verify ? (p) => vault.verify!(p) : undefined });
+  }
 
   const macAddrs = d.macAddresses ?? macAddresses(undefined, undefined);
   /** An agent in a Mac session runs on the Mac, whose tailnet address passes `approvalGate`: without this

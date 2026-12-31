@@ -365,6 +365,11 @@ export function openDb(path: string): Database {
     operation_id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL, due INTEGER NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, note TEXT)`);
   // Approvals before this moment do not count towards a suggestion; the key is a suggestion or a whole project.
   db.run("CREATE TABLE IF NOT EXISTS rule_since (key TEXT PRIMARY KEY, at INTEGER NOT NULL)");
+  db.run(`CREATE TABLE IF NOT EXISTS assistant_devices (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, chat_key TEXT NOT NULL, confirm_key TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+  db.run(`CREATE TABLE IF NOT EXISTS handoffs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT NOT NULL, text TEXT, digest TEXT NOT NULL, status TEXT NOT NULL, decided_at INTEGER, error TEXT)`);
   db.run(`CREATE TABLE IF NOT EXISTS prod_writes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, session_id TEXT,
     db TEXT NOT NULL, sql TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',

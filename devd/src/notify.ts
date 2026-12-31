@@ -28,6 +28,8 @@ const TARGET_PATHS: Record<NotifyTargetKind, string> = {
   schedules: "/cron",
   subscriptions: "/subscriptions",
   vault: "/",
+  // Only the Hub on the phone shows it; the dashboard has no key to read it with.
+  assistant: "/",
 };
 
 /** Builds opts for the phone channel from `notify()` extra. important → EMERGENCY.

@@ -15,6 +15,8 @@ export interface Vault {
   isLocked(): boolean;
   unlock(passphrase: string): void;
   lock(): void;
+  /** Is this the passphrase? Changes nothing, works locked and unlocked. */
+  verify?(passphrase: string): boolean;
   secrets(): Secrets;
   /** Changes the contents and seals it back to disk. Throws VaultLocked when locked. */
   update(mutate: (s: Secrets) => void): void;
@@ -41,6 +43,7 @@ export function createVault(path: string, opts: VaultOptions = {}): Vault {
       // The hook only after successful unpacking — with a wrong phrase nothing may be hydrated.
       opts.onUnlock?.(open);
     },
+    verify(passphrase) { try { openVaultDetailed(readFileSync(path), passphrase); return true; } catch { return false; } },
     lock() { open = null; key = null; salt = null; opts.onLock?.(); },
     secrets() { if (!open) throw new VaultLocked(); return open; },
     update(mutate) {
