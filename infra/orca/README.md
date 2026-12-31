@@ -56,6 +56,29 @@ and each awake worker after changing the others; to take access away, revoke the
 `NAME.repos` any repository is allowed. For big repositories give the project a bigger home, `orca-project create NAME 150`;
 its workers get the same. The list limits workers, not the GitHub login: that one opens whatever the account can.
 
+### Night shift
+
+An area with `/etc/orca-areas/NAME.night` works at night on ideas the owner gave its dispatcher in the evening. The dispatcher
+keeps them as files in `~/dispatcher/night`; `night-shift.ts` on the host hands them over one after another.
+
+- 22:00-2:00 and 5:00-7:00 Prague time, one task at a time per area, at most four a night and 90 minutes each. 2:00-5:00 belongs to
+  backups and updates: at 1:55 the workers stop, and in the morning they go on. Whether the server is free is asked of
+  `night-window` (`infra/night`); without it nothing runs.
+- Nothing starts when the weekly limit is used faster than the week passes, when the five-hour window would be needed in the
+  morning, when the limits are not known, or when somebody works in the area.
+- Until the end of the shift devd refuses every request of the area but reading. SSH access granted earlier for good keeps
+  working, so an area with one should not have a night shift.
+- Merging and pushing to the main branch are only forbidden by the rules. Protect the main branch where a push deploys.
+- In the morning the dispatcher sends the requests whose proofs are ready, and one report goes to the Hub's inbox. An answer to
+  it is the first task of the next night.
+- `orca-project night-stop NAME` ends one night. Deleting `NAME.night` turns it off for good.
+
+Turning it on, once per server: `bun` in `/usr/local/bin`, `night-window` in `/usr/local/sbin`, `/etc/orca-night.env` (mode 600) with
+`HUB_URL` and `HUB_TOKEN` of an inbox source that may send reports (without the file there is no report), and
+`systemctl enable --now orca-night.timer`; install.sh does not enable it. Per area: `touch /etc/orca-areas/NAME.night`, or write
+`private` into it when nothing about its work may reach the Hub, then `orca-project dispatcher NAME`. `bun /usr/local/lib/orca-project/night-shift.ts status`
+shows the last night. Not for an area whose bot asks for things at night.
+
 ## Production access
 
 The only way to devd is a set of unix sockets of the project's own, mounted read-only from

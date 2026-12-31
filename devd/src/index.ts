@@ -17,7 +17,7 @@ import { createDeployWatch } from "./deployWatch";
 import { githubApi } from "./github";
 import { createDbTargets } from "./dbTargets";
 import { startDbProxy, type DbProxyDeps } from "./dbProxy";
-import { createOrcaGate, forgetOtherProjects, isOrcaSession, orcaAgentDir, readOrcaProjects } from "./orcaGate";
+import { createOrcaGate, forgetOtherProjects, isOrcaSession, orcaAgentDir, orcaNight, readOrcaProjects } from "./orcaGate";
 import { parseAssistant } from "./assistant";
 import { createTunnelPool } from "./tunnelPool";
 import { coolifyInstancesFromMcp } from "./coolify";
@@ -1244,6 +1244,7 @@ const apiDeps: ApiDeps = {
   // Fresh on every request, like the other getters over freshCfg().
   sshServers: () => freshCfg().sshServers ?? [],
   assistant: assistantConfig && { ...assistantConfig, run },
+  orcaNight: (name) => orcaNight(orcaRoot, name),
   orcaProject: (name) => { try { return readOrcaProjects(orcaProjectsPath).get(name); } catch { return undefined; } },
   // Path to the catalog, so a new database can be written into it after a request is approved,
   // and to the claims overlay, where it records WHICH project may use it.

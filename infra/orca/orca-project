@@ -13,6 +13,7 @@
 #   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
 #   orca-project share NAME              the project's files in SHARE_DIR (a network share); `up` does it too
 #   orca-project sleep|wake|remove NAME-wN              such a worker; remove refuses unpushed work
+#   orca-project night-stop NAME         ends tonight's shift of NAME, when the owner works after all
 #   orca-project list | check | backup   all projects
 #   orca-project update VERSION SHA256   new Orca image for all projects; rolls back a project that does not come up
 #
@@ -386,8 +387,11 @@ need_worker() { load "$1"; [ -n "$WORKER_OF" ] || die "$1 is not a worker"; }
 sleep_worker() {
   local busy
   need_worker "$1"; if asleep; then echo "$1 sleeps"; return 0; fi
+  # `now`: the night shift ends whatever its agent does. Its files stay.
+  if [ "${2:-}" != now ]; then
   busy=$(timeout 20 docker exec "$N" orca-ide agent list --json </dev/null | jq '[.result.agents[] | select(.state != "done" and .state != "idle")] | length') || die "$1 does not answer, left running"
   [ "$busy" = 0 ] || die "an agent in $1 is still working or waits for an answer"
+  fi
   touch "$B/asleep"; systemctl disable -q --now "orca@$1.service"; echo "$1 sleeps"
 }
 wake() {
@@ -437,6 +441,7 @@ request() {
   case "$cmd" in
     new) detached worker "$area" "$arg" ;;
     list) for p in $(projects); do [[ "$p" =~ ^$area-w[0-9]+$ ]] || continue; load "$p"; printf '%s\t%s\t%s\n' "$p" "$(if asleep; then echo asleep; else echo awake; fi)" "$REPO"; done; echo "status: ok" ;;
+    night-stop) detached night-stop "$area" ;;
     sleep|wake|remove) [[ "$arg" =~ ^$area-w[0-9]+$ ]] || die "not a worker of this project"; detached "$cmd" "$arg" ;;
     *) die "unknown request" ;;
   esac
@@ -458,6 +463,7 @@ dispatcher() {
     set -e
     cat "$LIB/dispatcher.md"
     if [ -e "$AREAS/$1.repos" ]; then printf '\n## Repositories of this area\n\nThe host opens no others. A line that ends in /* means every repository of that owner, also one you have just created,\nexcept those that belong to another area. If a task needs any other, tell the owner.\n\n'; sed 's/^/- /' "$AREAS/$1.repos"; fi
+    if [ -e "$AREAS/$1.night" ]; then echo; cat "$LIB/dispatcher-night.md"; fi
     if [ -e "$AREAS/$1.md" ]; then echo; cat "$AREAS/$1.md"; fi
   )
   docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md state.md' <<< "$rules"
@@ -664,10 +670,11 @@ case "$cmd" in
     fi ;;
   worker) [ $# = 2 ] || die "usage: orca-project worker NAME REPO_URL"; worker "$@" ;;
   worker-setup) worker_setup "$1" ;;
-  sleep) sleep_worker "${1:?}" ;;
+  sleep) sleep_worker "${1:?}" "${2:-}" ;;
+  night-stop) [ $# = 1 ] || die "usage: orca-project night-stop NAME"; load "$1"; [ -e "$AREAS/$1.night" ] || die "$1 has no night shift"; exec flock -w 240 /run/orca-night.lock /usr/local/bin/bun "$LIB/night-shift.ts" stop "$1" ;;
   remove) remove_worker "${1:?}" ;;
   wake|requests|request|dispatcher) "$cmd" "${1:?}" ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;
-  *) sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 1 ;;
+  *) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

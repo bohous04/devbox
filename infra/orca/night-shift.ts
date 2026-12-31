@@ -277,6 +277,7 @@ function server(): World {
     mark: (area, until) => {
       const f = join(GATE, area, "night");
       if (until === null) return rmSync(f, { force: true });
+      if (!existsSync(join(GATE, area))) return; // no gate to production, so nothing to refuse
       writeFileSync(`${f}.new`, String(until)); chmodSync(`${f}.new`, 0o644); renameSync(`${f}.new`, f);
     },
     isPrivate: (area) => readFileSync(join(AREAS, `${area}.night`), "utf8").split(/\s+/).includes("private"),

@@ -3,8 +3,9 @@
 #   worker-docker new REPO_URL      prints its name for: orca-ide orchestration worker-start --on NAME
 #   worker-docker list
 #   worker-docker sleep|wake|remove NAME       remove refuses while something is not pushed
+#   worker-docker night-stop        ends tonight's shift, when the owner works after all
 set -euo pipefail
-[ $# -ge 1 ] || { sed -n '2,5s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,6s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 out=$(printf '%s\n' "$*" | socat -t 300 - UNIX-CONNECT:/run/orca-host/worker.sock)
 sed '/^status: /d' <<< "$out"
 # Without this line the host did not finish or did not answer in time: look at `worker-docker list`.

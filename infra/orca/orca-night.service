@@ -1,0 +1,8 @@
+[Unit]
+Description=Night shift of the Orca areas
+
+[Service]
+Type=oneshot
+# One at a time with `orca-project night-stop`.
+ExecStart=/usr/bin/flock -w 240 /run/orca-night.lock /usr/local/bin/bun /usr/local/lib/orca-project/night-shift.ts tick
+TimeoutStartSec=10min

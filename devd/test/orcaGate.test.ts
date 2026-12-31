@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createApp, type ApiDeps } from "../src/api";
 import { insertSession } from "../src/db";
@@ -678,4 +678,23 @@ test("rules: only the owner's phone sees and makes them, and an agent cannot tel
   expect((await phone("POST", "/api/rules/1/revoke")).status).toBe(204);
   await ask();
   expect(s.loud).toEqual(["Deployment awaiting approval (orca-alpha)"]);
+});
+
+test("night shift: an area only reads until the time in root's file, and a file that makes no sense counts as night", async () => {
+  const { orcaNight } = await import("../src/orcaGate"), root = mkdtempSync("/tmp/orca-night-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "alpha"));
+  const mark = (text: string) => writeFileSync(join(root, "alpha", "night"), text);
+  expect(orcaNight(root, "alpha")).toBe(false);
+  for (const [text, is] of [[String(Date.now() + 60_000), true], [String(Date.now() - 1), false], ["", true], ["soon", true]] as const) { mark(text); expect([text, orcaNight(root, "alpha")]).toEqual([text, is]); }
+  const h = await harness({ orcaNight: (name) => orcaNight(root, name) });
+  const ask = (by = h.alpha) => by("POST", "/api/operations", { op: "deploy", params: { instance: "acme", application: "app1", commit: NEW } });
+  mark(String(Date.now() + 60_000));
+  const no = await ask();
+  expect([no.status, no.json.code]).toEqual([403, "night_shift"]);
+  for (const path of ["/api/ssh-approvals", "/api/prod-db/requests", "/api/coolify/acme/requests"]) expect((await h.alpha("POST", path, {})).json.code).toBe("night_shift");
+  expect((await h.alpha("GET", "/api/health")).status).toBe(200);
+  expect((await ask(h.beta)).json.code).not.toBe("night_shift"); // the other areas work as always
+  expect(h.deps.db.query("SELECT COUNT(*) n FROM operations").get()).toEqual({ n: 0 });
+  mark(String(Date.now() - 1));
+  expect((await ask()).json.code).not.toBe("night_shift");
 });

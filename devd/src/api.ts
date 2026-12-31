@@ -190,6 +190,8 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   probePauseMs?: number;
   /** Whether Coolify would bring up the version that ran last (deployProof.ts). Without it no rule covers a restart. */
   sameCode?: (p: { instance: string; application: string }) => Promise<boolean>;
+  /** Whether a night shift runs in the Orca project; then it may only read. */
+  orcaNight?: (name: string) => boolean;
   ruleDelay?: () => number;
   ruleHour?: () => number;
   /** How the build that a restart started ended. Without it the application counts as busy after a restart. */
@@ -458,7 +460,7 @@ export function createApp(d: ApiDeps): Hono {
   // A shared-inbox file may not take a session's id: `_inbox/<id>` is that session's chat images.
   const isSessionId = (name: string) => getSession(d.db, name) !== null;
   const orcaProject = (c: Context): OrcaProject | undefined => { const name = orcaCaller(c); return name === null ? undefined : d.orcaProject?.(name); };
-  app.use("*", orcaGuard({ db: d.db, project: (name) => d.orcaProject?.(name) }));
+  app.use("*", orcaGuard({ db: d.db, project: (name) => d.orcaProject?.(name), night: d.orcaNight }));
   app.use("*", sharedContainerGuard({ db: d.db, remoteAddr: d.remoteAddr, identity, shared: sharedSessions, approvalAllowExtra: d.sshApprovalAllowExtra }));
   /** The owner's devices (dashboard, phone, Mac app), never a container: the one trust boundary of everything that acts on
    *  the owner's Mac (start, projects, terminal, forced end), since a Mac session runs with the owner's accounts and disk. */
