@@ -50,6 +50,9 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.hosts` | addresses on private networks it and its workers may connect to, `IP:PORT` per line; apply with `orca-project isolate NAME` |
 | `NAME.egress` | for an area that reads private data: the fixed address of a gate container in the network `orca-NAME`. TCP 443 goes to the gate, which passes on the TLS names it knows; everything else out is dropped, and the gate also answers DNS, because Docker would resolve names from the host. You run the gate; without it the area reaches nothing. Create the network with a `--subnet` first; apply with `systemctl restart orca@NAME` |
 | `NAME.mcp` | names of MCP servers for this area and its workers, on top of `MCP_SERVERS` |
+| `NAME.closed` | an empty file for an area that must not reach the rest of your work: it gets no `GH_HOSTS`, `MCP_SERVERS`, `MCP_DIR`, `PLUGINS` or entry in devd's gate, and without `NAME.repos` it opens no repository. Give it a token for its own repository in `NAME.git-credentials` and set `NAME.gitconfig`. Make it before `orca-project create`, which already copies the logins; what an area has got it keeps. `create` also notes it as `CLOSED=1` in `/var/lib/orca-NAME/config`, so the area stays closed when this file is lost; to open it remove both |
+| `NAME.plugins` | the plugins of a closed area, `plugin@marketplace`, instead of `PLUGINS` |
+| `NAME.managed/` | a folder that the area and its workers get read-only as `/opt/orca-area`. Its `settings.json` is a [managed setting](https://code.claude.com/docs/en/managed-settings) of every Claude there, so hooks and limits in it cannot be changed from inside; it does not bind Codex. Noted as `MANAGED=1` in the config: the area does not start when the folder is missing, uid 1000 cannot read a file in it, or `settings.json` is empty or not a JSON object. Claude Code would skip such a file. Apply with `systemctl restart orca@NAME` |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
 and each awake worker after changing the others; to take access away, revoke the token on its server. Without
@@ -195,7 +198,7 @@ of state through Pushover (`/etc/devd/watch.env`).
 Rebuilding with `update` also refreshes the agent CLIs, which come from `devbox:latest`. A project with a
 working agent is skipped.
 
-`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox. Agents
+`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox, except into an area with `NAME.closed`. Agents
 in the project can read those tokens, so leave out servers that control production.
 
 ## Building iOS apps on a Mac
@@ -240,7 +243,8 @@ Only the tailnet may reach port 445. The homes hold logins, so share them with n
 
 From `BACKUP_DIR/NAME/home.tar`, on the same or a new server. The logins to Claude and Codex are not in the backup, log in again.
 Several projects: create them in the order of `PORT` in their backed-up `config`, so they get the same ports and paired apps find them.
-Put `/etc/orca-areas` back first: without it a project opens any repository. Workers cannot be restored this way, remove them before you move to another server.
+Put `/etc/orca-areas` back first: without it a project opens any repository and `create` copies your GitHub login and MCP servers into it.
+Only an area whose backed-up `config` in `BACKUP_DIR/NAME` says `CLOSED=1` stays closed without it; one with `MANAGED=1` is not created until its folder is back. Workers cannot be restored this way, remove them before you move to another server.
 
 ```bash
 orca-project create NAME HOME_GB                  # from the backed-up config, 40 if missing; skip when the project still exists

@@ -1,0 +1,6 @@
+[Unit]
+Description=Raises an alarm when the night ended without finishing
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/night-conductor crashed

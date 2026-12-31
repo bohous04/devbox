@@ -1,0 +1,7 @@
+[Unit]
+Description=Looks after this server and the other one
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/night-watch
+TimeoutStartSec=5min
