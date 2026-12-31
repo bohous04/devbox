@@ -685,7 +685,7 @@ test("night shift: an area only reads until the time in root's file, and a file 
   mkdirSync(join(root, "alpha")); const kept = join(root, "kept"); mkdirSync(kept);
   const mark = (text: string) => writeFileSync(join(root, "alpha", "night"), text);
   expect(orcaNight(root, kept, "alpha")).toBe(false);
-  for (const [text, is] of [[String(Date.now() + 60_000), true], [String(Date.now() - 1), false], ["", true], ["soon", true]] as const) { mark(text); expect([text, orcaNight(root, kept, "alpha")]).toEqual([text, is]); }
+  for (const [text, is] of [[String(Date.now() + 60_000), true], [String(Date.now() - 1), false], [String(Date.now() + 13 * 3_600_000), false], ["", true], ["soon", true]] as const) { mark(text); expect([text, orcaNight(root, kept, "alpha")]).toEqual([text, is]); }
   const h = await harness({ orcaNight: (name) => orcaNight(root, kept, name) });
   const ask = (by = h.alpha) => by("POST", "/api/operations", { op: "deploy", params: { instance: "acme", application: "app1", commit: NEW } });
   mark(String(Date.now() + 60_000));
@@ -709,9 +709,9 @@ test("night shift: the host learns what an area could do past the gate; the area
     coolifyFetch: async (r) => { const u = new URL(r.url).pathname; if (u.endsWith("/down")) return new Response("", { status: 500 }); return Response.json(u.endsWith("/applications") ? apps : { uuid: "x", settings: { is_auto_deploy_enabled: !u.endsWith("/off") } }); },
   });
   const app = (uuid: string, on?: boolean) => ({ uuid, git_repository: `o/${uuid}`, git_branch: "main", ...(on === undefined ? {} : { settings: { is_auto_deploy_enabled: on } }) });
-  apps = [app("on", true), app("quiet", false), app("unsaid"), app("off"), { uuid: "image" }];
+  apps = [{ ...app("on", true), repository_project_id: 77 }, app("quiet", false), app("unsaid"), app("off"), { uuid: "image" }];
   const ask = () => h.owner("GET", "/api/orca-night/alpha");
-  expect(await ask()).toEqual({ status: 200, json: { ssh: false, autoDeploys: [{ repository: "o/on", branch: "main" }, { repository: "o/unsaid", branch: "main" }] } });
+  expect(await ask()).toEqual({ status: 200, json: { ssh: false, autoDeploys: [{ repository: "o/on", branch: "main", id: 77 }, { repository: "o/unsaid", branch: "main" }] } });
   h.deps.db.query("INSERT INTO ssh_approvals (id, session_id, title, why, status, created_at, expires_at, grant_permanent) VALUES ('g','orca-alpha','k','w','approved',1,1,1)").run();
   expect((await ask()).json.ssh).toBe(true); expect((await h.owner("GET", "/api/orca-night/beta")).json.ssh).toBe(false);
   expect((await h.alpha("GET", "/api/orca-night/alpha")).status).toBe(403);

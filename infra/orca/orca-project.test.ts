@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,7 +14,7 @@ function areas(files: Record<string, string>) {
   const dir = join(root, String(made++)); mkdirSync(dir);
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, `${name}.repos`), text);
   const ask = (area: string, url: string) => {
-    const r = Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo refused; exit 3; }; ${allowed}\nrepo_allowed "$1" "$2" || die; echo opened`, "-", area, url], { env: { ...process.env, AREAS: dir } });
+    const r = Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo refused; exit 3; }; ${allowed}\nrepo_allowed "$1" "$2" || die; echo opened`, "-", area, url], { env: { ...process.env, AREAS: dir, NIGHTS: dir } });
     return r.stdout.toString().trim();
   };
   return { dir, ask };
@@ -74,11 +74,28 @@ test.skipIf(!gnuTar)("the backup leaves out Orca's lock, which would stop a rest
 
 test("from 1:55 to 5:00 an area with a night shift starts no worker", () => {
   const guard = script.match(/^no_night_work\(\) \{[\s\S]*?^\}/m)![0], dir = mkdtempSync(join(root, "night-")); writeFileSync(join(dir, "web.night"), "");
-  const ask = (area: string, time: string) => Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo refused; exit 3; }; date() { echo ${time}; }; ${guard}\nno_night_work "$1"; echo starts`, "-", area], { env: { ...process.env, AREAS: dir } }).stdout.toString().trim();
+  const ask = (area: string, time: string) => Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo refused; exit 3; }; date() { echo ${time}; }; ${guard}\nno_night_work "$1"; echo starts`, "-", area], { env: { ...process.env, AREAS: dir, NIGHTS: dir } }).stdout.toString().trim();
   for (const [time, says] of [["0154", "starts"], ["0155", "refused"], ["0308", "refused"], ["0459", "refused"], ["0500", "starts"], ["2200", "starts"]] as const) expect([time, ask("web", time)]).toEqual([time, says]);
   expect(ask("other", "0300")).toBe("starts");
+  writeFileSync(join(dir, "off.until"), "1"); expect(ask("off", "0300")).toBe("refused"); // turned off while it runs
   // Both ways a request can start one, and an agent's stop does not open devd.
   const request = script.match(/^request\(\) \{[\s\S]*?^\}/m)![0];
-  const send = (line: string) => Bun.spawnSync(["bash", "-c", `die() { echo refused; exit 3; }; load() { :; }; detached() { echo "ran $*"; }; date() { echo 0300; }; ${guard}\n${request}\nrequest web`], { env: { ...process.env, AREAS: dir }, stdin: Buffer.from(`${line}\n`) }).stdout.toString().trim();
+  const send = (line: string) => Bun.spawnSync(["bash", "-c", `die() { echo refused; exit 3; }; load() { :; }; detached() { echo "ran $*"; }; date() { echo 0300; }; ${guard}\n${request}\nrequest web`], { env: { ...process.env, AREAS: dir, NIGHTS: dir }, stdin: Buffer.from(`${line}\n`) }).stdout.toString().trim();
   expect(["new https://github.com/a/b", "wake web-w1", "sleep web-w1", "night-stop", "night-stop owner"].map(send)).toEqual(["refused", "refused", "ran sleep web-w1", "ran night-stop web agent", "ran night-stop web agent"]);
+});
+
+test("a worker counts as asleep only when its containers are gone", () => {
+  const parts = ["sleep_worker", "gone"].map((n) => script.match(new RegExp(`^${n}\\(\\) \\{(.*\\}$|[\\s\\S]*?^\\})`, "m"))?.[0] ?? "").join("\n");
+  const run = (left: string, docker = 0) => {
+    const dir = mkdtempSync(join(root, "sleep-")); writeFileSync(join(dir, "down"), "#!/bin/sh\n", { mode: 0o755 });
+    // systemctl and `down` say that all went well, as they do for a unit that is not active.
+    const r = Bun.spawnSync(["bash", "-c", `set -euo pipefail; B=${dir}; N=orca-web-w1; die() { echo "$*"; exit 3; }; need_worker() { :; }; asleep() { [ -e "$B/asleep" ]; }; systemctl() { :; }; docker() { ${left ? `echo ${left};` : ""} return ${docker}; }
+      ${parts}\nsleep_worker web-w1 now`, join(dir, "down")]);
+    return [r.exitCode, existsSync(join(dir, "asleep"))];
+  };
+  expect(run("")).toEqual([0, true]); expect(run("4f2a")).toEqual([3, false]); expect(run("", 1)).toEqual([3, false]);
+});
+
+test("night-stop needs no NAME.night", () => {
+  expect(script.match(/^  night-stop\).*$/m)![0]).not.toContain(".night");
 });

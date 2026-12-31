@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, resultOf, stop, tick, type Agent, type Limits, type State, type World } from "./night-shift.ts";
+import { FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, resultOf, stateOf, stop, VaultLocked, tick, type Agent, type Limits, type State, type World } from "./night-shift.ts";
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 /** Prague winter time is UTC+1. */
@@ -8,11 +8,11 @@ const item = (area: string, day: string) => `nocni-smena-${area}-${day}`;
 const roomy = (now: number): Limits => ({ at: now, week: [{ pct: 10, resetsAt: now + 3 * DAY, length: 7 * DAY }], session: { pct: 5, resetsAt: now + 4 * HOUR, length: 5 * HOUR } });
 
 function night(files: Record<string, string> = { "a.md": "Hledání na webu\nowner's words" }) {
-  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, ssh: false, pushes: [] as string[], hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
+  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, ssh: false, pushes: [] as string[], hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
   const told: string[] = [], halted: string[] = [], reports: { key: string; title: string; text: string }[] = [], marks: (number | null)[] = [];
   let state: string | undefined;
   const w: World = {
-    now: () => s.now, log: () => {}, load: () => (state ? JSON.parse(state) as State : undefined), save: (_a, x) => { state = JSON.stringify(x); },
+    now: () => s.now, enabled: () => s.enabled, log: () => {}, load: () => (state ? stateOf(state) : undefined), save: (_a, x) => { state = JSON.stringify(x); },
     taken: () => s.taken, ideas: () => Object.keys(files).filter((f) => FILE.test(f)).sort(), read: (_a, f) => { if (s.areaDown) throw new Error("down"); return files[f]; }, write: (_a, f, t) => { files[f] = t; },
     move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, workers: () => s.awake, ssh: async () => s.ssh, pushes: async () => s.pushes, limits: () => (s.limits === null ? undefined : s.limits ?? roomy(s.now)),
     tell: (_a, t) => { if (!s.chat) throw new NotSent("no open chat"); told.push(t); if (s.lost) throw new Error("timed out"); }, halt: (n) => { if (s.stuck.includes(n)) throw new Error("no answer"); halted.push(n); s.awake = s.awake.filter((x) => x !== n); }, mark: (_a, u) => { marks.push(u); }, isPrivate: () => s.private,
@@ -21,7 +21,8 @@ function night(files: Record<string, string> = { "a.md": "Hledání na webu\nown
   const to = async (day: number, time: string) => { s.now = at(day, time); await tick(w, "apps"); };
   /** The name under which the n-th task of the night runs. */
   const id = (n: number, file: string, day = "2027-01-11") => `${day}-${n}-${file}`;
-  return { id, s, w, files, told, halted, reports, marks, to, state: () => JSON.parse(state!) as State };
+  const damage = (text: string) => { state = text; };
+  return { id, damage, s, w, files, told, halted, reports, marks, to, state: () => JSON.parse(state!) as State };
 }
 
 test("the night runs from 22:00 to 7:00 in Prague, also in summer", () => {
@@ -151,6 +152,7 @@ test("a task ends when the limits run out while it works, or when nobody knows t
   const over = (now: number): Limits => ({ at: now, week: [{ pct: 1, resetsAt: now + 3 * DAY, length: 7 * DAY }], session: { pct: 46, resetsAt: at(11, "09:00"), length: 5 * HOUR } });
   for (const limits of [null, over(at(11, "05:30")), { ...roomy(at(11, "05:30")), at: at(11, "05:05") }]) {
     const h = night(); await h.to(11, "05:00"); h.s.awake = ["apps-w1"]; h.s.limits = limits;
+    if (limits?.session?.pct !== 46) { await h.to(11, "05:26"); expect(h.told.length).toBe(1); } // one reading can get lost
     await h.to(11, "05:30"); expect(h.told.at(-1)).toContain("limits run out"); expect(h.halted).toEqual([]);
     await h.to(11, "05:35"); expect([h.halted, h.state().finished[0]?.result]).toEqual([["apps-w1"], "unfinished"]);
   }
@@ -162,6 +164,45 @@ test("nothing starts with SSH access or where a push may deploy, and the report 
   h.s.ssh = false; h.s.pushes = ["o/shop"]; await h.to(10, "22:05"); expect(h.told).toEqual([]); await h.to(11, "07:00"); expect(h.reports[0]!.text).toContain("o/shop");
   const down = night(); down.w.pushes = async () => { throw new Error("GitHub answered 500"); }; await down.to(10, "22:00"); expect(down.told).toEqual([]);
   delete (down.w as Partial<World>).pushes; down.w.pushes = async () => []; await down.to(10, "22:05"); expect(down.told.length).toBe(1);
+});
+
+test("two readings lost one by one do not end a task", async () => {
+  const h = night(); await h.to(11, "05:00");
+  for (const [time, limits] of [["05:05", null], ["05:10", undefined], ["05:15", null], ["05:20", undefined]] as const) { h.s.limits = limits; await h.to(11, time); }
+  expect([h.told.length, !!h.state().running]).toEqual([1, true]);
+});
+
+test("a shift that is turned off while it runs still ends, keeps the window free and devd closed", async () => {
+  const h = night({ "a.md": "A", "b.md": "B" }); await h.to(11, "00:30"); h.s.enabled = false; h.s.awake = ["apps-w1"];
+  await h.to(11, "00:35"); expect([h.halted, h.state().running]).toEqual([["apps-w1"], undefined]);
+  h.s.awake = ["apps-w2"]; await h.to(11, "03:00"); expect(h.halted.at(-1)).toBe("apps-w2"); expect(h.marks).not.toContain(null);
+  await h.to(11, "07:00"); expect(h.marks.at(-1)).toBeNull();
+  const n = h.told.length; await h.to(11, "22:00"); expect([h.told.length, h.state().night]).toEqual([n, "2027-01-11"]);
+  const s = night(); await s.to(10, "22:00"); s.s.enabled = false; stop(s.w, "apps", "owner"); expect(s.marks.at(-1)).toBeNull();
+});
+
+test("the owner's workers are left alone after an agent ended the night, and in the evening after a morning without ticks", async () => {
+  const h = night(); await h.to(10, "22:00"); h.s.awake = ["apps-w1", "apps-w2"]; h.s.stuck = ["apps-w1"]; stop(h.w, "apps", "agent");
+  h.s.stuck = []; h.s.awake.push("apps-w3"); await h.to(10, "22:05"); expect(h.halted).toEqual(["apps-w2", "apps-w1"]); // what failed, not what the owner woke since
+  for (const time of ["06:55", "07:00"]) await h.to(11, time);
+  expect(h.halted).toEqual(["apps-w2", "apps-w1"]); expect(h.marks.at(-1)).toBeNull();
+  const off = night({ "a.md": "A" }); await off.to(10, "22:00"); off.s.awake = ["apps-w1"]; await off.to(11, "22:00"); expect(off.halted).toEqual([]);
+});
+
+test("a damaged state stops the workers and keeps devd closed, but not to the owner, and costs one night", async () => {
+  for (const text of ['{"night":"2027-0', "null", "{}"]) {
+    const h = night(); await h.to(10, "22:00"); h.damage(text); h.s.awake = ["apps-w1"]; await h.to(10, "22:05");
+    expect([h.halted, h.told.length, h.marks.at(-1)]).toEqual([["apps-w1"], 1, at(11, "08:00")]);
+    h.files["b.md"] = "B"; await h.to(11, "07:00"); await h.to(11, "22:00"); expect(h.told.at(-1)).toContain("b.md");
+    const o = night(); await o.to(10, "22:00"); o.damage(text); stop(o.w, "apps", "owner"); expect(o.marks.at(-1)).toBeNull();
+  }
+  // A night from a clock that ran years ahead.
+  const far = night(); await far.to(10, "22:00"); far.damage(JSON.stringify({ ...far.state(), night: "2031-05-05" })); stop(far.w, "apps", "owner"); expect(far.marks.at(-1)).toBeNull();
+});
+
+test("a locked vault is the reason in the report", async () => {
+  const h = night(); h.w.ssh = async () => { throw new VaultLocked("423"); }; await h.to(10, "22:00"); await h.to(11, "07:00");
+  expect(h.told).toEqual([]); expect(h.reports[0]!.text).toContain("trezor v devd je zamčený");
 });
 
 test("7:00 is 7:00 also when the clocks change", () => {

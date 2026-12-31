@@ -254,17 +254,19 @@ export async function discoverDatabaseTargets(opts: {
   return { candidates, blocks };
 }
 
+/** `id` is the repository's number at GitHub, when Coolify has it: a name changes, and the old one still leads to the repository. */
+export interface AutoDeploy { repository: string; branch: string; id?: number }
 /** Applications that a push to their branch deploys, in every instance. An unclear setting counts as on; an instance that does not
  *  answer throws, because then nobody knows. */
-export async function autoDeploys(instances: Record<string, CoolifyInstance>, doFetch?: Fetch): Promise<{ repository: string; branch: string }[]> {
+export async function autoDeploys(instances: Record<string, CoolifyInstance>, doFetch?: Fetch): Promise<AutoDeploy[]> {
   if (!Object.keys(instances).length) throw new CoolifyError("coolify_missing", "configuration", "No Coolify configuration is available.");
   const lists = await Promise.all(Object.values(instances).map(async (inst) => {
-    const apps = await coolifyJson(inst, "/applications", doFetch), out: { repository: string; branch: string }[] = [];
+    const apps = await coolifyJson(inst, "/applications", doFetch), out: AutoDeploy[] = [];
     if (!Array.isArray(apps)) throw new CoolifyError("coolify_invalid_response", "connection", `Coolify ${inst.name}: the list of applications is not a list.`);
     for (const a of apps as Record<string, any>[]) {
       if (typeof a?.git_repository !== "string" || !a.git_repository) continue; // an image, nothing to push to
       const app = typeof a.settings?.is_auto_deploy_enabled === "boolean" ? a : await coolifyJson(inst, `/applications/${encodeURIComponent(String(a.uuid))}`, doFetch) as Record<string, any>;
-      if (app?.settings?.is_auto_deploy_enabled !== false) out.push({ repository: a.git_repository, branch: String(a.git_branch || "main") });
+      if (app?.settings?.is_auto_deploy_enabled !== false) out.push({ repository: a.git_repository, branch: String(a.git_branch || "main"), ...(Number.isSafeInteger(a.repository_project_id) && a.repository_project_id > 0 ? { id: a.repository_project_id } : {}) });
     }
     return out;
   }));

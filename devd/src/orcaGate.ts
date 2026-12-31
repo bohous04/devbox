@@ -66,12 +66,12 @@ export function orcaKeyAllowed(project: OrcaProject, servers: SshServer[], key: 
 
 /** Whether a night shift runs in the project (infra/orca/night-shift.ts). Both files hold the time of its end in ms and only root
  *  can write them: NAME/night in /run, and NAME.until in `kept`, which outlives a restart of the server. One is enough, and one that
- *  cannot be understood counts as running. */
+ *  cannot be understood counts as running. A night has nine hours: a time far ahead comes from a wrong clock and locks nobody out. */
 export function orcaNight(root: string, kept: string, name: string, now = Date.now()): boolean {
   return [join(root, name, "night"), join(kept, `${name}.until`)].some((file) => {
     let text: string;
     try { text = readFileSync(file, "utf8").trim(); } catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; }
-    return !/^\d{13}$/.test(text) || Number(text) > now;
+    return !/^\d{13}$/.test(text) || Number(text) > now && Number(text) < now + 12 * 3_600_000;
   });
 }
 

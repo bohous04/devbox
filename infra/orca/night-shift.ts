@@ -11,7 +11,7 @@
 // /etc/orca-night.env: HUB_URL and HUB_TOKEN of a source allowed to send reports; without it there is no report.
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deployingRepos } from "./push-deploys.ts";
+import { deployingRepos, type AutoDeploy } from "./push-deploys.ts";
 
 const MIN = 60_000, HOUR = 60 * MIN;
 const MAX_TASKS = 4;
@@ -38,14 +38,14 @@ export interface State {
   /** The day whose morning ends this night. */
   night: string;
   started: number;
-  running?: { file: string; title: string; since: number; told?: "wrap" | "late" | "limit"; paused?: boolean; /** The message surely went out. */ sent?: boolean };
+  running?: { file: string; title: string; since: number; told?: "wrap" | "late" | "limit"; /** The last reading of the limits was missing. */ blind?: boolean; paused?: boolean; /** The message surely went out. */ sent?: boolean };
   finished: { title: string; result: Result; note: string }[];
   /** Why ideas were left waiting, the last reason only. */
   why?: string;
   /** Highest `answered` that was read from the Hub. */
   answered: number;
-  /** Workers still have to be stopped; the last attempt failed. */
-  halt?: boolean;
+  /** Workers that did not stop when they should have. */
+  halt?: string[];
   /** Repositories where a push deploys, looked up once a night. */
   pushes?: string[];
   /** The owner opened devd before the morning; an agent cannot. */
@@ -55,6 +55,9 @@ export interface State {
 /** Everything outside this file. All of it may throw; the next tick then continues from the stored state. */
 export interface World {
   now: () => number;
+  /** Whether the area may have a night shift; one that already runs ends without it. */
+  enabled: (area: string) => boolean;
+  /** Throws when the stored state cannot be read. */
   load: (area: string) => State | undefined;
   save: (area: string, s: State) => void;
   /** Undefined when the server is free for that many minutes, otherwise why not. */
@@ -84,6 +87,8 @@ export interface World {
 }
 
 export class NotSent extends Error {}
+export class VaultLocked extends Error {}
+const UNKNOWN = "the limits are not known";
 
 const clock = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Prague", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 /** Minutes since midnight of the evening, so a night runs from 22:00 (1320) to 7:00 (1860), and the date of its morning. */
@@ -101,7 +106,7 @@ export function morningOf(night: string): number {
 
 /** Undefined when the subscription has room for work tonight. The owner's day goes first. */
 export function noRoom(l: Limits | undefined, now: number, morning: number, at: typeof START_AT = START_AT): string | undefined {
-  if (!l || now - l.at > OLDEST) return "the limits are not known";
+  if (!l || Math.abs(now - l.at) > OLDEST) return UNKNOWN;
   for (const w of l.week) {
     if (w.resetsAt <= now) continue; // a new week began since the reading
     const elapsed = 100 * (1 - (w.resetsAt - now) / w.length);
@@ -135,7 +140,7 @@ const REASONS: Record<string, string> = {
   "the limits are not known": "nevím, kolik zbývá z předplatného", "the weekly limit runs out faster than the week": "týdenní limit ubývá rychleji než týden",
   "the five-hour limit is needed in the morning": "pětihodinový limit by ráno chyběl tobě", "somebody works in the area": "v oblasti se pracovalo",
   "the server is taken": "na serveru běžely zálohy nebo aktualizace", "enough for one night": "víc úkolů za jednu noc nedělám", "stopped": "směna byla zastavená", "too late": "na další úkol už nebyl čas",
-  "the area does not answer": "oblast neodpovídala", "SSH access is open": "oblast má otevřený přístup přes SSH", "the dispatcher has no open chat": "dispečer nemá otevřený chat", "pushes cannot be checked": "nešlo ověřit, jestli push něco nenasadí",
+  "the area does not answer": "oblast neodpovídala", "SSH access is open": "oblast má otevřený přístup přes SSH", "the dispatcher has no open chat": "dispečer nemá otevřený chat", "what the area can reach is not known": "nešlo ověřit, kam oblast dosáhne", "the vault is locked": "trezor v devd je zamčený", "the state of the shift was damaged": "stav směny byl poškozený",
 };
 
 // Bots of the area have their own schedule; they are neither the owner's work nor the shift's.
@@ -145,16 +150,26 @@ const message = (e: unknown) => (e as Error).message;
 
 export async function tick(w: World, area: string): Promise<void> {
   const now = w.now(), { minute, night } = placeOf(now), isNight = minute >= PARTS[0].from && minute < PARTS[1].to;
-  let s = w.load(area);
+  let s: State | undefined;
+  try { s = w.load(area); } catch (e) {
+    // Whether something runs is not known, so what is awake stops and nothing more starts. The next night is a new one.
+    w.log(`${area}: the state was damaged, answers given before now are not read: ${message(e)}`);
+    s = { night, started: 1, finished: [], stopped: true, asked: true, why: "the state of the shift was damaged", answered: now };
+    stopWorkers(w, area, s);
+  }
   if (s && (!isNight || s.night !== night)) await close(w, area, s, s.night !== night || minute >= LAST);
   if (!isNight) return;
+  if (!w.enabled(area)) {
+    if (!s || s.night !== night || s.closed) return;
+    if (!s.stopped) end(w, area, s);
+  }
   if (!s || s.night !== night) { s = { night, started: 0, finished: [], answered: s?.answered ?? 0 }; w.save(area, s); }
   // Before anything that can fail: a restart of the server empties /run. An hour longer, so that at 7:00 the workers stop first.
   if (s.started && !s.cleared) w.mark(area, morningOf(night) + HOUR);
-  if (s.halt && !s.cleared) stopWorkers(w, area, s);
+  if (s.halt?.length && !s.cleared) stopWorkers(w, area, s, s.halt);
   // An area that does not answer must not keep the next step from its workers.
   if (s.running) try { collect(w, area, s); } catch (e) { w.log(`${area}: ${message(e)}`); }
-  if (s.started && !s.cleared && (minute >= PARTS[0].to - CUT && minute < PARTS[1].from || minute >= PARTS[1].to - CUT)) {
+  if (s.started && !s.cleared && (minute >= PARTS[0].to - CUT && minute < PARTS[1].from || minute >= PARTS[1].to - CUT && !s.stopped)) {
     // All of them, whatever they say and whatever this file thinks is running.
     if (s.running) s.running.paused = true;
     return stopWorkers(w, area, s);
@@ -196,8 +211,10 @@ async function blocked(w: World, area: string, s: State): Promise<string | undef
   if (!s.started && agents.some((a) => isDispatcher(a) && now - (a.updatedAt ?? 0) < QUIET)) return "somebody works in the area";
   const full = room(w, area, START_AT);
   if (full) return full;
-  if (await w.ssh(area)) return "SSH access is open";
-  if (!s.pushes) try { s.pushes = await w.pushes(area); w.save(area, s); } catch (e) { w.log(`${area}: ${message(e)}`); return "pushes cannot be checked"; }
+  try {
+    if (await w.ssh(area)) return "SSH access is open";
+    if (!s.pushes) { s.pushes = await w.pushes(area); w.save(area, s); }
+  } catch (e) { w.log(`${area}: ${message(e)}`); return e instanceof VaultLocked ? "the vault is locked" : "what the area can reach is not known"; }
   const p = s.pushes;
   return p.length ? `push do hlavní větve by mohl nasadit: ${p.slice(0, 5).join(", ")}${p.length > 5 ? ` a další (${p.length - 5})` : ""}` : undefined;
 }
@@ -217,7 +234,10 @@ function follow(w: World, area: string, s: State, left: number): void {
   }
   if (r.told === "limit") return giveUp(w, area, s, "Došel by limit předplatného.");
   const full = room(w, area, STOP_AT);
-  if (full) {
+  // One reading can get lost, the next one is five minutes away.
+  const lost = full === UNKNOWN && !r.blind;
+  if (!!r.blind !== (full === UNKNOWN)) { r.blind = !r.blind; w.save(area, s); }
+  if (full && !lost) {
     r.told = "limit"; s.why = full; w.save(area, s);
     return w.tell(area, `[Night shift] The limits run out: in 5 minutes the workers stop. Have the agent commit and push to its branch now, then write night/done/${r.file} with "unfinished" and what is missing.`);
   }
@@ -235,21 +255,22 @@ function follow(w: World, area: string, s: State, left: number): void {
 }
 function busy(w: World, area: string): boolean { try { return work(w.agents(area)); } catch { return true; } }
 
-/** Each on its own: one that does not answer must not save the others. What failed is tried at every tick. */
-function stopWorkers(w: World, area: string, s: State): void {
-  s.halt = true; w.save(area, s);
-  let failed = false;
-  for (const name of w.workers(area)) try { w.halt(name); } catch (e) { failed = true; w.log(`${name}: ${message(e)}`); }
-  if (!failed) { s.halt = false; w.save(area, s); }
+/** Each on its own: one that does not answer must not save the others. What failed is tried at every tick, only that: others awake
+ *  by then can be the owner's. */
+function stopWorkers(w: World, area: string, s: State, names = w.workers(area)): void {
+  const awake = w.workers(area);
+  s.halt = names.filter((n) => awake.includes(n)); w.save(area, s);
+  for (const name of [...s.halt]) try { w.halt(name); s.halt = s.halt.filter((n) => n !== name); } catch (e) { w.log(`${name}: ${message(e)}`); }
+  w.save(area, s);
 }
 function collect(w: World, area: string, s: State): void {
   const text = w.read(area, `done/${s.running!.file}`);
   if (text !== undefined) { s.finished.push({ title: s.running!.title, ...resultOf(text) }); s.running = undefined; w.save(area, s); }
 }
-function giveUp(w: World, area: string, s: State, note: string): void {
+function giveUp(w: World, area: string, s: State, note: string, workers = true): void {
   const r = s.running!;
-  s.finished.push({ title: r.title, result: "unfinished", note }); s.running = undefined;
-  stopWorkers(w, area, s);
+  s.finished.push({ title: r.title, result: "unfinished", note }); s.running = undefined; w.save(area, s);
+  if (workers) stopWorkers(w, area, s);
   w.write(area, `done/${r.file}`, `unfinished\n${note}\n`);
 }
 
@@ -259,11 +280,12 @@ async function close(w: World, area: string, s: State, last: boolean): Promise<v
   if (s.reported) return;
   const must = (f: () => void) => { try { f(); } catch (e) { if (!last) throw e; w.log(`${area}: ${message(e)}`); } };
   if (!s.closed) {
-    // Whoever works in the area after an early stop is not the shift.
-    if (s.started && !s.stopped || s.halt && !s.cleared) stopWorkers(w, area, s);
-    if (s.halt && !s.cleared && !last) throw new Error("a worker did not stop, devd stays closed");
+    // Whoever works in the area after an early stop, or in the evening after a morning without ticks, is not the shift.
+    const same = placeOf(w.now()).night === s.night;
+    if (same && !s.cleared) { if (s.started && !s.stopped) stopWorkers(w, area, s); else if (s.halt?.length) stopWorkers(w, area, s, s.halt); }
+    if (s.halt?.length && !s.cleared && !last) throw new Error("a worker did not stop, devd stays closed");
     if (s.running) must(() => collect(w, area, s));
-    if (s.running) must(() => giveUp(w, area, s, "Do rána se to nestihlo."));
+    if (s.running) must(() => giveUp(w, area, s, "Do rána se to nestihlo.", false));
     w.mark(area, null);
     s.closed = true; w.save(area, s);
     // Not in the evening: "send the requests now" would come as a surprise.
@@ -291,13 +313,21 @@ async function answers(w: World, area: string, s: State): Promise<void> {
 
 /** An agent may end the work, but devd stays closed to its area: otherwise the lock would open for whoever it holds. */
 export function stop(w: World, area: string, by: "owner" | "agent"): void {
-  const s = w.load(area), owner = by === "owner";
-  if (!s || s.closed) { if (owner) w.mark(area, null); return; }
-  s.stopped = true; s.why = "stopped"; if (owner) s.cleared = true;
-  w.save(area, s);
+  const owner = by === "owner";
   try {
-    if (s.running) giveUp(w, area, s, "Směna byla zastavená."); else if (s.started) stopWorkers(w, area, s);
+    let s: State | undefined;
+    try { s = w.load(area); } catch (e) {
+      w.log(`${area}: the state was damaged: ${message(e)}`);
+      s = { night: placeOf(w.now()).night, started: 1, finished: [], asked: true, answered: w.now() };
+    }
+    if (!s || s.closed) return;
+    if (owner) s.cleared = true;
+    end(w, area, s);
   } finally { if (owner) w.mark(area, null); }
+}
+function end(w: World, area: string, s: State): void {
+  s.stopped = true; s.why = "stopped"; w.save(area, s);
+  if (s.running) giveUp(w, area, s, "Směna byla zastavená."); else if (s.started) stopWorkers(w, area, s);
 }
 
 const START = (file: string) => `[Night shift] Start the task in night/running/${file} now, by the section "Night shift" of your rules. The owner sleeps: ask nothing, merge nothing, deploy nothing. When it ends, write night/done/${file}.`;
@@ -307,7 +337,15 @@ const END = `[Night shift] The night is over and requests to production work aga
 
 const LIB = import.meta.dir, AREAS = "/etc/orca-areas", STATE = "/var/lib/orca-night", GATE = "/run/devd-orca";
 export const FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.md$/;
-const areas = () => (existsSync(AREAS) ? readdirSync(AREAS) : []).map((f) => /^([a-z][a-z0-9-]{0,30})\.night$/.exec(f)?.[1]).filter((n): n is string => !!n);
+const NAME = /^[a-z][a-z0-9-]{0,30}$/;
+/** Also areas where the shift was turned off: what already ran there has to end. */
+const areas = () => [...new Set([[AREAS, ".night"], [STATE, ".json"]].flatMap(([dir, end]) => (existsSync(dir!) ? readdirSync(dir!) : []).filter((f) => f.endsWith(end!)).map((f) => f.slice(0, -end!.length))))].filter((n) => NAME.test(n));
+/** Half a file or another shape throws. */
+export function stateOf(text: string): State {
+  const s = JSON.parse(text);
+  if (typeof s?.night !== "string" || typeof s.started !== "number" || typeof s.answered !== "number" || !Array.isArray(s.finished)) throw new Error("not a state of the night shift");
+  return s;
+}
 
 function sh(cmd: string[], input = "", seconds = 30): string {
   const r = Bun.spawnSync(cmd, { stdin: Buffer.from(input), timeout: seconds * 1000 });
@@ -356,14 +394,15 @@ function server(): World {
   const file = (area: string) => join(STATE, `${area}.json`);
   const workers = (area: string) => readdirSync("/var/lib").map((d) => new RegExp(`^orca-(${area}-w[0-9]+)$`).exec(d)?.[1]).filter((n): n is string => !!n && existsSync(`/var/lib/orca-${n}/config`) && !existsSync(`/var/lib/orca-${n}/asleep`));
   const settings = (area: string) => readFileSync(join(AREAS, `${area}.night`), "utf8").split("\n").map((l) => l.trim().split(/\s+/));
-  const devd = async (area: string): Promise<{ ssh: boolean; autoDeploys: { repository: string; branch: string }[] }> => {
+  const devd = async (area: string): Promise<{ ssh: boolean; autoDeploys: AutoDeploy[] }> => {
     const r = await fetch(`${env.DEVD_URL ?? "http://127.0.0.1:4300"}/api/orca-night/${area}`, { signal: AbortSignal.timeout(120_000), redirect: "error" });
+    if (r.status === 423) throw new VaultLocked("the vault is locked");
     if (!r.ok) throw new Error(`devd answered ${r.status}`);
     return await r.json() as any;
   };
   return {
-    now: Date.now, log: (t) => console.error(t),
-    load: (area) => (existsSync(file(area)) ? JSON.parse(readFileSync(file(area), "utf8")) as State : undefined),
+    now: Date.now, enabled: (area) => existsSync(join(AREAS, `${area}.night`)), log: (t) => console.error(t),
+    load: (area) => (existsSync(file(area)) ? stateOf(readFileSync(file(area), "utf8")) : undefined),
     save: (area, s) => { mkdirSync(STATE, { recursive: true, mode: 0o700 }); writeFileSync(`${file(area)}.new`, JSON.stringify(s)); renameSync(`${file(area)}.new`, file(area)); },
     taken: (minutes) => { const r = Bun.spawnSync(["/usr/local/sbin/night-window", String(minutes)], { timeout: 10_000 }); return r.exitCode === 0 ? undefined : r.stdout.toString().trim() || "night-window does not answer"; },
     ideas: (area) => inside(area, "ls -1").split("\n").filter((f) => FILE.test(f)).sort(),
@@ -392,7 +431,7 @@ function server(): World {
         allowed: existsSync(list) ? readFileSync(list, "utf8").split("\n").map((l) => l.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/(\.git)?\/*$/, "")).filter(Boolean) : undefined,
         logins, harmless: settings(area).filter(([word]) => word === "harmless").map((l) => l[1]?.toLowerCase() ?? ""), autoDeploys: (await devd(area)).autoDeploys,
         github: async (token, path) => {
-          const r = await fetch(`https://api.github.com/${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "night-shift" }, signal: AbortSignal.timeout(20_000), redirect: "error" });
+          const r = await fetch(`https://api.github.com/${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "night-shift" }, signal: AbortSignal.timeout(20_000), redirect: "follow" }); // a renamed repository answers with a redirect
           if (r.status === 404 || r.status === 403 && r.headers.get("x-ratelimit-remaining") !== "0") return undefined;
           if (!r.ok) throw new Error(`GitHub answered ${r.status}`);
           return r.json();
@@ -411,7 +450,8 @@ function server(): World {
       mkdirSync(STATE, { recursive: true, mode: 0o700 });
       for (const f of existsSync(join(GATE, area)) ? [kept, run] : [kept]) { writeFileSync(`${f}.new`, String(until)); chmodSync(`${f}.new`, 0o644); renameSync(`${f}.new`, f); }
     },
-    isPrivate: (area) => settings(area).some(([word]) => word === "private"),
+    // Without the file nobody says that a report may go out.
+    isPrivate: (area) => !existsSync(join(AREAS, `${area}.night`)) || settings(area).some(([word]) => word === "private"),
     hub: env.HUB_URL && env.HUB_TOKEN ? {
       answers: async (since) => (await hub("GET", `/api/inbox/items?changed=${since}`)).items,
       report: async (key, item) => { await hub("PUT", `/api/inbox/items/${key}`, item); },
@@ -425,10 +465,10 @@ if (import.meta.main) {
     let failed = false;
     for (const a of areas()) try { await tick(w, a); } catch (e) { failed = true; console.error(`${a}: ${(e as Error).message}`); }
     if (failed) process.exit(1);
-  } else if (cmd === "stop" && area && areas().includes(area)) {
+  } else if (cmd === "stop" && area && NAME.test(area)) {
     stop(w, area, by === "agent" ? "agent" : "owner");
     console.log(by === "agent" ? "The night shift is over. Requests to production stay refused until the morning; only the owner can open them, with `orca-project night-stop` on the host." : "The night shift is over and requests to production work again.");
   } else if (cmd === "check" && area && areas().includes(area)) console.log(JSON.stringify({ ssh: await w.ssh(area), limits: w.limits(area) ?? null, pushMayDeploy: await w.pushes(area) }, null, 2));
-  else if (cmd === "status") for (const a of areas()) console.log(a, JSON.stringify(w.load(a) ?? {}));
+  else if (cmd === "status") for (const a of areas()) try { console.log(a, JSON.stringify(w.load(a) ?? {})); } catch (e) { console.log(a, message(e)); }
   else { console.error(`usage: ${LIB}/night-shift.ts tick | stop AREA [agent] | check AREA | status`); process.exit(2); }
 }
