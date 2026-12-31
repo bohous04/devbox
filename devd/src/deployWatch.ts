@@ -3,11 +3,12 @@
 // answer nor a restart of devd can make an approved return disappear; what really happened is then read from Coolify.
 import type { Database } from "bun:sqlite";
 import { coolifyJson, type CoolifyInstance } from "./coolify";
+import { sentDeployment, type SentDeployment } from "./operationExec";
 import { lastDeployments, WATCH_MINUTES, type Deployment } from "./deployProof";
 
-export type WatchState = "queueing" | "building" | "watching" | "returning" | "healthy" | "returned" | "return_failed" | "broken" | "build_failed" | "stopped";
+export type WatchState = "queueing" | "building" | "watching" | "returning" | "healthy" | "returned" | "return_failed" | "broken" | "build_failed" | "wrong_version" | "stopped";
 /** Why, for screens in other languages; `note` says the same in English. */
-export type WatchReason = "superseded" | "cancelled" | "slow" | "not_started" | "unchecked" | "late" | "silent_before" | "denied";
+export type WatchReason = "superseded" | "cancelled" | "slow" | "not_started" | "unchecked" | "late" | "silent_before" | "denied" | "wrong_version";
 export interface Watch {
   operation_id: number; project: string; instance: string; application: string; app: string; commit_sha: string;
   /** Empty when there is no automatic return; then devd only reports. */
@@ -55,6 +56,10 @@ export function createDeployWatch(d: DeployWatchDeps) {
     if (o.title) say(w, o.title, note, o.urgent);
   };
   const row = (id: number) => d.db.query("SELECT * FROM deploy_watches WHERE operation_id=?").get(id) as Watch | null;
+  /** Coolify deployed something else than the owner approved. Nobody knows what runs, so nothing is returned over it. */
+  const wrong = (w: Watch) => w.state === "returning"
+    ? end(w, "return_failed", "Coolify deployed another version than the previous one, so devd does not know what runs. Look at it now.", { title: "Automatic return failed", urgent: true, reason: "wrong_version" })
+    : end(w, "wrong_version", "Coolify deployed another version than the approved one, so devd does not know what runs. Look at it now.", { title: "Another version was deployed", urgent: true, reason: "wrong_version" });
   const superseded = (w: Watch) => end(w, "stopped", "Something else was deployed in the meantime, so devd stopped watching.", { title: "Deployment no longer watched", reason: "superseded" });
   /** Deployments newer than `id`; undefined when it is not in the list any more, so nobody can say. */
   const newerThan = (history: Deployment[], id: string | null): Deployment[] | undefined => {
@@ -64,6 +69,7 @@ export function createDeployWatch(d: DeployWatchDeps) {
   };
 
   async function putBack(w: Watch, inst: CoolifyInstance, why: string): Promise<void> {
+    if (w.reason === "silent_before") return end(w, "broken", "The application did not answer before the deployment and does not answer after it either.", { title: "Application still does not answer", urgent: true, reason: "silent_before" });
     if (!w.previous_sha) return end(w, "broken", `${why} There is no automatic return for this deployment.`, { title: "Application stopped answering", urgent: true });
     if (!d.allowed(w)) return end(w, "broken", `${why} The automatic return was turned off in the meantime.`, { title: "Application stopped answering", urgent: true, reason: "denied" });
     // Read again right before: the checks above took a while and somebody may have deployed a fix.
@@ -74,7 +80,13 @@ export function createDeployWatch(d: DeployWatchDeps) {
     set(w, { state: "returning", note: why, until: now() + APPEAR_LIMIT });
     sending.add(w.operation_id);
     try { const id = await d.redeploy({ instance: w.instance, application: w.application, commit: w.previous_sha, replaced: w.commit_sha }); set(w, { return_deployment: id, until: now() + RETURN_LIMIT }); }
-    catch { set(w, { until: now() + APPEAR_LIMIT }); } // maybe queued: the next pass looks for it
+    catch (e) {
+      const sent = sentDeployment(e);
+      if (sent === "nothing") return end(w, "return_failed", `${why} Coolify refused to deploy the previous version. Look at it now.`, { title: "Automatic return failed", urgent: true });
+      if (sent === "unknown") set(w, { until: now() + APPEAR_LIMIT }); // the next pass looks for it
+      else if ("wrong" in sent) { set(w, { return_deployment: sent.wrong }); return wrong(w); }
+      else set(w, { return_deployment: sent.deployment, until: now() + RETURN_LIMIT });
+    }
     finally { sending.delete(w.operation_id); }
     say(w, "Returning the previous version", why);
   }
@@ -84,7 +96,9 @@ export function createDeployWatch(d: DeployWatchDeps) {
     if (!w.until) set(w, { until: now() + APPEAR_LIMIT });
     const back = w.state === "returning";
     const newer = newerThan(await lastDeployments(inst, w.application, d.fetch), back ? w.deployment : w.before);
-    const ours = newer?.at(-1); // the first one after what we knew
+    const taken = new Set((d.db.query("SELECT deployment, return_deployment FROM deploy_watches WHERE instance=? AND application=? AND operation_id<>?").all(w.instance, w.application, w.operation_id) as Pick<Watch, "deployment" | "return_deployment">[])
+      .flatMap((x) => [x.deployment, x.return_deployment]));
+    const ours = newer?.filter((x) => !taken.has(x.id)).at(-1); // the first one after what we knew
     if (ours && ours.commit === (back ? w.previous_sha : w.commit_sha)) return set(w, back ? { return_deployment: ours.id, until: now() + RETURN_LIMIT } : { deployment: ours.id, state: "building", until: null });
     if (now() <= w.until!) return;
     if (back) return end(w, "return_failed", "The previous version could not be deployed. Look at it now.", { title: "Automatic return failed", urgent: true });
@@ -119,15 +133,20 @@ export function createDeployWatch(d: DeployWatchDeps) {
       if (await answers(w)) { if (now() >= w.until!) healthy(w); return; }
       if (w.failures >= FAILURES && !(w.told & TOLD_BROKEN)) {
         set(w, { told: w.told | TOLD_BROKEN });
-        say(w, w.previous_sha ? "Unlock the vault to return the previous version" : "Application stopped answering", "it stopped answering after the deployment.", true);
+        if (w.reason === "silent_before") say(w, "Application still does not answer", "it did not answer before the deployment either.", true);
+        else say(w, w.previous_sha ? "Unlock the vault to return the previous version" : "Application stopped answering", "it stopped answering after the deployment.", true);
       }
       return;
     }
     if (w.state === "queueing" || w.state === "returning" && !w.return_deployment) return find(w, inst);
     const ours = w.return_deployment ?? w.deployment!;
-    const newer = newerThan(await lastDeployments(inst, w.application, d.fetch), ours); // throws when Coolify is down: then nothing counts
+    const history = await lastDeployments(inst, w.application, d.fetch), newer = newerThan(history, ours); // throws when Coolify is down: then nothing counts
     if (!newer) throw new Error("the watched deployment is not in Coolify's list");
     if (newer.length) return superseded(w);
+    // The id can come from an attempt that failed before the commit was confirmed.
+    const { commit } = history[newer.length]!;
+    if (!commit) throw new Error("Coolify does not say which commit the watched deployment has");
+    if (commit.toLowerCase() !== (w.return_deployment ? w.previous_sha : w.commit_sha).toLowerCase()) return wrong(w);
     if (w.state === "watching") {
       if (await answers(w)) { if (now() >= w.until!) healthy(w); return; }
       if (w.failures >= FAILURES) await putBack(w, inst, "The application stopped answering after the deployment.");
@@ -140,7 +159,7 @@ export function createDeployWatch(d: DeployWatchDeps) {
       return;
     }
     if (status === "finished") return set(w, { state: "watching", failures: 0, until: now() + WATCH_MINUTES * MIN });
-    if (status.startsWith("cancelled")) return end(w, "stopped", "The deployment was cancelled.", { reason: "cancelled" });
+    if (status.startsWith("cancelled")) return end(w, "stopped", "The deployment was cancelled.", { title: "Deployment cancelled", reason: "cancelled" });
     if (status === "failed") {
       if (await answers(w)) return end(w, "build_failed", "The build failed, the previous version still runs.", { title: "Deployment failed" });
       if (w.failures >= FAILURES) await putBack(w, inst, "The deployment failed and the application does not answer.");
@@ -161,15 +180,17 @@ export function createDeployWatch(d: DeployWatchDeps) {
       sending.add(p.operation_id);
       const lost = !answered && !!p.previous_sha, note = "It did not answer even before the deployment, so there is no automatic return.";
       d.db.query("INSERT INTO deploy_watches (operation_id, project, instance, application, app, commit_sha, previous_sha, address, before, state, reason, since, note) VALUES (?,?,?,?,?,?,?,?,?,'queueing',?,?,?)")
-        .run(p.operation_id, p.project, p.instance, p.application, p.app, p.commit_sha, answered ? p.previous_sha : "", p.address, p.before, lost ? "silent_before" : null, now(), lost ? note : null);
+        .run(p.operation_id, p.project, p.instance, p.application, p.app, p.commit_sha, answered ? p.previous_sha : "", p.address, p.before, answered ? null : "silent_before", now(), lost ? note : null);
       if (lost) say(p, "Deploying without an automatic return", note);
     },
-    /** After the attempt: the id of the deployment, "nothing" when it surely was not queued, "unknown" when it may have been. */
-    settle(id: number, result: { deployment: string } | "nothing" | "unknown"): void {
+    /** After the attempt. */
+    settle(id: number, result: SentDeployment): void {
       sending.delete(id);
       if (result === "nothing") { d.db.query("DELETE FROM deploy_watches WHERE operation_id=?").run(id); return; }
       const w = row(id);
-      if (w) set(w, result === "unknown" ? { until: now() + APPEAR_LIMIT } : { deployment: result.deployment, state: "building" });
+      if (!w) return;
+      if (typeof result === "object" && "wrong" in result) { set(w, { deployment: result.wrong }); return wrong(w); }
+      set(w, result === "unknown" ? { until: now() + APPEAR_LIMIT } : { deployment: result.deployment, state: "building" });
     },
     get: (id: number): Pick<Watch, "state" | "reason" | "note" | "until" | "since"> | undefined => {
       const w = row(id);

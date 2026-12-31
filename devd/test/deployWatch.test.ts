@@ -2,25 +2,32 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import type { CoolifyInstance } from "../src/coolify";
 import { createDeployWatch } from "../src/deployWatch";
+import { createOperationExec } from "../src/operationExec";
 
 const A = "a".repeat(40), B = "b".repeat(40), MIN = 60_000;
 type Dep = { deployment_uuid: string; status: string; commit: string; pull_request_id: number };
 const dep = (deployment_uuid: string, status: string, commit: string, pull_request_id = 0): Dep => ({ deployment_uuid, status, commit, pull_request_id });
 function harness() {
-  const s = { now: 1_000_000, up: true, coolify: true, locked: false, allowed: true, redeploy: "ok" as "ok" | "lost" | "refused", lists: 0, deployments: [dep("new", "finished", A), dep("old", "finished", B)] };
+  const s = { now: 1_000_000, up: true, coolify: true, locked: false, allowed: true, redeploy: "ok" as "ok" | "lost" | "refused" | "denied" | "wrong", lists: 0, deployments: [dep("new", "finished", A), dep("old", "finished", B)] };
   const db = new Database(":memory:"), said: string[] = [], redeployed: string[] = [];
   const make = () => createDeployWatch({
     db, now: () => s.now, probe: async () => s.up, allowed: () => s.allowed,
     instances: (): Record<string, CoolifyInstance> => (s.locked ? {} : { acme: { name: "acme", url: "https://c.example", token: "T", headers: {} } }),
     fetch: async (r) => { if (!s.coolify) throw new Error("down"); const p = new URL(r.url).pathname; if (p.includes("/applications/")) { s.lists++; return Response.json({ deployments: s.deployments }); } return Response.json(s.deployments.find((d) => p.endsWith(d.deployment_uuid)) ?? {}); },
-    redeploy: async (p) => { redeployed.push(p.commit); if (s.redeploy !== "refused") s.deployments.unshift(dep("back", "in_progress", p.commit)); if (s.redeploy !== "ok") throw new Error("no answer"); return "back"; },
+    redeploy: async (p) => { redeployed.push(p.commit);
+      // The real errors of an attempt that Coolify refused, and of one that it queued with another commit.
+      if (s.redeploy === "denied" || s.redeploy === "wrong") return await createOperationExec({ coolify: () => undefined, coolifyInstances: () => ({ acme: { name: "acme", url: "https://c.example", token: "T", headers: {} } }), fetch: async (r) => {
+        if (s.redeploy === "denied") return new Response("", { status: 403 });
+        if (r.method === "POST") { s.deployments.unshift(dep("back", "queued", "c".repeat(40))); return Response.json({ deployments: [{ resource_uuid: "app1", deployment_uuid: "back" }] }); }
+        return Response.json(r.url.includes("/deployments/") ? { commit: "c".repeat(40) } : { uuid: "app1", git_commit_sha: p.commit });
+      } })("deploy", { instance: "acme", application: "app1", commit: p.commit, previousCommit: p.replaced }); if (s.redeploy !== "refused") s.deployments.unshift(dep("back", "in_progress", p.commit)); if (s.redeploy !== "ok") throw new Error("no answer"); return "back"; },
     notify: (title, _m, o) => said.push(o.urgent ? `!${title}` : title),
   });
   let w = make();
-  const prepare = (previous = B, answered = true) => w.prepare({ operation_id: 1, project: "alpha", instance: "acme", application: "app1", app: "Shop", commit_sha: A, previous_sha: previous, address: "https://shop.example.com/", before: "old" }, answered);
+  const prepare = (previous = B, answered = true, id = 1) => w.prepare({ operation_id: id, project: "alpha", instance: "acme", application: "app1", app: "Shop", commit_sha: A, previous_sha: previous, address: "https://shop.example.com/", before: "old" }, answered);
   const start = (previous = B, answered = true) => { prepare(previous, answered); w.settle(1, { deployment: "new" }); };
   const tick = async (n = 1) => { for (let i = 0; i < n; i++) { s.now += 30_000; await w.tick(); } };
-  return { s, db, said, redeployed, start, prepare, tick, settle: (r: Parameters<typeof w.settle>[1]) => w.settle(1, r), restart: () => { w = make(); }, state: () => w.get(1)?.state, reason: () => w.get(1)?.reason };
+  return { s, db, said, redeployed, start, prepare, tick, settle: (r: Parameters<typeof w.settle>[1], id = 1) => w.settle(id, r), restart: () => { w = make(); }, state: (id = 1) => w.get(id)?.state, reason: () => w.get(1)?.reason };
 }
 
 test("an application that keeps answering is left alone and nobody is told", async () => {
@@ -136,5 +143,35 @@ test("without an automatic return devd only reports, and says when it cannot pro
   const h = harness(); h.start(""); await h.tick(); h.s.up = false; await h.tick(3);
   expect(h.state()).toBe("broken"); expect(h.redeployed).toEqual([]); expect(h.said).toEqual(["!Application stopped answering"]);
   const g = harness(); g.start(B, false); g.s.up = false; await g.tick(5);
-  expect(g.state()).toBe("broken"); expect(g.redeployed).toEqual([]); expect(g.said).toEqual(["Deploying without an automatic return", "!Application stopped answering"]);
+  expect(g.state()).toBe("broken"); expect(g.redeployed).toEqual([]); expect(g.said).toEqual(["Deploying without an automatic return", "!Application still does not answer"]);
+  expect(g.reason()).toBe("silent_before");
+  const k = harness(); k.start("", false); k.s.up = false; await k.tick(); k.s.locked = true; await k.tick(4);
+  expect(k.said).toEqual(["!Application still does not answer"]);
+});
+
+test("another commit than the approved one is never watched as ours: it fails aloud and nothing is returned", async () => {
+  const C = "c".repeat(40);
+  const h = harness(); h.s.deployments[0]!.commit = C; h.prepare(); h.settle({ wrong: "new" });
+  expect([h.state(), h.reason(), h.said]).toEqual(["wrong_version", "wrong_version", ["!Another version was deployed"]]);
+  h.s.up = false; await h.tick(10); expect(h.redeployed).toEqual([]);
+  // The id came with an error that did not confirm the commit, for example a timeout.
+  const g = harness(); g.s.deployments[0]!.commit = C; g.start(); await g.tick();
+  expect([g.state(), g.said, g.redeployed]).toEqual(["wrong_version", ["!Another version was deployed"], []]);
+});
+
+test("a refused return is not announced as one, and a return to a wrong version wakes the owner", async () => {
+  const h = harness(); h.start(); await h.tick(); h.s.up = false; h.s.redeploy = "denied"; await h.tick(3);
+  expect([h.state(), h.said]).toEqual(["return_failed", ["!Automatic return failed"]]);
+  const g = harness(); g.start(); await g.tick(); g.s.up = false; g.s.redeploy = "wrong"; await g.tick(3);
+  expect([g.state(), g.reason(), g.said]).toEqual(["return_failed", "wrong_version", ["!Automatic return failed"]]);
+});
+
+test("a deployment that belongs to another request is not taken for the lost one", async () => {
+  const h = harness(); h.start(); h.prepare(B, true, 2); h.settle("unknown", 2); await h.tick(2);
+  expect([h.state(1), h.state(2)]).toEqual(["watching", "queueing"]);
+});
+
+test("a cancelled deployment is said", async () => {
+  const h = harness(); h.s.deployments[0]!.status = "cancelled-by-user"; h.start(); await h.tick();
+  expect([h.state(), h.reason(), h.said]).toEqual(["stopped", "cancelled", ["Deployment cancelled"]]);
 });

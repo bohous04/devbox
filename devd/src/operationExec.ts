@@ -28,6 +28,14 @@ export function safeOperationError(error: unknown): SafeOperationError {
   if (error instanceof CoolifyError) return { code: error.code, category: error.category, message: error.message };
   return { code: "operation_failed", category: "connection", message: "The operation could not be completed. Check its status and that the host configuration is available." };
 }
+/** What became of a deployment that was not confirmed. "nothing": it surely was not sent. "unknown": it may have started.
+ *  `wrong`: Coolify started this one, but not with the approved commit. */
+export type SentDeployment = { deployment: string } | { wrong: string } | "nothing" | "unknown";
+export function sentDeployment(error: unknown): SentDeployment {
+  const { code, stage, deploymentId } = safeOperationError(error);
+  if (deploymentId) return code === "deployment_commit_unverified" ? { wrong: deploymentId } : { deployment: deploymentId };
+  return stage && stage !== "queue" && stage !== "deployment_verification" ? "nothing" : "unknown";
+}
 function atStage(error: unknown, stage: OperationStage, deploymentId?: string): OperationError {
   const safe = safeOperationError(error);
   if (stage === "queue" && safe.category === "connection" && safe.code !== "deployment_queue_unverified") {

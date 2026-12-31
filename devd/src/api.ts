@@ -1,7 +1,7 @@
 import type { AgentUpkeepResult, AgentUpkeepStatus, UpkeepProvider } from "../../shared/agentUpkeep";
 import { createCodexResetReader } from "./codexResets";
 import { buildWeeklyUsage, weeklyUsageRange } from "./weeklyUsage";
-import { deploymentMoved, deploymentOf, safeOperationError } from "./operationExec";
+import { deploymentMoved, deploymentOf, safeOperationError, sentDeployment } from "./operationExec";
 import { RemoteRestoreError } from "../../infra/codex-remote/restoreSession";
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -874,9 +874,7 @@ export function createApp(d: ApiDeps): Hono {
         result = isCoolifyOp(row.op) ? await coolify.execute(row) : await d.execOperation(row.op, params);
         if (watch) d.deployWatch!.settle(id, { deployment: deploymentOf(result) });
       } catch (e) {
-        const { stage, deploymentId } = safeOperationError(e);
-        // Before the stage "queue" nothing was sent; from it on Coolify may have started without telling us.
-        if (watch) d.deployWatch!.settle(id, deploymentId ? { deployment: deploymentId } : stage && ["target_validation", "target_verification", "commit_pin", "commit_verification"].includes(stage) ? "nothing" : "unknown");
+        if (watch) d.deployWatch!.settle(id, sentDeployment(e));
         throw e;
       }
       setOperationStatus(d.db, id, "executed", { result });

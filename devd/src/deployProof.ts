@@ -162,6 +162,10 @@ const DB_PATH = /(^|\/)(migrations?|migrate|drizzle|prisma|alembic|supabase|flyw
 const DB_CODE = /\b(create|alter|drop|rename|truncate)\s+(unique\s+|temporary\s+|or\s+replace\s+)*(table|index|type|schema|view|column|database|trigger|sequence)\b|\b(add|drop|rename)\s+column\b|\b(insert\s+into|delete\s+from)\b|\bupdate\s+\S+\s+set\b|\bmigrat|\bdb[: ]push\b|\.sync\(|@(\w*Column|Entity)\b|\b(create|alter|drop|rename)(Table|Index)\b|\b(add|drop|remove|rename)Column\b/i;
 /** Files that no server runs or reads to build itself. Scripts, configuration, dependencies and images of a runtime are never here. */
 const STATIC = /\.(png|jpe?g|gif|webp|avif|ico|svg|woff2?|ttf|otf|eot|mp4|webm|pdf|css|md|html?|webmanifest)$|(^|\/)(robots\.txt|humans\.txt|sitemap\.xml|\.gitkeep|\.gitignore)$/i;
+/** A server fills these in before anybody sees them. */
+const TEMPLATE_PATH = /(^|\/)(templates?|views?)\//i;
+const TEMPLATE_CODE = /\{\{|\{%|<%|<\?(?!xml\s)/;
+const TEXT = /\.(svg|css|md|html?|webmanifest|xml|txt)$/i;
 
 /** Whether the change can touch a database. Code can do it in too many ways to be recognized, so `none` is said only
  *  when every changed file is plainly static; `found` is a sure sign, and everything between is `unknown`. */
@@ -173,7 +177,9 @@ export function databaseChange(files: unknown): Pick<Checks, "database" | "datab
     if (!isRow(f) || typeof f.filename !== "string") { unknown = true; continue; }
     const names = [f.filename, ...(typeof f.previous_filename === "string" ? [f.previous_filename] : [])], patch = typeof f.patch === "string" ? f.patch : "";
     if (names.some((n) => DB_PATH.test(n))) { found.push(f.filename); continue; }
-    if (names.every((n) => STATIC.test(n)) && !/^[+-]Subproject commit/m.test(patch)) continue;
+    // GitHub leaves out a patch that is too long; a file only moved has none and no changes.
+    const unseen = TEXT.test(f.filename) && !patch && f.changes !== 0;
+    if (names.every((n) => STATIC.test(n) && !TEMPLATE_PATH.test(n)) && !unseen && !TEMPLATE_CODE.test(patch) && !/^[+-]Subproject commit/m.test(patch)) continue;
     unknown = true;
     if (patch.split("\n").some((l) => /^[+-]/.test(l) && DB_CODE.test(l))) found.push(f.filename);
   }
@@ -201,14 +207,25 @@ export function firstAddress(fqdn: unknown): string | undefined {
   for (const s of typeof fqdn === "string" ? fqdn.split(",") : []) { const u = webAddress(s.trim()); if (u) return u.href; }
   return undefined;
 }
-export interface ProbeDeps { resolve: (host: string) => Promise<string[]>; get: (url: string) => Promise<{ status: number; location: string | null }> }
+export interface ProbeDeps { resolve: (host: string) => Promise<string[]>; get: (url: string, ips: string[]) => Promise<{ status: number; location: string | null }> }
+/** Asks one of exactly these addresses, so that the name cannot lead elsewhere after they were checked. The host name is
+ *  still sent and the certificate must belong to it. */
+export async function getFrom(url: string, ips: string[], tls: { ca?: string } = {}): Promise<{ status: number; location: string | null }> {
+  const u = new URL(url), signal = AbortSignal.timeout(10_000);
+  let failed: unknown = new Error("no address");
+  for (const ip of [...ips].sort((a, b) => isIP(a) - isIP(b))) {
+    const at = new URL(u); at.hostname = isIP(ip) === 6 ? `[${ip}]` : ip;
+    try {
+      const r = await fetch(at, { redirect: "manual", signal, headers: { host: u.host, "user-agent": "devd-deploy-watch", "cache-control": "no-cache" }, tls: { ...tls, serverName: u.hostname } });
+      void r.body?.cancel();
+      return { status: r.status, location: r.headers.get("location") };
+    } catch (e) { failed = e; }
+  }
+  throw failed;
+}
 const PROBE: ProbeDeps = {
   resolve: async (host) => (await lookup(host, { all: true })).map((a) => a.address),
-  get: async (url) => {
-    const r = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "user-agent": "devd-deploy-watch", "cache-control": "no-cache" } });
-    void r.body?.cancel();
-    return { status: r.status, location: r.headers.get("location") };
-  },
+  get: (url, ips) => getFrom(url, ips),
 };
 /** Whether the page really comes: redirects are followed, each only to a public host, and the last answer must be 2xx. */
 export async function probeAddress(address: string, d: ProbeDeps = PROBE): Promise<boolean> {
@@ -217,7 +234,7 @@ export async function probeAddress(address: string, d: ProbeDeps = PROBE): Promi
     for (let i = 0; next && i <= 5; i++) {
       const ips = await d.resolve(next.hostname);
       if (!ips.length || !ips.every(publicIp)) return false;
-      const { status, location } = await d.get(next.href);
+      const { status, location } = await d.get(next.href, ips);
       if (status >= 200 && status < 300) return true;
       if (status < 300 || status >= 400 || !location) return false;
       next = webAddress(location, next.href);

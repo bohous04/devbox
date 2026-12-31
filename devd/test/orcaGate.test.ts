@@ -533,7 +533,10 @@ test("proof: pictures come only through a project's socket and are read only by 
 
 const withStage = (stage: string) => async () => { const { createOperationExec } = await import("../src/operationExec");
   return createOperationExec({ coolify: () => undefined, coolifyInstances: () => ({ acme: { name: "acme", url: "https://c.example", token: "T", headers: {} } }), fetch: async (r) => {
-    if (r.method === "POST" || stage === "target") throw new Error("timeout");
+    if (stage === "commit" || stage === "unread") {
+      if (r.method === "POST") return Response.json({ deployments: [{ resource_uuid: "app1", deployment_uuid: "dep9" }] });
+      if (r.url.includes("/deployments/")) { if (stage === "unread") throw new Error("timeout"); return Response.json({ commit: OLD }); }
+    } else if (r.method === "POST" || stage === "target") throw new Error("timeout");
     return Response.json({ uuid: "app1", git_commit_sha: NEW });
   } })("deploy", { instance: "acme", application: "app1", commit: NEW, previousCommit: "HEAD" }); };
 
@@ -546,6 +549,16 @@ test("proof: a lost answer of Coolify does not lose the promised return", async 
   const never = await ask(); h.s.queue = withStage("target");
   await h.owner("POST", `/api/operations/${never}/approve`);
   expect(h.watch.get(never)).toBeUndefined(); // surely nothing was sent
+  // Coolify started it with another commit, because the pin moved between the check and the queue.
+  const other = await ask(); h.s.queue = withStage("commit");
+  const shown = (await h.owner("POST", `/api/operations/${other}/approve`)).json;
+  expect(JSON.parse(shown.error_details)).toMatchObject({ code: "deployment_commit_unverified", deploymentId: "dep9" });
+  expect(h.watch.get(other)?.state).toBe("wrong_version");
+  expect(h.s.notes).toEqual(["Another version was deployed"]);
+  // The id is known but its commit could not be read: followed, and the watch itself checks the commit.
+  const unread = await ask(); h.s.queue = withStage("unread");
+  await h.owner("POST", `/api/operations/${unread}/approve`);
+  expect(h.watch.get(unread)?.state).toBe("building");
   // The row exists while Coolify is being asked, so a crash there leaves a trace.
   const crash = await ask(); let during: string | undefined;
   h.s.queue = async () => { during = h.watch.get(crash)?.state; return "deploy Shop queued; application=app1; deployment=dep1; commit=x."; };

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPictureStore, databaseChange, describeChecks, firstAddress, inspectDeployment, lastDeployments, parseProof, pictureInfo, probeAddress, publicIp } from "../src/deployProof";
+import { createPictureStore, databaseChange, describeChecks, firstAddress, inspectDeployment, lastDeployments, parseProof, pictureInfo, probeAddress, publicIp, getFrom } from "../src/deployProof";
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -70,6 +70,9 @@ test("only plainly static files are free of a database; code is unknown unless i
   const f = (filename: string, patch?: string, x = {}) => ({ filename, ...(patch === undefined ? {} : { patch }), ...x });
   const say = (...files: object[]) => databaseChange(files).database;
   expect(say(f("index.html", "+<p>drop table</p>"), f("css/a.css", "+x"), f("img/a.png"), f("robots.txt", "+x"), f("README.md", "+x"))).toBe("none");
+  expect(say(f("sitemap.xml", '+<?xml version="1.0"?>'), f("moved.html", undefined, { previous_filename: "old.html", changes: 0 }))).toBe("none");
+  // Filled in by a server.
+  for (const x of [f("templates/order.html", "+<p>x</p>"), f("app/views/order.html", "+<p>x</p>"), f("a.html", "+{{ order.total }}"), f("a.html", " {% for o in orders %}\n+x"), f("a.html", "+<%= total %>"), f("a.html", "+<?= $total ?>"), f("a.svg", "+<?php x ?>"), f("long.html", undefined, { changes: 9000 })]) expect([x, say(x)]).toEqual([x, "unknown"]);
   // What the first version of this rule took for harmless.
   for (const x of [f("src/store.ts", "+    vaha INTEGER,"), f("src/order.ts", "+  @Column() vaha: number;"), f("src/app.ts", "+ await sequelize.sync({ alter: true })"), f("src/start.ts", "+ db.run('UPDATE ceny SET sleva = 0')"),
     f("src/user.schema.ts", "+ vaha: Number"), f("Dockerfile", "-FROM postgres:16\n+FROM postgres:17"), f("requirements.txt", "+django==6"), f("vendor/lib", "-Subproject commit a\n+Subproject commit b"), f("theme.css", "-Subproject commit a\n+Subproject commit b"),
@@ -141,8 +144,27 @@ test("the page counts as working only after a final 2xx on a public host", async
     const w = world({ [at]: { status: 302, location }, [location]: { status: 200 } }, { "intra.example.com": ["10.0.0.5"] });
     expect([location, await probeAddress(at, w), w.asked]).toEqual([location, false, [at]]);
   }
+  let given: string[] = [];
+  await probeAddress(at, { resolve: async () => ["93.184.216.34"], get: async (_u, ips) => { given = ips; return { status: 200, location: null }; } });
+  expect(given).toEqual(["93.184.216.34"]);
   const mixed = world({ [at]: { status: 200 } }, { "shop.example.com": ["93.184.216.34", "100.64.0.9"] });
   expect([await probeAddress(at, mixed), mixed.asked]).toEqual([false, []]);
   for (const ip of ["10.1.1.1", "172.31.0.1", "192.168.1.1", "100.127.0.1", "169.254.169.254", "127.0.0.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2002:0a00:0001::", "x"]) expect([ip, publicIp(ip)]).toEqual([ip, false]);
   for (const ip of ["93.184.216.34", "2606:2800:220:1::1"]) expect([ip, publicIp(ip)]).toEqual([ip, true]);
+});
+
+test("the probe connects only to the checked address, with the site's name and certificate", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tls-")); dirs.push(dir);
+  const made = Bun.spawnSync(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-keyout", join(dir, "k"), "-out", join(dir, "c"), "-subj", "/CN=shop.example.com", "-addext", "subjectAltName=DNS:shop.example.com"]);
+  expect(made.exitCode).toBe(0);
+  const ca = await Bun.file(join(dir, "c")).text(), hosts: (string | null)[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, tls: { key: await Bun.file(join(dir, "k")).text(), cert: ca }, fetch: (r) => { hosts.push(r.headers.get("host")); return new Response("ok", { status: 201 }); } });
+  try {
+    // The name leads elsewhere, or nowhere, in DNS; only the given address counts.
+    expect(await getFrom(`https://shop.example.com:${server.port}/`, ["127.0.0.1"], { ca })).toEqual({ status: 201, location: null });
+    expect(hosts).toEqual([`shop.example.com:${server.port}`]);
+    await expect(getFrom(`https://other.example.com:${server.port}/`, ["127.0.0.1"], { ca })).rejects.toThrow();
+    await expect(getFrom(`https://shop.example.com:${server.port}/`, ["127.0.0.1"])).rejects.toThrow();
+    expect(hosts.length).toBe(1);
+  } finally { server.stop(true); }
 });
