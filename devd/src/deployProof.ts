@@ -287,6 +287,20 @@ export interface ChecksDeps {
   /** `gh api PATH`; throws when GitHub refuses or does not answer. */
   github: (path: string) => Promise<unknown>;
 }
+/** Whether any other application, in any configured Coolify, deploys by itself when `branch` moves. Throws when one of them cannot
+ *  be read. Repositories are compared by their end, because Coolify keeps them as `o/r`, as an https or as an ssh address. */
+async function anotherDeploysFrom(d: ChecksDeps, me: { instance: string; application: string }, repo: string, branch: string): Promise<boolean> {
+  const same = (v: string) => { const x = v.trim().toLowerCase().replace(/\/+$/, "").replace(/\.git$/, ""), r = repo.toLowerCase(); return x === r || x.endsWith(`/${r}`) || x.endsWith(`:${r}`); };
+  const found = await Promise.all(Object.entries(d.instances()).map(async ([name, inst]) => {
+    const others = rowsOf(await coolifyJson(inst, "/applications", d.fetch), "applications").filter((a) => {
+      if (a.git_repository === undefined || typeof a.uuid !== "string") throw new CoolifyError("coolify_invalid_response", "connection", `Coolify ${inst.name} does not say what its applications are built from.`);
+      return !(name === me.instance && a.uuid === me.application) && typeof a.git_repository === "string" && same(a.git_repository) && (typeof a.git_branch !== "string" || a.git_branch === branch);
+    });
+    // The list does not have to contain the setting.
+    return Promise.all(others.map(async (a) => (await coolifyJson(inst, `/applications/${encodeURIComponent(a.uuid)}`, d.fetch) as Row | null)?.settings?.is_auto_deploy_enabled !== false));
+  }));
+  return found.flat().some(Boolean);
+}
 /** Facts for the owner. `settled` is false while a deployment is in progress: then nobody can say what runs. */
 export async function inspectDeployment(d: ChecksDeps, p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean; merge?: boolean }): Promise<{ checks: Checks; settled: boolean; newest?: string }> {
   const inst = Object.hasOwn(d.instances(), p.instance) ? d.instances()[p.instance] : undefined;
@@ -304,7 +318,7 @@ export async function inspectDeployment(d: ChecksDeps, p: { instance: string; ap
   const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) ? v : undefined;
   const db: Pick<Checks, "database" | "databaseFiles"> = status === "identical" ? { database: "none" } : status === "ahead" ? databaseChange((diff as Row).files) : { database: "unknown" };
   const address = firstAddress(app?.fqdn), auto = app?.settings?.is_auto_deploy_enabled;
-  const merge = o.merge ? await planMerge(d.github, { ...(github ? { repo } : {}), ...(typeof auto === "boolean" ? { autoDeploy: auto } : {}), ...(address ? { address } : {}) }, p.commit) : undefined;
+  const merge = o.merge ? await planMerge(d.github, { ...(github ? { repo } : {}), ...(typeof auto === "boolean" ? { autoDeploy: auto } : {}), ...(address ? { address } : {}) }, p.commit, (r, branch) => anotherDeploysFrom(d, p, r, branch)) : undefined;
   const no: NoReturn | undefined = !o.returns ? "not_enabled" : o.sql ? "sql" : o.claimed ? "database_claimed" : !running ? "no_previous" : status === "identical" ? "same_version" : db.database === "found" ? "database"
     : status === "behind" || status === "diverged" ? "not_newer" : db.database === "unknown" ? "database_unknown" : !address ? "no_address" : undefined;
   return {

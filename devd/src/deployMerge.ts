@@ -9,8 +9,8 @@ import { GithubError } from "./github";
 
 type Github = (path: string) => Promise<unknown>;
 /** Why the approval does not include the merge. */
-export type NoMerge = "not_github" | "auto_deploy" | "no_address" | "already" | "not_clean" | "unknown";
-export type MergePlan = { repo: string; branch: string; base: string } | { no: NoMerge };
+export type NoMerge = "not_github" | "auto_deploy" | "no_address" | "other_app" | "others_unknown" | "already" | "not_clean" | "unknown";
+export type MergePlan = { repo: string; branch: string; base: string; /** How many commits the branch gets, which can be more than what is new for the application. */ commits: number } | { no: NoMerge };
 export type MergeState = "waiting" | "merged" | "not_merged";
 /** `deployment`: it did not end well, which the watch says itself. */
 export type MergeReason = "deployment" | "main_moved" | "refused" | "late" | "denied";
@@ -32,8 +32,15 @@ async function tipOf(github: Github, repo: string, branch: string): Promise<stri
 }
 const relation = async (github: Github, repo: string, from: string, to: string): Promise<unknown> => field(await github(`repos/${repo}/compare/${from}...${to}`), "status");
 
+/** Whether approving a request with these parameters also moves a main branch. */
+export function includesMerge(params: string): boolean {
+  const { checks } = JSON.parse(params) as { checks?: string };
+  return !!checks && "repo" in ((JSON.parse(checks) as { merge?: MergePlan }).merge ?? {});
+}
 /** What approving would do to the main branch, read from GitHub. Without a certain answer there is no merge. */
-export async function planMerge(github: Github, app: { repo?: string; autoDeploy?: boolean; address?: string }, commit: string): Promise<MergePlan> {
+export async function planMerge(github: Github, app: { repo?: string; autoDeploy?: boolean; address?: string }, commit: string,
+  /** Whether another application deploys by itself from that branch; throws when that cannot be said. */
+  others: (repo: string, branch: string) => Promise<boolean>): Promise<MergePlan> {
   if (!app.repo) return { no: "not_github" };
   // Moving the branch would deploy once more, over the deployment that was just checked.
   if (app.autoDeploy !== false) return { no: "auto_deploy" };
@@ -42,16 +49,22 @@ export async function planMerge(github: Github, app: { repo?: string; autoDeploy
   try {
     const branch = field(await github(`repos/${app.repo}`), "default_branch");
     if (typeof branch !== "string" || !BRANCH.test(branch)) return { no: "unknown" };
-    const base = await tipOf(github, app.repo, branch), status = await relation(github, app.repo, base, commit);
-    return status === "ahead" ? { repo: app.repo, branch, base } : { no: status === "identical" || status === "behind" ? "already" : status === "diverged" ? "not_clean" : "unknown" };
+    const base = await tipOf(github, app.repo, branch), diff = await github(`repos/${app.repo}/compare/${base}...${commit}`), status = field(diff, "status"), commits = field(diff, "ahead_by");
+    if (status === "ahead" && typeof commits === "number" && Number.isSafeInteger(commits) && commits > 0) {
+      // The merge would put them into production without a proof and without a watch.
+      try { if (await others(app.repo, branch)) return { no: "other_app" }; } catch { return { no: "others_unknown" }; }
+      return { repo: app.repo, branch, base, commits };
+    }
+    return { no: status === "identical" || status === "behind" ? "already" : status === "diverged" ? "not_clean" : "unknown" };
   } catch { return { no: "unknown" }; }
 }
 
 /** For every screen that shows only the plan. */
 export function describeMerge(m: MergePlan, commit: string): string {
-  if ("repo" in m) return `Approving includes the merge: when the application answers for the whole watch after the deployment, devd moves the branch ${m.branch} of ${m.repo} from ${m.base} to ${commit}. If the branch moves in the meantime, nothing is merged.`;
+  if ("repo" in m) return `Approving includes the merge: when the application answers for the whole watch after the deployment, devd moves the branch ${m.branch} of ${m.repo} from ${m.base} to ${commit} (${m.commits} commits). If the branch moves in the meantime, nothing is merged.`;
   return `Approving does not include a merge: ${{
     not_github: "the application is not built from a GitHub repository", auto_deploy: "Coolify deploys by itself after a push, so the merge would start another deployment", no_address: "the application has no public address, so nobody could say that the new version works",
+    other_app: "another application deploys by itself from the main branch, so the merge would deploy it too", others_unknown: "devd could not check in every Coolify whether another application deploys by itself from the main branch",
     already: "the main branch already contains this version", not_clean: "the main branch contains changes that this version does not have", unknown: "devd could not find out how this version relates to the main branch",
   }[m.no]}.`;
 }

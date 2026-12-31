@@ -2,7 +2,7 @@ import type { AgentUpkeepResult, AgentUpkeepStatus, UpkeepProvider } from "../..
 import { createCodexResetReader } from "./codexResets";
 import { buildWeeklyUsage, weeklyUsageRange } from "./weeklyUsage";
 import { compare, parseItems } from "./approveTogether";
-import type { DeployMerge } from "./deployMerge";
+import { includesMerge, type DeployMerge } from "./deployMerge";
 import { createRules, RULE_LIMITS, RULE_OP, type Build } from "./rules";
 import { deploymentMoved, deploymentOf, safeOperationError, sentDeployment } from "./operationExec";
 import { RemoteRestoreError } from "../../infra/codex-remote/restoreSession";
@@ -877,7 +877,7 @@ export function createApp(d: ApiDeps): Hono {
     if (!settled) throw deploymentMoved("Another deployment of this application is in progress.");
     if (checks.running !== shown.running) throw deploymentMoved("Another version runs now than when the owner was asked.");
     // The owner approved both halves; when the second one is no longer possible, the first one does not start either.
-    if (merge && (!d.deployMerge || JSON.stringify(checks.merge) !== JSON.stringify(merge))) throw deploymentMoved("The main branch has changed since the owner was asked, or devd cannot check it.");
+    if (merge && (!d.deployMerge || JSON.stringify(checks.merge) !== JSON.stringify(merge))) throw deploymentMoved("The merge is no longer what the owner was shown: the main branch moved, another application deploys from it, or devd cannot check it.");
     if (!shown.address || !returns && !merge && (shown.returns as { no: string }).no === "not_enabled") return null;
     if (!d.deployWatch || !d.probeAddress) throw deploymentMoved("The promised check after the deployment is not available.");
     if (checks.address !== shown.address) throw deploymentMoved("The application's address has changed.");
@@ -983,6 +983,8 @@ export function createApp(d: ApiDeps): Hono {
       catch (e) { return c.json({ error: (e as Error).message }, 409); }
     }
     if (!d.execOperation) return c.json({ error: "broker is not configured" }, 503);
+    // An address says only which machine asks, and agents run on some of them. What moves a main branch needs the key of the phone.
+    if (row.op === "deploy" && includesMerge(row.params)) return c.json({ error: "this request also merges into the main branch, so it can be approved only in the Hub app on the owner's phone", code: "signature_required" }, 403);
     // The state guards against double approval and approval of an already rejected proposal.
     if (row.status !== "pending") return c.json({ error: `proposal is in state ${row.status}` }, 409);
     if (!d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) return c.json({ error: "operation already decided" }, 409);

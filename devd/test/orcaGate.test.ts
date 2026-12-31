@@ -733,18 +733,21 @@ test("together: one that failed, changed, was decided or needs its own approval 
 });
 
 test("merge: one approval covers both halves of one commit, and holds only while the main branch is where the owner saw it", async () => {
-  const h = await phoneHarness(), plan = { repo: "acme/shop", branch: "main", base: OLD };
+  const h = await phoneHarness(); await h.connect(); const plan = { repo: "acme/shop", branch: "main", base: OLD, commits: 4 };
   h.s.merge = plan;
   const ok = await h.deploy("app1", { merge: "1" }), p = JSON.parse(ok.params);
   expect(JSON.parse(p.checks).merge).toEqual(plan);
-  expect(JSON.parse(p.changes).at(-1)).toContain(`moves the branch main of acme/shop from ${OLD} to ${NEW}`);
-  expect((await h.phone("POST", `/api/operations/${ok.id}/approve`)).json.status).toBe("executed");
+  expect(JSON.parse(p.changes).at(-1)).toContain(`moves the branch main of acme/shop from ${OLD} to ${NEW} (4 commits)`);
+  // An address is not enough for a merge, not even the phone's own.
+  for (const who of [h.phone, h.mac]) { const r = await who("POST", `/api/operations/${ok.id}/approve`); expect([r.status, r.json.code, h.status(ok.id)]).toEqual([403, "signature_required", "pending"]); }
+  expect(h.deployed).toEqual([]);
+  expect((await h.signed(TOGETHER, { items: [shown(ok)] })).json.items[0].status).toBe("executed");
   expect((await h.alpha("GET", `/api/operations/${ok.id}`)).json).toMatchObject({ watch: { state: "building" }, merge: { state: "waiting", branch: "main" } });
   // Moved, or no answer from GitHub, before the approval: neither half starts.
-  for (const now of [{ ...plan, base: "c".repeat(40) }, { no: "not_clean" as const }, { no: "unknown" as const }]) {
-    h.s.merge = plan; const { id } = await h.deploy("app2", { merge: "1" }); h.s.merge = now;
-    const r = await h.phone("POST", `/api/operations/${id}/approve`);
-    expect([r.status, JSON.parse(r.json.error_details).code, h.deployMerge.get(id)]).toEqual([502, "deployment_moved", undefined]);
+  for (const now of [{ ...plan, base: "c".repeat(40) }, { ...plan, commits: 5 }, { no: "other_app" as const }, { no: "unknown" as const }]) {
+    h.s.merge = plan; const row = await h.deploy("app2", { merge: "1" }), { id } = row; h.s.merge = now;
+    expect((await h.signed(TOGETHER, { items: [shown(row)] })).json.items[0].status).toBe("failed");
+    expect([JSON.parse((await h.phone("GET", `/api/operations/${id}`)).json.error_details).code, h.deployMerge.get(id)]).toEqual(["deployment_moved", undefined]);
   }
   expect(h.deployed).toEqual(["app1"]);
   // Not possible from the start: said in the plan, the deployment itself can go on.

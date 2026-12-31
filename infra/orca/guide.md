@@ -27,7 +27,7 @@ You run in an isolated container that belongs to one project. Several workspaces
     The same approval covers the merge: when the application answered for the whole watch (15 minutes), devd moves the main branch
     forward to exactly that commit. So put the newest main branch into yours first, and never merge that branch yourself.
     `status` then says `merged`, or `not_merged` with the reason: after `main_moved` take the new main branch into yours, have the
-    new commit checked and ask again. Add `--no-merge` only when the version must not get into the main branch.
+    new commit checked and ask again. Add `--no-merge` only when the version must not get into the main branch. When the merge is not possible, the plan says why.
     `DIR` holds `before-phone`, `after-phone` (390 × 844), `before-desktop`, `after-desktop` (1440 × 900) as `.png` or `.jpg`,
     at most 3 MB, of the same place on the live site and on your preview, and `proof.json`:
     `{"change": "one sentence in the owner's language on what is different for people", "preview": "https://…", "database": false,`
