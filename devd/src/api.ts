@@ -21,7 +21,7 @@ import type { DbTargets } from "./dbTargets";
 import { createDbRequest, getDbRequest, listDbRequests, serverReady, setDbRequestStatus } from "./dbRequests";
 import { addGrant, grantAccess, reloadCatalog } from "./prodDb";
 import { createDbOnboarding, type OnboardingHost } from "./dbOnboarding";
-import { applicationLogs, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
+import { applicationLogs, autoDeploys, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
 import { registerAssistant, type AssistantConfig } from "./assistant";
 import { registerPhones } from "./phoneKeys";
 import { createCoolifyRequests, isCoolifyOp, readCoolify } from "./coolifyRequests";
@@ -829,6 +829,14 @@ export function createApp(d: ApiDeps): Hono {
       c.header("cache-control", "no-store");
       return c.json({ values: result.values });
     } catch (e) { return coolifyError(c, e); }
+  });
+  // For the host before a night shift (infra/orca/night-shift.ts): what the area could do past the guard above.
+  app.get("/api/orca-night/:name", async (c) => {
+    const denied = approvalGate(c); if (denied) return denied;
+    const locked = vaultGate(c); if (locked) return locked;
+    const session = orcaSession(c.req.param("name"));
+    try { return c.json({ ssh: listGrants(d.db).some((g) => g.session_id === session), autoDeploys: await autoDeploys(d.coolifyInstances?.() ?? {}, d.coolifyFetch) }); }
+    catch (e) { return coolifyError(c, e); }
   });
   app.get("/api/coolify/:instance/databases", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;

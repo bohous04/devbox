@@ -71,3 +71,14 @@ test.skipIf(!gnuTar)("the backup leaves out Orca's lock, which would stop a rest
   expect(files).toContain("home/.config/orca/kept");
   expect(files).not.toContain("orcad.lock");
 });
+
+test("from 1:55 to 5:00 an area with a night shift starts no worker", () => {
+  const guard = script.match(/^no_night_work\(\) \{[\s\S]*?^\}/m)![0], dir = mkdtempSync(join(root, "night-")); writeFileSync(join(dir, "web.night"), "");
+  const ask = (area: string, time: string) => Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo refused; exit 3; }; date() { echo ${time}; }; ${guard}\nno_night_work "$1"; echo starts`, "-", area], { env: { ...process.env, AREAS: dir } }).stdout.toString().trim();
+  for (const [time, says] of [["0154", "starts"], ["0155", "refused"], ["0308", "refused"], ["0459", "refused"], ["0500", "starts"], ["2200", "starts"]] as const) expect([time, ask("web", time)]).toEqual([time, says]);
+  expect(ask("other", "0300")).toBe("starts");
+  // Both ways a request can start one, and an agent's stop does not open devd.
+  const request = script.match(/^request\(\) \{[\s\S]*?^\}/m)![0];
+  const send = (line: string) => Bun.spawnSync(["bash", "-c", `die() { echo refused; exit 3; }; load() { :; }; detached() { echo "ran $*"; }; date() { echo 0300; }; ${guard}\n${request}\nrequest web`], { env: { ...process.env, AREAS: dir }, stdin: Buffer.from(`${line}\n`) }).stdout.toString().trim();
+  expect(["new https://github.com/a/b", "wake web-w1", "sleep web-w1", "night-stop", "night-stop owner"].map(send)).toEqual(["refused", "refused", "ran sleep web-w1", "ran night-stop web agent", "ran night-stop web agent"]);
+});

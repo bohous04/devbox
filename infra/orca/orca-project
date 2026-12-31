@@ -13,7 +13,7 @@
 #   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
 #   orca-project share NAME              the project's files in SHARE_DIR (a network share); `up` does it too
 #   orca-project sleep|wake|remove NAME-wN              such a worker; remove refuses unpushed work
-#   orca-project night-stop NAME         ends tonight's shift of NAME, when the owner works after all
+#   orca-project night-stop NAME         ends tonight's shift of NAME and opens devd to it; an agent can only end it
 #   orca-project list | check | backup   all projects
 #   orca-project update VERSION SHA256   new Orca image for all projects; rolls back a project that does not come up
 #
@@ -439,12 +439,19 @@ request() {
   local area=$1 cmd arg p; load "$area"
   read -r -t 10 -n 300 cmd arg || true
   case "$cmd" in
-    new) detached worker "$area" "$arg" ;;
+    new) no_night_work "$area"; detached worker "$area" "$arg" ;;
     list) for p in $(projects); do [[ "$p" =~ ^$area-w[0-9]+$ ]] || continue; load "$p"; printf '%s\t%s\t%s\n' "$p" "$(if asleep; then echo asleep; else echo awake; fi)" "$REPO"; done; echo "status: ok" ;;
-    night-stop) detached night-stop "$area" ;;
-    sleep|wake|remove) [[ "$arg" =~ ^$area-w[0-9]+$ ]] || die "not a worker of this project"; detached "$cmd" "$arg" ;;
+    night-stop) detached night-stop "$area" agent ;;
+    sleep|wake|remove) [ "$cmd" != wake ] || no_night_work "$area"; [[ "$arg" =~ ^$area-w[0-9]+$ ]] || die "not a worker of this project"; detached "$cmd" "$arg" ;;
     *) die "unknown request" ;;
   esac
+}
+# The night shift stops workers at 1:55 and nothing may start them again before 5:00, backups and updates need the server.
+no_night_work() {
+  local now
+  [ -e "$AREAS/$1.night" ] || return 0
+  now=$((10#$(TZ=Europe/Prague date +%H%M)))
+  if [ $now -ge 155 ] && [ $now -lt 500 ]; then die "from 1:55 to 5:00 no worker starts here, backups and updates run"; fi
 }
 # Not a child of the connection: an agent whose shell gives up must not kill the work halfway.
 detached() {
@@ -671,7 +678,7 @@ case "$cmd" in
   worker) [ $# = 2 ] || die "usage: orca-project worker NAME REPO_URL"; worker "$@" ;;
   worker-setup) worker_setup "$1" ;;
   sleep) sleep_worker "${1:?}" "${2:-}" ;;
-  night-stop) [ $# = 1 ] || die "usage: orca-project night-stop NAME"; load "$1"; [ -e "$AREAS/$1.night" ] || die "$1 has no night shift"; exec flock -w 240 /run/orca-night.lock /usr/local/bin/bun "$LIB/night-shift.ts" stop "$1" ;;
+  night-stop) [ $# = 1 ] || [ "$#:${2:-}" = 2:agent ] || die "usage: orca-project night-stop NAME"; load "$1"; [ -e "$AREAS/$1.night" ] || die "$1 has no night shift"; exec flock -w 240 /run/orca-night.lock /usr/local/bin/bun "$LIB/night-shift.ts" stop "$@" ;;
   remove) remove_worker "${1:?}" ;;
   wake|requests|request|dispatcher) "$cmd" "${1:?}" ;;
   check|backup) "$cmd" ;;

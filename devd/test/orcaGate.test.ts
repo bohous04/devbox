@@ -682,11 +682,11 @@ test("rules: only the owner's phone sees and makes them, and an agent cannot tel
 
 test("night shift: an area only reads until the time in root's file, and a file that makes no sense counts as night", async () => {
   const { orcaNight } = await import("../src/orcaGate"), root = mkdtempSync("/tmp/orca-night-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(join(root, "alpha"));
+  mkdirSync(join(root, "alpha")); const kept = join(root, "kept"); mkdirSync(kept);
   const mark = (text: string) => writeFileSync(join(root, "alpha", "night"), text);
-  expect(orcaNight(root, "alpha")).toBe(false);
-  for (const [text, is] of [[String(Date.now() + 60_000), true], [String(Date.now() - 1), false], ["", true], ["soon", true]] as const) { mark(text); expect([text, orcaNight(root, "alpha")]).toEqual([text, is]); }
-  const h = await harness({ orcaNight: (name) => orcaNight(root, name) });
+  expect(orcaNight(root, kept, "alpha")).toBe(false);
+  for (const [text, is] of [[String(Date.now() + 60_000), true], [String(Date.now() - 1), false], ["", true], ["soon", true]] as const) { mark(text); expect([text, orcaNight(root, kept, "alpha")]).toEqual([text, is]); }
+  const h = await harness({ orcaNight: (name) => orcaNight(root, kept, name) });
   const ask = (by = h.alpha) => by("POST", "/api/operations", { op: "deploy", params: { instance: "acme", application: "app1", commit: NEW } });
   mark(String(Date.now() + 60_000));
   const no = await ask();
@@ -695,6 +695,26 @@ test("night shift: an area only reads until the time in root's file, and a file 
   expect((await h.alpha("GET", "/api/health")).status).toBe(200);
   expect((await ask(h.beta)).json.code).not.toBe("night_shift"); // the other areas work as always
   expect(h.deps.db.query("SELECT COUNT(*) n FROM operations").get()).toEqual({ n: 0 });
-  mark(String(Date.now() - 1));
+  // After a restart of the server /run is empty, the other file is not.
+  rmSync(join(root, "alpha", "night")); writeFileSync(join(kept, "alpha.until"), String(Date.now() + 60_000));
+  expect((await ask()).json.code).toBe("night_shift");
+  writeFileSync(join(kept, "alpha.until"), String(Date.now() - 1)); mark(String(Date.now() - 1));
   expect((await ask()).json.code).not.toBe("night_shift");
+});
+
+test("night shift: the host learns what an area could do past the gate; the area itself cannot ask", async () => {
+  let apps: object[] = [], locked = false;
+  const h = await harness({
+    coolifyInstances: () => ({ acme: { name: "acme", url: "https://coolify.invalid", token: "NEVER_RETURN", headers: {} } }), vault: { isLocked: () => locked } as never,
+    coolifyFetch: async (r) => { const u = new URL(r.url).pathname; if (u.endsWith("/down")) return new Response("", { status: 500 }); return Response.json(u.endsWith("/applications") ? apps : { uuid: "x", settings: { is_auto_deploy_enabled: !u.endsWith("/off") } }); },
+  });
+  const app = (uuid: string, on?: boolean) => ({ uuid, git_repository: `o/${uuid}`, git_branch: "main", ...(on === undefined ? {} : { settings: { is_auto_deploy_enabled: on } }) });
+  apps = [app("on", true), app("quiet", false), app("unsaid"), app("off"), { uuid: "image" }];
+  const ask = () => h.owner("GET", "/api/orca-night/alpha");
+  expect(await ask()).toEqual({ status: 200, json: { ssh: false, autoDeploys: [{ repository: "o/on", branch: "main" }, { repository: "o/unsaid", branch: "main" }] } });
+  h.deps.db.query("INSERT INTO ssh_approvals (id, session_id, title, why, status, created_at, expires_at, grant_permanent) VALUES ('g','orca-alpha','k','w','approved',1,1,1)").run();
+  expect((await ask()).json.ssh).toBe(true); expect((await h.owner("GET", "/api/orca-night/beta")).json.ssh).toBe(false);
+  expect((await h.alpha("GET", "/api/orca-night/alpha")).status).toBe(403);
+  apps = [app("down")]; expect((await ask()).status).toBe(502);
+  locked = true; expect((await ask()).status).toBeGreaterThanOrEqual(400);
 });

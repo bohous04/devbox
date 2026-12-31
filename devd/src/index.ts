@@ -1244,7 +1244,7 @@ const apiDeps: ApiDeps = {
   // Fresh on every request, like the other getters over freshCfg().
   sshServers: () => freshCfg().sshServers ?? [],
   assistant: assistantConfig && { ...assistantConfig, run },
-  orcaNight: (name) => orcaNight(orcaRoot, name),
+  orcaNight: (name) => orcaNight(orcaRoot, env("DEVD_ORCA_NIGHT", "/var/lib/orca-night"), name),
   orcaProject: (name) => { try { return readOrcaProjects(orcaProjectsPath).get(name); } catch { return undefined; } },
   // Path to the catalog, so a new database can be written into it after a request is approved,
   // and to the claims overlay, where it records WHICH project may use it.

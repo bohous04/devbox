@@ -64,12 +64,15 @@ export function orcaKeyAllowed(project: OrcaProject, servers: SshServer[], key: 
   return using.length > 0 && using.every((s) => project.servers.includes(s.name));
 }
 
-/** Whether a night shift runs in the project (infra/orca/night-shift.ts). The file holds the time of its end in ms and only root
- *  can write it; when it is there and cannot be understood, the shift counts as running. */
-export function orcaNight(root: string, name: string, now = Date.now()): boolean {
-  let text: string;
-  try { text = readFileSync(join(root, name, "night"), "utf8").trim(); } catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; }
-  return !/^\d{13}$/.test(text) || Number(text) > now;
+/** Whether a night shift runs in the project (infra/orca/night-shift.ts). Both files hold the time of its end in ms and only root
+ *  can write them: NAME/night in /run, and NAME.until in `kept`, which outlives a restart of the server. One is enough, and one that
+ *  cannot be understood counts as running. */
+export function orcaNight(root: string, kept: string, name: string, now = Date.now()): boolean {
+  return [join(root, name, "night"), join(kept, `${name}.until`)].some((file) => {
+    let text: string;
+    try { text = readFileSync(file, "utf8").trim(); } catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; }
+    return !/^\d{13}$/.test(text) || Number(text) > now;
+  });
 }
 
 const ROUTES: { method: string; re: RegExp }[] = [

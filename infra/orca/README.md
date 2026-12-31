@@ -62,22 +62,37 @@ An area with `/etc/orca-areas/NAME.night` works at night on ideas the owner gave
 keeps them as files in `~/dispatcher/night`; `night-shift.ts` on the host hands them over one after another.
 
 - 22:00-2:00 and 5:00-7:00 Prague time, one task at a time per area, at most four a night and 90 minutes each. 2:00-5:00 belongs to
-  backups and updates: at 1:55 the workers stop, and in the morning they go on. Whether the server is free is asked of
-  `night-window` (`infra/night`); without it nothing runs.
+  backups and updates: from 1:55 the host stops all workers of the area at every tick and refuses to start or wake one until 5:00.
+  Whether the server is free is asked of `night-window` (`infra/night`); without it nothing runs.
 - Nothing starts when the weekly limit is used faster than the week passes, when the five-hour window would be needed in the
-  morning, when the limits are not known, or when somebody works in the area.
-- Until the end of the shift devd refuses every request of the area but reading. SSH access granted earlier for good keeps
-  working, so an area with one should not have a night shift.
-- Merging and pushing to the main branch are only forbidden by the rules. Protect the main branch where a push deploys.
-- In the morning the dispatcher sends the requests whose proofs are ready, and one report goes to the Hub's inbox. An answer to
-  it is the first task of the next night.
-- `orca-project night-stop NAME` ends one night. Deleting `NAME.night` turns it off for good.
+  morning (over 30 %, if it lasts past 7:00), or when somebody works in the area. A running task ends at 3 % over the week or at 45 % of
+  such a window. Readings over 20 minutes old do not count, and without one nothing starts and what runs ends. Only the limits of
+  the selected Claude account are watched, not Codex.
+- While the shift runs, devd refuses every request of the area but reading. The lock lies in `/run` and in `/var/lib/orca-night`, so
+  neither a restart of the server nor an agent can lift it. Nothing starts with a key in the area's ssh-agent or with SSH access granted for longer.
+- **Pushing** goes to GitHub past devd. So nothing starts while a push to the main branch may deploy, in any repository that a login
+  of the area can write to, not only in those of `NAME.repos`: Coolify deploys it by itself, or it has Pages, a webhook, deployments
+  from elsewhere or a workflow that runs on a push. What cannot be found out counts as yes. `harmless HOST/OWNER/REPO` in `NAME.night` answers for
+  one repository, `harmless HOST` for another git server; neither overrides Coolify. `night-shift.ts check NAME` prints what stands in the way.
+- In the morning the workers stop, the dispatcher sends the requests whose proofs are ready, and one report goes to the Hub's
+  inbox. An answer to it is the first task of the next night.
+- `orca-project night-stop NAME` ends one night and opens devd again. The dispatcher's `worker-docker night-stop` only ends it. Deleting `NAME.night` turns it off for good.
 
 Turning it on, once per server: `bun` in `/usr/local/bin`, `night-window` in `/usr/local/sbin`, `/etc/orca-night.env` (mode 600) with
 `HUB_URL` and `HUB_TOKEN` of an inbox source that may send reports (without the file there is no report), and
 `systemctl enable --now orca-night.timer`; install.sh does not enable it. Per area: `touch /etc/orca-areas/NAME.night`, or write
 `private` into it when nothing about its work may reach the Hub, then `orca-project dispatcher NAME`. `bun /usr/local/lib/orca-project/night-shift.ts status`
-shows the last night. Not for an area whose bot asks for things at night.
+shows the last night. Not for an area whose bot asks for things at night, nor for the assistant's or the surplus bot's.
+
+**The login of such an area.** GitHub cannot limit a token to some branches, so an area with the owner's login practically never
+passes. The clean way is a machine account that is a collaborator only where the area works, its token in `NAME.git-credentials`, and in
+each of these repositories a ruleset for the main branch with "Restrict updates" and only the admin on its bypass list. The shift checks
+that GitHub says so for that token. An owner's token does not pass even then, because it can delete the rule. Private
+repositories need GitHub Pro or Team for rulesets. The simple way is to turn off automatic deployment in Coolify; then
+`coolify-deploy` and the owner's approval are the only way out.
+[Rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets),
+[rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets),
+[machine accounts](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service).
 
 ## Production access
 
