@@ -15,11 +15,26 @@ class OperationError extends Error {
 function failure(code: string, category: SafeOperationError["category"], message: string): OperationError {
   return new OperationError({ code, category, message });
 }
+export const deploymentMoved = (what: string): Error => failure("deployment_moved", "decision", `${what} Nothing was deployed; ask again.`);
+/** The deployment id in the text that a finished `deploy` returns. */
+export function deploymentOf(result: string): string {
+  const id = /; deployment=([A-Za-z0-9_-]+)/.exec(result)?.[1];
+  if (!id) throw failure("deployment_unknown", "connection", "The deployment was queued, but devd does not know its id and cannot watch it.");
+  return id;
+}
 export function safeOperationError(error: unknown): SafeOperationError {
   if (error instanceof OperationError) return { ...error.details };
   // coolifyJson already replaces HTTP response bodies and transport errors with safe text.
   if (error instanceof CoolifyError) return { code: error.code, category: error.category, message: error.message };
   return { code: "operation_failed", category: "connection", message: "The operation could not be completed. Check its status and that the host configuration is available." };
+}
+/** What became of a deployment that was not confirmed. "nothing": it surely was not sent. "unknown": it may have started.
+ *  `wrong`: Coolify started this one, but not with the approved commit. */
+export type SentDeployment = { deployment: string } | { wrong: string } | "nothing" | "unknown";
+export function sentDeployment(error: unknown): SentDeployment {
+  const { code, stage, deploymentId } = safeOperationError(error);
+  if (deploymentId) return code === "deployment_commit_unverified" ? { wrong: deploymentId } : { deployment: deploymentId };
+  return stage && stage !== "queue" && stage !== "deployment_verification" ? "nothing" : "unknown";
 }
 function atStage(error: unknown, stage: OperationStage, deploymentId?: string): OperationError {
   const safe = safeOperationError(error);

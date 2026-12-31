@@ -50,6 +50,9 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.hosts` | addresses on private networks it and its workers may connect to, `IP:PORT` per line; apply with `orca-project isolate NAME` |
 | `NAME.egress` | for an area that reads private data: the fixed address of a gate container in the network `orca-NAME`. TCP 443 goes to the gate, which passes on the TLS names it knows; everything else out is dropped, and the gate also answers DNS, because Docker would resolve names from the host. You run the gate; without it the area reaches nothing. Create the network with a `--subnet` first; apply with `systemctl restart orca@NAME` |
 | `NAME.mcp` | names of MCP servers for this area and its workers, on top of `MCP_SERVERS` |
+| `NAME.closed` | an empty file for an area that must not reach the rest of your work: it gets no `GH_HOSTS`, `MCP_SERVERS`, `MCP_DIR`, `PLUGINS` or entry in devd's gate, and without `NAME.repos` it opens no repository. Give it a token for its own repository in `NAME.git-credentials` and set `NAME.gitconfig`. Make it before `orca-project create`, which already copies the logins; what an area has got it keeps. `create` also notes it as `CLOSED=1` in `/var/lib/orca-NAME/config`, so the area stays closed when this file is lost; to open it remove both |
+| `NAME.plugins` | the plugins of a closed area, `plugin@marketplace`, instead of `PLUGINS` |
+| `NAME.managed/` | a folder that the area and its workers get read-only as `/opt/orca-area`. Its `settings.json` is a [managed setting](https://code.claude.com/docs/en/managed-settings) of every Claude there, so hooks and limits in it cannot be changed from inside; it does not bind Codex. Noted as `MANAGED=1` in the config: the area does not start when the folder is missing, uid 1000 cannot read a file in it, or `settings.json` is empty or not a JSON object. Claude Code would skip such a file. Apply with `systemctl restart orca@NAME` |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
 and each awake worker after changing the others; to take access away, revoke the token on its server. Without
@@ -74,6 +77,15 @@ devbox sessions (read access to a database, deployments):
 | `prod-db write` | databases approved for writing | devd runs that exact statement |
 | `coolify-deploy` | applications from `orca-project allow NAME app INSTANCE/UUID` | devd queues the deployment |
 | `coolify` MCP server | instances from `orca-project allow NAME coolify INSTANCE` | devd makes exactly the change that was shown |
+
+A `coolify-deploy` request can carry a proof (pictures, a verdict, a sentence; `devd/src/deployProof.ts`). devd adds what it found
+out itself: what runs now, whether the change touches a database, and whether pushing deploys past any approval. It refuses the
+deployment when another version runs by the time of the approval. For applications from
+`orca-project allow NAME return INSTANCE/UUID` devd then watches the public address for 15 minutes and deploys the previous
+version once when it stops answering (`devd/src/deployWatch.ts`; the 15 minutes start again
+after every gap of more than two minutes, and a watch not finished two hours after the approval ends as unverified), but only when every changed file is plainly static, because
+devd cannot rule out that code touches a database. Turn off automatic
+deployment in Coolify for such an application, otherwise a push skips all of this.
 
 `coolify-logs` is the exception: it reads the output or the last deployment of the applications from
 `orca-project allow NAME logs INSTANCE/UUID` without asking. Lines that Coolify marks as hidden are left out.
@@ -106,6 +118,27 @@ add `coolify` to `/etc/orca-areas/NAME.mcp`, and run `orca-project login NAME` f
 image built with `coolify-mcp` in it. Allow it only where the area may see everything in that instance: names,
 domains and addresses of all its resources are readable. The Coolify token needs the abilities `read`, `write`, `deploy`,
 in newer versions also `delete`, and `read:sensitive` for secret values.
+
+### The assistant: a chat from the phone and work handed over
+
+Optional, off by default. One area can hold an assistant with private memory and no open web. `DEVD_ASSISTANT=AREA:CHAT TITLE`
+in devd's environment opens two things (`devd/src/assistant.ts`):
+
+- **Its chat from the owner's phone.** It is the chat that is open in Orca, not a second one. A trusted address is not enough here,
+  because agents run on trusted machines too: each phone registers two keys with the vault passphrase and signs every request.
+  Texts are never logged and the notification about an answer has none.
+- **Work handed over.** `orca-handoff task AREA "TITLE" < text` in the assistant's area files a request; areas are listed in
+  `handoff` of its entry in `/etc/devd/orca-projects.json`. The owner sees the exact text, and only the key behind Face ID, signing
+  the digest of that text, lets it out to the area's dispatcher. Back come two words, the state of the request and of the dispatcher.
+  A refused text, or one that waited 24 hours, is deleted, a delivered one after 30 days. When it is not known whether a text arrived,
+  the state is `unknown` and nothing repeats it by itself.
+
+**Watches** ("tell me about new …") run elsewhere, in an area with the web and without the memory. `orca-watch` is a plain script without
+a model: criteria in, new and cheaper listings out, and `doubts` where it cannot tell. `orca-handoff watch AREA "TITLE" < criteria.json`
+asks for one, with the same approval. The script reads only the sources written in it, obeys their `robots.txt`, stops at the first refusal
+and says once a day that it does not work. Try one with `orca-watch run ID --dry`. Nothing schedules it yet.
+
+Both commands need an image built with them.
 
 ## Install
 
@@ -148,7 +181,7 @@ of state through Pushover (`/etc/devd/watch.env`).
 Rebuilding with `update` also refreshes the agent CLIs, which come from `devbox:latest`. A project with a
 working agent is skipped.
 
-`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox. Agents
+`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox, except into an area with `NAME.closed`. Agents
 in the project can read those tokens, so leave out servers that control production.
 
 ## Building iOS apps on a Mac
@@ -193,7 +226,8 @@ Only the tailnet may reach port 445. The homes hold logins, so share them with n
 
 From `BACKUP_DIR/NAME/home.tar`, on the same or a new server. The logins to Claude and Codex are not in the backup, log in again.
 Several projects: create them in the order of `PORT` in their backed-up `config`, so they get the same ports and paired apps find them.
-Put `/etc/orca-areas` back first: without it a project opens any repository. Workers cannot be restored this way, remove them before you move to another server.
+Put `/etc/orca-areas` back first: without it a project opens any repository and `create` copies your GitHub login and MCP servers into it.
+Only an area whose backed-up `config` in `BACKUP_DIR/NAME` says `CLOSED=1` stays closed without it; one with `MANAGED=1` is not created until its folder is back. Workers cannot be restored this way, remove them before you move to another server.
 
 ```bash
 orca-project create NAME HOME_GB                  # from the backed-up config, 40 if missing; skip when the project still exists

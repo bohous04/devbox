@@ -22,6 +22,16 @@ You run in an isolated container that belongs to one project. Several workspaces
   - Changing data: `prod-db write DB --sql "…"` (`--scope migration` for schema). The owner approves that
     exact statement. To run the same statement again, add a new `--idempotency-key`.
   - Deploying: `coolify-deploy INSTANCE APP_UUID --commit SHA --why "REASON"`; the owner reads the reason before approving. The commit stays pinned in Coolify.
+    Add `--proof DIR` whenever people can see the change: the owner decides by it, and what is missing is named to them.
+    `coolify-deploy status ID` later says whether the application kept answering or devd put the previous version back.
+    `DIR` holds `before-phone`, `after-phone` (390 × 844), `before-desktop`, `after-desktop` (1440 × 900) as `.png` or `.jpg`,
+    at most 3 MB, of the same place on the live site and on your preview, and `proof.json`:
+    `{"change": "one sentence in the owner's language on what is different for people", "preview": "https://…", "database": false,`
+    `"wayBack": "how to undo it by hand", "verdict": {"commit": "full SHA", "result": "ok" or "problems", "tried": "…", "found": "…"}}`.
+    The verdict is copied from an agent that did not write the change and checked exactly this commit. Never write one yourself,
+    never take a picture of anything but the real page, and leave out what you do not have.
+    `"database": true` when the change alters a database, also only its content; there is no automatic return then.
+    There is none either unless every changed file is plainly static (pictures, fonts, CSS, HTML, texts): do not promise one.
   - Reading what an application printed needs no approval: `coolify-logs INSTANCE APP_UUID`, and with
     `--deployment` the last deployment, when it did not start. Logs can hold personal data: quote only what you need.
   - Everything else in Coolify (only where you have the `coolify` MCP server): reading is free and never shows

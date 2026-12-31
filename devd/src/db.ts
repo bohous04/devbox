@@ -357,6 +357,11 @@ export function openDb(path: string): Database {
     op TEXT NOT NULL, params TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
     decided_at INTEGER, result TEXT, error TEXT)`);
   if (!(db.query("PRAGMA table_info(operations)").all() as { name: string }[]).some((c) => c.name === "error_details")) db.run("ALTER TABLE operations ADD COLUMN error_details TEXT");
+  db.run(`CREATE TABLE IF NOT EXISTS assistant_devices (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, chat_key TEXT NOT NULL, confirm_key TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+  db.run(`CREATE TABLE IF NOT EXISTS handoffs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT NOT NULL, text TEXT, digest TEXT NOT NULL, status TEXT NOT NULL, decided_at INTEGER, error TEXT)`);
   db.run(`CREATE TABLE IF NOT EXISTS prod_writes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, session_id TEXT,
     db TEXT NOT NULL, sql TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
