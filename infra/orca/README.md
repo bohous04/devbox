@@ -119,6 +119,27 @@ image built with `coolify-mcp` in it. Allow it only where the area may see every
 domains and addresses of all its resources are readable. The Coolify token needs the abilities `read`, `write`, `deploy`,
 in newer versions also `delete`, and `read:sensitive` for secret values.
 
+### The assistant: a chat from the phone and work handed over
+
+Optional, off by default. One area can hold an assistant with private memory and no open web. `DEVD_ASSISTANT=AREA:CHAT TITLE`
+in devd's environment opens two things (`devd/src/assistant.ts`):
+
+- **Its chat from the owner's phone.** It is the chat that is open in Orca, not a second one. A trusted address is not enough here,
+  because agents run on trusted machines too: each phone registers two keys with the vault passphrase and signs every request.
+  Texts are never logged and the notification about an answer has none.
+- **Work handed over.** `orca-handoff task AREA "TITLE" < text` in the assistant's area files a request; areas are listed in
+  `handoff` of its entry in `/etc/devd/orca-projects.json`. The owner sees the exact text, and only the key behind Face ID, signing
+  the digest of that text, lets it out to the area's dispatcher. Back come two words, the state of the request and of the dispatcher.
+  A refused text, or one that waited 24 hours, is deleted, a delivered one after 30 days. When it is not known whether a text arrived,
+  the state is `unknown` and nothing repeats it by itself.
+
+**Watches** ("tell me about new …") run elsewhere, in an area with the web and without the memory. `orca-watch` is a plain script without
+a model: criteria in, new and cheaper listings out, and `doubts` where it cannot tell. `orca-handoff watch AREA "TITLE" < criteria.json`
+asks for one, with the same approval. The script reads only the sources written in it, obeys their `robots.txt`, stops at the first refusal
+and says once a day that it does not work. Try one with `orca-watch run ID --dry`. Nothing schedules it yet.
+
+Both commands need an image built with them.
+
 ## Install
 
 On a clean Debian 13 with Tailscale up, as root in a checkout of this repository:

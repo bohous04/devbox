@@ -27,6 +27,8 @@ export interface OrcaProject {
   coolify?: string[];
   /** Applications where devd may put the previous version back by itself after a deployment (deployWatch.ts). */
   returns?: string[];
+  /** Projects whose agents it may ask to do work, each time with the owner's approval of the exact text (assistant.ts). */
+  handoff?: string[];
 }
 
 const NAME = /^[a-z][a-z0-9-]{0,30}$/;
@@ -48,9 +50,9 @@ export function readOrcaProjects(path: string): Map<string, OrcaProject> {
   const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
   return new Map(Object.entries(raw).map(([name, p]) => {
     if (!NAME.test(name)) throw new Error(`${path}: bad project name`);
-    const { servers, apps, logs = [], coolify = [], returns = [] } = (p ?? {}) as Partial<OrcaProject>;
-    if (!strings(servers) || !strings(apps) || !strings(logs) || !strings(coolify) || !strings(returns)) throw new Error(`${path}: ${name} needs the lists "servers" and "apps", and "logs", "coolify" and "returns" must be lists too`);
-    return [name, { servers, apps, logs, coolify, returns }];
+    const { servers, apps, logs = [], coolify = [], returns = [], handoff = [] } = (p ?? {}) as Partial<OrcaProject>;
+    if (!strings(servers) || !strings(apps) || !strings(logs) || !strings(coolify) || !strings(returns) || !strings(handoff)) throw new Error(`${path}: ${name} needs the lists "servers" and "apps", and "logs", "coolify", "returns" and "handoff" must be lists too`);
+    return [name, { servers, apps, logs, coolify, returns, handoff }];
   }));
 }
 
@@ -82,6 +84,8 @@ const ROUTES: { method: string; re: RegExp }[] = [
   { method: "GET", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/resources\/[a-z_]+(\/[A-Za-z0-9-]+(\/[a-z]+)?)?$/ },
   { method: "POST", re: /^\/api\/coolify\/[A-Za-z0-9._-]+\/requests$/ },
   { method: "POST", re: /^\/api\/coolify\/requests\/[1-9][0-9]*\/secrets$/ },
+  { method: "POST", re: /^\/api\/handoffs$/ },
+  { method: "GET", re: /^\/api\/handoffs\/[1-9][0-9]*$/ },
 ];
 const APPROVAL = /^\/api\/ssh-approvals\/([A-Za-z0-9-]+)/;
 const WRITE = /^\/api\/prod-db\/writes\/([0-9]+)$/;
@@ -160,6 +164,9 @@ export function forgetOtherProjects(
   // The same for a change in Coolify that still waits; devd then drops its content from memory.
   const changes = d.db.query("SELECT id, session_id FROM operations WHERE session_id LIKE 'orca-%' AND op LIKE 'coolify-%' AND status='pending'").all() as { id: number; session_id: string }[];
   for (const o of changes) if (gone(o.session_id)) d.db.query("UPDATE operations SET status='rejected' WHERE id=?").run(o.id);
+  for (const h of d.db.query("SELECT DISTINCT session_id FROM handoffs WHERE status='pending'").all() as { session_id: string }[]) {
+    if (gone(h.session_id)) d.db.query("UPDATE handoffs SET status='rejected', text=NULL, decided_at=? WHERE session_id=? AND status='pending'").run(Date.now(), h.session_id);
+  }
   const keys = Object.keys(d.access ?? {}).filter((k) => k.startsWith("orca:") && !projects.has(k.slice("orca:".length)));
   if (!keys.length || !d.accessPath) return;
   dropAccess(d.accessPath, keys);

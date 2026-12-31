@@ -18,6 +18,7 @@ import { githubApi } from "./github";
 import { createDbTargets } from "./dbTargets";
 import { startDbProxy, type DbProxyDeps } from "./dbProxy";
 import { createOrcaGate, forgetOtherProjects, isOrcaSession, orcaAgentDir, readOrcaProjects } from "./orcaGate";
+import { parseAssistant } from "./assistant";
 import { createTunnelPool } from "./tunnelPool";
 import { coolifyInstancesFromMcp } from "./coolify";
 import { createPgConnect } from "./pgConnect";
@@ -442,6 +443,7 @@ const credentialsForUrl = async (url: string): Promise<Record<string, string>> =
 const controlRoot = env("DEVD_CONTROL_ROOT", DEFAULT_CONTROL_ROOT);
 // Orca projects (orcaGate.ts): their sockets, and what each may ask for. Written by infra/orca/orca-project.
 const orcaRoot = env("DEVD_ORCA_ROOT", "/run/devd-orca");
+const assistantConfig = parseAssistant(process.env.DEVD_ASSISTANT);
 const orcaProjectsPath = env("DEVD_ORCA_PROJECTS", "/etc/devd/orca-projects.json");
 // Chat sessions: ONE thread store per session, opened lazily and shared by the bridge link and its readers,
 // and a link to the session's agent bridge (<controlDir>/agent.sock). SessionManager calls
@@ -1241,6 +1243,7 @@ const apiDeps: ApiDeps = {
   sshKeyLister,
   // Fresh on every request, like the other getters over freshCfg().
   sshServers: () => freshCfg().sshServers ?? [],
+  assistant: assistantConfig && { ...assistantConfig, run },
   orcaProject: (name) => { try { return readOrcaProjects(orcaProjectsPath).get(name); } catch { return undefined; } },
   // Path to the catalog, so a new database can be written into it after a request is approved,
   // and to the claims overlay, where it records WHICH project may use it.

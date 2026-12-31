@@ -659,7 +659,7 @@ update() {
   local v=$1 sha=$2 image sidecar state had_docker p failed=0
   [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha" =~ ^[0-9a-f]{64}$ ]] || die "usage: update VERSION SHA256"
   dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
-  cp "$LIB/Dockerfile" "$LIB/ws-port" "$LIB/coolify-deploy" "$LIB/gate-forward" "$LIB/worker-docker" "$LIB/coolify-logs" "$LIB/coolify-mcp" "$LIB/mac-sync" "$LIB/mac-transport.py" "$dir/"
+  cp "$LIB/Dockerfile" "$LIB/ws-port" "$LIB/coolify-deploy" "$LIB/gate-forward" "$LIB/worker-docker" "$LIB/coolify-logs" "$LIB/coolify-mcp" "$LIB/orca-watch" "$LIB/orca-handoff" "$LIB/mac-sync" "$LIB/mac-transport.py" "$dir/"
   curl -fsSL -o "$dir/orca-server.tar.gz" "https://github.com/stablyai/orca/releases/download/v$v/orca-server-linux-x64.tar.gz"
   echo "$sha  $dir/orca-server.tar.gz" | sha256sum -c --quiet || die "checksum does not match"
   # The date is in the tag because the agent CLIs come from devbox:latest and change without an Orca release.
