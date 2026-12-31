@@ -718,7 +718,7 @@ export function createApp(d: ApiDeps): Hono {
   };
   /** An undecided access request that a waiting write of the same project and database includes: the owner decides about the write. */
   const coveredBy = (r: { session_id: string | null; wanted: string; status: string }): number | null => r.status !== "pending" || !isOrcaSession(r.session_id) ? null
-    : (d.db.query("SELECT MIN(id) AS id FROM prod_writes WHERE session_id=? AND db=? AND status='blocked'").get(r.session_id, r.wanted) as { id: number | null }).id;
+    : (d.db.query("SELECT MIN(id) AS id FROM prod_writes WHERE session_id=? AND db=? AND status='blocked' AND (setup_approved_at IS NULL OR setup_operation IS NOT NULL)").get(r.session_id, r.wanted) as { id: number | null }).id;
   const requestView = (id: number) => { const r = onboarding.view(id); return r && { ...r, coveredBy: coveredBy(r) }; };
   /** `forWrite`: only a waiting write needs it. For an Orca project the owner then decides about that write, not about the access. */
   const requestAccess = (session: string | null, name: string, why: string, scope: "read" | "dml" | "migration" = "read", forWrite = false) => {
@@ -791,8 +791,12 @@ export function createApp(d: ApiDeps): Hono {
   }, 410));
   app.post("/api/prod-db/requests/:id/reject", (c) => {
     const denied = approvalGate(c); if (denied) return denied;
-    try { onboarding.reject(Number(c.req.param("id"))); return c.body(null, 204); }
-    catch (e) { return c.json({ error: (e as Error).message }, 409); }
+    const id = Number(c.req.param("id"));
+    try { onboarding.reject(id); return c.body(null, 204); }
+    catch (e) {
+      const approved = getOperation(d.db, onboarding.view(id)?.operationId ?? 0)?.status === "approved";
+      return c.json({ error: (e as Error).message, ...(approved ? { code: "setup_approved" } : {}) }, 409);
+    }
   });
   app.get("/api/coolify/instances", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
@@ -973,7 +977,7 @@ export function createApp(d: ApiDeps): Hono {
   app.post("/api/rules/suggestions/:key/dismiss", (c) => ownerGate(c) ?? (rules.dismiss(c.req.param("key")) ? c.body(null, 204) : c.json({ error: "unknown suggestion" }, 404)));
   app.post("/api/rules/:id/revoke", (c) => ownerGate(c) ?? (rules.revoke(Number(c.req.param("id"))) ? c.body(null, 204) : c.json({ error: "unknown rule" }, 404)));
   d.db.query("UPDATE operations SET status='failed',error='Host restarted during execution; verify external result before creating another operation.' WHERE status='running'").run();
-  d.db.query("UPDATE prod_writes SET status='failed',error='Host restarted during SQL execution; transaction result must be verified before any new proposal.' WHERE status='approved'").run();
+  const interrupted = d.db.query("UPDATE prod_writes SET status='failed',error='Host restarted during SQL execution; transaction result must be verified before any new proposal.' WHERE status='approved' RETURNING id,session_id,db").all() as { id: number; session_id: string | null; db: string }[];
   const operationTimer = setInterval(() => {
     // A synchronous throw in setInterval is an uncaught exception (crashes the process);
     // a closed DB (end of the app's lifetime, typically in tests) stops the timer.
@@ -1215,6 +1219,7 @@ export function createApp(d: ApiDeps): Hono {
   };
   const tellWrite = (w: { id: number; session_id: string | null }, title: string, message: string) =>
     d.notify(sharedTitle(title, w.session_id), message, { target: { kind: "prodWrites", id: String(w.id) }, blocked: true });
+  for (const w of interrupted) tellWrite(w, "Result of approved SQL is unknown", `#${w.id}: ${w.db} — devd restarted while the SQL was running. Check the data; it is not run again.`);
   const setups = createWriteSetup({
     db: d.db, catalog: d.prodCatalog, onboarding, requestOf: newestRequest, blocked: blockedWrite, notify: tellWrite,
     projectExists: (session) => isOrcaSession(session) && !!d.orcaProject?.(session!.replace(/^orca-/, "")),
@@ -1244,7 +1249,7 @@ export function createApp(d: ApiDeps): Hono {
   const releaseAccess = (w: NonNullable<ReturnType<typeof getProposal>>) => {
     const id = isOrcaSession(w.session_id) ? newestRequest(w) : undefined, r = id === undefined ? undefined : getDbRequest(d.db, id);
     if (!r || r.status !== "pending") return;
-    const left = d.db.query("SELECT id,scope FROM prod_writes WHERE session_id=? AND db=? AND status='blocked'").all(w.session_id, w.db) as { id: number; scope: WriteScope }[];
+    const left = d.db.query("SELECT id,scope FROM prod_writes WHERE session_id=? AND db=? AND status='blocked' AND setup_approved_at IS NULL").all(w.session_id, w.db) as { id: number; scope: WriteScope }[];
     const needs = [...(r.own_scope ? [{ scope: r.own_scope, why: r.own_why ?? r.why }] : []), ...left.map((x) => ({ scope: x.scope, why: `Needed for SQL proposal #${x.id}` }))]
       .sort((a, b) => SCOPE_RANK[b.scope] - SCOPE_RANK[a.scope]);
     if (!needs.length) {
@@ -1258,8 +1263,11 @@ export function createApp(d: ApiDeps): Hono {
     let w = getProposal(d.db, id); if (!w) return null;
     // Approved together with its setup: only the runner moves it on.
     if (w.status === "blocked" && w.setup_approved_at) {
+      const target = setups.target(w);
+      if (!w.setup_operation) return { ...w, code: "waiting_for_earlier_write", requestId: null, setup: null, target, access: null,
+        nextAction: "Approved. Runs by itself after the SQL that was approved earlier for this database; poll this write ID." };
       const request = newestRequest(w), access = request === undefined ? undefined : onboarding.view(request);
-      return { ...w, code: "access_setup_running", requestId: request ?? null, setup: setups.view(w),
+      return { ...w, target, code: "access_setup_running", requestId: request ?? null, setup: setups.view(w),
         access: access ? { state: access.state, engine: access.plan?.entry.engine ?? null, blocks: access.blocks, nextAction: access.nextAction } : null,
         nextAction: d.vault?.isLocked() ? "Approved. Continues after the owner unlocks the vault; poll this write ID." : "Approved. The access is being set up, then this exact SQL runs; poll this write ID." };
     }
@@ -1277,7 +1285,7 @@ export function createApp(d: ApiDeps): Hono {
     const setup = isOrcaSession(w.session_id) ? setups.view(w) : null;
     const access = request ? onboarding.view(request.id) : undefined;
     const waiting = ["pending", "blocked"].includes(w.status);
-    return { ...w, code: waiting ? reason : null, requestId: request?.id ?? null, setup,
+    return { ...w, code: waiting ? reason : null, requestId: request?.id ?? null, setup, target: setups.target(w),
       access: access ? { state: access.state, engine: access.plan?.entry.engine ?? null,
         blocks: access.blocks, nextAction: access.nextAction } : null,
       nextAction: setup ? "The owner approves this exact SQL together with the access setup in the Hub app; poll this write ID." : reason && waiting ? access?.nextAction ?? "Prepare database access in Operations, then poll this same write ID."
@@ -1391,6 +1399,14 @@ export function createApp(d: ApiDeps): Hono {
     if (!w || w.status !== "pending") return c.json({ error: "write is not ready for approval", write: w }, 409);
     const reason = blockedWrite(w); if (reason) return c.json({ error: reason, write: w }, 409);
     if (!d.execProdWrite || !d.prodCatalog) return c.json({ error: "write executor unavailable" }, 503);
+    if (isOrcaSession(w.session_id) && setups.earlier(w)) {
+      // A caller that does not know the queue would read any success as "the SQL ran".
+      const { wait } = await c.req.json().catch(() => ({})) as { wait?: unknown };
+      if (wait !== true) return c.json({ error: "SQL approved earlier for this database is not over yet; approve this one after it", code: "earlier_write", write: w }, 409);
+      if (!setups.enqueue(w)) return c.json({ error: "write already decided" }, 409);
+      logEvent(d.db, w.session_id, "prod_write_approved", { id, db: w.db, scope: w.scope, exception: w.exception, queued: true });
+      return c.json(writeView(id), 202);
+    }
     logEvent(d.db, w.session_id, "prod_write_approved", { id, db: w.db, scope: w.scope, exception: w.exception });
     const done = await runWrite(id, "pending");
     return c.json(done.body, done.status);

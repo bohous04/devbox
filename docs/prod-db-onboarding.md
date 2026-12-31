@@ -86,7 +86,9 @@ would need two approvals. `GET /api/prod-db/writes/:id` therefore returns `setup
 
 Without those two values, or when either no longer matches, the answer is 409 `setup_changed` and nothing starts.
 The status stays `blocked` (`setup.state: "running"`) until the access is verified. Then devd compares the target
-with the approved plan and runs that SQL once (`devd/src/writeSetup.ts`). Every later statement is approved on its own.
+with the approved plan and runs that SQL once (`devd/src/writeSetup.ts`). Every later change is approved on its own. The setup also lets the project
+read the whole database without asking, for good; the app says so before the approval. `target` holds the real server and
+database, which can differ from the name the agent used.
 
 - A failed or changed setup ends the write as `failed` with an error starting `access_setup_`; the SQL did not run, the
   owner is notified, and the same SQL can be proposed again. After a failure its approval retries the same setup.
@@ -96,6 +98,26 @@ with the approved plan and runs that SQL once (`devd/src/writeSetup.ts`). Every 
   has not approved is replaced by one with write access and its approval is void. Refusing the write takes back
   what only it needed; the project's own request goes back to its own scope.
 - Approving a read request never gives write access.
+- Approved writes of one project and database run in the order of their approval. One approved while an earlier one is not
+  over gets 202 and `code: "waiting_for_earlier_write"`, and runs by itself afterwards, also when the earlier one failed,
+  expired or was refused. The caller has to send `{ "wait": true }`; without it the answer is 409 `earlier_write`,
+  because an older client would show the 202 as done.
+- When devd restarts while SQL runs, the write ends as `failed`, the owner is notified that its result is unknown and has to
+  be checked, and it is not run again. A write approved after it still runs.
+- The access stays allowed when the SQL fails, expires or is refused after the approval. A setup that was approved and then
+  held up can also finish later by itself; it cannot be refused any more (409 `setup_approved`). The SQL does not run then.
+
+Release order: **the Hub app first, installed on every phone used for approving, then devd.** An upload to TestFlight is not
+enough. The new app works with the old devd as before, with two approvals. The previous app (build 6) with the new devd shows
+the waiting SQL as something that cannot be approved, and cannot approve requests with a merge. The owner picks the time of the
+devd deployment, because the restart locks the vault; unlock it afterwards. The dashboard keeps two steps: access, then SQL.
+
+Known limits:
+
+- A failed setup of one project keeps the database reserved, so another project stays on `target_reserved` until the failed
+  setup is resumed or its request is refused. The app says that the server will try again by itself, which is not enough here.
+- When an agent explicitly asks for a wider scope behind a waiting write, the owner is notified only with "Database access
+  scope updated". The approval of the old scope is refused and the app shows the new one.
 
 ## Explicit access scopes
 

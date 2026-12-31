@@ -359,3 +359,128 @@ test("a setup that waits for something says so instead of offering an approval, 
   await settle();
   expect(h.notes).toEqual(["Production SQL cannot be approved yet", "Production SQL awaiting approval"]);
 });
+
+// The owner's approvals of one project and database keep their order. `wait` says that the caller knows an approval may only queue.
+const waits = { wait: true };
+const alter = "ALTER TABLE items ADD COLUMN note text", purge = "DELETE FROM items WHERE active=0";
+/** SQL that needs a new setup is approved and its setup is held; SQL for the access that exists already waits for the owner. */
+async function queued(over: Partial<ApiDeps> = {}) {
+  const h = harness(over);
+  const first = await h.offered((await h.write()).json.id);
+  await h.approve(first); await h.ended(first.id);
+  h.log.length = h.notes.length = 0;
+  const hold: { release: () => void } = { release: () => {} };
+  h.host.execute = () => new Promise<void>((r) => { hold.release = r; });
+  const slow = await h.offered((await h.write(alter, { scope: "migration" })).json.id);
+  const quick = (await h.write(purge)).json;
+  expect(quick.status).toBe("pending");
+  expect((await h.approve(slow)).status).toBe(202);
+  await until(() => h.log.includes("setup migration"));
+  return { h, slow, quick, hold };
+}
+
+test("a write approved later waits for an earlier one whose access is still being set up", async () => {
+  const { h, slow, quick, hold } = await queued();
+  // Who does not know the queue would call it done, so it is refused with the reason.
+  expect(await h.approve(quick, {})).toMatchObject({ status: 409, json: { code: "earlier_write" } });
+  expect((await h.read(quick.id)).status).toBe("pending");
+  expect(await h.approve(quick, waits)).toMatchObject({ status: 202, json: { status: "blocked", code: "waiting_for_earlier_write", setup: null } });
+  expect((await h.approve(quick, waits)).status).toBe(409);
+  await settle();
+  expect(h.ran()).toEqual([]);
+  hold.release();
+  expect((await h.ended(quick.id)).status).toBe("executed");
+  expect((await h.ended(slow.id)).status).toBe("executed");
+  await settle();
+  expect(h.ran()).toEqual([`sql ${alter}`, `sql ${purge}`]);
+});
+
+test("a write approved later waits until the SQL of an earlier one ends, not only until it starts", async () => {
+  const h = harness();
+  const first = await h.offered((await h.write()).json.id);
+  await h.approve(first); await h.ended(first.id);
+  h.log.length = 0;
+  let end!: () => void;
+  h.host.sql = () => new Promise((r) => { end = () => r({ rows: 1, note: "1 rows written" }); });
+  const a = (await h.write(alter.replace("ALTER", "UPDATE"))).json, b = (await h.write(purge)).json;
+  const running = h.approve(a, waits);
+  await until(() => h.ran().length === 1);
+  expect((await h.approve(b, waits)).status).toBe(202);
+  await settle();
+  expect(h.ran()).toHaveLength(1);
+  h.host.sql = async () => ({ rows: 1, note: "1 rows written" });
+  end();
+  expect((await running).status).toBe(200);
+  expect((await h.ended(b.id)).status).toBe("executed");
+  expect(h.ran()).toHaveLength(2);
+});
+
+test("an earlier write that fails, expires or is refused does not block the later one", async () => {
+  for (const how of ["failed", "expired", "refused"]) {
+    const { h, slow, quick, hold } = await queued();
+    await h.approve(quick, waits);
+    if (how === "failed") { h.host.fail = down; hold.release(); }
+    else if (how === "expired") h.deps.db.query("UPDATE prod_writes SET setup_approved_at=setup_approved_at-? WHERE id=?").run(SETUP_APPROVAL_MS, slow.id);
+    else expect((await h.call("POST", `/api/prod-db/writes/${slow.id}/reject`)).status).toBe(200);
+    expect((await h.ended(quick.id)).status).toBe("executed");
+    expect((await h.read(slow.id)).status).toBe(how === "refused" ? "rejected" : "failed");
+    expect(h.ran()).toEqual([`sql ${purge}`]);
+  }
+});
+
+test("a queued write survives a restart, can be refused, expires, and never runs on another target", async () => {
+  const ids = async (change: (x: Awaited<ReturnType<typeof queued>>) => unknown) => {
+    const x = await queued(); await x.h.approve(x.quick, waits); await change(x); return x;
+  };
+  const again = await ids(() => {});
+  again.h.host.execute = async () => {};
+  const after = again.h.restart(again.h, { onboardingPollMs: 10 });
+  again.h.deps.db.query("UPDATE prod_writes SET status='rejected' WHERE status='blocked'").run(); // the old process is gone
+  expect((await after.ended(again.quick.id)).status).toBe("executed");
+  expect(again.h.ran()).toEqual([`sql ${alter}`, `sql ${purge}`]);
+
+  const refused = await ids((x) => x.h.call("POST", `/api/prod-db/writes/${x.quick.id}/reject`));
+  refused.hold.release(); await refused.h.ended(refused.slow.id); await settle();
+  expect(refused.h.ran()).toEqual([`sql ${alter}`]);
+
+  const late = await ids((x) => x.h.deps.db.query("UPDATE prod_writes SET setup_approved_at=setup_approved_at-? WHERE id=?").run(SETUP_APPROVAL_MS, x.quick.id));
+  expect((await late.h.ended(late.quick.id)).error).toStartWith("access_setup_expired");
+
+  const moved = await ids((x) => { x.h.deps.prodCatalog!.databases[0]!.db = "elsewhere"; });
+  expect((await moved.h.ended(moved.quick.id)).error).toStartWith("access_setup_changed");
+  expect(moved.h.ran()).toEqual([]);
+});
+
+test("a restart during the SQL tells the owner that the result is unknown", async () => {
+  const h = harness();
+  h.host.sql = () => new Promise(() => {});
+  const w = await h.offered((await h.write()).json.id);
+  await h.approve(w);
+  await until(() => h.ran().length === 1);
+  h.notes.length = 0;
+  const after = h.restart(h);
+  expect(h.notes).toEqual(["Result of approved SQL is unknown"]);
+  h.restart(after);
+  expect(h.notes).toHaveLength(1);
+});
+
+test("the write names the real server and database, whatever name the agent used", async () => {
+  const h = harness();
+  h.deps.prodCatalog!.databases[0]!.db = "customers";
+  writeFileSync(h.catalogPath, readFileSync(h.catalogPath, "utf8").replace('"db":"billing"', '"db":"customers"'));
+  const place = { server: "acme", database: "customers" };
+  const w = await h.offered((await h.write()).json.id);
+  expect(w).toMatchObject({ db: "billing", target: place, setup: place });
+  await h.approve(w);
+  expect((await h.ended(w.id)).target).toEqual(place);
+  expect((await h.write(purge)).json).toMatchObject({ status: "pending", target: place });
+});
+
+test("refusing an access that is already approved says so", async () => {
+  const h = harness();
+  h.host.execute = () => new Promise<void>(() => {});
+  const w = await h.offered((await h.write()).json.id);
+  await h.approve(w);
+  await until(() => h.log.length === 1);
+  expect(await h.call("POST", `/api/prod-db/requests/${w.requestId}/reject`)).toMatchObject({ status: 409, json: { code: "setup_approved" } });
+});

@@ -10,7 +10,8 @@ export interface WriteRow {
   id: number; ts: number; session_id: string | null; db: string; sql: string;
   status: WriteStatus; decided_at: number | null; result: string | null; error: string | null;
   scope: WriteScope; idempotency_key: string | null; exception: string | null;
-  /** The access setup approved together with this write (writeSetup.ts); the status stays `blocked` until the SQL starts. */
+  /** Approved, but its access setup or an earlier write is not over (writeSetup.ts); the status stays `blocked` until the SQL starts.
+   *  `setup_operation` is null when it only waits for its turn; `setup_plan` then holds the target it was approved for. */
   setup_operation: number | null; setup_plan: string | null; setup_approved_at: number | null;
   /** What the owner was last notified about: that it cannot be approved yet, or that it waits for them. */
   asked: "blocked" | "ready" | null;
