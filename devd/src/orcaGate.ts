@@ -13,6 +13,7 @@ import type { DbTargets } from "./dbTargets";
 import { dropAccess, type Access } from "./prodDb";
 import { getProposal } from "./prodWrites";
 import { createRateLimiter } from "./rateLimit";
+import { forgetRules } from "./rules";
 import { getApproval, revokeGrant } from "./sshApprovals";
 import type { SshServer } from "./sshServers";
 
@@ -160,6 +161,7 @@ export function forgetOtherProjects(
   // The same for a change in Coolify that still waits; devd then drops its content from memory.
   const changes = d.db.query("SELECT id, session_id FROM operations WHERE session_id LIKE 'orca-%' AND op LIKE 'coolify-%' AND status='pending'").all() as { id: number; session_id: string }[];
   for (const o of changes) if (gone(o.session_id)) d.db.query("UPDATE operations SET status='rejected' WHERE id=?").run(o.id);
+  forgetRules(d.db, gone);
   const keys = Object.keys(d.access ?? {}).filter((k) => k.startsWith("orca:") && !projects.has(k.slice("orca:".length)));
   if (!keys.length || !d.accessPath) return;
   dropAccess(d.accessPath, keys);

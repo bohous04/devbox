@@ -1,6 +1,7 @@
 import type { AgentUpkeepResult, AgentUpkeepStatus, UpkeepProvider } from "../../shared/agentUpkeep";
 import { createCodexResetReader } from "./codexResets";
 import { buildWeeklyUsage, weeklyUsageRange } from "./weeklyUsage";
+import { createRules, RULE_LIMITS } from "./rules";
 import { deploymentMoved, deploymentOf, safeOperationError, sentDeployment } from "./operationExec";
 import { RemoteRestoreError } from "../../infra/codex-remote/restoreSession";
 import { Hono, type Context } from "hono";
@@ -108,7 +109,7 @@ import {
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
 import { pushApps } from "./apns";
-import { isApprovalAllowed, isMacAddress, macAddresses, type MacAddresses } from "./network";
+import { isApprovalAllowed, isTailnet, isMacAddress, macAddresses, type MacAddresses } from "./network";
 import { createShare, extendShare, isShared, lastShareId, listActiveShares, listShareHistory, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
@@ -185,6 +186,10 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   deployWatch?: DeployWatch;
   probeAddress?: (address: string) => Promise<boolean>;
   probePauseMs?: number;
+  /** Whether Coolify would bring up the version that ran last (deployProof.ts). Without it no rule covers a restart. */
+  sameCode?: (p: { instance: string; application: string }) => Promise<boolean>;
+  ruleDelay?: () => number;
+  ruleHour?: () => number;
   prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
   /** OpenRouter API key. Deliberately only `hasKey`, not `getKey`: the HTTP layer sees this
    *  object, and whatever can be read from here sooner or later gets returned to someone in a response. */
@@ -550,7 +555,17 @@ export function createApp(d: ApiDeps): Hono {
 
   // Broker of named operations: the agent sends a PROPOSAL with parameters, never a credential.
   // Whether separate approval is needed is set by the catalog; credentials are read only at execution.
-  const withWatch = (row: OpRow) => { const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined; return watch ? { ...row, watch } : row; };
+  /** The owner's phone and other devices, but not the Mac: agents of Mac sessions call from its address. */
+  const ownersDevice = (c: Context): boolean => orcaCaller(c) === null && isTailnet(d.remoteAddr?.(c)) && macAddrs.ok && !isMacAddress(d.remoteAddr?.(c), macAddrs.addrs);
+  const withWatch = (c: Context, row: OpRow) => {
+    const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined, rule = ownersDevice(c) ? rules.about(row.id) : undefined;
+    return { ...row, ...(watch ? { watch } : {}), ...(rule ? { rule } : {}) };
+  };
+  const askOwner = (row: OpRow) => {
+    const p = JSON.parse(row.params) as Record<string, string>, target = { target: { kind: "operations" as const, id: String(row.id) }, blocked: true };
+    if (isCoolifyOp(row.op)) d.notify(sharedTitle(row.op === "coolify-secrets" ? "Coolify secrets requested" : "Coolify change awaiting approval", row.session_id), `#${row.id}: ${p.app} on ${p.instance}`, target);
+    else d.notify(sharedTitle("Deployment awaiting approval", row.session_id), `#${row.id}: ${p.app ?? `${p.instance}/${p.application}`}${p.commit ? ` at ${p.commit.slice(0, 12)}` : ""}`, target);
+  };
   app.post("/api/operations", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
     const body = (await c.req.json().catch(() => ({}))) as { op?: string; params?: Record<string, unknown>; proof?: unknown };
@@ -601,8 +616,8 @@ export function createApp(d: ApiDeps): Hono {
     const id = proposeOperation(d.db, { session, op: body.op!, params: v.params });
     logEvent(d.db, session, "operation_proposed", { op: body.op, id });
     if (isOrcaSession(session)) {
-      d.notify(sharedTitle("Deployment awaiting approval", session), `#${id}: ${v.params.app ?? `${v.params.instance}/${v.params.application}`}${v.params.commit ? ` at ${v.params.commit.slice(0, 12)}` : ""}`,
-        { target: { kind: "operations", id: String(id) }, blocked: true });
+      const row = getOperation(d.db, id)!;
+      if (!rules.take(row)) askOwner(row);
     } else if (!OPERATIONS[body.op!]!.needsApproval &&
         d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) {
       logEvent(d.db, session, "operation_approved", { id, op: body.op, automatic: true });
@@ -613,14 +628,14 @@ export function createApp(d: ApiDeps): Hono {
 
   app.get("/api/operations", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
-    return c.json(listOperations(d.db).map(withWatch).filter((r) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) || r.session_id === c.req.header("x-devbox-session")));
+    return c.json(listOperations(d.db).map((r) => withWatch(c, r)).filter((r) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) || r.session_id === c.req.header("x-devbox-session")));
   });
   app.get("/api/operations/:id", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
     const row = getOperation(d.db, Number(c.req.param("id")));
     if (!row) return c.json({ error: "unknown operation" }, 404);
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) && row.session_id !== c.req.header("x-devbox-session")) return c.json({ error: "operation belongs to another session" }, 403);
-    return c.json(withWatch(row));
+    return c.json(withWatch(c, row));
   });
 
   // Pictures of a proof: uploaded one by one before the request, readable only on the owner's devices.
@@ -784,8 +799,7 @@ export function createApp(d: ApiDeps): Hono {
       const { row, created } = await coolify.propose(session, instance, await c.req.json().catch(() => null));
       if (created) {
         logEvent(d.db, session, "operation_proposed", { op: row.op, id: row.id });
-        d.notify(sharedTitle(row.op === "coolify-secrets" ? "Coolify secrets requested" : "Coolify change awaiting approval", session),
-          `#${row.id}: ${(JSON.parse(row.params) as { app: string }).app} on ${instance}`, { target: { kind: "operations", id: String(row.id) }, blocked: true });
+        if (!rules.take(row)) askOwner(row);
       }
       return c.json(row);
     } catch (e) { return coolifyError(c, e); }
@@ -868,6 +882,8 @@ export function createApp(d: ApiDeps): Hono {
     if (!d.db.query("UPDATE operations SET status='running' WHERE id=? AND status='approved'").run(id).changes) return;
     try {
       const watch = await readyToDeploy(row, params);
+      // The owner allowed the rule because devd would put the previous version back.
+      if (row.op === "deploy" && rules.used(id) && !(watch?.answered && watch.previous_sha)) throw deploymentMoved("The automatic return is not possible now.");
       if (watch) d.deployWatch!.prepare(watch, watch.answered);
       let result: string;
       try {
@@ -885,6 +901,33 @@ export function createApp(d: ApiDeps): Hono {
       logEvent(d.db, row.session_id, "operation_failed", { id, ...detail });
     }
   };
+  const rules = createRules({
+    db: d.db, watch: (id) => d.deployWatch?.get(id), locked: () => d.vault?.isLocked() ?? false, run: executeQueuedOperation, ask: askOwner, delay: d.ruleDelay, hour: d.ruleHour,
+    tell: (row) => {
+      logEvent(d.db, row.session_id, "operation_approved", { id: row.id, op: row.op }); // the same as after the owner: containers can read events
+      d.notify("Approved by your rule", `#${row.id}: ${(JSON.parse(row.params) as { app?: string }).app ?? row.op} (${row.session_id})`, { target: { kind: "operations", id: String(row.id) }, quiet: true });
+    },
+    failed: (row) => d.notify("A rule stopped working", `#${row.id}: ${row.error ?? "failed"} The rule is suspended.`, { target: { kind: "operations", id: String(row.id) } }),
+    ready: async (row) => {
+      const p = JSON.parse(row.params) as Record<string, string>;
+      if (row.op !== "deploy") return await d.sameCode?.({ instance: p.instance!, application: p.resource! }) ? undefined : "other_code";
+      const watch = await readyToDeploy(row, p);
+      return watch?.answered && watch.previous_sha ? undefined : "no_return";
+    },
+  });
+  const ownerGate = (c: Context): Response | null => {
+    const denied = approvalGate(c); if (denied) return denied;
+    return ownersDevice(c) ? null : c.json({ error: "rules are managed only from the owner's phone" }, 403);
+  };
+  app.get("/api/rules", (c) => ownerGate(c) ?? c.json({ rules: rules.list(), suggestions: rules.suggestions(), limits: RULE_LIMITS }));
+  app.post("/api/rules", async (c) => {
+    const denied = ownerGate(c) ?? vaultGate(c); if (denied) return denied;
+    const { key, days } = (await c.req.json().catch(() => ({}))) as { key?: unknown; days?: unknown };
+    const id = typeof key === "string" && typeof days === "number" ? rules.create(key, days) : undefined;
+    return id === undefined ? c.json({ error: "this suggestion no longer stands" }, 409) : c.json({ id });
+  });
+  app.post("/api/rules/suggestions/:key/dismiss", (c) => ownerGate(c) ?? (rules.dismiss(c.req.param("key")) ? c.body(null, 204) : c.json({ error: "unknown suggestion" }, 404)));
+  app.post("/api/rules/:id/revoke", (c) => ownerGate(c) ?? (rules.revoke(Number(c.req.param("id"))) ? c.body(null, 204) : c.json({ error: "unknown rule" }, 404)));
   d.db.query("UPDATE operations SET status='failed',error='Host restarted during execution; verify external result before creating another operation.' WHERE status='running'").run();
   d.db.query("UPDATE prod_writes SET status='failed',error='Host restarted during SQL execution; transaction result must be verified before any new proposal.' WHERE status='approved'").run();
   const operationTimer = setInterval(() => {
@@ -892,6 +935,7 @@ export function createApp(d: ApiDeps): Hono {
     // a closed DB (end of the app's lifetime, typically in tests) stops the timer.
     try {
       coolify.sweep(); // also with a locked vault: waiting requests hold values in memory
+      rules.tick().catch(() => {}); // also with a locked vault: then it asks the owner
       if (d.vault?.isLocked()) return;
       for (const op of listOperations(d.db, { status: "approved" })) if (op.op !== "db-onboard") void executeQueuedOperation(op.id);
     } catch (e) {

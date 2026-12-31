@@ -587,3 +587,57 @@ test("proof: rights taken away while the request waited hold for its approval", 
   }
   expect(h.deployed).toEqual([]);
 });
+
+test("rules: only the owner's phone sees and makes them, and an agent cannot tell that one decided", async () => {
+  const s = { quiet: [] as string[], loud: [] as string[] }, PHONE = "100.100.1.1", MAC = "100.100.1.2";
+  const root = mkdtempSync("/tmp/orca-rules-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const { createPictureStore } = await import("../src/deployProof"), { createDeployWatch } = await import("../src/deployWatch");
+  const db = fakeDeps({}).db;
+  const h: Awaited<ReturnType<typeof harness>> = await harness({
+    db, pictures: createPictureStore(root), macAddresses: { ok: true, addrs: [MAC] }, ruleDelay: () => 0, ruleHour: () => 12, probePauseMs: 1, probeAddress: async () => true,
+    deployWatch: createDeployWatch({ db, instances: () => ({}), allowed: () => true, probe: async () => true, redeploy: async () => "x", notify: () => {} }),
+    notify: (title, _m, x) => { (x?.quiet ? s.quiet : s.loud).push(title); },
+    prepareDeployment: async (p) => ({ project: p.application!, application: p.application!, instance: p.instance, app: "Shop", commit: p.commit, previousCommit: "HEAD", changes: ["Queue it."] }),
+    inspectDeployment: async (_p, o) => ({ settled: true, newest: "dep0", checks: { running: OLD, relation: "ahead", branches: [], database: "none", address: "https://shop.example.com/", returns: o.returns ? { minutes: 15 } : { no: "not_enabled" } } }),
+    execOperation: async (_, p) => `deploy Shop queued; application=app1; deployment=dep1; commit=${p.commit}.`,
+  });
+  h.save({ alpha: { servers: [], apps: ["acme/app1"], returns: ["acme/app1"] } });
+  const call = (addr: string) => async (method: string, path: string, body?: unknown) => {
+    const r = await h.app.request(path, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }, { from: addr }), t = await r.text();
+    let json: any = t; try { json = JSON.parse(t); } catch {}
+    return { status: r.status, json };
+  };
+  const phone = call(PHONE), mac = call(MAC);
+  const png = (n: number) => { const b = Buffer.alloc(41); b.writeUInt32BE(0x89504e47, 0); b.writeUInt32BE(0x0d0a1a0a, 4); b.writeUInt32BE(390, 16); b.writeUInt32BE(844, 20); b[40] = n; return new Uint8Array(b); };
+  const ids = [1, 2, 3, 4].map((n) => h.deps.pictures!.save("alpha", png(n)));
+  const proof = { change: "Bigger", preview: "https://p.example.com/", wayBack: "Deploy the old one", verdict: { commit: NEW, result: "ok", tried: "Phone", found: "Nothing" }, pictures: { beforePhone: ids[0], afterPhone: ids[1], beforeDesktop: ids[2], afterDesktop: ids[3] } };
+  const ask = async () => (await h.alpha("POST", "/api/operations", { op: "deploy", params: { instance: "acme", application: "app1", commit: NEW, idempotencyKey: crypto.randomUUID() }, proof })).json;
+  for (let i = 0; i < 5; i++) { const { id } = await ask(); expect((await phone("POST", `/api/operations/${id}/approve`)).json.status).toBe("executed"); db.run("UPDATE deploy_watches SET state='healthy'"); }
+  const { suggestions } = (await phone("GET", "/api/rules")).json;
+  expect(suggestions.length).toBe(1);
+  const key = suggestions[0].key;
+  // Orca projects, containers, the host itself and agents of Mac sessions, for every route of rules.
+  for (const who of [h.alpha, h.container, h.owner, mac]) for (const [m, p, b] of [["GET", "/api/rules"], ["POST", "/api/rules", { key, days: 30 }], ["POST", `/api/rules/suggestions/${key}/dismiss`, {}], ["POST", "/api/rules/1/revoke", {}]] as const) expect((await who(m, p, b)).status).toBe(403);
+  expect((await phone("POST", "/api/rules", { key: "x", days: 30 })).status).toBe(409);
+  await Bun.sleep(2);
+  expect((await phone("POST", "/api/rules", { key, days: 30 })).json).toEqual({ id: 1 });
+  s.loud = [];
+  const op = await ask();
+  expect(op.status).toBe("pending");
+  await until(() => (db.query("SELECT status FROM operations WHERE id=?").get(op.id) as { status: string }).status === "executed");
+  expect([s.loud, s.quiet]).toEqual([[], ["Approved by your rule"]]);
+  // By hand and by a rule the agent sees the same.
+  const byRule = (await h.alpha("GET", `/api/operations/${op.id}`)).json, byHand = (await h.alpha("GET", `/api/operations/${op.id - 1}`)).json;
+  expect(Object.keys(byRule).sort()).toEqual(Object.keys(byHand).sort());
+  expect(JSON.stringify(byRule)).not.toMatch(/rule/i);
+  const events = (await h.container("GET", "/api/events?limit=50")).json as { type: string; data: string }[];
+  expect(JSON.stringify(events)).not.toMatch(/rule/i);
+  expect(new Set(events.filter((e) => e.type === "operation_approved").map((e) => Object.keys(typeof e.data === "string" ? JSON.parse(e.data) : e.data).join())).size).toBe(1);
+  expect((await mac("GET", "/api/operations")).json.some((r: object) => "rule" in r)).toBe(false);
+  expect((await phone("GET", `/api/operations/${op.id}`)).json.rule).toMatchObject({ id: 1, state: "used" });
+  // One tap, and the next one rings again.
+  db.run("UPDATE deploy_watches SET state='healthy'");
+  expect((await phone("POST", "/api/rules/1/revoke")).status).toBe(204);
+  await ask();
+  expect(s.loud).toEqual(["Deployment awaiting approval (orca-alpha)"]);
+});

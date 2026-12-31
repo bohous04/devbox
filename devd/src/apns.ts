@@ -40,6 +40,7 @@ export interface ApnsNotification {
   /** The session is a chat session: open its thread (additive; older apps ignore it and open the session). */
   thread?: boolean;
   timeSensitive?: boolean;
+  quiet?: boolean;
   /** App screen after tapping, when the notification does not belong to a session (see NotifyTarget). */
   target?: string;
   targetId?: string;
@@ -109,7 +110,7 @@ export function apnsPayload(n: ApnsNotification): object {
   // Alert delivery informs the user; content-available also gives the iOS app a short
   // background window to end/update the corresponding Live Activity.
   const aps: Record<string, unknown> = {
-    alert: { title: n.title, body: n.message }, category: n.category, sound: "default",
+    alert: { title: n.title, body: n.message }, category: n.category, ...(n.quiet ? { "interruption-level": "passive" } : { sound: "default" }),
     "content-available": 1,
   };
   if (n.timeSensitive) aps["interruption-level"] = "time-sensitive";

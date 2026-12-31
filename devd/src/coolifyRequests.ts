@@ -476,7 +476,7 @@ export function createCoolifyRequests(d: CoolifyRequestsDeps) {
     if (same) return { row: getOperation(d.db, same[0])!, created: false };
     if (mine.length >= MAX_WAITING) throw fail("coolify_too_many_waiting", "decision", `${MAX_WAITING} requests of this project already wait for the owner.`);
     const id = proposeOperation(d.db, { session, op: PREFIX + action, params: {
-      app: plan.title, instance: name, ...(plan.resource ? { resource: plan.resource } : {}), why: quoted(reason), ...(plan.irreversible ? { irreversible: "1" } : {}),
+      app: plan.title, instance: name, ...(plan.resource ? { resource: plan.resource } : {}), ...(typeof input.kind === "string" ? { kind: quoted(input.kind) } : {}), why: quoted(reason), ...(plan.irreversible ? { irreversible: "1" } : {}),
       changes: JSON.stringify([`Requested by Orca project ${session}, on Coolify ${quoted(name)}.`, ...plan.changes]), idempotencyKey: randomUUID(),
     } });
     waiting.set(id, { session, instance: name, action, input, plan: hash, key, expires: now() + REQUEST_TTL_MS });

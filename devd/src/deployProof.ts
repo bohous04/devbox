@@ -255,6 +255,16 @@ export async function lastDeployments(inst: CoolifyInstance, application: string
     id: String(r.deployment_uuid ?? ""), status: String(r.status ?? ""), ...(typeof r.commit === "string" && SHA.test(r.commit) ? { commit: r.commit } : {}),
   }));
 }
+/** Whether a restart or a start brings up the version that ran last. Coolify deploys on both, so without a pin on that
+ *  version it would bring whatever is newest on the branch, past any proof. */
+export async function sameCode(d: Pick<ChecksDeps, "instances" | "fetch">, p: { instance: string; application: string }): Promise<boolean> {
+  const inst = Object.hasOwn(d.instances(), p.instance) ? d.instances()[p.instance] : undefined;
+  if (!inst) return false;
+  const app = await coolifyJson(inst, `/applications/${encodeURIComponent(p.application)}`, d.fetch) as Row | null, history = await lastDeployments(inst, p.application, d.fetch);
+  const pin = String(app?.git_commit_sha ?? "").toLowerCase();
+  // An image or a Dockerfile kept in Coolify can change without any commit.
+  return !!app?.git_repository && app.build_pack !== "dockerimage" && !app.dockerfile && SHA.test(pin) && !history.some(inProgress) && history.find((x) => x.status === "finished")?.commit?.toLowerCase() === pin;
+}
 export const inProgress = (d: Deployment): boolean => d.status === "queued" || d.status === "in_progress";
 
 export interface ChecksDeps {

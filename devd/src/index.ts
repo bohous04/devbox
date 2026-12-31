@@ -12,7 +12,7 @@ import { createVaultNotifier } from "./vaultNotifier";
 import { createGitProxy } from "./gitProxy";
 import { createPlaceholderStore } from "./placeholders";
 import { createOperationExec, deploymentOf, prepareCoolifyDeployment } from "./operationExec";
-import { createPictureStore, inspectDeployment, probeAddress, type Proof } from "./deployProof";
+import { createPictureStore, inspectDeployment, probeAddress, sameCode, type Proof } from "./deployProof";
 import { createDeployWatch } from "./deployWatch";
 import { githubApi } from "./github";
 import { createDbTargets } from "./dbTargets";
@@ -237,7 +237,7 @@ const dashboardUrl = env("DEVD_DASHBOARD_URL", "").replace(/\/+$/, "");
 const notify = (title: string, message: string, extra?: NotifyExtra) => {
   const muted = notifyMutedReason(db, extra);
   if (muted) { console.log(`notification not sent (${muted}) for ${extra!.session!.id}: ${title} — ${message}`); return; }
-  listener.notify(title, message, extra);
+  if (!extra?.quiet) listener.notify(title, message, extra);
   pushover.send(title, message, pushOptsFor(extra, dashboardUrl));
 };
 // A vault locked after startup (= after every devd restart) is reported by devd itself via
@@ -1149,7 +1149,7 @@ const apiDeps: ApiDeps = {
   mysqlProxyReady: () => mysqlProxyReady,
   pictures,
   inspectDeployment: (p, o) => inspectDeployment({ instances: operationDeps.coolifyInstances, github: githubApi }, p, o),
-  deployWatch, probeAddress: (address) => probeAddress(address),
+  deployWatch, probeAddress: (address) => probeAddress(address), sameCode: (p) => sameCode({ instances: operationDeps.coolifyInstances }, p),
   prepareDeployment: (params) => prepareCoolifyDeployment(operationDeps, params),
   dbOnboardingHost: prodCatalog && opAvailable ? createDbOnboardingHost({
     token: needOpToken, catalog: () => prodCatalog, proxyReady: (engine) => engine === "mariadb" ? mysqlProxyReady : dbProxyReady,
