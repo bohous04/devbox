@@ -1,0 +1,6 @@
+[Unit]
+Description=Sends what the night left for the morning
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/night-alarm morning

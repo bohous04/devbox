@@ -1,0 +1,38 @@
+#!/bin/bash
+# Restores a project's home from the newest offsite archive next to the live one and starts Orca in it: without a network,
+# without ports and with the agents' programs replaced by one that does nothing. See "Restore a project" in ../orca/README.md.
+set -euo pipefail
+AREA=${REHEARSAL_AREA:-$(sed -n 's/^restore-orca //p' "${NIGHT_ETC:-/etc/night}/rehearsal-args")}
+D=$REHEARSAL_DIR C=night-rehearsal-orca LIVE=${ORCA_STATE:-/var/lib}/orca-$AREA
+[[ "$AREA" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || { echo "no project is named in rehearsal-args" >&2; exit 1; }
+IMAGE=$(sed -n 's/^IMAGE=//p' "$LIVE/config")
+if [ -r /etc/devd/devd.env ]; then set -a; . /etc/devd/devd.env; set +a; fi
+BORG_PASSPHRASE=$(cat "${DEVBOX_BORG_PASSFILE:-/etc/devd/borg-passphrase}")
+BORG_RSH="ssh -i ${DEVBOX_BORG_KEY:-/root/.ssh/id_ed25519_backup} -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15"
+export BORG_PASSPHRASE BORG_RSH; [ -z "${DEVBOX_BORG_REMOTE_PATH:-}" ] || export BORG_REMOTE_PATH=$DEVBOX_BORG_REMOTE_PATH
+file=var/lib/devd/orca-backup/$AREA/home.tar
+archive=$(borg list --lock-wait 60 --glob-archives 'devbox-*' --last 1 --format '{archive}{NL}' "$DEVBOX_BORG_REPO"); [ -n "$archive" ]
+size=$(borg list --lock-wait 60 --format '{size}{NL}' "$DEVBOX_BORG_REPO::$archive" "$file"); [[ "$size" =~ ^[0-9]+$ ]]
+[ "$(df --output=avail -B1 "$D" | tail -1)" -gt $((size * 3)) ] || { echo "not enough free disk for the rehearsal" >&2; exit 1; }
+mkdir "$D/borg" "$D/data"; (cd "$D/borg"; borg extract --lock-wait 60 "$DEVBOX_BORG_REPO::$archive" "$file")
+# The age of the copy inside; a new archive may well hold an old one.
+age=$((($(date +%s) - $(stat -c %Y "$D/borg/$file")) / 3600))
+tar -C "$D/data" --numeric-owner -xpf "$D/borg/$file"; rm "$D/borg/$file"
+printf '#!/bin/sh\nexit 0\n' > "$D/nothing"; chmod 755 "$D/nothing"
+safe=(--label night.rehearsal=1 --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v "$D/data/home:/home/dev" -w /home/dev)
+mounts=(); while read -r p; do [[ "$p" == /* ]] && mounts+=(-v "$D/nothing:$p:ro"); done < <(
+  docker run --rm "${safe[@]}" "$IMAGE" bash -lc 'type -aP claude codex grok agy gemini' | sort -u)
+docker run -d --name $C --init "${safe[@]}" "${mounts[@]}" --memory 8g --pids-limit 2048 --tmpfs /run:size=64m --tmpfs /tmp:size=1g,mode=1777 \
+  -e ORCA_TELEMETRY_DISABLED=1 -e DO_NOT_TRACK=1 -e "ORCA_INSTANCE_ID=orca-$AREA" "$IMAGE" \
+  sh -c 'rm -f ~/.config/orca/orcad.lock; exec orca-ide serve --supervise --no-pairing --port 6768 --pairing-address 127.0.0.1' >/dev/null
+for _ in $(seq 60); do
+  state=$(timeout 10 docker exec $C orca-ide status --json < /dev/null 2>/dev/null | jq -r .result.runtime.state 2>/dev/null) || state=''
+  [ "$state" != ready ] || break; sleep 2
+done
+[ "$state" = ready ] || { docker logs --tail 20 $C >&2; exit 1; }
+have=$(find "$D/data/home/projects" -mindepth 1 -maxdepth 1 | wc -l) live=$(find "$LIVE/data/home/projects" -mindepth 1 -maxdepth 1 | wc -l)
+plans=$(timeout 20 docker exec $C orca-ide automations list --json < /dev/null | jq '.result.automations | length')
+echo "$AREA from $archive: Orca is ready, $have of $live projects, $plans schedules"
+# A few may have been added since the backup.
+[ $((have * 10)) -ge $((live * 8)) ]
+echo "RESULT age=$age items=$have"

@@ -1,0 +1,25 @@
+#!/bin/bash
+# Updates a throwaway web server to a version that does not work and lets the real night-conductor take it back.
+set -euo pipefail
+D=$REHEARSAL_DIR C=night-rehearsal-app I=${REHEARSAL_IMAGE:-busybox:1.37}
+HERE=$(cd "$(dirname "$0")/.." && pwd); CONDUCTOR=${NIGHT_CONDUCTOR:-/usr/local/sbin/night-conductor}; [ -x "$CONDUCTOR" ] || CONDUCTOR=$HERE/night-conductor
+mkdir -p "$D"/etc/jobs.d
+cat > "$D/etc/jobs.d/app" <<JOB
+#!/bin/bash
+start() { docker rm -f $C >/dev/null 2>&1; docker run -d --name $C --label night.rehearsal=1 --network none --memory 32m $I sh -c "\$1" >/dev/null; }
+good='mkdir /w; echo old > /w/index.html; exec httpd -f -p 8080 -h /w'
+case \$1 in
+  first|back) start "\$good" ;;
+  ready) ;;
+  run) start 'exec sleep 600' ;;
+  health) for _ in 1 2 3 4 5; do [ "\$(docker exec $C wget -qO- -T 2 http://127.0.0.1:8080/ 2>/dev/null)" = old ] && exit 0; sleep 1; done; exit 1 ;;
+esac
+JOB
+printf '#!/bin/bash\necho "$*" >> %q\n' "$D/alarms" > "$D/alarm"; chmod +x "$D/alarm" "$D/etc/jobs.d/app"
+echo 'update app 1' > "$D/etc/plan"
+"$D/etc/jobs.d/app" first; "$D/etc/jobs.d/app" health
+export NIGHT_ETC=$D/etc NIGHT_STATE=$D/state NIGHT_ALARM=$D/alarm NIGHT_END="1 hour"
+"$CONDUCTOR" queue app; "$CONDUCTOR" run
+[ "$(cat "$D/alarms")" = "raise update-failed app" ]; [ -e "$D/state/failed/app" ]
+"$D/etc/jobs.d/app" health
+echo "RESULT age=0 items=1"
