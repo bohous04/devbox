@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPictureStore, databaseChange, describeChecks, firstAddress, inspectDeployment, parseProof, pictureInfo } from "../src/deployProof";
+import { createPictureStore, databaseChange, describeChecks, firstAddress, inspectDeployment, lastDeployments, parseProof, pictureInfo, probeAddress, publicIp } from "../src/deployProof";
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -52,14 +52,31 @@ test("pictures: only real PNG and JPEG of a sane size, each project sees its own
   expect(store.has("alpha", id)).toBe(false);
 });
 
-test("a change of a database is found by path or by content; what cannot be read is unknown, not none", () => {
+test("pictures: a waiting request keeps its old ones, sending one again renews it, a removed project loses all", () => {
+  const root = mkdtempSync(join(tmpdir(), "proof-")); dirs.push(root);
+  const waiting = new Set<string>(), store = createPictureStore(root, () => waiting);
+  const kept = store.save("alpha", png(1)), again = store.save("alpha", png(2)), old = store.save("alpha", png(3));
+  waiting.add(kept);
+  for (const id of [kept, again, old]) utimesSync(join(root, "alpha", id), 1, 1);
+  expect(store.save("alpha", png(2))).toBe(again);
+  store.save("alpha", png(4));
+  expect([kept, again, old].map((id) => store.has("alpha", id))).toEqual([true, true, false]);
+  store.save("beta", png(1));
+  store.keepOnly(new Set(["beta"]));
+  expect([store.has("alpha", kept), store.has("beta", kept)]).toEqual([false, true]);
+});
+
+test("only plainly static files are free of a database; code is unknown unless it surely changes one", () => {
   const f = (filename: string, patch?: string, x = {}) => ({ filename, ...(patch === undefined ? {} : { patch }), ...x });
-  expect(databaseChange([f("src/index.html", "+<p>drop table</p>"), f("img/a.png")])).toMatchObject({ database: "found" });
-  expect(databaseChange([f("src/index.html", "+<p>x</p>"), f("img/a.png")])).toEqual({ database: "none" });
-  for (const x of [f("drizzle/0001.sql", "+x"), f("src/db.ts", "+x"), f("src/schema.ts", "+x"), f("src/a.ts", "+ db.run(`CREATE TABLE x (id)`)"), f("package.json", '+ "start": "npm run migrate && node ."'), f("new.txt", undefined, { previous_filename: "migrations/1.sql" })]) expect([x.filename, databaseChange([x]).database]).toEqual([x.filename, "found"]);
-  expect(databaseChange([f("src/big.js")])).toEqual({ database: "unknown" });
+  const say = (...files: object[]) => databaseChange(files).database;
+  expect(say(f("index.html", "+<p>drop table</p>"), f("css/a.css", "+x"), f("img/a.png"), f("robots.txt", "+x"), f("README.md", "+x"))).toBe("none");
+  // What the first version of this rule took for harmless.
+  for (const x of [f("src/store.ts", "+    vaha INTEGER,"), f("src/order.ts", "+  @Column() vaha: number;"), f("src/app.ts", "+ await sequelize.sync({ alter: true })"), f("src/start.ts", "+ db.run('UPDATE ceny SET sleva = 0')"),
+    f("src/user.schema.ts", "+ vaha: Number"), f("Dockerfile", "-FROM postgres:16\n+FROM postgres:17"), f("requirements.txt", "+django==6"), f("vendor/lib", "-Subproject commit a\n+Subproject commit b"), f("theme.css", "-Subproject commit a\n+Subproject commit b"),
+    f("package-lock.json", "+x"), f("docker-compose.yml", "+x"), f("src/plain.ts", "+x"), f("notes.txt", "+x"), f("a.css", "+x", { previous_filename: "start.sh" })]) expect([x.filename, say(x)]).not.toEqual([x.filename, "none"]);
+  for (const x of [f("drizzle/0001.sql", "+x"), f("src/db.ts", "+x"), f("src/user.schema.ts", "+x"), f("src/a.ts", "+ db.run(`CREATE TABLE x (id)`)"), f("package.json", '+ "start": "npm run migrate && node ."'), f("new.md", undefined, { previous_filename: "migrations/1.sql" })]) expect([x.filename, say(x)]).toEqual([x.filename, "found"]);
   expect(databaseChange(undefined)).toEqual({ database: "unknown" });
-  expect(databaseChange(Array.from({ length: 300 }, () => f("a.html", "+x")))).toEqual({ database: "unknown" });
+  expect(say(...Array.from({ length: 300 }, () => f("a.html", "+x")))).toBe("unknown");
 });
 
 test("only a public address is watched", () => {
@@ -69,19 +86,21 @@ test("only a public address is watched", () => {
 
 const instances = () => ({ acme: { name: "acme", url: "https://c.example", token: "T", headers: {} } });
 const coolify = (app: object, deployments: object[]) => async (r: Request) => Response.json(new URL(r.url).pathname.includes("/deployments/") ? { deployments } : { uuid: "app1", git_repository: "o/r", fqdn: "https://shop.example.com", settings: { is_auto_deploy_enabled: true }, ...app });
-const done = { deployment_uuid: "d1", status: "finished", commit: B };
+const done = { deployment_uuid: "d1", status: "finished", commit: B, pull_request_id: 0 };
 const target = { instance: "acme", application: "app1", commit: A };
 const github = (compare: unknown) => async (path: string) => { if (path.includes("compare")) { if (compare instanceof Error) throw compare; return compare; } return [{ name: "feat/x" }]; };
 const ahead = { status: "ahead", ahead_by: 2, behind_by: 0, files: [{ filename: "a.html", patch: "+x" }] };
 
 test("an automatic return is promised only when every condition holds", async () => {
-  const ask = async (o: { app?: object; deployments?: object[]; compare?: unknown; returns?: boolean; database?: boolean } = {}) =>
-    (await inspectDeployment({ instances, fetch: coolify(o.app ?? {}, o.deployments ?? [done]), github: github(o.compare ?? ahead) }, target, { returns: o.returns ?? true, database: o.database })).checks;
+  const ask = async (o: { app?: object; deployments?: object[]; compare?: unknown; returns?: boolean; claimed?: boolean; sql?: boolean } = {}) =>
+    (await inspectDeployment({ instances, fetch: coolify(o.app ?? {}, o.deployments ?? [done]), github: github(o.compare ?? ahead) }, target, { returns: o.returns ?? true, claimed: o.claimed, sql: o.sql })).checks;
   const ok = await ask();
   expect(ok).toMatchObject({ running: B, relation: "ahead", commits: 2, branches: ["feat/x"], database: "none", autoDeploy: true, returns: { minutes: 15 } });
   expect(describeChecks(ok)).toContain("Approving includes an automatic return");
   expect((await ask({ returns: false })).returns).toEqual({ no: "not_enabled" });
-  expect((await ask({ database: true })).returns).toEqual({ no: "database" });
+  // Said by the agent, so it stays apart from what devd found.
+  expect(await ask({ claimed: true })).toMatchObject({ database: "none", returns: { no: "database_claimed" } });
+  expect((await ask({ sql: true })).returns).toEqual({ no: "sql" });
   expect((await ask({ compare: { ...ahead, files: [{ filename: "prisma/x.sql" }] } })).returns).toEqual({ no: "database" });
   expect((await ask({ compare: new Error("gh is down") })).returns).toEqual({ no: "database_unknown" });
   expect((await ask({ app: { git_repository: "https://git.example/o/r" } })).returns).toEqual({ no: "database_unknown" });
@@ -91,7 +110,39 @@ test("an automatic return is promised only when every condition holds", async ()
 });
 
 test("while something is being deployed nobody can say what runs", async () => {
-  const r = await inspectDeployment({ instances, fetch: coolify({}, [{ deployment_uuid: "d2", status: "in_progress", commit: A }, done]), github: github(ahead) }, target, { returns: true });
+  const r = await inspectDeployment({ instances, fetch: coolify({}, [{ deployment_uuid: "d2", status: "in_progress", commit: A, pull_request_id: 0 }, done]), github: github(ahead) }, target, { returns: true });
   expect(r.settled).toBe(false);
   expect(r.checks.running).toBe(B);
+});
+
+test("a preview of a pull request is not what runs, and deployments of unknown kind promise nothing", async () => {
+  const C = "c".repeat(40), preview = { deployment_uuid: "p1", status: "finished", commit: C, pull_request_id: 7 };
+  const ask = (deployments: object[]) => inspectDeployment({ instances, fetch: coolify({}, deployments), github: github(ahead) }, target, { returns: true });
+  const r = await ask([{ ...preview, deployment_uuid: "p2", status: "in_progress" }, preview, done]);
+  expect([r.checks.running, r.settled, r.newest]).toEqual([B, true, "d1"]);
+  const { pull_request_id: _, ...unclear } = done;
+  expect((await ask([unclear])).checks).toMatchObject({ returns: { no: "no_previous" } });
+  expect((await ask([unclear])).checks.running).toBeUndefined();
+  await expect(lastDeployments(instances().acme, "app1", coolify({}, [unclear]))).rejects.toThrow("previews");
+});
+
+test("the page counts as working only after a final 2xx on a public host", async () => {
+  const world = (pages: Record<string, { status: number; location?: string }>, ips: Record<string, string[]> = {}) => {
+    const asked: string[] = [];
+    return { asked, resolve: async (h: string) => ips[h] ?? ["93.184.216.34"], get: async (u: string) => { asked.push(u); const p = pages[u]; if (!p) throw new Error("no answer"); return { status: p.status, location: p.location ?? null }; } };
+  };
+  const at = "https://shop.example.com/";
+  expect(await probeAddress(at, world({ [at]: { status: 200 } }))).toBe(true);
+  expect(await probeAddress(at, world({ [at]: { status: 301, location: "/cs/" }, [`${at}cs/`]: { status: 200 } }))).toBe(true);
+  expect(await probeAddress(at, world({ [at]: { status: 302, location: "/error" }, [`${at}error`]: { status: 500 } }))).toBe(false);
+  expect(await probeAddress(at, world({ [at]: { status: 302, location: at } }))).toBe(false); // for ever
+  expect(await probeAddress(at, world({ [at]: { status: 304 } }))).toBe(false);
+  for (const location of ["http://127.0.0.1/", "http://intra.example.com/", "https://shop.example.com:4300/", "file:///etc/passwd"]) {
+    const w = world({ [at]: { status: 302, location }, [location]: { status: 200 } }, { "intra.example.com": ["10.0.0.5"] });
+    expect([location, await probeAddress(at, w), w.asked]).toEqual([location, false, [at]]);
+  }
+  const mixed = world({ [at]: { status: 200 } }, { "shop.example.com": ["93.184.216.34", "100.64.0.9"] });
+  expect([await probeAddress(at, mixed), mixed.asked]).toEqual([false, []]);
+  for (const ip of ["10.1.1.1", "172.31.0.1", "192.168.1.1", "100.127.0.1", "169.254.169.254", "127.0.0.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "2002:0a00:0001::", "x"]) expect([ip, publicIp(ip)]).toEqual([ip, false]);
+  for (const ip of ["93.184.216.34", "2606:2800:220:1::1"]) expect([ip, publicIp(ip)]).toEqual([ip, true]);
 });

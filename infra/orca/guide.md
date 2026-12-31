@@ -31,6 +31,7 @@ You run in an isolated container that belongs to one project. Several workspaces
     The verdict is copied from an agent that did not write the change and checked exactly this commit. Never write one yourself,
     never take a picture of anything but the real page, and leave out what you do not have.
     `"database": true` when the change alters a database, also only its content; there is no automatic return then.
+    There is none either unless every changed file is plainly static (pictures, fonts, CSS, HTML, texts): do not promise one.
   - Reading what an application printed needs no approval: `coolify-logs INSTANCE APP_UUID`, and with
     `--deployment` the last deployment, when it did not start. Logs can hold personal data: quote only what you need.
   - Everything else in Coolify (only where you have the `coolify` MCP server): reading is free and never shows

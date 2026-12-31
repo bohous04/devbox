@@ -181,9 +181,10 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   coolifyFetch?: (req: Request) => Promise<Response>;
   /** Proof of a deployment (deployProof.ts) and the watch after it (deployWatch.ts), only for Orca projects. */
   pictures?: PictureStore;
-  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; database?: boolean }) => Promise<{ checks: Checks; settled: boolean }>;
+  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }) => Promise<{ checks: Checks; settled: boolean; newest?: string }>;
   deployWatch?: DeployWatch;
   probeAddress?: (address: string) => Promise<boolean>;
+  probePauseMs?: number;
   prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
   /** OpenRouter API key. Deliberately only `hasKey`, not `getKey`: the HTTP layer sees this
    *  object, and whatever can be read from here sooner or later gets returned to someone in a response. */
@@ -589,7 +590,7 @@ export function createApp(d: ApiDeps): Hono {
           if (orcaName !== null && v.params.commit && d.inspectDeployment) {
             const target = `${v.params.instance}/${v.params.application}`, proof = v.params.proof ? JSON.parse(v.params.proof) as Proof : undefined;
             // After an approved SQL the previous code may no longer fit the database.
-            const { checks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, database: proof?.database || !!v.params.afterWrite });
+            const { checks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, claimed: proof?.database, sql: !!v.params.afterWrite });
             v.params.checks = JSON.stringify(checks);
             v.params.changes = JSON.stringify([...JSON.parse(v.params.changes) as string[], describeChecks(checks)]);
           }
@@ -840,14 +841,19 @@ export function createApp(d: ApiDeps): Hono {
     if (!d.inspectDeployment) throw deploymentMoved("devd cannot check the deployment again.");
     const shown = JSON.parse(params.checks) as Checks, target = { instance: params.instance!, application: params.application!, commit: params.commit! };
     // Only what runs and what is being deployed can change; the comparison of two fixed commits cannot.
-    const { checks, settled } = await d.inspectDeployment(target, { returns: "minutes" in shown.returns });
+    const returns = "minutes" in shown.returns, project = row.session_id!.replace(/^orca-/, ""), rights = d.orcaProject?.(project), key = `${target.instance}/${target.application}`;
+    if (!rights?.apps.includes(key)) throw deploymentMoved("The project may no longer deploy this application.");
+    if (returns && !rights.returns?.includes(key)) throw deploymentMoved("The automatic return shown to the owner was turned off.");
+    const { checks, settled, newest } = await d.inspectDeployment(target, { returns });
     if (!settled) throw deploymentMoved("Another deployment of this application is in progress.");
     if (checks.running !== shown.running) throw deploymentMoved("Another version runs now than when the owner was asked.");
-    const returns = "minutes" in shown.returns;
     if (!shown.address || !returns && (shown.returns as { no: string }).no === "not_enabled") return null;
     if (!d.deployWatch || !d.probeAddress) throw deploymentMoved("The promised check after the deployment is not available.");
     if (checks.address !== shown.address) throw deploymentMoved("The application's address has changed.");
-    return { operation_id: row.id, instance: target.instance, application: target.application, app: params.app ?? target.application, commit_sha: target.commit, previous_sha: returns ? shown.running! : "", address: shown.address, answered: await d.probeAddress(shown.address) };
+    // One lost answer must not cost the owner the return they are approving.
+    let answered = false;
+    for (let i = 0; i < 3 && !answered; i++) { if (i) await Bun.sleep(d.probePauseMs ?? 3000); answered = await d.probeAddress(shown.address); }
+    return { operation_id: row.id, project, before: newest ?? null, instance: target.instance, application: target.application, app: params.app ?? target.application, commit_sha: target.commit, previous_sha: returns ? shown.running! : "", address: shown.address, answered };
   };
   const executeQueuedOperation = async (id: number) => {
     const row = getOperation(d.db, id); if (!row || row.status !== "approved" || !d.execOperation || d.vault?.isLocked()) return;
@@ -862,8 +868,17 @@ export function createApp(d: ApiDeps): Hono {
     if (!d.db.query("UPDATE operations SET status='running' WHERE id=? AND status='approved'").run(id).changes) return;
     try {
       const watch = await readyToDeploy(row, params);
-      const result = isCoolifyOp(row.op) ? await coolify.execute(row) : await d.execOperation(row.op, params);
-      if (watch) d.deployWatch!.start({ ...watch, deployment: deploymentOf(result) }, watch.answered);
+      if (watch) d.deployWatch!.prepare(watch, watch.answered);
+      let result: string;
+      try {
+        result = isCoolifyOp(row.op) ? await coolify.execute(row) : await d.execOperation(row.op, params);
+        if (watch) d.deployWatch!.settle(id, { deployment: deploymentOf(result) });
+      } catch (e) {
+        const { stage, deploymentId } = safeOperationError(e);
+        // Before the stage "queue" nothing was sent; from it on Coolify may have started without telling us.
+        if (watch) d.deployWatch!.settle(id, deploymentId ? { deployment: deploymentId } : stage && ["target_validation", "target_verification", "commit_pin", "commit_verification"].includes(stage) ? "nothing" : "unknown");
+        throw e;
+      }
       setOperationStatus(d.db, id, "executed", { result });
       logEvent(d.db, row.session_id, "operation_executed", { id, op: row.op, afterWrite: params.afterWrite });
     } catch (e) {

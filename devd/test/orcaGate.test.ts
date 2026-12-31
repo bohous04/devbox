@@ -455,15 +455,15 @@ test("application logs: only the applications on the project's own list, and wit
 const NEW = "a".repeat(40), OLD = "b".repeat(40);
 async function proofHarness() {
   const root = mkdtempSync("/tmp/orca-proof-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  const s = { running: OLD, settled: true, up: true, asked: [] as { returns: boolean; database?: boolean }[] };
+  const s = { running: OLD, settled: true, up: true, answers: [] as boolean[], queue: null as null | (() => Promise<string>), asked: [] as { returns: boolean; claimed?: boolean; sql?: boolean }[], notes: [] as string[] };
   const { createPictureStore } = await import("../src/deployProof"), { createDeployWatch } = await import("../src/deployWatch");
   const db = fakeDeps({}).db;
-  const watch = createDeployWatch({ db, instances: () => ({}), probe: async () => s.up, redeploy: async () => "x", notify: () => {} });
+  const watch = createDeployWatch({ db, instances: () => ({}), allowed: () => true, probe: async () => s.up, redeploy: async () => "x", notify: (t) => { s.notes.push(t); } });
   const h = await harness({
-    pictures: createPictureStore(root), deployWatch: watch, probeAddress: async () => s.up,
+    pictures: createPictureStore(root), deployWatch: watch, probePauseMs: 1, probeAddress: async () => s.answers.shift() ?? s.up,
     prepareDeployment: async (p) => ({ project: p.application!, application: p.application!, instance: p.instance, app: "Shop", commit: p.commit, previousCommit: "HEAD", changes: ["Queue it."] }),
-    inspectDeployment: async (_p, o) => { s.asked.push(o); return { settled: s.settled, checks: { running: s.running, relation: "ahead", branches: [], database: "none", address: "https://shop.example.com/", returns: o.returns ? { minutes: 15 } : { no: "not_enabled" } } }; },
-    execOperation: async (_, p) => { h.deployed.push(p.commit!); return `deploy Shop queued; application=app1; deployment=dep1; commit=${p.commit}.`; },
+    inspectDeployment: async (_p, o) => { s.asked.push(o); return { settled: s.settled, newest: "dep0", checks: { running: s.running, relation: "ahead", branches: [], database: "none", address: "https://shop.example.com/", returns: o.returns ? { minutes: 15 } : { no: "not_enabled" } } }; },
+    execOperation: async (_, p) => { if (s.queue) return s.queue(); h.deployed.push(p.commit!); return `deploy Shop queued; application=app1; deployment=dep1; commit=${p.commit}.`; },
   });
   h.save({ alpha: { servers: [], apps: ["acme/app1"], returns: ["acme/app1"] }, beta: { servers: [], apps: ["acme/app1"] } });
   const params = { instance: "acme", application: "app1", commit: NEW, why: "Bigger text" };
@@ -513,7 +513,7 @@ test("proof: a deployment that waits for SQL counts as a change of the database"
   const write = createProposal(h.deps.db, { session: "orca-alpha", db: "billing", sql: "UPDATE a SET b = 1" });
   expect((await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, afterWrite: String(write) } })).status).toBe(200);
   await h.alpha("POST", "/api/operations", { op: "deploy", params: h.params });
-  expect(h.s.asked.map((o) => o.database)).toEqual([true, false]);
+  expect(h.s.asked.map((o) => o.sql)).toEqual([true, false]);
 });
 
 test("proof: pictures come only through a project's socket and are read only by the owner", async () => {
@@ -529,4 +529,48 @@ test("proof: pictures come only through a project's socket and are read only by 
   // Another project cannot pass it off as its own.
   expect((await h.beta("POST", "/api/operations", { op: "deploy", params: h.params, proof: { pictures: { afterPhone: id } } })).status).toBe(400);
   expect((await h.alpha("POST", "/api/operations", { op: "deploy", params: h.params, proof: { pictures: { afterPhone: id } } })).status).toBe(200);
+});
+
+const withStage = (stage: string) => async () => { const { createOperationExec } = await import("../src/operationExec");
+  return createOperationExec({ coolify: () => undefined, coolifyInstances: () => ({ acme: { name: "acme", url: "https://c.example", token: "T", headers: {} } }), fetch: async (r) => {
+    if (r.method === "POST" || stage === "target") throw new Error("timeout");
+    return Response.json({ uuid: "app1", git_commit_sha: NEW });
+  } })("deploy", { instance: "acme", application: "app1", commit: NEW, previousCommit: "HEAD" }); };
+
+test("proof: a lost answer of Coolify does not lose the promised return", async () => {
+  const h = await proofHarness();
+  const ask = async () => (await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, idempotencyKey: crypto.randomUUID() } })).json.id as number;
+  const lost = await ask(); h.s.queue = withStage("queue");
+  expect((await h.owner("POST", `/api/operations/${lost}/approve`)).json.status).toBe("failed");
+  expect(h.watch.get(lost)?.state).toBe("queueing"); // looked up in Coolify by the watch
+  const never = await ask(); h.s.queue = withStage("target");
+  await h.owner("POST", `/api/operations/${never}/approve`);
+  expect(h.watch.get(never)).toBeUndefined(); // surely nothing was sent
+  // The row exists while Coolify is being asked, so a crash there leaves a trace.
+  const crash = await ask(); let during: string | undefined;
+  h.s.queue = async () => { during = h.watch.get(crash)?.state; return "deploy Shop queued; application=app1; deployment=dep1; commit=x."; };
+  await h.owner("POST", `/api/operations/${crash}/approve`);
+  expect([during, h.watch.get(crash)?.state]).toEqual(["queueing", "building"]);
+});
+
+test("proof: one unanswered check before the deployment is tried again; a silent page is said aloud", async () => {
+  const h = await proofHarness();
+  const run = async () => { const { id } = (await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, idempotencyKey: crypto.randomUUID() } })).json; await h.owner("POST", `/api/operations/${id}/approve`); return h.watch.get(id); };
+  h.s.answers = [false, true];
+  expect((await run())?.reason).toBeNull();
+  expect(h.s.notes).toEqual([]);
+  h.s.up = false;
+  expect(await run()).toMatchObject({ state: "building", reason: "silent_before" });
+  expect(h.s.notes).toEqual(["Deploying without an automatic return"]);
+});
+
+test("proof: rights taken away while the request waited hold for its approval", async () => {
+  const h = await proofHarness();
+  for (const left of [{ servers: [], apps: ["acme/app1"], returns: [] }, { servers: [], apps: [], returns: ["acme/app1"] }]) {
+    h.save({ alpha: { servers: [], apps: ["acme/app1"], returns: ["acme/app1"] } });
+    const { id } = (await h.alpha("POST", "/api/operations", { op: "deploy", params: { ...h.params, idempotencyKey: crypto.randomUUID() } })).json;
+    h.save({ alpha: left });
+    expect(JSON.parse((await h.owner("POST", `/api/operations/${id}/approve`)).json.error_details).code).toBe("deployment_moved");
+  }
+  expect(h.deployed).toEqual([]);
 });

@@ -79,7 +79,8 @@ A `coolify-deploy` request can carry a proof (pictures, a verdict, a sentence; `
 out itself: what runs now, whether the change touches a database, and whether pushing deploys past any approval. It refuses the
 deployment when another version runs by the time of the approval. For applications from
 `orca-project allow NAME return INSTANCE/UUID` devd then watches the public address for 15 minutes and deploys the previous
-version once when it stops answering (`devd/src/deployWatch.ts`), but never when the change touches a database. Turn off automatic
+version once when it stops answering (`devd/src/deployWatch.ts`), but only when every changed file is plainly static, because
+devd cannot rule out that code touches a database. Turn off automatic
 deployment in Coolify for such an application, otherwise a push skips all of this.
 
 `coolify-logs` is the exception: it reads the output or the last deployment of the applications from

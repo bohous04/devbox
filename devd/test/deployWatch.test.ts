@@ -4,20 +4,23 @@ import type { CoolifyInstance } from "../src/coolify";
 import { createDeployWatch } from "../src/deployWatch";
 
 const A = "a".repeat(40), B = "b".repeat(40), MIN = 60_000;
+type Dep = { deployment_uuid: string; status: string; commit: string; pull_request_id: number };
+const dep = (deployment_uuid: string, status: string, commit: string, pull_request_id = 0): Dep => ({ deployment_uuid, status, commit, pull_request_id });
 function harness() {
-  const s = { now: 1_000_000, up: true, coolify: true, locked: false, redeployFails: false, deployments: [{ deployment_uuid: "new", status: "finished" }] as { deployment_uuid: string; status: string }[] };
+  const s = { now: 1_000_000, up: true, coolify: true, locked: false, allowed: true, redeploy: "ok" as "ok" | "lost" | "refused", lists: 0, deployments: [dep("new", "finished", A), dep("old", "finished", B)] };
   const db = new Database(":memory:"), said: string[] = [], redeployed: string[] = [];
   const make = () => createDeployWatch({
-    db, now: () => s.now, probe: async () => s.up,
+    db, now: () => s.now, probe: async () => s.up, allowed: () => s.allowed,
     instances: (): Record<string, CoolifyInstance> => (s.locked ? {} : { acme: { name: "acme", url: "https://c.example", token: "T", headers: {} } }),
-    fetch: async (r) => { if (!s.coolify) throw new Error("down"); const p = new URL(r.url).pathname; return Response.json(p.includes("/applications/") ? { deployments: s.deployments } : s.deployments.find((d) => p.endsWith(d.deployment_uuid)) ?? {}); },
-    redeploy: async (p) => { redeployed.push(p.commit); if (s.redeployFails) throw new Error("no"); s.deployments.unshift({ deployment_uuid: "back", status: "in_progress" }); return "back"; },
+    fetch: async (r) => { if (!s.coolify) throw new Error("down"); const p = new URL(r.url).pathname; if (p.includes("/applications/")) { s.lists++; return Response.json({ deployments: s.deployments }); } return Response.json(s.deployments.find((d) => p.endsWith(d.deployment_uuid)) ?? {}); },
+    redeploy: async (p) => { redeployed.push(p.commit); if (s.redeploy !== "refused") s.deployments.unshift(dep("back", "in_progress", p.commit)); if (s.redeploy !== "ok") throw new Error("no answer"); return "back"; },
     notify: (title, _m, o) => said.push(o.urgent ? `!${title}` : title),
   });
   let w = make();
-  const start = (previous = B, answered = true) => w.start({ operation_id: 1, instance: "acme", application: "app1", app: "Shop", commit_sha: A, previous_sha: previous, address: "https://shop.example.com/", deployment: "new" }, answered);
+  const prepare = (previous = B, answered = true) => w.prepare({ operation_id: 1, project: "alpha", instance: "acme", application: "app1", app: "Shop", commit_sha: A, previous_sha: previous, address: "https://shop.example.com/", before: "old" }, answered);
+  const start = (previous = B, answered = true) => { prepare(previous, answered); w.settle(1, { deployment: "new" }); };
   const tick = async (n = 1) => { for (let i = 0; i < n; i++) { s.now += 30_000; await w.tick(); } };
-  return { s, db, said, redeployed, start, tick, restart: () => { w = make(); }, state: () => w.get(1)?.state };
+  return { s, db, said, redeployed, start, prepare, tick, settle: (r: Parameters<typeof w.settle>[1]) => w.settle(1, r), restart: () => { w = make(); }, state: () => w.get(1)?.state, reason: () => w.get(1)?.reason };
 }
 
 test("an application that keeps answering is left alone and nobody is told", async () => {
@@ -44,47 +47,94 @@ test("while Coolify itself does not answer nothing is counted", async () => {
   expect(h.redeployed).toEqual([]); expect(h.state()).toBe("watching");
 });
 
-test("someone else's newer deployment is never overwritten", async () => {
+test("a preview of a pull request neither stops the watch nor counts as ours", async () => {
   const h = harness(); h.start(); await h.tick();
-  h.s.deployments.unshift({ deployment_uuid: "theirs", status: "in_progress" }); h.s.up = false; await h.tick(5);
-  expect(h.state()).toBe("stopped"); expect(h.redeployed).toEqual([]);
+  h.s.deployments.unshift(dep("preview", "in_progress", "c".repeat(40), 5)); h.s.up = false; await h.tick(3);
+  expect(h.state()).toBe("returning"); expect(h.redeployed).toEqual([B]);
 });
 
-test("a failed build: the running version stays, unless it is down", async () => {
+test("someone else's newer deployment is never overwritten, and the owner hears that watching ended", async () => {
+  const h = harness(); h.start(); await h.tick();
+  h.s.deployments.unshift(dep("theirs", "in_progress", "c".repeat(40))); h.s.up = false; await h.tick(5);
+  expect([h.state(), h.reason()]).toEqual(["stopped", "superseded"]); expect(h.redeployed).toEqual([]); expect(h.said).toEqual(["Deployment no longer watched"]);
+});
+
+test("a deployment that appears during the last check is not overwritten either", async () => {
+  const h = harness(); h.start(); await h.tick(); h.s.up = false; await h.tick(2);
+  // The third pass reads the list, asks the page, and reads the list again before it deploys.
+  const lists = h.s.lists, all = h.s.deployments;
+  Object.defineProperty(h.s, "deployments", { get: () => (h.s.lists > lists + 1 ? [dep("fix", "in_progress", "c".repeat(40)), ...all] : all) });
+  await h.tick();
+  expect(h.redeployed).toEqual([]); expect(h.reason()).toBe("superseded");
+});
+
+test("a failed build has its own state; a page that is down then still gets three tries", async () => {
   const h = harness(); h.s.deployments[0]!.status = "failed"; h.start(); await h.tick();
-  expect(h.state()).toBe("stopped"); expect(h.said).toEqual(["Deployment failed"]);
-  const g = harness(); g.s.deployments[0]!.status = "failed"; g.s.up = false; g.start(); await g.tick();
-  expect(g.redeployed).toEqual([B]);
+  expect(h.state()).toBe("build_failed"); expect(h.said).toEqual(["Deployment failed"]);
+  const g = harness(); g.s.deployments[0]!.status = "failed"; g.s.up = false; g.start(); await g.tick(2);
+  expect(g.redeployed).toEqual([]);
+  await g.tick(); expect(g.redeployed).toEqual([B]);
+  const k = harness(); k.s.deployments[0]!.status = "failed"; k.s.up = false; k.start(); await k.tick(2); k.s.up = true; await k.tick();
+  expect(k.state()).toBe("build_failed"); expect(k.redeployed).toEqual([]);
 });
 
-test("a return that fails wakes the owner and is not repeated", async () => {
-  const h = harness(); h.start(); await h.tick(); h.s.up = false; h.s.redeployFails = true; await h.tick(10);
-  expect(h.redeployed).toEqual([B]); expect(h.state()).toBe("return_failed"); expect(h.said).toEqual(["!Automatic return failed"]);
-  const g = harness(); g.start(); await g.tick(); g.s.up = false; await g.tick(4); g.s.deployments[0]!.status = "finished"; await g.tick(70);
-  expect(g.state()).toBe("return_failed"); expect(g.redeployed).toEqual([B]);
+test("the answer to the deployment got lost: it is found in Coolify, also after a restart", async () => {
+  for (const crash of [false, true]) {
+    const h = harness(); h.prepare(); await h.tick(); expect(h.state()).toBe("queueing");
+    if (crash) h.restart(); else h.settle("unknown");
+    await h.tick(2); expect(h.state()).toBe("watching");
+    h.s.up = false; await h.tick(3); expect(h.redeployed).toEqual([B]);
+  }
 });
 
-test("a restart in the middle: watching goes on, an uncertain return is not sent again", async () => {
-  const h = harness(); h.start(); await h.tick(); h.restart(); h.s.up = false; await h.tick(3);
-  expect(h.redeployed).toEqual([B]);
-  const u = harness(); u.start(); await u.tick(); u.db.run("UPDATE deploy_watches SET state='returning'"); u.restart(); await u.tick(3);
-  expect(u.state()).toBe("return_failed"); expect(u.redeployed).toEqual([]); expect(u.said).toEqual(["!Automatic return is uncertain"]);
-  const g = harness(); g.start(); await g.tick(); g.s.up = false; await g.tick(3); // returning, with a known deployment
-  g.restart(); g.s.deployments[0]!.status = "finished"; g.s.up = true; await g.tick();
-  expect(g.state()).toBe("returned");
+test("a deployment that never started is reported, somebody else's is not taken for ours", async () => {
+  for (const others of [[], [dep("theirs", "finished", "c".repeat(40))]]) {
+    const h = harness(); h.s.deployments = [...others, dep("old", "finished", B)]; h.prepare(); h.settle("unknown"); await h.tick(8);
+    expect([h.state(), h.reason(), h.said]).toEqual(["stopped", "not_started", ["Deployment did not start"]]); expect(h.redeployed).toEqual([]);
+  }
+  const g = harness(); g.prepare(); g.settle("nothing"); expect(g.state()).toBeUndefined();
+});
+
+test("a return is sent once: a lost answer is looked up, a refused one wakes the owner", async () => {
+  const h = harness(); h.start(); await h.tick(); h.s.up = false; h.s.redeploy = "lost"; await h.tick(5);
+  expect(h.state()).toBe("returning"); h.restart(); h.s.deployments[0]!.status = "finished"; h.s.up = true; await h.tick();
+  expect(h.state()).toBe("returned"); expect(h.redeployed).toEqual([B]);
+  const g = harness(); g.start(); await g.tick(); g.s.up = false; g.s.redeploy = "refused"; await g.tick(12);
+  expect(g.redeployed).toEqual([B]); expect(g.state()).toBe("return_failed"); expect(g.said.at(-1)).toBe("!Automatic return failed");
+  const k = harness(); k.start(); await k.tick(); k.s.up = false; await k.tick(4); k.s.deployments[0]!.status = "finished"; await k.tick(70);
+  expect(k.state()).toBe("return_failed"); expect(k.redeployed).toEqual([B]);
 });
 
 test("with a locked vault the owner is told once and the return waits for unlocking", async () => {
   const h = harness(); h.start(); await h.tick(); h.s.locked = true; h.s.up = false; await h.tick(8);
   expect(h.redeployed).toEqual([]); expect(h.said).toEqual(["!Unlock the vault to return the previous version"]);
   h.s.locked = false; await h.tick(); expect(h.redeployed).toEqual([B]);
-  const g = harness(); g.start(); await g.tick(); g.s.locked = true; g.s.up = false; await g.tick(75 * 2 + 5);
-  expect(g.state()).toBe("return_failed"); g.s.locked = false; await g.tick(); expect(g.redeployed).toEqual([]);
 });
 
-test("without an automatic return devd only reports; without an answer before there is nothing to watch", async () => {
+test("a vault locked during the build is said once, and watching goes on after unlocking", async () => {
+  const h = harness(); h.s.locked = true; h.start(); await h.tick(5);
+  expect(h.said).toEqual(["Unlock the vault to follow the deployment"]); expect(h.state()).toBe("building");
+  h.s.locked = false; await h.tick(); expect(h.state()).toBe("watching");
+  h.s.up = false; await h.tick(3); expect(h.redeployed).toEqual([B]);
+});
+
+test("two hours after the approval nothing is returned any more, but the owner hears about it", async () => {
+  for (const [what, off] of [["locked", (h: ReturnType<typeof harness>, on: boolean) => { h.s.locked = on; }], ["coolify", (h: ReturnType<typeof harness>, on: boolean) => { h.s.coolify = !on; }]] as const) {
+    const h = harness(); h.start(); await h.tick(); off(h, true); h.s.up = false; h.s.now += 121 * MIN; off(h, false); await h.tick(3);
+    expect([what, h.state(), h.reason(), h.redeployed, h.said.at(-1)]).toEqual([what, "return_failed", "late", [], "!Application does not answer"]);
+  }
+  const g = harness(); g.start(); g.s.coolify = false; g.s.now += 121 * MIN; await g.tick();
+  expect([g.state(), g.reason(), g.said]).toEqual(["stopped", "unchecked", ["Deployment not verified"]]);
+});
+
+test("a return turned off while watching does not happen", async () => {
+  const h = harness(); h.start(); await h.tick(); h.s.allowed = false; h.s.up = false; await h.tick(3);
+  expect([h.state(), h.reason(), h.redeployed, h.said]).toEqual(["broken", "denied", [], ["!Application stopped answering"]]);
+});
+
+test("without an automatic return devd only reports, and says when it cannot promise one", async () => {
   const h = harness(); h.start(""); await h.tick(); h.s.up = false; await h.tick(3);
   expect(h.state()).toBe("broken"); expect(h.redeployed).toEqual([]); expect(h.said).toEqual(["!Application stopped answering"]);
   const g = harness(); g.start(B, false); g.s.up = false; await g.tick(5);
-  expect(g.state()).toBe("stopped"); expect(g.redeployed).toEqual([]);
+  expect(g.state()).toBe("broken"); expect(g.redeployed).toEqual([]); expect(g.said).toEqual(["Deploying without an automatic return", "!Application stopped answering"]);
 });
