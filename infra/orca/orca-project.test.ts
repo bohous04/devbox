@@ -135,7 +135,7 @@ test("create notes that an area is closed and gives it no gate; up starts it wit
   expect(run("create lab")).toContain("new lab 40 CLOSED=1 MANAGED=1\n");
   expect(run("create lab")).not.toContain("gate ");
   rmSync(join(dir, "lab.closed"));
-  for (const env of [{}, { AS_WORKER: "lab" }]) {
+  for (const env of [{}, { AS_WORKER: "lab" }] as Record<string, string>[]) {
     const closed = run("up lab", env);
     expect(closed).toContain(`${dir}/lab.managed:/opt/orca-area:ro`);
     expect(closed).toContain("/etc/claude-code/managed-settings.d/area.json:ro");
