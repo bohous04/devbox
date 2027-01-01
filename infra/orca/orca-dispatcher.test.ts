@@ -96,9 +96,22 @@ test("a change that stopped halfway can be run again, and a damaged marker is re
   const a = area({ agents: [inDispatcher(CHAT)] }), bot = ".orca/bots/dispecer/";
   mkdirSync(join(a.dir, "dispatcher/bot.new")); // the last step cannot write
   expect(a.become("Dispečer").code).not.toBe(0); expect(a.find()).toEqual([0, CHAT]);
+  // Giving up leaves no second dispatcher behind.
+  expect(a.become("chat").code).toBe(0);
+  expect([a.read(`${bot}SOUL.md`), a.read(`${bot}.claude/rules/dispatcher.md`), a.read(`${bot}.claude/settings.json`)]).toEqual(["# made in the app\n", undefined, undefined]);
+  expect(a.become("Dispečer").code).not.toBe(0);
   rmSync(join(a.dir, "dispatcher/bot.new"), { recursive: true });
   expect(a.become("Dispečer").code).toBe(0); expect(a.read(`${bot}SOUL.before.md`)).toBe("# made in the app\n");
   writeFileSync(join(a.dir, "dispatcher/bot"), "");
   expect(a.become().code).toBe(1); expect(a.find()).toEqual([46, ""]);
   expect(a.become("chat").code).toBe(0); expect(a.find()).toEqual([0, CHAT]);
+});
+
+test("the chat remembered as the one without the rules is the owner's open one, whatever else is listed before it", () => {
+  const a = area({ chats: [home({ id: RUN, homeOf: "somebody" }), home({ id: CHAT, closed: true }), home()] });
+  expect(a.become("Dispečer").code).toBe(0); expect(a.read("dispatcher/bot")).toBe(`${BOT} ${HOME_CHAT}\n`); expect(a.find()).toEqual([44, ""]);
+  const two = area({ chats: [home(), home({ id: RUN })] });
+  expect(two.become("Dispečer").code).toBe(1); expect(two.read("dispatcher/bot")).toBeUndefined();
+  const fresh = area({ chats: [] });
+  expect(fresh.become("Dispečer").code).toBe(0); fresh.chats([home()]); expect(fresh.find()).toEqual([0, HOME_CHAT]);
 });
