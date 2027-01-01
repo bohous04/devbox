@@ -10,13 +10,13 @@ const roomy = (now: number): Limits => ({ at: now, week: [{ pct: 10, resetsAt: n
 
 function night(ideas: Record<string, string> = { "a.md": "Hledání na webu\nowner's words" }) {
   const files = { ...ideas };
-  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, unclear: false, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, ssh: false, others: [] as string[], online: true, leaky: false, take: (() => "a".repeat(40)) as () => string, send: (async () => "https://github.com/o/web/pull/1") as () => Promise<string>, hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
+  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, unclear: false, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, others: [] as string[], online: true, leaky: false, take: (() => "a".repeat(40)) as () => string, send: (async () => "https://github.com/o/web/pull/1") as () => Promise<string>, hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
   const log: string[] = [], told: string[] = [], halted: string[] = [], reports: { key: string; title: string; text: string }[] = [], marks: (number | null)[] = [];
   let state: string | undefined;
   const w: World = {
     now: () => s.now, enabled: () => s.enabled, log: () => {}, load: () => (state ? stateOf(state) : undefined), save: (_a, x) => { state = JSON.stringify(x); },
     taken: () => s.taken, ideas: () => Object.keys(files).filter((f) => FILE.test(f)).sort(), read: (_a, f) => { if (s.areaDown) throw new Error("down"); return files[f]; }, write: (_a, f, t) => { files[f] = t; },
-    move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, dispatcher: () => { if (s.unclear) throw new NotSent("two chats", "it is not clear who the dispatcher is"); return "chat"; }, workers: () => s.awake, ssh: async () => s.ssh, reach: async () => ({ others: s.others, apps: [] }),
+    move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, dispatcher: () => { if (s.unclear) throw new NotSent("two chats", "it is not clear who the dispatcher is"); return "chat"; }, workers: () => s.awake, reach: async () => ({ others: s.others, apps: [] }),
     offline: () => { log.push("off"); if (s.leaky) throw new Error("reachable"); s.online = false; }, online: () => { log.push("on"); s.online = true; }, allowed: (_a, repo) => repo.startsWith("o/"),
     feed: (_a, repo) => { log.push(`feed ${repo}`); }, take: (_a, _r, branch) => { log.push(`take ${branch}`); return s.take(); }, send: async (_a, f) => { log.push(`send ${f.branch} ${s.online ? "online" : "offline"}`); return s.send(); },
     limits: () => (s.limits === null ? undefined : s.limits ?? roomy(s.now)),
@@ -178,9 +178,8 @@ test("a task ends when the limits run out while it works, or when nobody knows t
   const h = night(); await h.to(11, "05:00"); h.s.limits = { ...over(at(11, "05:30")), session: { pct: 45, resetsAt: at(11, "09:00"), length: 5 * HOUR } }; await h.to(11, "05:30"); expect(h.told.length).toBe(1);
 });
 
-test("nothing starts with SSH access or where a push to another server may deploy, and the report says which", async () => {
-  const h = night(); h.s.ssh = true; await h.to(10, "22:00"); expect([h.told, h.state().why]).toEqual([[], "SSH access is open"]);
-  h.s.ssh = false; h.s.others = ["git.example.com"]; await h.to(10, "22:05"); expect(h.told).toEqual([]); await h.to(11, "07:00"); expect(h.reports[0]!.text).toContain("git.example.com");
+test("nothing starts where a push to another server may deploy, and the report says which", async () => {
+  const h = night(); h.s.others = ["git.example.com"]; await h.to(10, "22:05"); expect(h.told).toEqual([]); await h.to(11, "07:00"); expect(h.reports[0]!.text).toContain("git.example.com");
   const down = night(); down.w.reach = async () => { throw new Error("devd answered 500"); }; await down.to(10, "22:00"); expect(down.told).toEqual([]);
   down.w.reach = async () => ({ others: [], apps: [] }); await down.to(10, "22:05"); expect(down.told.length).toBe(1);
 });
@@ -220,7 +219,7 @@ test("a damaged state stops the workers and keeps devd closed, but not to the ow
 });
 
 test("a locked vault is the reason in the report", async () => {
-  const h = night(); h.w.ssh = async () => { throw new VaultLocked("423"); }; await h.to(10, "22:00"); await h.to(11, "07:00");
+  const h = night(); h.w.reach = async () => { throw new VaultLocked("423"); }; await h.to(10, "22:00"); await h.to(11, "07:00");
   expect(h.told).toEqual([]); expect(h.reports[0]!.text).toContain("trezor v devd je zamčený");
 });
 
