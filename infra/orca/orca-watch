@@ -6,6 +6,8 @@
 //   orca-watch add|change < criteria.json | list | pause ID | resume ID | delete ID | run ID [--dry] [--pages N]
 "use strict";
 const fs = require("node:fs"), path = require("node:path");
+// Node gives each address of a host only 250 ms to answer, which a slow moment of the line exceeds.
+require("node:net").setDefaultAutoSelectFamilyAttemptTimeout(5000);
 const ROOT = process.env.WATCH_ROOT || path.join(process.env.HOME || ".", "watches");
 const AGENT = "Mozilla/5.0 (compatible; personal-watch/1.0)", PAUSE_MS = 1500, DETAILS = 60;
 const MAX_BYTES = 5e6, MAX_RUN_MS = 10 * 60_000;
@@ -171,11 +173,14 @@ function reader(fetcher = fetch, pause = PAUSE_MS, limit = MAX_RUN_MS) {
     const left = until - Date.now();
     if (left <= 0) throw new Stop("běh trval moc dlouho, zbytek přijde příště");
     try {
-      const res = await fetcher(url, { headers: { "user-agent": AGENT }, redirect: "error", signal: AbortSignal.timeout(Math.min(left, 20_000)) });
-      if (res.status === 404 || res.status === 410) throw Object.assign(new Error(`${host} answered ${res.status}`), { gone: true });
+      const ask = () => fetcher(url, { headers: { "user-agent": AGENT }, redirect: "manual", signal: AbortSignal.timeout(Math.min(Math.max(until - Date.now(), 1), 20_000)) });
+      // A connection that broke is tried once more; an answer of the site, whatever it is, never is.
+      const res = await ask().catch(async () => { await new Promise((r) => setTimeout(r, pause)); return ask(); });
+      // Bazoš answers a removed advertisement with a permanent redirect to its list. Redirects are never followed.
+      if (res.status === 404 || res.status === 410 || (BAZOS_AD.test(url) && (res.status === 301 || res.status === 308))) throw Object.assign(new Error(`${host} answered ${res.status}`), { gone: true });
       if (!res.ok) throw new Stop(`${host} answered ${res.status}`);
       return await body(res, host);
-    } catch (e) { if (e instanceof Stop || e.gone) throw e; throw new Stop(`${host}: ${e?.message ?? e}`); }
+    } catch (e) { if (e instanceof Stop || e.gone) throw e; throw new Stop(`${host}: ${e?.cause?.code ?? e?.cause?.message ?? e?.message ?? e}`); }
   };
   return async (url) => {
     const { origin } = new URL(url);
