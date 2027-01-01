@@ -469,7 +469,7 @@ const githubToken = (area: string): string => {
 };
 /** The identity the area's commits have anyway, see `orca-project login`. */
 function identityOf(area: string) {
-  const own = join(AREAS, `${area}.gitconfig`), get = (key: string) => sh(["git", "config", ...(existsSync(own) ? ["-f", own] : ["--global"]), key]).trim();
+  const own = join(AREAS, `${area}.gitconfig`), get = (key: string) => sh(["git", "config", ...(existsSync(own) ? ["-f", own] : ["-f", "/root/.gitconfig"]), key]).trim();
   return { name: get("user.name"), email: get("user.email") };
 }
 /** The host's own copy of a repository and a throwaway container to work on it: no rights, no login, a network only to fetch and send. */

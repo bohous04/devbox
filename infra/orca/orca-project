@@ -103,7 +103,7 @@ isolate() {
   if cut_off "$AREA"; then
     # Everything the area itself opens is refused, also what has been open since the day; answers to the owner's devices pass. The
     # only way out is the gate, which goes out through another network, so no address in this one is an exception.
-    night="    iifname \"$br\" oifname != \"$br\" ct direction original counter reject"; hosts=''
+    night="    iifname \"$br\" oifname != \"$br\" ct direction reply ct state established accept"$'\n'"    iifname \"$br\" oifname != \"$br\" counter reject"; hosts=''
     gate=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$N\").IPAddress}}" "$N-gate" 2>/dev/null || true)
     if [[ "$gate" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
       nat="  chain to_gate { type nat hook prerouting priority -110; iifname \"$br\" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } tcp dport 443 dnat ip to $gate:443; }
@@ -497,7 +497,7 @@ remove_worker() {
 # NAME.cut in NIGHTS says so: `off`, or `back` while the logins return. The network is the lock, because a process may know the login by
 # heart, and a list of what is refused would leave out everybody who passes requests on. Taking the file away only makes the refusal clear.
 # Every name here is a way out: a service that fetches or forwards for others must not be on the list.
-NIGHT_NAMES="api.anthropic.com platform.claude.com chatgpt.com auth.openai.com registry.npmjs.org registry-1.docker.io auth.docker.io production.cloudflare.docker.com pypi.org files.pythonhosted.org fonts.googleapis.com fonts.gstatic.com"
+NIGHT_NAMES="api.anthropic.com platform.claude.com chatgpt.com auth.openai.com registry.npmjs.org registry-1.docker.io auth.docker.io production.cloudflare.docker.com production.cloudfront.docker.com"
 GATE_IMAGE=nginx:1.29-alpine
 cut_off() { [ -e "$NIGHTS/$1.cut" ] && [ "$(cat "$NIGHTS/$1.cut" 2>/dev/null)" != back ]; }
 # NAME.until: when the night ends, in ms. Without it, or after it, the area must have its login again.
@@ -508,6 +508,9 @@ night_logout() {
     || echo "$1: its GitHub login could not be removed, the network still refuses it" >&2
 }
 cut_mark() { printf '%s' "$2" > "$NIGHTS/$1.cut.new"; mv "$NIGHTS/$1.cut.new" "$NIGHTS/$1.cut"; }
+# Other helpers of the host may listen next to worker.sock, such as one that installs updates for a bot. They ask neither devd nor
+# the owner, so at night only root can open them; the area has the folder read-only and cannot change that.
+helpers() { local s; for s in "$REQUEST_DIR/$1"/*.sock; do [ -S "$s" ] && [ "${s##*/}" != worker.sock ] || continue; chown "$2" "$s" || die "$s stays as it is"; done; }
 # nginx passes TLS on by its name and cannot read it. Made anew only when it is not there or its list changed.
 night_gate() {
   local conf=$NIGHTS/$1.gate.conf name names
@@ -524,7 +527,7 @@ night_gate() {
   if cmp -s "$conf.new" "$conf" && [ "$(docker inspect -f '{{.State.Running}}' "$N-gate" 2>/dev/null)" = true ]; then rm -f "$conf.new"; return 0; fi
   docker rm -f "$N-gate" >/dev/null 2>&1 || true
   mv "$conf.new" "$conf"
-  docker create --name "$N-gate" --network "$N" --restart unless-stopped --memory 128m --pids-limit 64 --read-only --tmpfs /var/cache/nginx --tmpfs /run \
+  docker create --name "$N-gate" --network "$N" --restart unless-stopped --sysctl net.ipv4.ip_forward=0 --memory 128m --pids-limit 64 --read-only --tmpfs /var/cache/nginx --tmpfs /run \
     --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges --log-opt max-size=5m \
     -v "$conf:/etc/nginx/nginx.conf:ro" "$GATE_IMAGE" nginx -g 'daemon off;' >/dev/null
   # Its own way out. Were the area's network to win, nothing would get out at all.
@@ -542,7 +545,7 @@ night_net() {
       [ ! -e "$AREAS/$area.egress" ] || die "$area has a gate of its own (NAME.egress), that does not go together with the night"
       install -d -m 700 "$NIGHTS"
       if cut_off "$area"; then before=yes; fi
-      cut_mark "$area" off; isolate   # closed first, then the way out
+      cut_mark "$area" off; isolate; helpers "$area" 0   # closed first, then the way out
       if [ "$(docker inspect -f '{{.State.Running}}' "$N-net" 2>/dev/null)" != true ]; then return 0; fi   # nobody is there
       night_gate "$area"; isolate
       for p in $(awake_of "$area"); do night_logout "$p"; done
@@ -562,7 +565,7 @@ night_net() {
       [ -e "$NIGHTS/$area.cut" ] || return 0
       # A new night may have begun while this waited.
       night_over "$area" || die "$area: the night is not over"
-      cut_mark "$area" back; isolate
+      cut_mark "$area" back; isolate; helpers "$area" 1000
       docker rm -f "$N-gate" >/dev/null 2>&1 || true
       for p in $(awake_of "$area"); do timeout 100 "$0" login "$p" || failed=1; done
       [ $failed = 0 ] || die "$area: not every login is back, tried again in a minute"

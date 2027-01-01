@@ -1,8 +1,10 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, test, setDefaultTimeout } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accept, branchOf, check, GET, GIVE, githubRemote, heads, push, refresh, repoOf, workflowsOf, type Run } from "./night-git.ts";
+
+setDefaultTimeout(60_000); // each test starts dozens of processes, slow on a busy machine
 
 const root = mkdtempSync(join(tmpdir(), "night-git-")); afterAll(() => rmSync(root, { recursive: true, force: true }));
 const ME = { name: "Owner", email: "owner@example.com" }, scanner = !!Bun.which("gitleaks");
@@ -98,6 +100,11 @@ test.skipIf(!scanner)("a key in any commit stops it, also one deleted later, exc
     `git checkout -qb side; echo s > s; git add s; git commit -qm s; git checkout -q night/x; echo 2 > a; git commit -qam a; git merge -q --no-commit side; echo 'k=${key}' > k; git add k; git commit -qm merge`]) {
     const h = world(); h.agent(how); expect(() => h.take()).toThrow("password or a key");
   }
+});
+
+test("a merge of three branches is refused, a check would not see what it adds", () => {
+  const h = world(); h.agent("for b in p q; do git checkout -q -b $b night/x; echo $b > $b; git add $b; git commit -qm $b; done; git checkout -q night/x; echo z > z; git add z; git commit -qm z; git merge -q -m three p q");
+  expect(() => h.take()).toThrow("more than two branches");
 });
 
 test("work that only deletes or renames is taken, and a check that stops halfway is none", () => {

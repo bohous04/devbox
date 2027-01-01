@@ -75,8 +75,8 @@ keeps them as files in `~/dispatcher/night`; `night-shift.ts` on the host hands 
   neither a restart of the server nor an agent can lift it. Nothing starts with a key in the area's ssh-agent or with SSH access granted for longer.
 - **The network** is closed from the first task until 7:00, above all to GitHub, because the area's login there is usually the owner's and GitHub
   cannot limit a login to some branches. `orca-project night-net NAME off` refuses every connection that the area or its workers open, also
-  those open since the day, such as a tunnel to a server. Only TLS to the names in `NIGHT_NAMES` (the models, npm, PyPI, Docker Hub, Google Fonts) passes, through a gate
-  (`orca-NAME-gate`, nginx in a second network); `reach HOST` in `NAME.night` adds a name. Never add one that fetches or forwards for others.
+  those open since the day, such as a tunnel to a server. Only TLS to the names in `NIGHT_NAMES` (the models, npm, Docker Hub) passes, through a gate
+  (`orca-NAME-gate`, nginx in a second network); `reach HOST` in `NAME.night` adds a name. Never add one that fetches or forwards for others, or that shares a proxy or a CDN with other sites: the gate sees only the name, and Google and Fastly (fonts, PyPI) then serve whatever site the request inside asks for.
   The login is taken from everybody who is awake, but the network is the lock: a process may know the login by heart. The shift asks
   from inside whether it holds, before the first task and at every tick; when it does not, nothing starts or the workers stop. Other MCP
   servers and web pages do not answer at night. The host brings the branches of GitHub into the clones.
@@ -93,7 +93,7 @@ keeps them as files in `~/dispatcher/night`; `night-shift.ts` on the host hands 
 - The login returns at 7:00. If the shift does not get to it, as on a server that was down, `orca-project check` gives it back within a minute after 8:00,
   tries again after a failure and reports it. A restart at night changes nothing: the rules are made before the containers start.
 - What this does not stop: an agent that gave the login away in the daytime, a service behind an allowed name that acts on GitHub with a login it is given (a model's API can
-  call MCP servers, cloud agents have access of their own), and names looked up to carry data to somebody's own server.
+  call MCP servers, cloud agents have access of their own), and the login carried out to somebody's own server in looked up names or a published package, from where it can be used.
   Only an area that never holds the owner's login would close these.
 - In the morning the workers stop, the dispatcher sends the requests whose proofs are ready, and one report goes to the Hub's
   inbox. An answer to it is the first task of the next night.
@@ -103,7 +103,9 @@ Turning it on, once per server: a devd that knows the night (`/api/orca-night`),
 `HUB_URL` and `HUB_TOKEN` of an inbox source that may send reports (without the file there is no report), and
 `systemctl enable --now orca-night.timer`; install.sh does not enable it. Per area: `touch /etc/orca-areas/NAME.night`, or write
 `private` into it when nothing about its work may reach the Hub, then `orca-project dispatcher NAME`. `bun /usr/local/lib/orca-project/night-shift.ts status`
-shows the last night. Not for an area whose bot asks for things at night, nor for the assistant's or the surplus bot's.
+shows the last night. Bots of the area stay awake, but at night they get no further than its agents, and helpers of the host other than `worker-docker` (sockets in `/run/orca-requests/NAME`)
+are closed to them too. A bot that watches websites must therefore skip the night, or it takes all of them for down; it can tell by such a socket belonging to root.
+Do not open the websites with `reach`: behind the same proxy is the panel of Coolify. Not for an area whose bot has to change things at night, nor for the assistant's or the surplus bot's.
 
 ## Production access
 

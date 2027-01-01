@@ -90,9 +90,11 @@ export function check(run: Run, main: string, sha: string, who: Identity): void 
   const base = mergeBase(run, main, sha);
   // The branch decides which workflows run for it, so it has to have the ones of the main branch, also as a link or a submodule.
   if (tree(run, base) !== tree(run, sha)) throw new Fixable("the branch changes something in .github, which only the owner may do", "mění automatiku na GitHubu, to smíš jen ty");
+  // git shows nothing of what a merge of three or more branches adds.
+  if (git(run, ["rev-list", "--min-parents=3", ...fresh, "--"]).trim()) throw new Fixable("the branch has a merge of more than two branches", "slučuje víc než dvě větve najednou");
   // Everything below is worth nothing when git stops halfway, and gitleaks does not say so.
   const shown = ["--remerge-diff", "--text", ...fresh];
-  if (run(["sh", "-c", 'git "$@" > /dev/null', "sh", "-c", "core.hooksPath=/dev/null", "log", "-p", "-U0", ...shown], { env: ENV }).code !== 0) throw new Error("the commits cannot be read");
+  if (run(["sh", "-c", 'ulimit -v 1000000; git "$@" > /dev/null', "sh", "-c", "core.hooksPath=/dev/null", "log", "-p", "-U0", ...shown], { env: ENV }).code !== 0) throw new Error("the commits cannot be read");
   // Inline marks and a configuration in the repository would let the agent excuse a find. Merges show only what they add themselves.
   const scan = (what: string[], input?: string) => {
     const r = run(["gitleaks", ...what, "--no-banner", "--no-color", "--redact", "--ignore-gitleaks-allow", "--exit-code", "9"], { env: ENV, input });

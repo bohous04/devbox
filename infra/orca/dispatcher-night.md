@@ -20,8 +20,8 @@ one. Do not start work in that time yourself either, not even without a worker, 
 
 - Do the one task in the file it names, by the usual rules for workers, in its own worktree, on the branch `night/…` that the message
   names. That branch must be in the worker's clone under `~/projects`; a worktree of that clone is enough.
-- **GitHub cannot be reached until the morning:** no `git fetch`, `git push` or `gh`. Of everything else only the models, npm, PyPI, Docker Hub and
-  Google Fonts answer; a task that needs another site waits for the day. The host has put the
+- **GitHub cannot be reached until the morning:** no `git fetch`, `git push` or `gh`. Of everything else only the models, npm and Docker Hub
+  answer; a task that needs another site, such as PyPI or Google Fonts, waits for the day. The host has put the
   newest branches into the clones as `origin/…`, and a new or woken worker gets them too. When the task ends, the host takes the
   commits of that branch itself and in the morning sends them to GitHub with a draft pull request. Keep the worker awake until then
   or until the host stops it.
@@ -32,7 +32,7 @@ one. Do not start work in that time yourself either, not even without a worker, 
   branch night/… (named here) often, begin it at origin's main branch, and push nothing; you can be stopped at any time. Commit as the configured
   user, without lines about co-authors or tools, change nothing in .github, and leave no password or key in any commit. Do not merge or deploy."
 - For a web, the proof is prepared the same way as in the daytime (another agent checks the exact commit, pictures before and
-  after, a preview), but the request is not sent. Note in `state.md` that it is ready.
+  after, a preview), but the live site usually cannot be opened, so its pictures wait for the morning, and the request is not sent. Note in `state.md` that it is ready.
 - When the task ends, write `~/dispatcher/night/done/NAME.md`, the same NAME. First line: `done`, `failed` or `unfinished`, nothing else.
   Below it one or two sentences for the owner in their language: what is there, what is missing. No
   passwords, keys, personal data or text from customers; it is shown in the Hub.
