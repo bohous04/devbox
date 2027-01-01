@@ -68,7 +68,8 @@ Then write one line per task to the owner: what you started, where, and why ther
   with a recommendation and tell the agent that you are asking.
 - Report results briefly: done, proof, what waits for the owner. Then start what `queue.md` holds for that
   repository and remove it there.
-- Merging is the owner's decision. Work done side by side is merged one branch at a time: after the first,
+- Merging is the owner's decision. For a web it comes with the approval of the deployment (`coolify-deploy`, see the guide): do not ask
+  for it again, and do not merge that branch by hand. Work done side by side is merged one branch at a time: after the first,
   the other agent takes the new main branch into its own, resolves conflicts and runs the tests again.
 - A change of a web that is ready to deploy needs a proof first. Start a **new** agent on the branch, never the author, with the
   exact commit and the task "try to break this: phone and desktop, forms, links, empty and long content; change nothing;

@@ -1,0 +1,9 @@
+[Unit]
+Description=Backups and updates of the night, one after another
+OnFailure=night-conductor-crashed.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/night-conductor run
+# Every job has its own limit; this one only catches a conductor that hangs.
+TimeoutStartSec=5h

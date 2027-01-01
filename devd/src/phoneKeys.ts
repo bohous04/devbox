@@ -57,7 +57,8 @@ export function registerPhones(app: Hono, d: PhoneKeysDeps): Signed {
     if (typeof b.passphrase !== "string" || !d.passphrase(b.passphrase)) return c.json({ error: "wrong passphrase" }, 401);
     const id = randomUUID();
     d.db.query("INSERT INTO assistant_devices (id, name, chat_key, confirm_key, created_at) VALUES (?,?,?,?,?)").run(id, b.name, String(b.chatKey), String(b.confirmKey), now());
-    d.notify("A phone was connected", `${b.name}: it can confirm in your name.`, { important: true, needsOwner: true });
+    // Not `important`: that repeats every half a minute until it is acknowledged, and the Hub cannot acknowledge.
+    d.notify("A phone was connected", `${b.name}: it can confirm in your name.`, { needsOwner: true });
     return c.json({ id, ...(d.chat ? { chat: d.chat } : {}) });
   });
   // Without an assistant there is no list: the Hub takes 404 here as "no assistant" and hides its chat.

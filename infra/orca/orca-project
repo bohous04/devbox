@@ -37,6 +37,8 @@ REQUEST_DIR=/run/orca-requests
 DEVD_CONFIG=/etc/devd/config/config.json
 # NAME.repos: the only repositories its dispatcher may open, HOST/OWNER/* for all of an owner; NAME.md: more rules for it; NAME.git-credentials;
 # NAME.gitconfig: user.name and user.email of its commits; NAME.mcp: more MCP servers than MCP_SERVERS;
+# NAME.closed: nothing the owner uses elsewhere (GH_HOSTS, MCP_SERVERS, MCP_DIR, PLUGINS, devd's gate), only what its own files give it;
+# NAME.plugins: the plugins of a closed area; NAME.managed/: read-only in its containers, its settings.json binds every Claude there;
 # NAME.hosts: addresses on private networks it may connect to, one IP:PORT per line.
 AREAS=/etc/orca-areas
 NIGHTS=/var/lib/orca-night   # night-shift.ts
@@ -51,6 +53,24 @@ load() {
   WORKER_OF=${WORKER_OF:-}; AREA=${WORKER_OF:-$1}; LOGINS=/var/lib/orca-$AREA/data/logins
 }
 asleep() { [ -e "$B/asleep" ]; }
+# `create` also writes these into the project's config, because /etc/orca-areas can be missing or incomplete after a
+# restore, and then the next login would hand over everything. Either place is enough; a dangling link counts too.
+marked() {   # AREA KEY FILE
+  [ -e "$AREAS/$1.$3" ] || [ -L "$AREAS/$1.$3" ] || grep -qx "$2=1" "/var/lib/orca-$1/config" 2>/dev/null
+}
+closed() { marked "$1" CLOSED closed; }
+# Claude Code skips a managed file that its user cannot read, and an empty one says nothing: either way it would start
+# without the area's rules. Root can read everything, so the question is asked the way Claude will: mounted, as uid 1000.
+managed_args() { MANAGED_ARGS=(-v "$AREAS/$1.managed:/opt/orca-area:ro" -v "$AREAS/$1.managed/settings.json:/etc/claude-code/managed-settings.d/area.json:ro"); }
+managed_ok() {   # AREA IMAGE
+  local dir=$AREAS/$1.managed MANAGED_ARGS
+  [ -f "$dir/settings.json" ] || die "$dir/settings.json is missing"
+  managed_args "$1"
+  timeout 60 docker run --rm --user 1000:1000 --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${MANAGED_ARGS[@]}" "$2" sh -c '
+    for f in /opt/orca-area/*; do [ -r "$f" ] || exit 1; done
+    jq -es "length == 1 and (.[0] | type == \"object\" and length > 0)" /etc/claude-code/managed-settings.d/area.json >/dev/null' \
+    || die "$dir: uid 1000 cannot read everything in it, settings.json is not a JSON object with something in it, or Docker failed"
+}
 projects() { local c; for c in /var/lib/orca-*/config; do [ -e "$c" ] || continue; c=${c%/config}; echo "${c#/var/lib/orca-}"; done; }
 remove() { local c; for c in "$@"; do if docker container inspect "$c" >/dev/null 2>&1; then docker stop -t 15 "$c" >/dev/null; docker rm "$c" >/dev/null; fi; done; }
 orca_ready() { timeout 10 docker exec "$N" orca-ide status --json </dev/null 2>/dev/null | jq -e '.result.runtime.state=="ready"' >/dev/null 2>&1; }
@@ -200,9 +220,18 @@ unshare_files() {
 }
 
 up() {
-  local net dir RUN_ARGS=() NET_ARGS=()
+  local net dir RUN_ARGS=() NET_ARGS=() MANAGED_ARGS
   load "$1"; lock; flock 8
   if asleep; then echo "$1 is asleep"; return 0; fi
+  if closed "$AREA"; then
+    local MCP_DIR='' PLUGINS=''
+    [ ! -e "$AREAS/$AREA.plugins" ] || PLUGINS=$(tr -s '[:space:]' ' ' < "$AREAS/$AREA.plugins")
+  fi
+  if marked "$AREA" MANAGED managed; then
+    # Without its rules the area must not run at all, not even what runs now.
+    ( managed_ok "$AREA" "$IMAGE" ) || { remove "$N-docker" "$N" "$N-net"; exit 1; }
+    managed_args "$AREA"; RUN_ARGS+=("${MANAGED_ARGS[@]}")
+  fi
   net=orca-$AREA
   mkdir -p "$B/data" "$B/docker"
   mountpoint -q "$B/data" || mount -o loop,nosuid,nodev "$B/home.img" "$B/data"
@@ -218,7 +247,7 @@ up() {
     share_logins
     # Only the project itself may ask for workers, so workers cannot multiply.
     install -d -m 755 "$REQUEST_DIR"; install -d -m 750 -g 1000 "$REQUEST_DIR/$1"
-    RUN_ARGS=(-v "$REQUEST_DIR/$1:/run/orca-host:ro" -v "$LOGINS/claude-profiles:/home/dev/.config/orca/claude-profiles" -v "$LOGINS/codex-accounts:/home/dev/.config/orca/codex-accounts")
+    RUN_ARGS+=(-v "$REQUEST_DIR/$1:/run/orca-host:ro" -v "$LOGINS/claude-profiles:/home/dev/.config/orca/claude-profiles" -v "$LOGINS/codex-accounts:/home/dev/.config/orca/codex-accounts")
   fi
   STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
   stage_rules
@@ -280,8 +309,15 @@ create() {
   [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ && ! "$1" =~ -(net|docker|w[0-9]+)$ ]] || die "bad project name: $1"
   local gb=${2:-40}
   [[ "$gb" =~ ^[1-9][0-9]{1,2}$ ]] || die "bad size of the home in GB: $gb"
-  new_project "$1" "$gb"
-  gate '.[$p] //= {servers: [], apps: []}' "$1" ""
+  # On a new server the backup may be there before /etc/orca-areas is.
+  local marks=() old=$BACKUP_DIR/$1/config
+  if closed "$1" || grep -qx CLOSED=1 "$old" 2>/dev/null; then marks+=(CLOSED=1); fi
+  if marked "$1" MANAGED managed || grep -qx MANAGED=1 "$old" 2>/dev/null; then
+    managed_ok "$1" "$(sed -n 's/^IMAGE=//p' "$IMAGE_FILE")"
+    marks+=(MANAGED=1)
+  fi
+  new_project "$1" "$gb" ${marks[@]+"${marks[@]}"}
+  [[ " ${marks[*]-} " == *" CLOSED=1 "* ]] || gate '.[$p] //= {servers: [], apps: []}' "$1" ""
   systemctl enable --now "orca@$1.service" "orca-requests@$1.service"
   load "$1"
   # Questions from an agent can be answered on the phone only in a structured chat.
@@ -323,7 +359,7 @@ room() {
 # that cannot be understood refuses instead of opening what it was meant to protect.
 repo_allowed() {
   local own=$AREAS/$1.repos f files=() odd=0
-  [ -e "$own" ] || [ -L "$own" ] || return 0
+  [ -e "$own" ] || [ -L "$own" ] || { ! closed "$1"; return; }
   [ -f "$own" ] && [ -r "$own" ] || return 1
   for f in "$AREAS"/*.repos; do
     [ "$f" != "$own" ] || continue
@@ -522,9 +558,14 @@ rpc() { timeout 20 docker exec -i "$N" node -e "$(cat "$LIB/orca-rpc.js")" "$1";
 # Subscriptions (Claude, Codex) are not copied: their refresh tokens rotate, so two copies log each other out.
 login() {
   load "$1"
-  local have add key value names=${MCP_SERVERS:-}
-  if [ -r "${GH_HOSTS:-}" ]; then
-    docker exec -i "$N" sh -c 'umask 077; mkdir -p ~/.config/gh && cat > ~/.config/gh/hosts.yml && gh auth setup-git' < "$GH_HOSTS"
+  local have add key value names=${MCP_SERVERS:-} hosts=${GH_HOSTS:-}
+  if closed "$AREA"; then hosts='' names=''; fi
+  [ -r "$hosts" ] || hosts=''
+  if [ -n "$hosts" ]; then
+    docker exec -i "$N" sh -c 'umask 077; mkdir -p ~/.config/gh && cat > ~/.config/gh/hosts.yml && gh auth setup-git' < "$hosts"
+    echo "$1: GitHub login copied"
+  fi
+  if [ -n "$hosts" ] || [ -e "$AREAS/$AREA.gitconfig" ]; then
     for key in user.name user.email; do
       # An area with its own file must have both keys in it: commits under a wrong name cannot be taken back.
       if [ -e "$AREAS/$AREA.gitconfig" ]; then
@@ -535,7 +576,6 @@ login() {
       value=$(HOME=/root git config --global "$key" || true)
       if [ -n "$value" ]; then docker exec "$N" sh -c 'git config --global "$1" >/dev/null || git config --global "$1" "$2"' sh "$key" "$value"; fi
     done
-    echo "$1: GitHub login copied"
   fi
   # Other git servers, one https://USER:TOKEN@HOST per line. Only this area and its workers get them.
   if [ -r "$AREAS/$AREA.git-credentials" ]; then

@@ -1,0 +1,38 @@
+#!/bin/bash
+# Looks at this server and at the other one, and raises an alarm after enough failures in a row. Runs on both servers, so
+# a dead one is reported by the other. WATCH has lines "REASON DETAIL FAILURES KIND TARGET [LIMIT]":
+#   url URL           answers below 400          tcp HOST:PORT     accepts a connection
+#   disk PATH PCT     is filled below PCT        fresh FILE MIN    was changed in the last MIN minutes
+# Lines "beat - 1 run COMMAND…" are run every time: to tell the other server or a service outside that this one lives, and
+# for "night-conductor stuck".
+set -euo pipefail
+ETC=${NIGHT_ETC:-/etc/night} S=${NIGHT_STATE:-/var/lib/night}/watch RUN=${NIGHT_RUN:-/run/night} ALARM=${NIGHT_ALARM:-/usr/local/sbin/night-alarm}
+CONTROL=${NIGHT_CONTROL:-https://api.pushover.net/}
+usable() { mkdir -p "$1" && echo x > "$1/.probe"; }
+usable "$S" 2>/dev/null || { S=$RUN/watch; usable "$S"; }   # a full disk must not silence the alarm about it
+exec 7> "$S/lock"; flock -n 7 || exit 0
+"$ALARM" tick || true
+age() { echo $((($(date +%s) - $(stat -c %Y -- "$1")) / 60)); }
+ok() {
+  case "$1" in
+    url) curl -fsSL -m 15 -o /dev/null -- "$2" 2>/dev/null ;;
+    tcp) timeout 10 bash -c 'exec 3<>"/dev/tcp/${0%:*}/${0##*:}"' "$2" 2>/dev/null ;;
+    disk) [ "$(df --output=pcent -- "$2" | tail -1 | tr -dc 0-9)" -lt "$3" ] ;;
+    fresh) [ -e "$2" ] && [ "$(age "$2")" -le "$3" ] ;;
+    *) echo "night-watch: unknown kind $1" >&2; return 1 ;;
+  esac
+}
+# Without a way out this server cannot judge anybody else.
+online=no; if curl -sS -m 15 -o /dev/null "$CONTROL" 2>/dev/null; then online=yes; fi
+while read -r reason detail need kind target limit <&3; do
+  [[ -n "$reason" && "$reason" != \#* ]] || continue
+  if [ "$reason" = beat ]; then timeout 30 bash -c "$target $limit" < /dev/null > /dev/null 2>&1 || echo "beat failed"; continue; fi
+  case $kind in disk) ;; *) [ $online = yes ] || continue ;; esac
+  c=$S/$reason.$detail n=0
+  if ok "$kind" "$target" "$limit"; then
+    [ ! -e "$c" ] || { "$ALARM" clear "$reason" "$detail" && rm "$c"; } || true
+  else
+    [ ! -r "$c" ] || n=$(cat "$c"); n=$((n + 1)); echo "$n" > "$c"; echo "$reason $detail: failure $n of $need"
+    [ "$n" -lt "$need" ] || "$ALARM" raise "$reason" "$detail"
+  fi
+done 3< "$ETC/watch"

@@ -99,7 +99,8 @@ test("an automatic return is promised only when every condition holds", async ()
     (await inspectDeployment({ instances, fetch: coolify(o.app ?? {}, o.deployments ?? [done]), github: github(o.compare ?? ahead) }, target, { returns: o.returns ?? true, claimed: o.claimed, sql: o.sql })).checks;
   const ok = await ask();
   expect(ok).toMatchObject({ running: B, relation: "ahead", commits: 2, branches: ["feat/x"], database: "none", autoDeploy: true, returns: { minutes: 15 } });
-  expect(describeChecks(ok)).toContain("Approving includes an automatic return");
+  expect(describeChecks(ok, A).join()).toContain("Approving includes an automatic return");
+  expect("merge" in ok).toBe(false);
   expect((await ask({ returns: false })).returns).toEqual({ no: "not_enabled" });
   // Said by the agent, so it stays apart from what devd found.
   expect(await ask({ claimed: true })).toMatchObject({ database: "none", returns: { no: "database_claimed" } });

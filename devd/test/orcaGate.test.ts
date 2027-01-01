@@ -12,6 +12,7 @@ import { createProposal } from "../src/prodWrites";
 import { getApproval, liveGrant } from "../src/sshApprovals";
 import { createScopeGrant } from "../src/sshScopeGrants";
 import type { SshServer } from "../src/sshServers";
+import type { Checks } from "../src/deployProof";
 import { fakeDeps } from "./helpers/apiHarness";
 
 const cleanup: (() => unknown)[] = [];
@@ -589,61 +590,77 @@ test("proof: rights taken away while the request waited hold for its approval", 
   expect(h.deployed).toEqual([]);
 });
 
-test("rules: only the owner's phone sees and makes them, and an agent cannot tell that one decided", async () => {
-  const s = { quiet: [] as string[], loud: [] as string[], phoneOnly: [] as string[], looks: true, last: () => {} }, PHONE = "100.100.1.1", MAC = "100.100.1.2";
-  const root = mkdtempSync("/tmp/orca-rules-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
-  const { createPictureStore } = await import("../src/deployProof"), { createDeployWatch } = await import("../src/deployWatch");
-  const db = fakeDeps({}).db;
+const PHONE = "100.100.1.1", MAC = "100.100.1.2";
+/** devd as seen from the owner's phone, which signs with keys of its own, and Coolify with two applications. */
+async function phoneHarness() {
+  const s = { quiet: [] as string[], loud: [] as string[], phoneOnly: [] as string[], last: () => {}, sent: [] as string[], running: {} as Record<string, string>, merge: undefined as Checks["merge"], fails: "" };
+  const root = mkdtempSync("/tmp/orca-phone-"); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const { createPictureStore } = await import("../src/deployProof"), { createDeployWatch } = await import("../src/deployWatch"), { createDeployMerge } = await import("../src/deployMerge");
+  const db = fakeDeps({}).db, deployed: string[] = [];
   const vault = { locked: false, isLocked: () => vault.locked, unlock() {}, lock() {}, secrets: () => ({}) as never, update() {}, verify: (p: string) => p === "right phrase" };
+  const deployWatch = createDeployWatch({ db, instances: () => ({}), allowed: () => true, probe: async () => true, redeploy: async () => "x", notify: () => {} });
+  const deployMerge = createDeployMerge({ db, watch: (id) => deployWatch.get(id), github: async () => { throw new Error("GitHub is not asked here"); }, move: async () => {}, allowed: () => true, notify: () => {} });
   const h: Awaited<ReturnType<typeof harness>> = await harness({
-    db, vault, pictures: createPictureStore(root), macAddresses: { ok: true, addrs: [MAC] }, ruleDelay: () => 0, ruleHour: () => 12, probePauseMs: 1, probeAddress: async () => true,
-    deployWatch: createDeployWatch({ db, instances: () => ({}), allowed: () => true, probe: async () => true, redeploy: async () => "x", notify: () => {} }),
+    db, vault, pictures: createPictureStore(root), macAddresses: { ok: true, addrs: [MAC] }, ruleDelay: () => 0, ruleHour: () => 12, probePauseMs: 1, probeAddress: async () => true, deployWatch, deployMerge,
     notify: (title, _m, x) => { (x?.quiet ? s.quiet : x?.phoneOnly ? s.phoneOnly : s.loud).push(title); },
-    prepareDeployment: async (p) => ({ project: p.application!, application: p.application!, instance: p.instance, app: "Shop", commit: p.commit, previousCommit: "HEAD", changes: ["Queue it."] }),
-    inspectDeployment: async (_p, o) => ({ looks: s.looks, settled: true, newest: "dep0", checks: { running: OLD, relation: "ahead", branches: [], database: "none", address: "https://shop.example.com/", returns: o.returns ? { minutes: 15 } : { no: "not_enabled" } } }),
-    execOperation: async (_, p, begin) => { s.last(); begin?.(); return `deploy Shop queued; application=app1; deployment=dep1; commit=${p.commit}.`; },
+    coolifyInstances: () => ({ acme: { name: "acme", url: "https://c.example", token: "T", headers: {} } }), sameCode: async () => { s.last(); return true; }, buildOf: async () => "finished",
+    coolifyFetch: async (r) => { if (r.method !== "GET") { s.sent.push(new URL(r.url).pathname); return Response.json({ message: "ok", deployment_uuid: "dep1" }); } return Response.json({ uuid: new URL(r.url).pathname.split("/").at(-1), name: "Shop", git_repository: "acme/shop", git_branch: "main", git_commit_sha: OLD, build_pack: "static", status: "running:healthy" }); },
+    prepareDeployment: async (p) => ({ project: p.application!, application: p.application!, instance: p.instance, app: `Shop ${p.application}`, commit: p.commit, previousCommit: "HEAD", changes: ["Queue it."] }),
+    inspectDeployment: async (p, o) => ({ settled: true, newest: "dep0", checks: { running: s.running[p.application] ?? OLD, relation: "ahead", branches: [], database: "none", address: "https://shop.example.com/", returns: o.returns ? { minutes: 15 } : { no: "not_enabled" }, ...(o.merge && s.merge ? { merge: s.merge } : {}) } }),
+    execOperation: async (_, p) => { if (s.fails === p.application) throw new Error("Coolify said no"); deployed.push(p.application!); return `deploy Shop queued; application=${p.application}; deployment=dep-${p.application}; commit=${p.commit}.`; },
   });
-  h.save({ alpha: { servers: [], apps: ["acme/app1"], returns: ["acme/app1"] } });
+  h.save({ alpha: { servers: [], apps: ["acme/app1", "acme/app2", "acme/app3"], coolify: ["acme"] }, beta: { servers: [], apps: ["acme/app1"] } });
   const call = (addr: string) => async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
     const r = await h.app.request(path, { method, headers: { "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }, { from: addr }), t = await r.text();
     let json: any = t; try { json = JSON.parse(t); } catch {}
     return { status: r.status, json };
   };
   const phone = call(PHONE), mac = call(MAC);
-  const png = (n: number) => { const b = Buffer.alloc(41); b.writeUInt32BE(0x89504e47, 0); b.writeUInt32BE(0x0d0a1a0a, 4); b.writeUInt32BE(390, 16); b.writeUInt32BE(844, 20); b[40] = n; return new Uint8Array(b); };
-  const ids = [1, 2, 3, 4].map((n) => h.deps.pictures!.save("alpha", png(n)));
-  const proof = { change: "Bigger", preview: "https://p.example.com/", wayBack: "Deploy the old one", verdict: { commit: NEW, result: "ok", tried: "Phone", found: "Nothing" }, pictures: { beforePhone: ids[0], afterPhone: ids[1], beforeDesktop: ids[2], afterDesktop: ids[3] } };
-  const ask = async () => (await h.alpha("POST", "/api/operations", { op: "deploy", params: { instance: "acme", application: "app1", commit: NEW, idempotencyKey: crypto.randomUUID() }, proof })).json;
-  for (let i = 0; i < 5; i++) { const { id } = await ask(); expect((await phone("POST", `/api/operations/${id}/approve`)).json.status).toBe("executed"); db.run("UPDATE deploy_watches SET state='healthy'"); }
-  const { suggestions } = (await phone("GET", "/api/rules")).json;
-  expect(suggestions.length).toBe(1);
-  const key = suggestions[0].key, { count: _, first: __, ...about } = suggestions[0], want = { ...about, days: 30 };
   // A key pair as the phone makes it; the vault's passphrase connects it, without any assistant configured.
   const pair = () => { const k = generateKeyPairSync("ec", { namedCurve: "P-256" }), j = k.publicKey.export({ format: "jwk" }); return { k: k.privateKey, raw: Buffer.concat([Buffer.from(j.x!, "base64url"), Buffer.from(j.y!, "base64url")]).toString("base64") }; };
   const chat = pair(), face = pair();
   let device = "nobody", t = Date.now();
-  const signed = (body: object, o: { by?: "chat" | "confirm"; over?: object } = {}) => {
-    const by = o.by ?? "confirm", at = String(++t), m = ["hub1", by, "POST", "/api/rules", at, createHash("sha256").update(JSON.stringify(o.over ?? body)).digest("hex")].join("\n");
-    return phone("POST", "/api/rules", body, { "x-hub-device": device, "x-hub-time": at, "x-hub-signature": sign("sha256", Buffer.from(m), { key: (by === "chat" ? chat : face).k, dsaEncoding: "ieee-p1363" }).toString("base64") });
+  const connect = async () => { device = (await phone("POST", "/api/assistant/devices", { name: "iPhone", chatKey: chat.raw, confirmKey: face.raw, passphrase: "right phrase" })).json.id; };
+  const signed = (path: string, body: object, o: { by?: "chat" | "confirm"; over?: object; from?: typeof phone } = {}) => {
+    const by = o.by ?? "confirm", at = String(++t), m = ["hub1", by, "POST", path, at, createHash("sha256").update(JSON.stringify(o.over ?? body)).digest("hex")].join("\n");
+    return (o.from ?? phone)("POST", path, body, { "x-hub-device": device, "x-hub-time": at, "x-hub-signature": sign("sha256", Buffer.from(m), { key: (by === "chat" ? chat : face).k, dsaEncoding: "ieee-p1363" }).toString("base64") });
   };
-  expect((await signed(want)).status).toBe(401); // no phone is connected
-  device = (await phone("POST", "/api/assistant/devices", { name: "iPhone", chatKey: chat.raw, confirmKey: face.raw, passphrase: "right phrase" })).json.id;
+  const status = (id: number) => (db.query("SELECT status FROM operations WHERE id=?").get(id) as { status: string }).status;
+  const deploy = async (application = "app1", more: object = {}) => (await h.alpha("POST", "/api/operations", { op: "deploy", params: { instance: "acme", application, commit: NEW, idempotencyKey: crypto.randomUUID(), ...more } })).json;
+  const restart = async (uuid = "app1") => (await h.alpha("POST", "/api/coolify/acme/requests", { action: "restart", kind: "application", uuid, why: `It hangs ${crypto.randomUUID()}` })).json;
+  return { ...h, s, db, vault, deployed, deployMerge, phone, mac, connect, signed, status, deploy, restart };
+}
+
+test("rules: only the owner's phone sees and makes them, for restarts only, and an agent cannot tell that one decided", async () => {
+  const h = await phoneHarness(), { s, db, phone, mac, vault } = h;
+  const approve = async (id: number) => expect((await phone("POST", `/api/operations/${id}/approve`)).json.status).toBe("executed");
+  const built = () => db.run("INSERT OR IGNORE INTO rule_facts (operation_id, build) SELECT id, 'finished' FROM operations WHERE op='coolify-restart' AND status='executed'");
+  // Any number of approved deployments offers nothing.
+  for (let i = 0; i < 6; i++) { await approve((await h.deploy()).id); db.run("UPDATE deploy_watches SET state='healthy'"); }
+  expect((await phone("GET", "/api/rules")).json.suggestions).toEqual([]);
+  for (let i = 0; i < 5; i++) { await approve((await h.restart()).id); built(); }
+  const { suggestions } = (await phone("GET", "/api/rules")).json;
+  expect(suggestions.map((x: { op: string }) => x.op)).toEqual(["coolify-restart"]);
+  const key = suggestions[0].key, { count: _, first: __, ...about } = suggestions[0], want = { ...about, days: 30 };
+  const make = (body: object, o?: object) => h.signed("/api/rules", body, o);
+  expect((await make(want)).status).toBe(401); // no phone is connected
+  await h.connect();
   // Orca projects, containers, the host itself and agents of Mac sessions, for every route of rules.
   for (const who of [h.alpha, h.container, h.owner, mac]) for (const [m, p, b] of [["GET", "/api/rules"], ["POST", "/api/rules", { key, days: 30 }], ["POST", `/api/rules/suggestions/${key}/dismiss`, {}], ["POST", "/api/rules/1/revoke", {}]] as const) expect((await who(m, p, b)).status).toBe(403);
   // An address is not enough, nor the key without Face ID, nor a signature over something else.
   expect((await phone("POST", "/api/rules", want)).status).toBe(401);
-  expect((await signed(want, { by: "chat" })).status).toBe(401);
-  expect((await signed(want, { over: { ...want, days: 7 } })).status).toBe(401);
-  for (const x of [{ key: "x" }, { days: 31 }, { resource: "app2" }]) expect((await signed({ ...want, ...x })).status).toBe(409);
+  expect((await make(want, { by: "chat" })).status).toBe(401);
+  expect((await make(want, { over: { ...want, days: 7 } })).status).toBe(401);
+  for (const x of [{ key: "x" }, { days: 31 }, { resource: "app2" }, { op: "deploy" }]) expect((await make({ ...want, ...x })).status).toBe(409);
   expect((await phone("GET", "/api/rules")).json.rules).toEqual([]);
   await Bun.sleep(2);
-  expect((await signed(want)).json).toEqual({ id: 1 });
+  expect((await make(want)).json).toEqual({ id: 1 });
   expect(s.phoneOnly).toEqual(["A rule was made"]);
   expect((await phone("GET", "/api/rules")).json.rules[0]).toMatchObject({ phone: "iPhone", state: "active" });
   s.loud = [];
-  const op = await ask();
+  const op = await h.restart();
   expect(op.status).toBe("pending");
-  await until(() => (db.query("SELECT status FROM operations WHERE id=?").get(op.id) as { status: string }).status === "executed");
+  await until(() => h.status(op.id) === "executed");
   expect([s.loud, s.quiet]).toEqual([[], ["Approved by your rule"]]);
   // By hand and by a rule the agent sees the same.
   const byRule = (await h.alpha("GET", `/api/operations/${op.id}`)).json, byHand = (await h.alpha("GET", `/api/operations/${op.id - 1}`)).json;
@@ -654,30 +671,93 @@ test("rules: only the owner's phone sees and makes them, and an agent cannot tel
   expect(new Set(events.filter((e) => e.type === "operation_approved").map((e) => Object.keys(typeof e.data === "string" ? JSON.parse(e.data) : e.data).join())).size).toBe(1);
   expect((await mac("GET", "/api/operations")).json.some((r: object) => "rule" in r)).toBe(false);
   expect((await phone("GET", `/api/operations/${op.id}`)).json.rule).toMatchObject({ id: 1, state: "used" });
-  // The last look is right before Coolify is asked: a locked vault or a revoked rule there leaves it to the owner, and the agent
-  // sees a request that was pending all the time. Nothing stays approved to run later.
-  db.run("UPDATE deploy_watches SET state='healthy'");
+  // A deployment of the same application always rings, even when somebody writes a rule for it into the database.
+  built(); db.run("INSERT INTO rules (session, op, instance, resource, app, created_at, expires_at, phone) SELECT session, 'deploy', instance, resource, app, created_at, expires_at, phone FROM rules WHERE id=1");
+  s.loud = []; const d = await h.deploy(); await Bun.sleep(80);
+  expect([s.loud, h.status(d.id)]).toEqual([["Deployment awaiting approval (orca-alpha)"], "pending"]);
+  await phone("POST", `/api/operations/${d.id}/reject`);
+  // A vault locked or a rule gone while it is decided leaves it to the owner, and the agent sees that it was pending all the time.
   const pending = async (last: () => void) => {
-    let seen: any;
-    s.loud = []; s.last = () => { seen = h.alpha("GET", `/api/operations/${db.query("SELECT MAX(id) id FROM operations").get() ? (db.query("SELECT MAX(id) id FROM operations").get() as { id: number }).id : 0}`); last(); };
-    const { id } = await ask();
+    s.loud = []; s.last = last; built();
+    const { id } = await h.restart();
     await until(() => s.loud.length > 0);
     s.last = () => {}; vault.locked = false; await Bun.sleep(50);
-    expect((await seen).json.status).toBe("pending");
     expect((await h.alpha("GET", `/api/operations/${id}`)).json).toMatchObject({ status: "pending", error: null, error_details: null, decided_at: null });
-    expect([h.deps.deployWatch!.get(id), s.loud]).toEqual([undefined, ["Deployment awaiting approval (orca-alpha)"]]);
-    return id;
+    expect(s.loud).toEqual(["Coolify change awaiting approval (orca-alpha)"]);
   };
   await pending(() => { vault.locked = true; });
   await pending(() => { db.run("UPDATE rules SET expires_at=1"); });
   db.run(`UPDATE rules SET expires_at=${Date.now() + 86_400_000}`);
-  // More than looks: the owner's, at once.
-  s.looks = false; s.loud = []; await ask(); expect(s.loud).toEqual(["Deployment awaiting approval (orca-alpha)"]); s.looks = true;
   // One tap, and the next one rings again.
   s.loud = [];
   expect((await phone("POST", "/api/rules/1/revoke")).status).toBe(204);
-  await ask();
-  expect(s.loud).toEqual(["Deployment awaiting approval (orca-alpha)"]);
+  await h.restart();
+  expect(s.loud).toEqual(["Coolify change awaiting approval (orca-alpha)"]);
+});
+
+const TOGETHER = "/api/operations/approve-together";
+const shown = (row: { id: number; op: string; session_id: string; params: string }) => ({ id: row.id, op: row.op, session: row.session_id, digest: createHash("sha256").update(row.params).digest("hex") });
+
+test("together: approves exactly what the phone signed, and nothing that came or changed later", async () => {
+  const h = await phoneHarness(); await h.connect();
+  const a = await h.deploy("app1"), b = await h.restart("app2"), items = [a, b].map(shown), later = await h.deploy("app3");
+  // Not from an address alone, not without Face ID, not over another list, not from a project, a container or the Mac without the key.
+  expect((await h.phone("POST", TOGETHER, { items })).status).toBe(401);
+  expect((await h.signed(TOGETHER, { items }, { by: "chat" })).status).toBe(401);
+  expect((await h.signed(TOGETHER, { items: [...items, shown(later)] }, { over: { items } })).status).toBe(401);
+  for (const who of [h.alpha, h.container]) expect((await who("POST", TOGETHER, { items })).status).toBe(403);
+  expect((await h.mac("POST", TOGETHER, { items })).status).toBe(401);
+  for (const bad of [{}, { items: [] }, { items: [items[0], items[0]] }, { items, all: true }, { items: [{ ...items[0], force: 1 }] }, { items: [{ ...items[0], digest: "x" }] }, { items: Array(21).fill(items[0]) }]) expect((await h.signed(TOGETHER, bad)).status).toBe(400);
+  h.vault.locked = true; expect((await h.signed(TOGETHER, { items })).status).toBe(423); h.vault.locked = false;
+  expect([h.status(a.id), h.status(b.id), h.deployed, h.s.sent]).toEqual(["pending", "pending", [], []]);
+
+  const r = await h.signed(TOGETHER, { items });
+  expect(r.json.items).toEqual([{ id: a.id, name: "Shop app1", status: "executed" }, { id: b.id, name: 'Restart application "Shop"', status: "executed" }]);
+  expect([h.deployed, h.s.sent, h.status(later.id)]).toEqual([["app1"], ["/api/v1/applications/app2/restart"], "pending"]);
+});
+
+test("together: one that failed, changed, was decided or needs its own approval is named and stops nobody else", async () => {
+  const h = await phoneHarness(); await h.connect();
+  const [fails, moved, changed, decided, good] = [await h.deploy("app1"), await h.deploy("app2"), await h.deploy("app3"), await h.restart("app4"), await h.restart("app5")];
+  const twice = await h.deploy("app1"), remove = (await h.alpha("POST", "/api/coolify/acme/requests", { action: "delete", kind: "application", uuid: "app6", why: "Not used" })).json;
+  h.s.fails = "app1"; h.s.running.app2 = "c".repeat(40);
+  await h.phone("POST", `/api/operations/${decided.id}/reject`);
+  const list = [fails, moved, changed, decided, twice, remove, good].map(shown);
+  // What the phone showed is no longer what devd has.
+  h.db.query("UPDATE operations SET params=? WHERE id=?").run(changed.params.replace("Queue it.", "Queue something else."), changed.id);
+  const { items } = (await h.signed(TOGETHER, { items: [...list, { ...list[0], id: 999 }] })).json;
+  expect(items.map((x: any) => [x.id, x.no ?? x.status])).toEqual([[fails.id, "failed"], [moved.id, "failed"], [changed.id, "changed"], [decided.id, "decided"], [twice.id, "same_application"], [remove.id, "alone"], [good.id, "executed"], [999, "unknown"]]);
+  expect([items[1].name, items[1].error]).toEqual(["Shop app2", expect.stringContaining("Another version runs now")]);
+  expect([changed, twice, remove].map((x) => h.status(x.id))).toEqual(["pending", "pending", "pending"]);
+  expect([h.deployed, h.s.sent]).toEqual([[], ["/api/v1/applications/app5/restart"]]);
+});
+
+test("merge: one approval covers both halves of one commit, and holds only while the main branch is where the owner saw it", async () => {
+  const h = await phoneHarness(); await h.connect(); const plan = { repo: "acme/shop", branch: "main", base: OLD, commits: 4 };
+  h.s.merge = plan;
+  const ok = await h.deploy("app1", { merge: "1" }), p = JSON.parse(ok.params);
+  expect(JSON.parse(p.checks).merge).toEqual(plan);
+  expect(JSON.parse(p.changes).at(-1)).toContain(`moves the branch main of acme/shop from ${OLD} to ${NEW} (4 commits)`);
+  // An address is not enough for a merge, not even the phone's own.
+  for (const who of [h.phone, h.mac]) { const r = await who("POST", `/api/operations/${ok.id}/approve`); expect([r.status, r.json.code, h.status(ok.id)]).toEqual([403, "signature_required", "pending"]); }
+  expect(h.deployed).toEqual([]);
+  expect((await h.signed(TOGETHER, { items: [shown(ok)] })).json.items[0].status).toBe("executed");
+  expect((await h.alpha("GET", `/api/operations/${ok.id}`)).json).toMatchObject({ watch: { state: "building" }, merge: { state: "waiting", branch: "main" } });
+  // Moved, or no answer from GitHub, before the approval: neither half starts.
+  for (const now of [{ ...plan, base: "c".repeat(40) }, { ...plan, commits: 5 }, { no: "other_app" as const }, { no: "unknown" as const }]) {
+    h.s.merge = plan; const row = await h.deploy("app2", { merge: "1" }), { id } = row; h.s.merge = now;
+    expect((await h.signed(TOGETHER, { items: [shown(row)] })).json.items[0].status).toBe("failed");
+    expect([JSON.parse((await h.phone("GET", `/api/operations/${id}`)).json.error_details).code, h.deployMerge.get(id)]).toEqual(["deployment_moved", undefined]);
+  }
+  expect(h.deployed).toEqual(["app1"]);
+  // Not possible from the start: said in the plan, the deployment itself can go on.
+  h.s.merge = { no: "auto_deploy" }; const only = await h.deploy("app2", { merge: "1" });
+  expect(JSON.parse(JSON.parse(only.params).changes).at(-1)).toContain("does not include a merge");
+  expect((await h.phone("POST", `/api/operations/${only.id}/approve`)).json.status).toBe("executed");
+  expect(h.deployMerge.get(only.id)).toBeUndefined();
+  // Nobody else can ask for one: sessions of the devbox deploy without an approval.
+  expect((await h.owner("POST", "/api/operations", { op: "deploy", params: { instance: "acme", application: "app1", commit: NEW, merge: "1" } })).status).toBe(400);
+  expect((await h.alpha("POST", "/api/operations", { op: "deploy", params: { instance: "acme", application: "app1", merge: "1" } })).status).toBe(400);
 });
 
 test("night shift: an area only reads until the time in root's file, and a file that makes no sense counts as night", async () => {

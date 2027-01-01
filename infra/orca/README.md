@@ -50,6 +50,9 @@ One project per area of work keeps, say, company and personal code apart. `/etc/
 | `NAME.hosts` | addresses on private networks it and its workers may connect to, `IP:PORT` per line; apply with `orca-project isolate NAME` |
 | `NAME.egress` | for an area that reads private data: the fixed address of a gate container in the network `orca-NAME`. TCP 443 goes to the gate, which passes on the TLS names it knows; everything else out is dropped, and the gate also answers DNS, because Docker would resolve names from the host. You run the gate; without it the area reaches nothing. Create the network with a `--subnet` first; apply with `systemctl restart orca@NAME` |
 | `NAME.mcp` | names of MCP servers for this area and its workers, on top of `MCP_SERVERS` |
+| `NAME.closed` | an empty file for an area that must not reach the rest of your work: it gets no `GH_HOSTS`, `MCP_SERVERS`, `MCP_DIR`, `PLUGINS` or entry in devd's gate, and without `NAME.repos` it opens no repository. Give it a token for its own repository in `NAME.git-credentials` and set `NAME.gitconfig`. Make it before `orca-project create`, which already copies the logins; what an area has got it keeps. `create` also notes it as `CLOSED=1` in `/var/lib/orca-NAME/config`, so the area stays closed when this file is lost; to open it remove both |
+| `NAME.plugins` | the plugins of a closed area, `plugin@marketplace`, instead of `PLUGINS` |
+| `NAME.managed/` | a folder that the area and its workers get read-only as `/opt/orca-area`. Its `settings.json` is a [managed setting](https://code.claude.com/docs/en/managed-settings) of every Claude there, so hooks and limits in it cannot be changed from inside; it does not bind Codex. Noted as `MANAGED=1` in the config: the area does not start when the folder is missing, uid 1000 cannot read a file in it, or `settings.json` is empty or not a JSON object. Claude Code would skip such a file. Apply with `systemctl restart orca@NAME` |
 
 Run `orca-project dispatcher NAME` after changing the first two and `orca-project login` for the project
 and each awake worker after changing the others; to take access away, revoke the token on its server. Without
@@ -110,7 +113,7 @@ devbox sessions (read access to a database, deployments):
 |---|---|---|
 | `srv` | servers from `orca-project allow NAME server SERVER` | the key stays in an ssh-agent on the host, for a minute or as long as the owner chose |
 | `db-request`, `prod-db` | databases the owner approved for this project | reading through devd's proxy; the password stays on the host |
-| `prod-db write` | databases approved for writing | devd runs that exact statement |
+| `prod-db write` | databases of this project | devd sets up the write access when it is missing (the same approval), then runs that exact statement |
 | `coolify-deploy` | applications from `orca-project allow NAME app INSTANCE/UUID` | devd queues the deployment |
 | `coolify` MCP server | instances from `orca-project allow NAME coolify INSTANCE` | devd makes exactly the change that was shown |
 
@@ -118,8 +121,26 @@ A `coolify-deploy` request can carry a proof (pictures, a verdict, a sentence; `
 out itself: what runs now, whether the change touches a database, and whether pushing deploys past any approval. It refuses the
 deployment when another version runs by the time of the approval. For applications from
 `orca-project allow NAME return INSTANCE/UUID` devd then watches the public address for 15 minutes and deploys the previous
-version once when it stops answering (`devd/src/deployWatch.ts`), but only when every changed file is plainly static, because
-devd cannot rule out that code touches a database. Turn off automatic
+version once when it stops answering (`devd/src/deployWatch.ts`; the 15 minutes start again
+after every gap of more than two minutes, and a watch not finished two hours after the approval ends as unverified), but only when
+every changed file is plainly static, because devd cannot rule out that code touches a database.
+
+One approval covers the deployment and the merge (`devd/src/deployMerge.ts`; `--no-merge` leaves it out). After a watch that ended well
+devd moves the repository's default branch forward to the approved commit, with its own `gh` login, and only when the branch is still
+where the owner saw it. There is never a merge commit. A deployment that failed or was returned is not merged; when only the merge
+fails, the approved version runs, the branch stays, the owner is told and the agent has to ask with a new version. It is not offered
+while Coolify deploys by itself after a push, because the merge would start another deployment. Nor is it
+offered when any other application in any Coolify of devd's configuration deploys by itself from the same branch, or when devd could
+not read all of them. What devd does not see: applications outside the reach of its Coolify tokens, and GitHub Actions or other
+services that do something after a push to the main branch. The state of CI is neither checked nor shown.
+
+A request with a merge can be approved only with the phone's signature (Hub app), also when it is approved alone; the dashboard and
+older apps can only reject it. `--no-merge` makes a request that they can approve.
+
+Several requests can be approved at once from the owner's phone (`devd/src/approveTogether.ts`); each runs and ends on its own. Rules
+(`devd/src/rules.ts`) can approve restarts only, never a deployment or a merge.
+
+Turn off automatic
 deployment in Coolify for such an application, otherwise a push skips all of this.
 
 `coolify-logs` is the exception: it reads the output or the last deployment of the applications from
@@ -216,7 +237,7 @@ of state through Pushover (`/etc/devd/watch.env`).
 Rebuilding with `update` also refreshes the agent CLIs, which come from `devbox:latest`. A project with a
 working agent is skipped.
 
-`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox. Agents
+`login` copies the GitHub login (`GH_HOSTS`) and the MCP servers named in `MCP_SERVERS` and the area's `NAME.mcp` from devbox, except into an area with `NAME.closed`. Agents
 in the project can read those tokens, so leave out servers that control production.
 
 ## Building iOS apps on a Mac
@@ -261,7 +282,8 @@ Only the tailnet may reach port 445. The homes hold logins, so share them with n
 
 From `BACKUP_DIR/NAME/home.tar`, on the same or a new server. The logins to Claude and Codex are not in the backup, log in again.
 Several projects: create them in the order of `PORT` in their backed-up `config`, so they get the same ports and paired apps find them.
-Put `/etc/orca-areas` back first: without it a project opens any repository. Workers cannot be restored this way, remove them before you move to another server.
+Put `/etc/orca-areas` back first: without it a project opens any repository and `create` copies your GitHub login and MCP servers into it.
+Only an area whose backed-up `config` in `BACKUP_DIR/NAME` says `CLOSED=1` stays closed without it; one with `MANAGED=1` is not created until its folder is back. Workers cannot be restored this way, remove them before you move to another server.
 
 ```bash
 orca-project create NAME HOME_GB                  # from the backed-up config, 40 if missing; skip when the project still exists
