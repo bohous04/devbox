@@ -148,6 +148,9 @@ export function isApprovalAllowed(addr: string | undefined | null, extra: readon
   return cidrs.some((cidr) => isAddressInCidr(addr, cidr));
 }
 
+/** From a device on the tailnet: neither this host itself nor a tunnel or a container let in by an exception. */
+export const isTailnet = (addr: string | undefined | null): boolean => !!addr && DEFAULT_APPROVAL_CIDRS.some((c) => !c.startsWith("127.") && c !== "::1/128" && isAddressInCidr(addr, c));
+
 /** Threshold for `isWideCidr` below: a prefix SMALLER than this (= a wider address range) is
  *  "suspiciously large". `/8` for IPv4 is 16M addresses — more than a single tunnel/endpoint
  *  should ever cover. `/32` for IPv6 sounds strict (128-bit space), but it is

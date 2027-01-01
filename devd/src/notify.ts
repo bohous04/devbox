@@ -56,6 +56,7 @@ export function pushOptsFor(extra: NotifyExtra | undefined, dashboardUrl: string
     if (extra.target.id !== undefined) opts.targetId = extra.target.id;
   }
   if (extra?.blocked) opts.blocked = true;
+  if (extra?.quiet) { opts.quiet = true; opts.priority = -1; }
   return opts;
 }
 

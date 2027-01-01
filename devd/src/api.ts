@@ -1,6 +1,9 @@
 import type { AgentUpkeepResult, AgentUpkeepStatus, UpkeepProvider } from "../../shared/agentUpkeep";
 import { createCodexResetReader } from "./codexResets";
 import { buildWeeklyUsage, weeklyUsageRange } from "./weeklyUsage";
+import { compare, parseItems } from "./approveTogether";
+import { includesMerge, type DeployMerge } from "./deployMerge";
+import { createRules, RULE_LIMITS, RULE_OP, type Build } from "./rules";
 import { deploymentMoved, deploymentOf, safeOperationError, sentDeployment } from "./operationExec";
 import { RemoteRestoreError } from "../../infra/codex-remote/restoreSession";
 import { Hono, type Context } from "hono";
@@ -17,11 +20,13 @@ import { StaticFiles } from "./static";
 import type { Vault } from "./vault";
 import { OPERATIONS, validateParams } from "./operations";
 import type { DbTargets } from "./dbTargets";
-import { createDbRequest, getDbRequest, listDbRequests, serverReady, setDbRequestStatus } from "./dbRequests";
+import { createDbRequest, getDbRequest, listDbRequests, narrowDbRequest, SCOPE_RANK, serverReady, setDbRequestStatus } from "./dbRequests";
+import { createWriteSetup, SetupConflict } from "./writeSetup";
 import { addGrant, grantAccess, reloadCatalog } from "./prodDb";
 import { createDbOnboarding, type OnboardingHost } from "./dbOnboarding";
 import { applicationLogs, discoverDatabaseTargets, listCoolifyDatabases, type CoolifyInstance } from "./coolify";
 import { registerAssistant, type AssistantConfig } from "./assistant";
+import { registerPhones } from "./phoneKeys";
 import { createCoolifyRequests, isCoolifyOp, readCoolify } from "./coolifyRequests";
 import { addDatabase, type Engine } from "./prodDb";
 import { getOperation, listOperations, proposeOperation, setOperationStatus, type OpRow } from "./operationStore";
@@ -109,7 +114,7 @@ import {
   listApprovals, listGrants, liveGrant, liveKeyGrant, pendingSshLabel, revokeGrant, APPROVAL_TTL_MS,
 } from "./sshApprovals";
 import { pushApps } from "./apns";
-import { isApprovalAllowed, isMacAddress, macAddresses, type MacAddresses } from "./network";
+import { isApprovalAllowed, isTailnet, isMacAddress, macAddresses, type MacAddresses } from "./network";
 import { createShare, extendShare, isShared, lastShareId, listActiveShares, listShareHistory, liveShareId, revokeShare, SHARE_MAX_MINUTES } from "./shares";
 import { containerIdentity as defaultContainerIdentity, type ContainerIdentity, SHARED_DENIED, SharedSessions, sharedContainerGuard } from "./containerIdentity";
 import { dockerContainerId, isTainted, markTainted, sessionsWithTaint, stopDindSidecar } from "./shareTaint";
@@ -173,6 +178,7 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   dbOnboardingAutoApprove?: boolean;
   /** Poll interval for approved operations waiting on the vault/SQL (default 2 s; tests shorten it). */
   operationPollMs?: number;
+  onboardingPollMs?: number;
   dbProxyReady?: () => boolean;
   mysqlProxyHost?: string;
   mysqlProxyReady?: () => boolean;
@@ -182,10 +188,17 @@ export interface ApiDeps { mgr: SessionManager; db: Database; cfg: DevConfig; ro
   coolifyFetch?: (req: Request) => Promise<Response>;
   /** Proof of a deployment (deployProof.ts) and the watch after it (deployWatch.ts), only for Orca projects. */
   pictures?: PictureStore;
-  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }) => Promise<{ checks: Checks; settled: boolean; newest?: string }>;
+  inspectDeployment?: (p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean; merge?: boolean }) => Promise<{ checks: Checks; settled: boolean; newest?: string }>;
   deployWatch?: DeployWatch;
+  deployMerge?: DeployMerge;
   probeAddress?: (address: string) => Promise<boolean>;
   probePauseMs?: number;
+  /** Whether Coolify would bring up the version that ran last (deployProof.ts). Without it no rule covers a restart. */
+  sameCode?: (p: { instance: string; application: string }) => Promise<boolean>;
+  ruleDelay?: () => number;
+  ruleHour?: () => number;
+  /** How the build that a restart started ended. Without it the application counts as busy after a restart. */
+  buildOf?: (p: { instance: string; result: string | null }) => Promise<Build>;
   /** The owner's assistant in Orca (assistant.ts); undefined = its routes do not exist. */
   assistant?: AssistantConfig & { run: Parameters<typeof registerAssistant>[1]["run"] };
   prepareDeployment?: (params: Record<string, string>) => Promise<{ project: string; application: string; app?: string; instance?: string; commit?: string; previousCommit?: string; changes: string[] }>;
@@ -553,7 +566,18 @@ export function createApp(d: ApiDeps): Hono {
 
   // Broker of named operations: the agent sends a PROPOSAL with parameters, never a credential.
   // Whether separate approval is needed is set by the catalog; credentials are read only at execution.
-  const withWatch = (row: OpRow) => { const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined; return watch ? { ...row, watch } : row; };
+  /** The owner's phone and other devices, but not the Mac: agents of Mac sessions call from its address. */
+  const ownersDevice = (c: Context): boolean => orcaCaller(c) === null && isTailnet(d.remoteAddr?.(c)) && macAddrs.ok && !isMacAddress(d.remoteAddr?.(c), macAddrs.addrs);
+  const withWatch = (c: Context, row: OpRow) => {
+    const watch = row.op === "deploy" ? d.deployWatch?.get(row.id) : undefined, merge = row.op === "deploy" ? d.deployMerge?.get(row.id) : undefined, about = rules.about(row.id), rule = ownersDevice(c) ? about : undefined;
+    // Until its first change a rule can still hand it back, and then it was pending all the time.
+    return { ...row, ...(about?.state === "waiting" && row.status === "running" ? { status: "pending" as const } : {}), ...(watch ? { watch } : {}), ...(merge ? { merge } : {}), ...(rule ? { rule } : {}) };
+  };
+  const askOwner = (row: OpRow) => {
+    const p = JSON.parse(row.params) as Record<string, string>, target = { target: { kind: "operations" as const, id: String(row.id) }, blocked: true };
+    if (isCoolifyOp(row.op)) d.notify(sharedTitle(row.op === "coolify-secrets" ? "Coolify secrets requested" : "Coolify change awaiting approval", row.session_id), `#${row.id}: ${p.app} on ${p.instance}`, target);
+    else d.notify(sharedTitle("Deployment awaiting approval", row.session_id), `#${row.id}: ${p.app ?? `${p.instance}/${p.application}`}${p.commit ? ` at ${p.commit.slice(0, 12)}` : ""}`, target);
+  };
   app.post("/api/operations", async (c) => {
     const denied = sessionGate(c); if (denied) return denied;
     const body = (await c.req.json().catch(() => ({}))) as { op?: string; params?: Record<string, unknown>; proof?: unknown };
@@ -566,6 +590,8 @@ export function createApp(d: ApiDeps): Hono {
       try { v.params.proof = JSON.stringify(parseProof(body.proof, v.params.commit, (id) => d.pictures!.has(orcaName, id))); }
       catch (e) { if (e instanceof ProofError) return c.json({ error: e.message, code: "proof_invalid" }, 400); throw e; }
     }
+    // Sessions of the devbox deploy without an approval, so nothing of theirs may reach a main branch this way.
+    if (v.params.merge && (orcaName === null || !v.params.commit || !d.deployMerge)) return c.json({ error: "a merge belongs to a deployment of one exact commit of an Orca project" }, 400);
     const intent = JSON.stringify(v.params);
     const earlier = listOperations(d.db, { limit: 500 }).find((row) => {
       if (row.session_id !== session || row.op !== body.op) return false;
@@ -574,7 +600,7 @@ export function createApp(d: ApiDeps): Hono {
     });
     if (earlier) {
       if (JSON.parse(earlier.params).intent !== intent) return c.json({ error: "Idempotency key belongs to a different operation scope.", code: "idempotency_conflict" }, 409);
-      return c.json(earlier);
+      return c.json(withWatch(c, earlier));
     }
     const orca = orcaProject(c);
     if (orcaCaller(c) !== null && (body.op !== "deploy" || !orca?.apps.includes(`${v.params.instance}/${v.params.application}`))) {
@@ -593,9 +619,9 @@ export function createApp(d: ApiDeps): Hono {
           if (orcaName !== null && v.params.commit && d.inspectDeployment) {
             const target = `${v.params.instance}/${v.params.application}`, proof = v.params.proof ? JSON.parse(v.params.proof) as Proof : undefined;
             // After an approved SQL the previous code may no longer fit the database.
-            const { checks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, claimed: proof?.database, sql: !!v.params.afterWrite });
+            const { checks } = await d.inspectDeployment(v.params as { instance: string; application: string; commit: string }, { returns: orca?.returns?.includes(target) === true, claimed: proof?.database, sql: !!v.params.afterWrite, merge: !!v.params.merge });
             v.params.checks = JSON.stringify(checks);
-            v.params.changes = JSON.stringify([...JSON.parse(v.params.changes) as string[], describeChecks(checks)]);
+            v.params.changes = JSON.stringify([...JSON.parse(v.params.changes) as string[], ...describeChecks(checks, v.params.commit)]);
           }
         } catch (e) { const detail = safeOperationError(e); return c.json({ ...detail, error: detail.message }, 409); }
       } else if (v.params.application || v.params.commit || !v.params.project) return c.json({ error: "deployment preflight unavailable" }, 503);
@@ -604,8 +630,8 @@ export function createApp(d: ApiDeps): Hono {
     const id = proposeOperation(d.db, { session, op: body.op!, params: v.params });
     logEvent(d.db, session, "operation_proposed", { op: body.op, id });
     if (isOrcaSession(session)) {
-      d.notify(sharedTitle("Deployment awaiting approval", session), `#${id}: ${v.params.app ?? `${v.params.instance}/${v.params.application}`}${v.params.commit ? ` at ${v.params.commit.slice(0, 12)}` : ""}`,
-        { target: { kind: "operations", id: String(id) }, blocked: true });
+      const row = getOperation(d.db, id)!;
+      askOwner(row);
     } else if (!OPERATIONS[body.op!]!.needsApproval &&
         d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) {
       logEvent(d.db, session, "operation_approved", { id, op: body.op, automatic: true });
@@ -616,14 +642,14 @@ export function createApp(d: ApiDeps): Hono {
 
   app.get("/api/operations", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
-    return c.json(listOperations(d.db).map(withWatch).filter((r) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) || r.session_id === c.req.header("x-devbox-session")));
+    return c.json(listOperations(d.db).map((r) => withWatch(c, r)).filter((r) => isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) || r.session_id === c.req.header("x-devbox-session")));
   });
   app.get("/api/operations/:id", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
     const row = getOperation(d.db, Number(c.req.param("id")));
     if (!row) return c.json({ error: "unknown operation" }, 404);
     if (!isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []) && row.session_id !== c.req.header("x-devbox-session")) return c.json({ error: "operation belongs to another session" }, 403);
-    return c.json(withWatch(row));
+    return c.json(withWatch(c, row));
   });
 
   // Pictures of a proof: uploaded one by one before the request, readable only on the owner's devices.
@@ -686,23 +712,38 @@ export function createApp(d: ApiDeps): Hono {
     const row = getDbRequest(d.db, id);
     return row?.session_id === c.req.header("x-devbox-session") ? null : c.json({ error: "request belongs to another session" }, 403);
   };
-  const requestAccess = (session: string | null, name: string, why: string, scope: "read" | "dml" | "migration" = "read") => {
+  const prepareInBackground = (id: number, session: string | null) => {
+    if (!(d.dbOnboardingAutoApprove ?? true) || !d.dbOnboardingHost || !d.prodCatalog) return;
+    void onboarding.prepare(id).catch(() => logEvent(d.db, session, "db_onboarding_prepare_failed", { requestId: id }));
+  };
+  /** An undecided access request that a waiting write of the same project and database includes: the owner decides about the write. */
+  const coveredBy = (r: { session_id: string | null; wanted: string; status: string }): number | null => r.status !== "pending" || !isOrcaSession(r.session_id) ? null
+    : (d.db.query("SELECT MIN(id) AS id FROM prod_writes WHERE session_id=? AND db=? AND status='blocked' AND (setup_approved_at IS NULL OR setup_operation IS NOT NULL)").get(r.session_id, r.wanted) as { id: number | null }).id;
+  const requestView = (id: number) => { const r = onboarding.view(id); return r && { ...r, coveredBy: coveredBy(r) }; };
+  /** `forWrite`: only a waiting write needs it. For an Orca project the owner then decides about that write, not about the access. */
+  const requestAccess = (session: string | null, name: string, why: string, scope: "read" | "dml" | "migration" = "read", forWrite = false) => {
+    const orca = isOrcaSession(session), quiet = orca && forWrite;
     const before = d.db.query("SELECT id,requested_scope FROM db_requests WHERE session_id IS ? AND wanted=? ORDER BY id DESC LIMIT 1").get(session, name) as { id: number; requested_scope: string } | null;
     const id = createDbRequest(d.db, { session, project: session ? prodDbKey(session) : null, wanted: name, why, scope,
       // A devbox session ends, an Orca project stays: a refusal holds for a day, and access taken back can be asked for again.
-      ...(isOrcaSession(session) ? { outdated: (p) => p.status === "rejected" ? (p.decided_at ?? 0) + 24 * 60 * 60_000 <= Date.now()
+      ...(orca ? { supersede: true, outdated: (p) => p.status === "rejected" ? (p.decided_at ?? 0) + 24 * 60 * 60_000 <= Date.now()
         : p.status === "approved" && !entitledDbs(d.prodDbAccess ?? {}, prodDbKey(session!), scope === "read" ? "read" : "write").includes(name) } : {}) });
     if (before?.id !== id) {
       logEvent(d.db, session, "db_request", { id, wanted: name });
+    }
+    if (orca && !forWrite) {
+      const row = getDbRequest(d.db, id)!;
+      if (row.status === "pending" && (!row.own_scope || SCOPE_RANK[row.own_scope] < SCOPE_RANK[scope])) d.db.query("UPDATE db_requests SET own_scope=?,own_why=? WHERE id=?").run(scope, why, id);
+    }
+    if (before?.id !== id && !quiet) {
       d.notify(sharedTitle("Database access requested", session), `#${id}: ${name} — ${why.slice(0, 100)}`, { target: { kind: "prodWrites" }, blocked: true });
       void d.listener.dbRequest({ id, wanted: name, why, project: session ? prodDbKey(session) : null, session, ...(fromShared(session) ? { shared: true } : {}) }, () => { try { onboarding.reject(id); } catch {} });
     }
     const result = onboarding.view(id)!;
-    if ((d.dbOnboardingAutoApprove ?? true) && d.dbOnboardingHost && d.prodCatalog && result.state === "pending") {
-      void onboarding.prepare(id).catch(() => logEvent(d.db, session, "db_onboarding_prepare_failed", { requestId: id }));
-    }
-    if (before?.id === id && before.requested_scope !== result.requested_scope) {
-      logEvent(d.db, session, "db_request_scope_changed", { id, from: before.requested_scope, to: result.requested_scope });
+    const widened = before?.id === id && before.requested_scope !== result.requested_scope;
+    if (result.state === "pending" || orca && widened) prepareInBackground(id, session);
+    if (widened) logEvent(d.db, session, "db_request_scope_changed", { id, from: before.requested_scope, to: result.requested_scope });
+    if (widened && !quiet) {
       d.notify(sharedTitle("Database access scope updated", session), `#${id}: ${name} — ${result.requested_scope}. Review the updated setup plan.`, { target: { kind: "prodWrites" }, blocked: true });
     }
     return result;
@@ -721,11 +762,11 @@ export function createApp(d: ApiDeps): Hono {
   app.get("/api/prod-db/requests", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
     const all = isApprovalAllowed(d.remoteAddr?.(c), d.sshApprovalAllowExtra ?? []);
-    return c.json(onboarding.list().filter((r) => all || r.session_id === c.req.header("x-devbox-session")));
+    return c.json(onboarding.list().filter((r) => all || r.session_id === c.req.header("x-devbox-session")).map((r) => ({ ...r, coveredBy: coveredBy(r) })));
   });
   app.get("/api/prod-db/requests/:id", (c) => {
     const id = Number(c.req.param("id")), denied = requestGate(c, id); if (denied) return denied;
-    const row = onboarding.view(id); return row ? c.json(row) : c.json({ error: "unknown request" }, 404);
+    const row = requestView(id); return row ? c.json(row) : c.json({ error: "unknown request" }, 404);
   });
   app.get("/api/prod-db/requests/:id/discovery", async (c) => {
     const id = Number(c.req.param("id")), denied = requestGate(c, id); if (denied) return denied;
@@ -750,8 +791,12 @@ export function createApp(d: ApiDeps): Hono {
   }, 410));
   app.post("/api/prod-db/requests/:id/reject", (c) => {
     const denied = approvalGate(c); if (denied) return denied;
-    try { onboarding.reject(Number(c.req.param("id"))); return c.body(null, 204); }
-    catch (e) { return c.json({ error: (e as Error).message }, 409); }
+    const id = Number(c.req.param("id"));
+    try { onboarding.reject(id); return c.body(null, 204); }
+    catch (e) {
+      const approved = getOperation(d.db, onboarding.view(id)?.operationId ?? 0)?.status === "approved";
+      return c.json({ error: (e as Error).message, ...(approved ? { code: "setup_approved" } : {}) }, 409);
+    }
   });
   app.get("/api/coolify/instances", (c) => {
     const denied = sessionGate(c); if (denied) return denied;
@@ -760,6 +805,8 @@ export function createApp(d: ApiDeps): Hono {
     return c.json({ instances: orcaCaller(c) === null ? names : names.filter((n) => orcaProject(c)?.coolify?.includes(n)) });
   });
   // Coolify for Orca projects (infra/orca/coolify-mcp): reading without secrets, and changes that wait for the owner.
+  // A rule had not changed anything yet when devd stopped, so it can decide again.
+  d.db.query("UPDATE operations SET status='pending' WHERE status='running' AND id IN (SELECT operation_id FROM rule_uses WHERE state='waiting')").run();
   const coolify = createCoolifyRequests({
     db: d.db, instances: () => d.coolifyInstances?.() ?? {}, fetch: d.coolifyFetch,
     allowed: (session, instance) => isOrcaSession(session) && !!d.orcaProject?.(session.replace(/^orca-/, ""))?.coolify?.includes(instance),
@@ -787,10 +834,9 @@ export function createApp(d: ApiDeps): Hono {
       const { row, created } = await coolify.propose(session, instance, await c.req.json().catch(() => null));
       if (created) {
         logEvent(d.db, session, "operation_proposed", { op: row.op, id: row.id });
-        d.notify(sharedTitle(row.op === "coolify-secrets" ? "Coolify secrets requested" : "Coolify change awaiting approval", session),
-          `#${row.id}: ${(JSON.parse(row.params) as { app: string }).app} on ${instance}`, { target: { kind: "operations", id: String(row.id) }, blocked: true });
+        if (!rules.take(row)) askOwner(row);
       }
-      return c.json(row);
+      return c.json(withWatch(c, row));
     } catch (e) { return coolifyError(c, e); }
   });
   app.post("/api/coolify/requests/:id/secrets", async (c) => {
@@ -835,7 +881,9 @@ export function createApp(d: ApiDeps): Hono {
   });
   // Rechecks read-only prerequisites and continues the same approved plan after a
   // temporary outage/manual 1Password step, even when the dashboard is closed.
-  const onboardingTimer = setInterval(() => { void onboarding.tick().catch(() => {}); }, 15_000);
+  // With a locked vault every check fails and only uses up the pause before the next one, so a setup
+  // interrupted by a restart would continue long after the vault was unlocked.
+  const onboardingTimer = setInterval(() => { if (!d.vault?.isLocked()) void onboarding.tick().catch(() => {}); }, d.onboardingPollMs ?? 15_000);
   onboardingTimer.unref();
 
   /** The owner approved what `checks` said; when that no longer holds, nothing is deployed. Returns what to watch afterwards. */
@@ -847,34 +895,42 @@ export function createApp(d: ApiDeps): Hono {
     const returns = "minutes" in shown.returns, project = row.session_id!.replace(/^orca-/, ""), rights = d.orcaProject?.(project), key = `${target.instance}/${target.application}`;
     if (!rights?.apps.includes(key)) throw deploymentMoved("The project may no longer deploy this application.");
     if (returns && !rights.returns?.includes(key)) throw deploymentMoved("The automatic return shown to the owner was turned off.");
-    const { checks, settled, newest } = await d.inspectDeployment(target, { returns });
+    const merge = shown.merge && "repo" in shown.merge ? shown.merge : undefined;
+    const { checks, settled, newest } = await d.inspectDeployment(target, { returns, merge: !!merge });
     if (!settled) throw deploymentMoved("Another deployment of this application is in progress.");
     if (checks.running !== shown.running) throw deploymentMoved("Another version runs now than when the owner was asked.");
-    if (!shown.address || !returns && (shown.returns as { no: string }).no === "not_enabled") return null;
+    // The owner approved both halves; when the second one is no longer possible, the first one does not start either.
+    if (merge && (!d.deployMerge || JSON.stringify(checks.merge) !== JSON.stringify(merge))) throw deploymentMoved("The merge is no longer what the owner was shown: the main branch moved, another application deploys from it, or devd cannot check it.");
+    if (!shown.address || !returns && !merge && (shown.returns as { no: string }).no === "not_enabled") return null;
     if (!d.deployWatch || !d.probeAddress) throw deploymentMoved("The promised check after the deployment is not available.");
     if (checks.address !== shown.address) throw deploymentMoved("The application's address has changed.");
     // One lost answer must not cost the owner the return they are approving.
     let answered = false;
     for (let i = 0; i < 3 && !answered; i++) { if (i) await Bun.sleep(d.probePauseMs ?? 3000); answered = await d.probeAddress(shown.address); }
-    return { operation_id: row.id, project, before: newest ?? null, instance: target.instance, application: target.application, app: params.app ?? target.application, commit_sha: target.commit, previous_sha: returns ? shown.running! : "", address: shown.address, answered };
+    return { operation_id: row.id, project, before: newest ?? null, instance: target.instance, application: target.application, app: params.app ?? target.application, commit_sha: target.commit, previous_sha: returns ? shown.running! : "", address: shown.address, answered, merge };
   };
-  const executeQueuedOperation = async (id: number) => {
-    const row = getOperation(d.db, id); if (!row || row.status !== "approved" || !d.execOperation || d.vault?.isLocked()) return;
+  /** Runs an approved operation. With `begin` a pending restart, for a rule (rules.ts): then the answer false means that nothing was
+   *  changed and it is pending again, and no reason is kept, because the agent that asked could read it. */
+  const executeQueuedOperation = async (id: number, begin?: () => void): Promise<boolean> => {
+    const from = begin ? "pending" : "approved", row = getOperation(d.db, id); if (!row || row.status !== from || begin && row.op !== RULE_OP || !d.execOperation || d.vault?.isLocked()) return false;
     const params = JSON.parse(row.params) as Record<string, string>;
     if (params.afterWrite) {
       const write = getProposal(d.db, Number(params.afterWrite));
       if (!write || write.status !== "executed") {
         if (!write || ["failed", "rejected"].includes(write.status)) setOperationStatus(d.db, id, "failed", { error: `Dependent SQL proposal #${params.afterWrite} ${write?.status ?? "is missing"}; deployment was not started.` });
-        return;
+        return false;
       }
     }
-    if (!d.db.query("UPDATE operations SET status='running' WHERE id=? AND status='approved'").run(id).changes) return;
+    if (!d.db.query("UPDATE operations SET status='running' WHERE id=? AND status=?").run(id, from).changes) return false;
+    let begun = !begin;
     try {
       const watch = await readyToDeploy(row, params);
       if (watch) d.deployWatch!.prepare(watch, watch.answered);
+      if (watch?.merge) d.deployMerge!.prepare({ operation_id: id, project: watch.project, target: `${watch.instance}/${watch.application}`, app: watch.app, commit_sha: watch.commit_sha, plan: watch.merge });
+      const start = begin && (() => { begin(); d.db.query("UPDATE operations SET decided_at=? WHERE id=?").run(Date.now(), id); logEvent(d.db, row.session_id, "operation_approved", { id, op: row.op }); begun = true; });
       let result: string;
       try {
-        result = isCoolifyOp(row.op) ? await coolify.execute(row) : await d.execOperation(row.op, params);
+        result = isCoolifyOp(row.op) ? await coolify.execute(row, start) : await d.execOperation(row.op, params);
         if (watch) d.deployWatch!.settle(id, { deployment: deploymentOf(result) });
       } catch (e) {
         if (watch) d.deployWatch!.settle(id, sentDeployment(e));
@@ -883,18 +939,55 @@ export function createApp(d: ApiDeps): Hono {
       setOperationStatus(d.db, id, "executed", { result });
       logEvent(d.db, row.session_id, "operation_executed", { id, op: row.op, afterWrite: params.afterWrite });
     } catch (e) {
+      if (!begun) { d.db.query("UPDATE operations SET status='pending' WHERE id=? AND status='running'").run(id); return false; }
       const detail = safeOperationError(e);
       setOperationStatus(d.db, id, "failed", { error: detail.message, errorDetails: detail });
       logEvent(d.db, row.session_id, "operation_failed", { id, ...detail });
     }
+    return true;
   };
+  const rules = createRules({
+    db: d.db, watch: (id) => d.deployWatch?.get(id), locked: () => d.vault?.isLocked() ?? false, run: executeQueuedOperation, ask: askOwner, delay: d.ruleDelay, hour: d.ruleHour,
+    build: async (row) => { if (!d.buildOf) throw new Error("devd cannot read builds"); return d.buildOf({ instance: (JSON.parse(row.params) as { instance: string }).instance, result: row.result }); },
+    tell: (row) => {
+      d.notify("Approved by your rule", `#${row.id}: ${(JSON.parse(row.params) as { app?: string }).app ?? row.op} (${row.session_id})`, { target: { kind: "operations", id: String(row.id) }, quiet: true });
+    },
+    failed: (row) => d.notify("A rule stopped working", `#${row.id}: ${row.error ?? "failed"} The rule is suspended.`, { target: { kind: "operations", id: String(row.id) }, phoneOnly: true }),
+    ready: async (row) => {
+      const p = JSON.parse(row.params) as Record<string, string>;
+      return await d.sameCode?.({ instance: p.instance!, application: p.resource! }) ? undefined : "other_code";
+    },
+  });
+  const ownerGate = (c: Context): Response | null => {
+    const denied = approvalGate(c); if (denied) return denied;
+    return ownersDevice(c) ? null : c.json({ error: "rules are managed only from the owner's phone" }, 403);
+  };
+  app.get("/api/rules", (c) => ownerGate(c) ?? c.json({ rules: rules.list(), suggestions: rules.suggestions(), limits: RULE_LIMITS }));
+  app.post("/api/rules", async (c) => {
+    const denied = ownerGate(c); if (denied) return denied;
+    // An address is not the owner: only the key behind Face ID makes a rule, over everything that the rule will cover.
+    const s = await signed(c, "confirm_key"); if (s instanceof Response) return s;
+    const id = rules.create(s.body, s.phone);
+    if (id === undefined) return c.json({ error: "this suggestion no longer stands" }, 409);
+    // Not an event: containers can read those.
+    console.log(`rule #${id} made from ${s.phone}: ${s.body.op} of ${s.body.app} (${s.body.instance}/${s.body.resource}) for ${s.body.session}, ${s.body.days} days`);
+    d.notify("A rule was made", `${s.body.app} (${s.body.session}), ${s.body.days} days, from ${s.phone}. If it was not you, revoke it in the Hub.`, { phoneOnly: true, needsOwner: true });
+    return c.json({ id });
+  });
+  app.post("/api/rules/suggestions/:key/dismiss", (c) => ownerGate(c) ?? (rules.dismiss(c.req.param("key")) ? c.body(null, 204) : c.json({ error: "unknown suggestion" }, 404)));
+  app.post("/api/rules/:id/revoke", (c) => ownerGate(c) ?? (rules.revoke(Number(c.req.param("id"))) ? c.body(null, 204) : c.json({ error: "unknown rule" }, 404)));
   d.db.query("UPDATE operations SET status='failed',error='Host restarted during execution; verify external result before creating another operation.' WHERE status='running'").run();
-  d.db.query("UPDATE prod_writes SET status='failed',error='Host restarted during SQL execution; transaction result must be verified before any new proposal.' WHERE status='approved'").run();
+  // The result of SQL that was running is unknown, so what the owner approved after it asks them again (as writeSetup.ts giveBack).
+  d.db.query(`UPDATE prod_writes SET setup_operation=NULL, setup_plan=NULL, setup_approved_at=NULL, asked=NULL WHERE status='blocked' AND setup_approved_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM prod_writes i WHERE i.status='approved' AND i.session_id IS prod_writes.session_id AND i.db=prod_writes.db)`).run();
+  const interrupted = d.db.query("UPDATE prod_writes SET status='failed',error='Host restarted during SQL execution; transaction result must be verified before any new proposal.' WHERE status='approved' RETURNING id,session_id,db").all() as { id: number; session_id: string | null; db: string }[];
   const operationTimer = setInterval(() => {
     // A synchronous throw in setInterval is an uncaught exception (crashes the process);
     // a closed DB (end of the app's lifetime, typically in tests) stops the timer.
     try {
       coolify.sweep(); // also with a locked vault: waiting requests hold values in memory
+      rules.tick().catch(() => {}); // also with a locked vault: then it asks the owner
+      syncWrites(); // also with a locked vault: an approval can run out
       if (d.vault?.isLocked()) return;
       for (const op of listOperations(d.db, { status: "approved" })) if (op.op !== "db-onboard") void executeQueuedOperation(op.id);
     } catch (e) {
@@ -917,6 +1010,8 @@ export function createApp(d: ApiDeps): Hono {
       catch (e) { return c.json({ error: (e as Error).message }, 409); }
     }
     if (!d.execOperation) return c.json({ error: "broker is not configured" }, 503);
+    // An address says only which machine asks, and agents run on some of them. What moves a main branch needs the key of the phone.
+    if (row.op === "deploy" && includesMerge(row.params)) return c.json({ error: "this request also merges into the main branch, so it can be approved only in the Hub app on the owner's phone", code: "signature_required" }, 403);
     // The state guards against double approval and approval of an already rejected proposal.
     if (row.status !== "pending") return c.json({ error: `proposal is in state ${row.status}` }, 409);
     if (!d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) return c.json({ error: "operation already decided" }, 409);
@@ -924,6 +1019,29 @@ export function createApp(d: ApiDeps): Hono {
     await executeQueuedOperation(id);
     const current = getOperation(d.db, id)!;
     return c.json(current, current.status === "approved" ? 202 : current.status === "failed" ? 502 : 200);
+  });
+
+  // Several at once. The signature covers exactly what the phone showed (approveTogether.ts); one that fails says so by name.
+  app.post("/api/operations/approve-together", async (c) => {
+    const denied = approvalGate(c); if (denied) return denied;
+    const locked = vaultGate(c); if (locked) return locked;
+    const s = await signed(c, "confirm_key"); if (s instanceof Response) return s;
+    const items = parseItems(s.body);
+    if (!items) return c.json({ error: "expected a list of 1 to 20 different requests" }, 400);
+    if (!d.execOperation) return c.json({ error: "broker is not configured" }, 503);
+    const now = Date.now(), decided = d.db.transaction(() => compare(items, (id) => getOperation(d.db, id)).map((x) => {
+      if (!x.no) d.db.query("UPDATE operations SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(now, x.item.id);
+      return x;
+    }))();
+    const approved = decided.filter((x) => !x.no);
+    for (const { row } of approved) logEvent(d.db, row!.session_id, "operation_approved", { id: row!.id, op: row!.op });
+    console.log(`approved together from ${s.phone}: ${approved.map((x) => `#${x.item.id}`).join(", ") || "nothing"}`);
+    // Each on its own: one that throws must not hide the others.
+    await Promise.allSettled(approved.map((x) => executeQueuedOperation(x.item.id)));
+    return c.json({ items: decided.map((x) => {
+      const row = getOperation(d.db, x.item.id), p = row ? JSON.parse(row.params) as Record<string, string> : {};
+      return { id: x.item.id, ...(row ? { name: p.app ?? `${p.instance}/${p.application ?? p.resource}` } : {}), ...(x.no ? { no: x.no } : { status: row!.status, ...(row!.error ? { error: row!.error } : {}) }) };
+    }) });
   });
 
   app.post("/api/operations/:id/reject", (c) => {
@@ -981,11 +1099,9 @@ export function createApp(d: ApiDeps): Hono {
     return c.json({ error: "this network address has no access to SSH approvals" }, 403);
   };
 
-  if (d.assistant) {
-    const vault = d.vault;
-    registerAssistant(app, { db: d.db, config: d.assistant, run: d.assistant.run, project: (name) => d.orcaProject?.(name), notify: d.notify, approvalGate,
-      passphrase: vault?.verify ? (p) => vault.verify!(p) : undefined });
-  }
+  const vault = d.vault;
+  const signed = registerPhones(app, { db: d.db, notify: d.notify, approvalGate, chat: d.assistant?.chat, passphrase: vault?.verify ? (p) => vault.verify!(p) : undefined });
+  if (d.assistant) registerAssistant(app, { db: d.db, config: d.assistant, run: d.assistant.run, project: (name) => d.orcaProject?.(name), notify: d.notify, signed });
 
   const macAddrs = d.macAddresses ?? macAddresses(undefined, undefined);
   /** An agent in a Mac session runs on the Mac, whose tailnet address passes `approvalGate`: without this
@@ -1085,8 +1201,79 @@ export function createApp(d: ApiDeps): Hono {
   const notifyWriteReady = (w: NonNullable<ReturnType<typeof getProposal>>) => {
     d.notify(sharedTitle("Production SQL awaiting approval", w.session_id), `#${w.id}: ${w.db} — ${w.scope}. Review the exact SQL in Operations.`, { target: { kind: "prodWrites", id: String(w.id) }, blocked: true });
   };
+  const newestRequest = (w: { session_id: string | null; db: string }) =>
+    (d.db.query("SELECT id FROM db_requests WHERE session_id IS ? AND wanted=? ORDER BY id DESC LIMIT 1").get(w.session_id, w.db) as { id: number } | null)?.id;
+  /** Runs an approved write. The claim makes it start at most once; a restart meanwhile marks it as failed (above). */
+  const runWrite = async (id: number, from: "pending" | "blocked"): Promise<{ status: 200 | 409 | 502; body: object }> => {
+    if (!d.db.query("UPDATE prod_writes SET status='approved',decided_at=? WHERE id=? AND status=?").run(Date.now(), id, from).changes) return { status: 409, body: { error: "write already decided" } };
+    const w = getProposal(d.db, id)!;
+    try {
+      const entry = dbEntry(d.prodCatalog!, w.db)!;
+      const res = await d.execProdWrite!({ entry, server: d.prodCatalog!.servers[entry.server], sql: w.sql, preview: false, scope: w.scope });
+      setStatus(d.db, id, "executed", { result: res.note }); logEvent(d.db, w.session_id, "prod_write_executed", { id, scope: w.scope });
+      return { status: 200, body: res };
+    } catch (e) {
+      const message = /^(ddl_permission_denied|write_permission_denied|database_write_failed|migration_credentials_missing|write_credentials_missing)/.test((e as Error).message)
+        ? (e as Error).message : "write_execution_failed: inspect host diagnostics; do not retry through SSH";
+      d.db.transaction(() => { setStatus(d.db, id, "failed", { error: message }); setups.giveBack(w); })();
+      logEvent(d.db, w.session_id, "prod_write_failed", { id, scope: w.scope });
+      return { status: 502, body: { error: message, id } };
+    }
+  };
+  const tellWrite = (w: { id: number; session_id: string | null }, title: string, message: string) =>
+    d.notify(sharedTitle(title, w.session_id), message, { target: { kind: "prodWrites", id: String(w.id) }, blocked: true });
+  for (const w of interrupted) tellWrite(w, "Result of approved SQL is unknown", `#${w.id}: ${w.db} — devd restarted while the SQL was running. Check the data; it is not run again.`);
+  const setups = createWriteSetup({
+    db: d.db, catalog: d.prodCatalog, onboarding, requestOf: newestRequest, blocked: blockedWrite, notify: tellWrite,
+    projectExists: (session) => isOrcaSession(session) && !!d.orcaProject?.(session!.replace(/^orca-/, "")),
+    locked: () => d.vault?.isLocked() ?? false,
+    run: async (id) => {
+      const w = getProposal(d.db, id)!, { status, body } = await runWrite(id, "blocked");
+      // Nobody waits for this answer on the phone any more.
+      if (status === 502) tellWrite(w, "Approved SQL failed", `#${id}: ${w.db} — ${(body as { error: string }).error}`);
+    },
+  });
+  /** Moves waiting writes of Orca projects on without anybody polling them, and asks the owner once when one can be approved. */
+  const syncWrites = () => {
+    if (d.execProdWrite) setups.tick();
+    for (const { id } of d.db.query("SELECT id FROM prod_writes WHERE status='blocked' AND setup_approved_at IS NULL AND session_id LIKE 'orca-%'").all() as { id: number }[]) {
+      const request = newestRequest(getProposal(d.db, id)!);
+      if (request !== undefined && getDbRequest(d.db, request)?.status === "rejected") continue; // the owner's refusal stands
+      const w = writeView(id)!;
+      if (w.status !== "blocked") continue;
+      const problem = w.access?.state === "blocked" ? w.access.blocks.find((b) => b.code !== "scope_changed") : undefined;
+      const asked = w.setup ? "ready" : problem ? "blocked" : null;
+      if (!asked || w.asked === asked || w.asked === "ready") continue;
+      d.db.query("UPDATE prod_writes SET asked=? WHERE id=?").run(asked, id);
+      if (w.setup) notifyWriteReady(w); else tellWrite(w, "Production SQL cannot be approved yet", `#${id}: ${w.db} — ${problem!.message} ${problem!.action}`);
+    }
+  };
+  /** After a refusal: the access that only this write needed is not asked for any more. */
+  const releaseAccess = (w: NonNullable<ReturnType<typeof getProposal>>) => {
+    const id = isOrcaSession(w.session_id) ? newestRequest(w) : undefined, r = id === undefined ? undefined : getDbRequest(d.db, id);
+    if (!r || r.status !== "pending") return;
+    const left = d.db.query("SELECT id,scope FROM prod_writes WHERE session_id=? AND db=? AND status='blocked' AND setup_approved_at IS NULL").all(w.session_id, w.db) as { id: number; scope: WriteScope }[];
+    const needs = [...(r.own_scope ? [{ scope: r.own_scope, why: r.own_why ?? r.why }] : []), ...left.map((x) => ({ scope: x.scope, why: `Needed for SQL proposal #${x.id}` }))]
+      .sort((a, b) => SCOPE_RANK[b.scope] - SCOPE_RANK[a.scope]);
+    if (!needs.length) {
+      try { onboarding.reject(r.id); } catch { return; } // already approved and running
+      d.db.query("UPDATE db_requests SET decided_at=0 WHERE id=?").run(r.id); // 0: the refusal was about the SQL, access may be asked again at once
+    } else if (!["approved", "failed"].includes(getOperation(d.db, onboarding.view(r.id)?.operationId ?? 0)?.status ?? "") && narrowDbRequest(d.db, r.id, needs[0]!.scope, needs[0]!.why)) {
+      prepareInBackground(r.id, w.session_id);
+    }
+  };
   const writeView = (id: number) => {
     let w = getProposal(d.db, id); if (!w) return null;
+    // Approved together with its setup: only the runner moves it on.
+    if (w.status === "blocked" && w.setup_approved_at) {
+      const target = setups.target(w);
+      if (!w.setup_operation) return { ...w, code: "waiting_for_earlier_write", requestId: null, setup: null, target, access: null,
+        nextAction: "Approved. Runs by itself after the SQL that was approved earlier for this database; poll this write ID." };
+      const request = newestRequest(w), access = request === undefined ? undefined : onboarding.view(request);
+      return { ...w, target, code: "access_setup_running", requestId: request ?? null, setup: setups.view(w),
+        access: access ? { state: access.state, engine: access.plan?.entry.engine ?? null, blocks: access.blocks, nextAction: access.nextAction } : null,
+        nextAction: d.vault?.isLocked() ? "Approved. Continues after the owner unlocks the vault; poll this write ID." : "Approved. The access is being set up, then this exact SQL runs; poll this write ID." };
+    }
     const reason = blockedWrite(w);
     if (w.status === "blocked" && !reason) { setStatus(d.db, id, "pending"); w = getProposal(d.db, id)!; notifyWriteReady(w); }
     const writeSession = w.session_id, writeDb = w.db;
@@ -1096,14 +1283,15 @@ export function createApp(d: ApiDeps): Hono {
       // A prior immutable read setup may have completed while this SQL waited.
       // Polling the durable write creates/reuses its scoped access extension;
       // it never changes the previous plan or grants SQL approval.
-      request = requestAccess(w.session_id, w.db, `Prepare ${w.scope} proposal #${w.id}; SQL approval remains separate`, w.scope);
+      request = requestAccess(w.session_id, w.db, isOrcaSession(w.session_id) ? `Needed for SQL proposal #${w.id}` : `Prepare ${w.scope} proposal #${w.id}; SQL approval remains separate`, w.scope, true);
     }
+    const setup = isOrcaSession(w.session_id) ? setups.view(w) : null;
     const access = request ? onboarding.view(request.id) : undefined;
     const waiting = ["pending", "blocked"].includes(w.status);
-    return { ...w, code: waiting ? reason : null, requestId: request?.id ?? null,
+    return { ...w, code: waiting ? reason : null, requestId: request?.id ?? null, setup, target: setups.target(w),
       access: access ? { state: access.state, engine: access.plan?.entry.engine ?? null,
         blocks: access.blocks, nextAction: access.nextAction } : null,
-      nextAction: reason && waiting ? access?.nextAction ?? "Prepare database access in Operations, then poll this same write ID."
+      nextAction: setup ? "The owner approves this exact SQL together with the access setup in the Hub app; poll this write ID." : reason && waiting ? access?.nextAction ?? "Prepare database access in Operations, then poll this same write ID."
         : w.status === "pending" ? "Approve this exact SQL and scope in Operations." : "Poll this write ID for its execution result." };
   };
   app.get("/api/prod-db/catalog", (c) => {
@@ -1187,6 +1375,7 @@ export function createApp(d: ApiDeps): Hono {
     const id = Number(c.req.param("id")), w = getProposal(d.db, id);
     if (!w || !["pending", "blocked"].includes(w.status)) return c.json({ error: "write is not awaiting a decision" }, 409);
     setStatus(d.db, id, "rejected"); logEvent(d.db, w.session_id, "prod_write_rejected", { id });
+    releaseAccess(w);
     return c.json({ ok: true });
   });
   app.get("/api/prod-db/writes/:id/preview", (c) => {
@@ -1203,23 +1392,27 @@ export function createApp(d: ApiDeps): Hono {
     // getProposal, not writeView: writeView can flip blocked/pending and notify, and a refused call must change nothing.
     const self = macSelfApproval(c, getProposal(d.db, Number(c.req.param("id")))?.session_id); if (self) return self;
     const id = Number(c.req.param("id")), w = writeView(id);
+    if (w?.setup?.state === "offered") {
+      if (!d.execProdWrite || !d.prodCatalog) return c.json({ error: "write executor unavailable" }, 503);
+      const shown = await c.req.json().catch(() => null) as { setup?: unknown; sql?: unknown } | null;
+      try { setups.approve(id, { setup: shown?.setup, sql: shown?.sql }); }
+      catch (e) { if (!(e instanceof SetupConflict)) throw e; return c.json({ error: e.message, code: "setup_changed", write: writeView(id) }, 409); }
+      return c.json(writeView(id), 202);
+    }
     if (!w || w.status !== "pending") return c.json({ error: "write is not ready for approval", write: w }, 409);
     const reason = blockedWrite(w); if (reason) return c.json({ error: reason, write: w }, 409);
     if (!d.execProdWrite || !d.prodCatalog) return c.json({ error: "write executor unavailable" }, 503);
-    if (!d.db.query("UPDATE prod_writes SET status='approved',decided_at=? WHERE id=? AND status='pending'").run(Date.now(), id).changes) return c.json({ error: "write already decided" }, 409);
-    logEvent(d.db, w.session_id, "prod_write_approved", { id, db: w.db, scope: w.scope, exception: w.exception });
-    try {
-      const entry = dbEntry(d.prodCatalog, w.db)!;
-      const res = await d.execProdWrite({ entry, server: d.prodCatalog.servers[entry.server], sql: w.sql, preview: false, scope: w.scope });
-      setStatus(d.db, id, "executed", { result: res.note }); logEvent(d.db, w.session_id, "prod_write_executed", { id, scope: w.scope });
-      return c.json(res);
-    } catch (e) {
-      const message = /^(ddl_permission_denied|write_permission_denied|database_write_failed|migration_credentials_missing|write_credentials_missing)/.test((e as Error).message)
-        ? (e as Error).message : "write_execution_failed: inspect host diagnostics; do not retry through SSH";
-      setStatus(d.db, id, "failed", { error: message });
-      logEvent(d.db, w.session_id, "prod_write_failed", { id, scope: w.scope });
-      return c.json({ error: message, id }, 502);
+    if (isOrcaSession(w.session_id) && setups.earlier(w)) {
+      // A caller that does not know the queue would read any success as "the SQL ran".
+      const { wait } = await c.req.json().catch(() => ({})) as { wait?: unknown };
+      if (wait !== true) return c.json({ error: "SQL approved earlier for this database is not over yet; approve this one after it", code: "earlier_write", write: w }, 409);
+      if (!setups.enqueue(w)) return c.json({ error: "write already decided" }, 409);
+      logEvent(d.db, w.session_id, "prod_write_approved", { id, db: w.db, scope: w.scope, exception: w.exception, queued: true });
+      return c.json(writeView(id), 202);
     }
+    logEvent(d.db, w.session_id, "prod_write_approved", { id, db: w.db, scope: w.scope, exception: w.exception });
+    const done = await runWrite(id, "pending");
+    return c.json(done.body, done.status);
   });
 
   // To each repo we attach the remembered agent choice (repo_prefs). The merge IS HERE,

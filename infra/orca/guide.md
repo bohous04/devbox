@@ -20,10 +20,17 @@ You run in an isolated container that belongs to one project. Several workspaces
     `prod-db connect DB -c "SELECT …"` or `prod-db url DB`. The URL works only inside this container, not in
     Docker containers on their own network.
   - Changing data: `prod-db write DB --sql "…"` (`--scope migration` for schema). The owner approves that
-    exact statement. To run the same statement again, add a new `--idempotency-key`.
+    exact statement. Do not ask for write access first: the same approval sets it up.
+    Approved statements for one database run in the order the owner approved them, so a later one can wait for an earlier one.
+    When the earlier one fails, the later ones need a new approval from the owner. When it ends as failed with
+    `access_setup_…`, the statement did not run; say what failed and propose it again. To run the same statement again, add a new `--idempotency-key`.
   - Deploying: `coolify-deploy INSTANCE APP_UUID --commit SHA --why "REASON"`; the owner reads the reason before approving. The commit stays pinned in Coolify.
     Add `--proof DIR` whenever people can see the change: the owner decides by it, and what is missing is named to them.
     `coolify-deploy status ID` later says whether the application kept answering or devd put the previous version back.
+    The same approval covers the merge: when the application answered for the whole watch (15 minutes), devd moves the main branch
+    forward to exactly that commit. So put the newest main branch into yours first, and never merge that branch yourself.
+    `status` then says `merged`, or `not_merged` with the reason: after `main_moved` take the new main branch into yours, have the
+    new commit checked and ask again. Add `--no-merge` only when the version must not get into the main branch. When the merge is not possible, the plan says why.
     `DIR` holds `before-phone`, `after-phone` (390 × 844), `before-desktop`, `after-desktop` (1440 × 900) as `.png` or `.jpg`,
     at most 3 MB, of the same place on the live site and on your preview, and `proof.json`:
     `{"change": "one sentence in the owner's language on what is different for people", "preview": "https://…", "database": false,`

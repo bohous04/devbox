@@ -12,10 +12,12 @@ export interface OpRow {
 }
 
 export function proposeOperation(
-  db: Database, p: { session: string | null; op: string; params: Record<string, string> },
+  db: Database, p: { session: string | null; op: string; params: Record<string, string>;
+    /** Whether a refused or withdrawn proposal with the same parameters may be made anew. */
+    renew?: boolean },
 ): number {
   const serialized = JSON.stringify(p.params);
-  const old = db.query("SELECT id FROM operations WHERE session_id IS ? AND op=? AND params=? ORDER BY id DESC LIMIT 1")
+  const old = db.query(`SELECT id FROM operations WHERE session_id IS ? AND op=? AND params=?${p.renew ? " AND status!='rejected'" : ""} ORDER BY id DESC LIMIT 1`)
     .get(p.session, p.op, serialized) as { id: number } | null;
   if (old) return old.id;
   return (db.query("INSERT INTO operations (ts, session_id, op, params) VALUES (?,?,?,?) RETURNING id")

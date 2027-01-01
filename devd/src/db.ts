@@ -350,6 +350,10 @@ export function openDb(path: string): Database {
     wanted TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
     decided_at INTEGER, note TEXT)`);
   if (!(db.query("PRAGMA table_info(db_requests)").all() as { name: string }[]).some((c) => c.name === "requested_scope")) db.run("ALTER TABLE db_requests ADD COLUMN requested_scope TEXT NOT NULL DEFAULT 'read'");
+  // What the project itself asked for, when a waiting write widened the request (writeSetup.ts).
+  for (const column of ["own_scope", "own_why"]) {
+    if (!(db.query("PRAGMA table_info(db_requests)").all() as { name: string }[]).some((c) => c.name === column)) db.run(`ALTER TABLE db_requests ADD COLUMN ${column} TEXT`);
+  }
   // Broker of named operations. Parameters are JSON, not a free-form command — what may get
   // here at all is decided by the catalog in operations.ts.
   db.run(`CREATE TABLE IF NOT EXISTS operations (
@@ -357,6 +361,16 @@ export function openDb(path: string): Database {
     op TEXT NOT NULL, params TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
     decided_at INTEGER, result TEXT, error TEXT)`);
   if (!(db.query("PRAGMA table_info(operations)").all() as { name: string }[]).some((c) => c.name === "error_details")) db.run("ALTER TABLE operations ADD COLUMN error_details TEXT");
+  // Rules for restarts made from the owner's own approvals (rules.ts) and what they were used for.
+  db.run(`CREATE TABLE IF NOT EXISTS rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, op TEXT NOT NULL, instance TEXT NOT NULL, resource TEXT NOT NULL, app TEXT NOT NULL,
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, phone TEXT NOT NULL)`);
+  db.run(`CREATE TABLE IF NOT EXISTS rule_uses (
+    operation_id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL, due INTEGER NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, note TEXT)`);
+  // How the build after a restart ended.
+  db.run("CREATE TABLE IF NOT EXISTS rule_facts (operation_id INTEGER PRIMARY KEY, build TEXT NOT NULL)");
+  // Approvals before this moment do not count towards a suggestion; the key is a suggestion or a whole project.
+  db.run("CREATE TABLE IF NOT EXISTS rule_since (key TEXT PRIMARY KEY, at INTEGER NOT NULL)");
   db.run(`CREATE TABLE IF NOT EXISTS assistant_devices (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, chat_key TEXT NOT NULL, confirm_key TEXT NOT NULL, created_at INTEGER NOT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS handoffs (
@@ -370,7 +384,8 @@ export function openDb(path: string): Database {
     request_id INTEGER PRIMARY KEY REFERENCES db_requests(id),
     state TEXT NOT NULL, plan TEXT, blocks TEXT NOT NULL DEFAULT '[]',
     operation_id INTEGER, step TEXT, updated_at INTEGER NOT NULL)`);
-  for (const [column, type] of [["scope", "TEXT NOT NULL DEFAULT 'dml'"], ["idempotency_key", "TEXT"], ["exception", "TEXT"]]) {
+  for (const [column, type] of [["scope", "TEXT NOT NULL DEFAULT 'dml'"], ["idempotency_key", "TEXT"], ["exception", "TEXT"],
+    ["setup_operation", "INTEGER"], ["setup_plan", "TEXT"], ["setup_approved_at", "INTEGER"], ["asked", "TEXT"]]) {
     const columns = db.query("PRAGMA table_info(prod_writes)").all() as { name: string }[];
     if (!columns.some((c) => c.name === column)) db.run(`ALTER TABLE prod_writes ADD COLUMN ${column} ${type}`);
   }

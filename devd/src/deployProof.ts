@@ -7,6 +7,8 @@ import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 import { join } from "node:path";
 import { CoolifyError, coolifyJson, rowsOf, type CoolifyInstance } from "./coolify";
+import { describeMerge, planMerge, type MergePlan } from "./deployMerge";
+import type { Build } from "./rules";
 
 type Row = Record<string, any>;
 type Fetch = (req: Request) => Promise<Response>;
@@ -155,6 +157,8 @@ export interface Checks {
   address?: string;
   /** Minutes the application is watched before devd stops being ready to return it. */
   returns: { minutes: number } | { no: NoReturn };
+  /** Only when the request asked for it. */
+  merge?: MergePlan;
 }
 export const WATCH_MINUTES = 15;
 
@@ -255,6 +259,26 @@ export async function lastDeployments(inst: CoolifyInstance, application: string
     id: String(r.deployment_uuid ?? ""), status: String(r.status ?? ""), ...(typeof r.commit === "string" && SHA.test(r.commit) ? { commit: r.commit } : {}),
   }));
 }
+/** Whether a restart or a start brings up the version that ran last. Coolify deploys on both, so without a pin on that
+ *  version it would bring whatever is newest on the branch, past any proof. */
+export async function sameCode(d: Pick<ChecksDeps, "instances" | "fetch">, p: { instance: string; application: string }): Promise<boolean> {
+  const inst = Object.hasOwn(d.instances(), p.instance) ? d.instances()[p.instance] : undefined;
+  if (!inst) return false;
+  const app = await coolifyJson(inst, `/applications/${encodeURIComponent(p.application)}`, d.fetch) as Row | null, history = await lastDeployments(inst, p.application, d.fetch);
+  const pin = String(app?.git_commit_sha ?? "").toLowerCase();
+  // An image or a Dockerfile kept in Coolify can change without any commit.
+  return !!app?.git_repository && app.build_pack !== "dockerimage" && !app.dockerfile && SHA.test(pin) && !history.some(inProgress) && history.find((x) => x.status === "finished")?.commit?.toLowerCase() === pin;
+}
+/** How the build that a restart started ended, read from what the restart returned. */
+export async function buildOf(d: Pick<ChecksDeps, "instances" | "fetch">, p: { instance: string; result: string | null }): Promise<Build> {
+  const inst = Object.hasOwn(d.instances(), p.instance) ? d.instances()[p.instance] : undefined, id = /; deployment_uuid=([A-Za-z0-9_-]+)/.exec(p.result ?? "")?.[1];
+  if (!inst) throw bad("this Coolify instance is not in devd's configuration");
+  if (!id) return "unknown";
+  let status: string;
+  try { status = String((await coolifyJson(inst, `/deployments/${encodeURIComponent(id)}`, d.fetch) as Row | null)?.status ?? ""); }
+  catch (e) { if (e instanceof CoolifyError && / 404\.$/.test(e.message)) return "unknown"; throw e; }
+  return status === "finished" ? "finished" : status === "queued" || status === "in_progress" ? "running" : status ? "failed" : "unknown";
+}
 export const inProgress = (d: Deployment): boolean => d.status === "queued" || d.status === "in_progress";
 
 export interface ChecksDeps {
@@ -263,8 +287,22 @@ export interface ChecksDeps {
   /** `gh api PATH`; throws when GitHub refuses or does not answer. */
   github: (path: string) => Promise<unknown>;
 }
+/** Whether any other application, in any configured Coolify, deploys by itself when `branch` moves. Throws when one of them cannot
+ *  be read. Repositories are compared by their end, because Coolify keeps them as `o/r`, as an https or as an ssh address. */
+async function anotherDeploysFrom(d: ChecksDeps, me: { instance: string; application: string }, repo: string, branch: string): Promise<boolean> {
+  const same = (v: string) => { const x = v.trim().toLowerCase().replace(/\/+$/, "").replace(/\.git$/, ""), r = repo.toLowerCase(); return x === r || x.endsWith(`/${r}`) || x.endsWith(`:${r}`); };
+  const found = await Promise.all(Object.entries(d.instances()).map(async ([name, inst]) => {
+    const others = rowsOf(await coolifyJson(inst, "/applications", d.fetch), "applications").filter((a) => {
+      if (a.git_repository === undefined || typeof a.uuid !== "string") throw new CoolifyError("coolify_invalid_response", "connection", `Coolify ${inst.name} does not say what its applications are built from.`);
+      return !(name === me.instance && a.uuid === me.application) && typeof a.git_repository === "string" && same(a.git_repository) && (typeof a.git_branch !== "string" || a.git_branch === branch);
+    });
+    // The list does not have to contain the setting.
+    return Promise.all(others.map(async (a) => (await coolifyJson(inst, `/applications/${encodeURIComponent(a.uuid)}`, d.fetch) as Row | null)?.settings?.is_auto_deploy_enabled !== false));
+  }));
+  return found.flat().some(Boolean);
+}
 /** Facts for the owner. `settled` is false while a deployment is in progress: then nobody can say what runs. */
-export async function inspectDeployment(d: ChecksDeps, p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean }): Promise<{ checks: Checks; settled: boolean; newest?: string }> {
+export async function inspectDeployment(d: ChecksDeps, p: { instance: string; application: string; commit: string }, o: { returns: boolean; claimed?: boolean; sql?: boolean; merge?: boolean }): Promise<{ checks: Checks; settled: boolean; newest?: string }> {
   const inst = Object.hasOwn(d.instances(), p.instance) ? d.instances()[p.instance] : undefined;
   if (!inst) throw bad("this Coolify instance is not in devd's configuration");
   const app = await coolifyJson(inst, `/applications/${encodeURIComponent(p.application)}`, d.fetch) as Row;
@@ -280,6 +318,7 @@ export async function inspectDeployment(d: ChecksDeps, p: { instance: string; ap
   const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) ? v : undefined;
   const db: Pick<Checks, "database" | "databaseFiles"> = status === "identical" ? { database: "none" } : status === "ahead" ? databaseChange((diff as Row).files) : { database: "unknown" };
   const address = firstAddress(app?.fqdn), auto = app?.settings?.is_auto_deploy_enabled;
+  const merge = o.merge ? await planMerge(d.github, { ...(github ? { repo } : {}), ...(typeof auto === "boolean" ? { autoDeploy: auto } : {}), ...(address ? { address } : {}) }, p.commit, (r, branch) => anotherDeploysFrom(d, p, r, branch)) : undefined;
   const no: NoReturn | undefined = !o.returns ? "not_enabled" : o.sql ? "sql" : o.claimed ? "database_claimed" : !running ? "no_previous" : status === "identical" ? "same_version" : db.database === "found" ? "database"
     : status === "behind" || status === "diverged" ? "not_newer" : db.database === "unknown" ? "database_unknown" : !address ? "no_address" : undefined;
   return {
@@ -289,13 +328,14 @@ export async function inspectDeployment(d: ChecksDeps, p: { instance: string; ap
       ...(isRow(diff) ? { commits: count(diff.ahead_by), lost: count(diff.behind_by), files: Array.isArray(diff.files) ? diff.files.length : undefined } : {}),
       branches: (Array.isArray(heads) ? heads : []).flatMap((h) => isRow(h) && typeof h.name === "string" && /^[\w./-]{1,100}$/.test(h.name) ? [h.name] : []).slice(0, 3),
       ...db, ...(typeof auto === "boolean" ? { autoDeploy: auto } : {}), ...(address ? { address } : {}),
-      returns: no ? { no } : { minutes: WATCH_MINUTES },
+      returns: no ? { no } : { minutes: WATCH_MINUTES }, ...(merge ? { merge } : {}),
     },
   };
 }
 
 /** The same in words, for every screen that shows only the plan. */
-export function describeChecks(c: Checks): string {
+export const describeChecks = (c: Checks, commit: string): string[] => [describeReturn(c), ...(c.merge ? [describeMerge(c.merge, commit)] : [])];
+function describeReturn(c: Checks): string {
   if ("minutes" in c.returns) return `Approving includes an automatic return: if ${c.address} stops answering within ${c.returns.minutes} minutes after the deployment, devd deploys the previous version ${c.running} again, once and without asking.`;
   return `There is no automatic return: ${{
     not_enabled: "it is not turned on for this application", database: "the change touches the database", database_claimed: "the agent says that the change alters the database", sql: "it waits for an approved SQL, and the previous version may not fit the database after it", database_unknown: "devd could not rule out a change of the database",

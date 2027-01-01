@@ -10,7 +10,14 @@ export interface WriteRow {
   id: number; ts: number; session_id: string | null; db: string; sql: string;
   status: WriteStatus; decided_at: number | null; result: string | null; error: string | null;
   scope: WriteScope; idempotency_key: string | null; exception: string | null;
+  /** Approved, but its access setup or an earlier write is not over (writeSetup.ts); the status stays `blocked` until the SQL starts.
+   *  `setup_operation` is null when it only waits for its turn; `setup_plan` then holds the target it was approved for. */
+  setup_operation: number | null; setup_plan: string | null; setup_approved_at: number | null;
+  /** What the owner was last notified about: that it cannot be approved yet, or that it waits for them. */
+  asked: "blocked" | "ready" | null;
 }
+/** Starts the error of an approved write whose access setup failed: its SQL never ran, so it may be proposed again. */
+export const SETUP_ERROR = "access_setup_";
 
 export function createProposal(db: Database, p: { session: string | null; db: string; sql: string; scope?: WriteScope; idempotencyKey?: string; exception?: string }): number {
   const scope = p.scope ?? "dml";
@@ -19,7 +26,8 @@ export function createProposal(db: Database, p: { session: string | null; db: st
     : db.query("SELECT * FROM prod_writes WHERE session_id IS ? AND db=? AND sql=? AND scope=? ORDER BY id DESC LIMIT 1").get(p.session, p.db, p.sql, scope) as WriteRow | null;
   if (old) {
     if (old.db !== p.db || old.sql !== p.sql || old.scope !== scope) throw new Error("idempotency key already belongs to a different SQL proposal");
-    return old.id;
+    if (old.status !== "failed" || !old.error?.startsWith(SETUP_ERROR)) return old.id;
+    db.query("UPDATE prod_writes SET idempotency_key=NULL WHERE id=?").run(old.id); // the key goes to the new proposal
   }
   return (db.query("INSERT INTO prod_writes (ts, session_id, db, sql, scope, idempotency_key, exception) VALUES (?,?,?,?,?,?,?) RETURNING id")
     .get(Date.now(), p.session, p.db, p.sql, scope, p.idempotencyKey ?? null, p.exception ?? null) as { id: number }).id;

@@ -90,7 +90,7 @@ export function createApnsChannel(d: PushChannelDeps, cfg: ApnsConfig | null): P
           .then(() => touchPushAlert(d.db, alertId, d.now()))
           .catch((e) => console.error("apns: emergency push failed:", (e as Error).message));
       } else {
-        void pushToAllDevices(d, cfg!, { title, message, category, sessionId, terminal, thread, target, targetId })
+        void pushToAllDevices(d, cfg!, { title, message, category, sessionId, terminal, thread, target, targetId, ...(opts?.quiet ? { quiet: true } : {}) })
           .catch((e) => console.error("apns: push failed:", (e as Error).message));
       }
       return true;

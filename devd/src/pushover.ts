@@ -10,7 +10,7 @@ import { httpError, sendWithRetry } from "./sendRetry";
 // ignores them — its target is provided by the `url` to the dashboard page (pushOptsFor in notify.ts).
 export interface PushOpts {
   priority?: number; retry?: number; expire?: number; sound?: string; url?: string; url_title?: string;
-  target?: NotifyTargetKind; targetId?: string; blocked?: boolean;
+  target?: NotifyTargetKind; targetId?: string; blocked?: boolean; quiet?: boolean;
 }
 export interface Pushover { readonly enabled: boolean; send(title: string, message: string, opts?: PushOpts): boolean }
 
