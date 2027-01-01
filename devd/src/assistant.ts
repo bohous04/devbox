@@ -8,6 +8,7 @@
 //    behind Face ID lets it out. Back comes one word of state, never what the other agent wrote.
 // Texts are never logged and never go into a notification. A text that was refused or expired is deleted.
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { Database } from "bun:sqlite";
 import type { Context, Hono } from "hono";
 import type { NotifyFn } from "./agentEvents";
@@ -92,7 +93,9 @@ export function privateHints(s: string): string[] {
 // Scripts for the containers. Every text comes on stdin; nothing from outside is ever part of a command.
 const FROM_PHONE = "[Z telefonu]", FROM_ASSISTANT = "[Předáno od asistenta, text schválil majitel]";
 const pickByTitle = `id=$(orca-ide agent list --json </dev/null | jq -r --arg t "$1" '[.result.agents[]|select(.kind=="chat" and .title==$t)]|sort_by(.updatedAt)|last|.orcaSessionId // empty'); [ -n "$id" ] || exit 44; `;
-const pickDispatcher = `id=$(orca-ide agent list --json </dev/null | jq -r '[.result.agents[]|select(.kind=="chat" and (.worktreeId|endswith("::/home/dev/dispatcher")))]|sort_by(.updatedAt)|last|.orcaSessionId // empty'); [ -n "$id" ] || exit 44; `;
+// The same file the night shift and the area's own scripts use. It gets no stdin: that is the text to send.
+const FIND_DISPATCHER = readFileSync(new URL("../../infra/orca/orca-dispatcher", import.meta.url), "utf8");
+const pickDispatcher = `id=$(bash -c "$1" </dev/null) || exit $?; `;
 const SEND = `text=$(cat); orca-ide agent send "$id" "$text" --json </dev/null`;
 const SCRIPTS = {
   say: `${pickByTitle}${SEND}`,
@@ -119,6 +122,7 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     // The output may hold private text, so an error carries only a code.
     if (r.code === 44) throw new Error("the chat is not open in Orca");
     if (r.code === 45) throw new Error("a watch with this id already exists");
+    if (r.code === 46) throw new Error("it is not clear which chat is the dispatcher, nothing was sent");
     if (r.timedOut) throw new Unsure("Orca did not answer in time", true);
     if (r.code !== 0) throw new Unsure(`the command in the container failed (code ${r.code})`);
     return r.stdout;
@@ -206,7 +210,7 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     if (caller === null || !h || h.session_id !== orcaSession(caller)) return c.json({ error: "unknown hand-over" }, 404);
     let agent = "unknown";
     if (h.status === "delivered" && h.kind === "task") {
-      const word = await inside(h.target, SCRIPTS.state, []).then((s) => s.trim(), () => "");
+      const word = await inside(h.target, SCRIPTS.state, [FIND_DISPATCHER]).then((s) => s.trim(), () => "");
       agent = { working: "working", blocked: "waits for the owner", waiting: "waits for the owner", done: "idle" }[word] ?? "unknown";
     }
     return c.json({ id: h.id, status: h.status, agent });
@@ -234,7 +238,7 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     const end = (status: Handoff["status"], error: string | null) => d.db.query("UPDATE handoffs SET status=?, error=? WHERE id=?").run(status, error, h.id);
     try {
       if (h.kind === "watch") await inside(h.target, SCRIPTS.watch, [], h.text);
-      else sent(await inside(h.target, SCRIPTS.hand, [], `${FROM_ASSISTANT}\n${h.title}\n\n${h.text}`));
+      else sent(await inside(h.target, SCRIPTS.hand, [FIND_DISPATCHER], `${FROM_ASSISTANT}\n${h.title}\n\n${h.text}`));
       end("delivered", null);
     } catch (e) {
       // A watch is written at the very end, so any refusal but a timeout means that nothing happened.

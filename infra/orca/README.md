@@ -15,8 +15,8 @@ Agents reach the internet but neither the host nor private networks (`isolate()`
 
 ## Dispatcher and workers
 
-`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. A
-chat there (or a bot the owner creates for that project in the app) splits the owner's messages into tasks and
+`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. The
+chat there, or a bot (see below), splits the owner's messages into tasks and
 starts an agent for each. It keeps running tasks, open questions and decisions in `state.md` there. Claude
 gets that file at the start of a chat and after each summary of a long one, which `dispatcher-settings.json`
 makes happen at 150,000 tokens, so a chat can go on for good and a new one knows the same. The agents run in
@@ -58,6 +58,31 @@ Run `orca-project dispatcher NAME` after changing the first two and `orca-projec
 and each awake worker after changing the others; to take access away, revoke the token on its server. Without
 `NAME.repos` any repository is allowed. For big repositories give the project a bigger home, `orca-project create NAME 150`;
 its workers get the same. The list limits workers, not the GitHub login: that one opens whatever the account can.
+
+### A bot as the dispatcher
+
+Who the dispatcher is, only `orca-dispatcher` decides. devd, the night shift and scripts in the area (`~/dispatcher/orca-dispatcher`)
+use this one file. With a bot's id in `~/dispatcher/bot` it is that bot's main chat, once a new one was started after the change; without the file it is the only
+open chat in the project `dispatcher`. Two open chats there, an unknown bot or an Orca that does not answer are an error, and
+nothing is sent.
+
+Orca gives every bot a folder of its own, `~/.orca/bots/…`. A project chosen in the bot's settings adds only skills, secrets and MCP servers,
+it does not move the bot's chats there. `orca-project dispatcher NAME BOT` therefore puts the same rules and the same hook into the bot's folder.
+The notebook stays in `~/dispatcher`. A bot can be created only by the owner, in the app.
+
+The change, at a time when the old chat is idle and no night shift runs. The running devd and `/usr/local/lib/orca-project` must already
+have `orca-dispatcher`, and so must any other program that sends messages to dispatchers; an older one keeps writing to the old chat.
+
+1. The owner creates the bot: agent Claude, full access, in its settings under Tools the host's MCP servers on. No project, no automations.
+2. The old chat writes everything that runs or waits into `state.md`. Note the run from `orca-ide orchestration run-list`.
+3. `orca-project dispatcher NAME BOT`. Messages are refused from now on, none goes to a chat without the rules.
+4. The owner starts a new chat with the bot, which makes it the dispatcher, and writes: "Take the work over:
+   `orca-ide orchestration run-use --id RUN`, then compare `worker-list` with `state.md` and tell me what runs." Workers keep running,
+   and from `run-use` on their reports go to the bot.
+5. The owner closes the old chat. Until the bot holds the run, the old chat still gets the workers' reports.
+
+Back: `orca-project dispatcher NAME chat`, pause the bot, open a chat in the project `dispatcher`, and take the run over there the same way.
+The bot gets its old `SOUL.md` back; the notebook does not move.
 
 ### Night shift
 

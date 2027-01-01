@@ -1,5 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createApp } from "../src/api";
 import { handoffDigest, parseAssistant, privateHints, unclear } from "../src/assistant";
 import { forgetOtherProjects, type OrcaProject } from "../src/orcaGate";
@@ -192,6 +195,20 @@ test("nothing invisible or misleading passes: Unicode's ignorable characters, od
   expect((await h.propose({ text: "Žluťoučký kůň:\n  - odsazený řádek, 5 000 Kč\n\nkonec" })).status).toBe(200);
 });
 
+test("the command that hands work over finds a dispatcher that is a bot, and sends nothing when it is not clear", async () => {
+  const h = await harness(), { id } = await (await h.propose()).json() as { id: number };
+  const [row] = await (await h.by("chat", "GET", "/api/assistant/handoffs")).json() as { digest: string }[];
+  await h.by("confirm", "POST", `/api/assistant/handoffs/${id}/approve`, { digest: row!.digest });
+  const { cmd, stdin } = h.calls.at(-1)!, dir = mkdtempSync(join(tmpdir(), "handoff-")); cleanup.push(() => rmSync(dir, { recursive: true }));
+  const bot = "aaaaaaaa-0000-4000-8000-000000000001", main = "cccccccc-0000-4000-8000-000000000002";
+  mkdirSync(join(dir, "dispatcher")); writeFileSync(join(dir, "dispatcher/bot"), `${bot} none\n`);
+  writeFileSync(join(dir, "orca-ide"), `#!/bin/bash\ncase "$1 $2" in "bot list") echo '{"result":{"bots":[{"id":"${bot}","paused":false}]}}' ;; "bot chats") echo '{"result":{"chats":[{"id":"${main}","home":true,"homeOf":"owner","closed":false}]}}' ;; "agent send") printf '%s|%s' "$3" "$4" ;; esac`, { mode: 0o755 });
+  const run = () => Bun.spawnSync(cmd.slice(cmd.indexOf("bash")), { stdin: Buffer.from(stdin!), env: { ...process.env, HOME: dir, PATH: `${dir}:${process.env.PATH}` } });
+  expect(run().stdout.toString()).toBe(`${main}|[Předáno od asistenta, text schválil majitel]\nOprav hlavičku\n\nNa mobilu překrývá menu.`);
+  writeFileSync(join(dir, "dispatcher/bot"), "nobody\n");
+  const unclear = run(); expect([unclear.exitCode, unclear.stdout.toString()]).toEqual([46, ""]);
+});
+
 test("a hand-over that may have arrived is unknown, is not repeated silently, and the owner sees it", async () => {
   const h = await harness();
   const list = async () => await (await h.by("chat", "GET", "/api/assistant/handoffs")).json() as { id: number; status: string; repeats: boolean; digest: string; error: string | null }[];
@@ -204,6 +221,9 @@ test("a hand-over that may have arrived is unknown, is not repeated silently, an
   expect(await send({ title: "odmítnuto" })).toMatchObject({ http: 502, status: "failed" });
   h.setAnswer(() => ({ code: 44, stdout: "" }));
   expect(await send({ title: "chat není" })).toMatchObject({ status: "failed" });
+  h.setAnswer(() => ({ code: 46, stdout: "" }));
+  expect(await send({ title: "není jasné komu" })).toMatchObject({ status: "failed" });
+  expect((await list())[0]!.error).toContain("not clear which chat is the dispatcher");
   h.setAnswer(() => ({ code: 1, stdout: "" }));
   expect(await send({ kind: "watch", text: '{"id":"x"}' })).toMatchObject({ status: "failed" });
   h.setAnswer(() => ({ code: 137, stdout: "", timedOut: true }));

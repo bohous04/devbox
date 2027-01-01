@@ -7,7 +7,7 @@
           {
             "type": "command",
             "timeout": 10,
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" && for f in state.md queue.md; do echo \"# $f\"; head -c 4500 $f; echo; [ $(wc -c < $f) -le 4500 ] || echo \"(cut off here: read the rest of $f before you act)\"; done"
+            "command": "cd ~/dispatcher && for f in state.md queue.md; do echo \"# $f\"; head -c 4500 $f; echo; [ $(wc -c < $f) -le 4500 ] || echo \"(cut off here: read the rest of $f before you act)\"; done"
           }
         ]
       }

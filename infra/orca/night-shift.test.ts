@@ -10,13 +10,13 @@ const roomy = (now: number): Limits => ({ at: now, week: [{ pct: 10, resetsAt: n
 
 function night(ideas: Record<string, string> = { "a.md": "Hledání na webu\nowner's words" }) {
   const files = { ...ideas };
-  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, ssh: false, others: [] as string[], online: true, leaky: false, take: (() => "a".repeat(40)) as () => string, send: (async () => "https://github.com/o/web/pull/1") as () => Promise<string>, hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
+  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, unclear: false, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, ssh: false, others: [] as string[], online: true, leaky: false, take: (() => "a".repeat(40)) as () => string, send: (async () => "https://github.com/o/web/pull/1") as () => Promise<string>, hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
   const log: string[] = [], told: string[] = [], halted: string[] = [], reports: { key: string; title: string; text: string }[] = [], marks: (number | null)[] = [];
   let state: string | undefined;
   const w: World = {
     now: () => s.now, enabled: () => s.enabled, log: () => {}, load: () => (state ? stateOf(state) : undefined), save: (_a, x) => { state = JSON.stringify(x); },
     taken: () => s.taken, ideas: () => Object.keys(files).filter((f) => FILE.test(f)).sort(), read: (_a, f) => { if (s.areaDown) throw new Error("down"); return files[f]; }, write: (_a, f, t) => { files[f] = t; },
-    move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, workers: () => s.awake, ssh: async () => s.ssh, reach: async () => ({ others: s.others, apps: [] }),
+    move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, dispatcher: () => { if (s.unclear) throw new NotSent("two chats", "it is not clear who the dispatcher is"); return "chat"; }, workers: () => s.awake, ssh: async () => s.ssh, reach: async () => ({ others: s.others, apps: [] }),
     offline: () => { log.push("off"); if (s.leaky) throw new Error("reachable"); s.online = false; }, online: () => { log.push("on"); s.online = true; }, allowed: (_a, repo) => repo.startsWith("o/"),
     feed: (_a, repo) => { log.push(`feed ${repo}`); }, take: (_a, _r, branch) => { log.push(`take ${branch}`); return s.take(); }, send: async (_a, f) => { log.push(`send ${f.branch} ${s.online ? "online" : "offline"}`); return s.send(); },
     limits: () => (s.limits === null ? undefined : s.limits ?? roomy(s.now)),
@@ -57,7 +57,7 @@ test("nothing starts after 1:15, between 2:00 and 5:00, or after 6:15", async ()
 });
 
 test("it waits while somebody works, the server is taken, or the limits have no room", async () => {
-  const chat = (updatedAt: number): Agent & { where: string } => ({ where: "apps", kind: "chat", state: "idle", worktreeId: "x::/home/dev/dispatcher", updatedAt });
+  const chat = (updatedAt: number): Agent & { where: string } => ({ where: "apps", kind: "chat", state: "idle", orcaSessionId: "chat", worktreeId: "folder:b0", updatedAt });
   for (const [name, set] of Object.entries({
     works: (h) => { h.s.agents = [{ where: "apps-w1", state: "working" }]; }, wrote: (h) => { h.s.agents = [chat(at(10, "21:50"))]; }, taken: (h) => { h.s.taken = "taken until 05:00"; },
     unknown: (h) => { h.s.limits = null; }, old: (h) => { h.s.limits = { ...roomy(h.s.now), at: h.s.now - 21 * MIN }; },
@@ -66,6 +66,12 @@ test("it waits while somebody works, the server is taken, or the limits have no 
     expect([name, h.told, h.marks, !!h.state().why]).toEqual([name, [], [], true]);
   }
   const h = night(); h.s.agents = [chat(at(10, "21:20"))]; await h.to(10, "22:00"); expect(h.told.length).toBe(1);
+});
+
+test("nothing starts and nothing is cut off while it is not clear who the dispatcher is", async () => {
+  const h = night(); h.s.unclear = true; await h.to(10, "22:00");
+  expect([h.told, h.marks, h.log, h.files["a.md"] !== undefined, h.state().why]).toEqual([[], [], [], true, "it is not clear who the dispatcher is"]);
+  h.s.unclear = false; await h.to(10, "22:05"); expect(h.told.length).toBe(1);
 });
 
 test("the week may not run out early and the morning keeps its five hours", () => {
@@ -93,6 +99,14 @@ test("before 2:00 the workers stop, at 5:00 the task goes on, at 7:00 it ends", 
   h.s.taken = "taken until 06:00"; await h.to(11, "05:00"); expect(h.told.length).toBe(n);
   h.s.taken = undefined; await h.to(11, "05:05"); expect(h.told.at(-1)).toContain("Continue");
   await h.to(11, "07:00"); expect(h.reports[0]!.text).toContain("Nedokončeno: Hledání na webu"); expect(h.files[`done/${h.id(1, "a.md")}`]).toStartWith("unfinished");
+});
+
+test("a message that certainly did not go out is sent at the next tick, with a path that holds in any folder", async () => {
+  const h = night(); await h.to(11, "01:10"); h.s.awake = ["apps-w1"];
+  h.s.chat = false; await expect(h.to(11, "01:45")).rejects.toThrow(); const n = h.told.length;
+  h.s.chat = true; await h.to(11, "01:50"); expect(h.told.length).toBe(n + 1); expect(h.told.at(-1)).toContain(`write ~/dispatcher/night/done/${h.id(1, "a.md")}`);
+  await h.to(11, "01:55"); h.s.chat = false; await expect(h.to(11, "05:00")).rejects.toThrow(); expect(h.state().running!.paused).toBe(true);
+  h.s.chat = true; await h.to(11, "05:05"); expect(h.told.at(-1)).toContain(`Continue the task in ~/dispatcher/night/running/`);
 });
 
 test("a task that hangs ends after an hour and a half", async () => {
@@ -233,7 +247,8 @@ test("a start whose delivery is unknown is never sent twice", async () => {
 });
 
 test("a bot of the area is not the owner at work", async () => {
-  const h = night(); h.s.agents = [{ where: "apps", state: "working", worktreeId: "x::/home/dev/.orca/bots/uptime" }]; await h.to(10, "22:00"); expect(h.told.length).toBe(1);
+  const h = night(); h.s.agents = [{ where: "apps", state: "working", orcaSessionId: "uptime", worktreeId: "folder:b1" }]; await h.to(10, "22:00"); expect(h.told.length).toBe(1);
+  const d = night(); d.s.agents = [{ where: "apps", state: "working", orcaSessionId: "chat", worktreeId: "folder:b0" }]; await d.to(10, "22:00"); expect(d.told).toEqual([]);
 });
 
 const IDEA = { "a.md": "Hledání\nrepo: https://github.com/o/web\nslova majitele" }, BRANCH = "night/2027-01-11-1-a";
