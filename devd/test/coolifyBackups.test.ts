@@ -141,9 +141,9 @@ test("a partial failure is a failure, named per database, and the same request f
   const r = await h.ask(daily(4)), done = await h.approve(r.json.id);
   expect(done.json.status).toBe("failed");
   expect(JSON.parse(done.json.error_details).code).toBe("coolify_partial");
-  expect(done.json.error.split("\n")).toEqual(["Hotovo jen u 2 z 4 databází.",
+  expect(done.json.error.split("\n")).toEqual(["Hotovo jen u 2 databází, celkem jich mělo být 4.",
     '"shop-2": zatím to tam není, ale jestli se změna ještě neprovede, není jisté. Coolify acme responded with 500.', '"shop-3": nepovedlo se, záloha nastavená není. Coolify acme refused these fields: frequency.',
-    '"shop-1": záloha je nastavená.', '"shop-4": záloha je nastavená.', "Zbytek dokončí stejná žádost, hotové databáze přeskočí."]);
+    '"shop-1": záloha je nastavená.', '"shop-4": záloha je nastavená.', "Než o to někdo požádá znovu, musí si stav záloh přečíst v Coolify, jinak by mohly vzniknout dvakrát."]);
   expect(done.text + h.stored()).not.toContain(S);
   delete h.coolify.broken.db2; delete h.coolify.broken.db3;
   const before = h.coolify.changes().length, again = await h.ask(daily(4));
@@ -160,9 +160,9 @@ test("a lost answer is checked in Coolify, and when that fails it is called unkn
   const h = harness(3);
   h.coolify.broken.db1 = "lost"; h.coolify.broken.db2 = "down";
   const done = await h.approve((await h.ask(daily(3))).json.id);
-  expect(done.json.error.split("\n")).toEqual(["Hotovo jen u 1 z 3 databází.",
+  expect(done.json.error.split("\n")).toEqual(["Hotovo jen u 1 databáze, celkem jich mělo být 3.",
     '"shop-2": není jisté, jestli se změna provedla, a ověřit to nejde. Coolify acme: the connection failed or timed out.', '"shop-3": nezkoušelo se, Coolify přestalo odpovídat.',
-    '"shop-1": záloha je nastavená.', "Zbytek dokončí stejná žádost, hotové databáze přeskočí."]);
+    '"shop-1": záloha je nastavená.', "Než o to někdo požádá znovu, musí si stav záloh přečíst v Coolify, jinak by mohly vzniknout dvakrát."]);
   expect(h.coolify.backups.db1).toHaveLength(1);
   const said = harness(1);
   said.coolify.broken.db1 = "ignored"; // says yes and does nothing
@@ -210,7 +210,7 @@ test("changing: old and new are shown, a tighter limit is irreversible, and noth
   expect(JSON.parse(r.json.params)).toMatchObject({ app: "Změna záloh 2 databází", irreversible: "1" });
   expect(h.shown(r.json)).toEqual(["Změní nastavení záloh u 2 databází.",
     '"shop-1": čas každý den ve 2:15 (teď každý den ve 2:05); nechá 3 poslední kopie (teď nechá 7 posledních kopií), starší při příští záloze smaže. Ukládá na server.',
-    '"shop-2": zapnout. Ukládá na server a do úložiště S3, které má nastavené.', 'Časy platí v časovém pásmu "Europe/Prague" (server "web-1").']);
+    '"shop-2": zapnout, bude zálohovat každý den ve 2:05, na serveru nechá 7 posledních kopií, v S3 žádné kopie nemaže. Ukládá na server a do úložiště S3, které má nastavené.', 'Časy platí v časovém pásmu "Europe/Prague" (server "web-1").']);
   expect((await h.approve(r.json.id)).json.status).toBe("executed");
   expect(h.coolify.changes()).toEqual([{ method: "PATCH", path: "/databases/db1/backups/bak1", body: { frequency: "15 2 * * *", database_backup_retention_amount_locally: 3 } }, { method: "PATCH", path: "/databases/db2/backups/b2", body: { enabled: true } }]);
   const off = await h.ask({ change: "update", databases: [{ uuid: "db1" }], fields: { enabled: false } });
@@ -227,9 +227,9 @@ test("one backup now: says that it only started", async () => {
   h.coolify.backups.db1 = [schedule({ databases_to_backup: "shop1" })];
   const r = await h.ask({ change: "run", databases: [{ uuid: "db1" }] });
   expect(r.json.op).toBe("coolify-start");
-  expect(h.shown(r.json)).toEqual(["Spustí jednu zálohu hned teď u 1 databáze. Pravidelné časy se nemění.", '"shop-1": zálohuje databázi "shop1", nechá 7 posledních kopií. Ukládá na server.']);
+  expect(h.shown(r.json)).toEqual(["Spustí jednu zálohu hned teď u 1 databáze. Pravidelné časy se nemění. Když se povede, Coolify smaže starší kopie nad uvedený limit.", '"shop-1": zálohuje databázi "shop1", nechá 7 posledních kopií. Ukládá na server.']);
   const done = await h.approve(r.json.id);
-  expect(done.json.result).toContain('"shop-1": záloha se spustila, jak dopadla, ukáže až čtení záloh.');
+  expect(done.json.result).toContain('"shop-1": Coolify zálohu zařadilo.');
   expect(h.coolify.changes()).toEqual([{ method: "PATCH", path: "/databases/db1/backups/bak1", body: { backup_now: true } }]);
   h.coolify.broken.db1 = "lost";
   const lost = await h.approve((await h.ask({ change: "run", databases: [{ uuid: "db1" }] })).json.id);
@@ -256,6 +256,29 @@ test("wrong requests are refused before the owner sees them", async () => {
   expect(h.notes).toEqual([]);
 });
 
+test("only refusals: the same request finishes the rest", async () => {
+  const h = harness(2);
+  h.coolify.broken.db2 = 403;
+  const done = await h.approve((await h.ask(daily(2))).json.id);
+  expect(done.json.error.split("\n").slice(1)).toEqual(['"shop-2": nepovedlo se, záloha nastavená není. Coolify acme responded with 403.', '"shop-1": záloha je nastavená.', "Zbytek dokončí stejná žádost, hotové databáze přeskočí."]);
+});
+
+test("a schedule of a part of MongoDB does not pass for the whole", async () => {
+  const h = harness(1), body = { change: "create", databases: [{ uuid: "db1" }], fields: { ...KEEP, frequency: "5 2 * * *" } };
+  h.coolify.dbs.db1!.database_type = "standalone-mongodb";
+  h.coolify.backups.db1 = [schedule({ databases_to_backup: "only_one" })];
+  expect((await h.ask(body)).json.code).toBe("coolify_backup_exists");
+  for (const whole of [null, "*"]) { h.coolify.backups.db1[0]!.databases_to_backup = whole; expect((await h.ask(body)).json.code).toBe("coolify_nothing_to_do"); }
+});
+
+test("copies only in S3: the limits of the server are not passed off as theirs", async () => {
+  const h = harness(1), line = async (change: object) => { const r = await h.ask({ databases: [{ uuid: "db1" }], ...change }); return [h.shown(r.json)[1], JSON.parse(r.json.params).irreversible]; };
+  h.coolify.backups.db1 = [schedule({ databases_to_backup: "a,b", save_s3: true, disable_local_backup: true, database_backup_retention_days_s3: 2 })];
+  expect(await line({ change: "run" })).toEqual(['"shop-1": zálohuje databáze "a,b", limity kopií platí pro každou zvlášť, v S3 smaže kopie starší než 2 dny. Ukládá jen do úložiště S3, které má nastavené.', undefined]);
+  expect(await line({ change: "update", fields: { database_backup_retention_amount_locally: 3 } })).toEqual(['"shop-1": jiný limit kopií na serveru, který se neprojeví, protože kopie jsou jen v S3. Ukládá jen do úložiště S3, které má nastavené.', undefined]);
+  expect((await line({ change: "update", fields: { timeout: 600, missing_backup_notification_days: 2 } }))[0]).toStartWith('"shop-1": smí trvat nejvýš 600 s (teď 3600); upozorní, když 2 dny žádná neproběhne (teď na chybějící neupozorní).');
+});
+
 test("other engines: what is backed up is said, and what Coolify would ignore is refused", async () => {
   const h = harness(3), fields = { ...KEEP, frequency: "0 2 * * *" };
   Object.assign(h.coolify.dbs.db1!, { database_type: "standalone-mongodb" });
@@ -273,8 +296,8 @@ test("other engines: what is backed up is said, and what Coolify would ignore is
 
 test("the time of a schedule in words", () => {
   for (const [cron, words] of [["5 2 * * *", "každý den ve 2:05"], ["0 0 * * *", "každý den v 0:00"], ["daily", "každý den v 0:00"], ["30 14 * * 1", "každé pondělí ve 14:30"], ["0 5 * * 7", "každou neděli v 5:00"], ["0 3 1 * *", "každý měsíc 1. den ve 3:00"],
-    ["hourly", "každou hodinu, vždy 0 minut po celé"], ["* * * * *", "každou minutu"], ["*/15 2 * * *", 'podle cronu "*/15 2 * * *"'], ["0 2 1 * 1", 'podle cronu "0 2 1 * 1"']] as const) expect(czechTime(cron)).toBe(words);
-  for (const bad of ["", "x", "0 24 * * *", "60 2 * * *", "0 2 * *", "0 2 * * * *", "0 2 0 * *", "0 2 * 13 *", "0 2 * * 8", "5-1 2 * * *", "*/0 2 * * *", "0 2 * * *; ls"]) expect([bad, checkCron(bad)]).toEqual([bad, undefined]);
+    ["hourly", "každou celou hodinu"], ["7 * * * *", "každou hodinu v 7. minutě"], ["constructor", 'podle cronu "constructor"'], ["* * * * *", "každou minutu"], ["*/15 2 * * *", 'podle cronu "*/15 2 * * *"'], ["0 2 1 * 1", 'podle cronu "0 2 1 * 1"']] as const) expect(czechTime(cron)).toBe(words);
+  for (const bad of ["", "x", "constructor", "toString", "0 24 * * *", "60 2 * * *", "0 2 * *", "0 2 * * * *", "0 2 0 * *", "0 2 * 13 *", "0 2 * * 8", "5-1 2 * * *", "*/0 2 * * *", "0 2 * * *; ls"]) expect([bad, checkCron(bad)]).toEqual([bad, undefined]);
   for (const good of ["0 2 * * *", "1,31 2-4 */2 * 1-5"]) expect(checkCron(good)).toBe(good);
   expect(checkCron("daily")).toBe("0 0 * * *");
   expect(sameSchedule({ frequency: "daily", enabled: true }, { frequency: "0 0 * * *" })).toBe(true);

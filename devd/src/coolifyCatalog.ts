@@ -264,7 +264,7 @@ export const EVERY_MINUTE = "* * * * *";
 const CRON_NAMES: Record<string, string> = {
   every_minute: EVERY_MINUTE, hourly: "0 * * * *", daily: "0 0 * * *", weekly: "0 0 * * 0", monthly: "0 0 1 * *", yearly: "0 0 1 1 *",
 };
-export const namedCron = (v: string): string => CRON_NAMES[v.replace(/^@/, "")] ?? v;
+export const namedCron = (v: string): string => { const name = v.replace(/^@/, ""); return Object.hasOwn(CRON_NAMES, name) ? CRON_NAMES[name]! : v; };
 const RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]] as const;
 
 /** The expression with five numeric fields, or undefined. Coolify checks it too, but only after the owner's approval. */
