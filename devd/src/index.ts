@@ -8,7 +8,7 @@ import { createDbOnboardingHost } from "./dbOnboardingHost";
 import { resolveDbAdminTarget } from "./dbAdminTarget";
 import { chmodSync, chownSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createVault } from "./vault";
-import { createVaultNotifier, startDelay } from "./vaultNotifier";
+import { createVaultNotifier } from "./vaultNotifier";
 import { createGitProxy } from "./gitProxy";
 import { createPlaceholderStore } from "./placeholders";
 import { createOperationExec, deploymentOf, prepareCoolifyDeployment } from "./operationExec";
@@ -246,8 +246,7 @@ const notify = (title: string, message: string, extra?: NotifyExtra) => {
 // notify() with target "vault" — the APNs channel does not depend on the vault. Episode details
 // in vaultNotifier.ts. Created BEFORE `vault`, so vault hooks never hit the TDZ (e.g. a future
 // automatic unlock at startup); `isLocked` reads `vault` lazily, only when called.
-const vaultNotifier = createVaultNotifier({ isLocked: () => vault?.isLocked() ?? false, notify,
-  startDelay: () => startDelay(env("DEVD_QUIET_FILE", "/var/lib/night/restart/quiet-until"), Date.now()) });
+const vaultNotifier = createVaultNotifier({ isLocked: () => vault?.isLocked() ?? false, notify });
 
 // The vault is opt-in via DEVD_VAULT. Without it, it stays undefined and devd runs as before.
 // `hydrate` is a function declaration (hoisted) — it is only called on unlock, when everything

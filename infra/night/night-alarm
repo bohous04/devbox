@@ -1,12 +1,13 @@
 #!/bin/bash
 # Wakes the owner, or leaves a line for the morning. What may wake is decided in one file, not by the caller:
-# REASONS has lines "wake|morning <TAB> REASON <TAB> title <TAB> text"; %s in the text is the detail (a job or a server).
+# REASONS has lines "wake|morning|now <TAB> REASON <TAB> title <TAB> text"; %s in the text is the detail (a job or a server).
 #   night-alarm raise REASON [DETAIL]    stores it first, then sends it
 #   night-alarm clear REASON [DETAIL]    the problem is gone, stop repeating
 #   night-alarm confirmed REASON [DETAIL]    exit 0 once the owner tapped "Acknowledge"
 #   night-alarm tick                     every 2 minutes: sends what did not go out and repeats until it is confirmed
 #   night-alarm morning                  sends the lines left for the morning as one message
 # A wake-up is a Pushover message with priority 2; it repeats every minute until "Acknowledge" is tapped in the app.
+# "now" is one ordinary message through devd at once; raise fails when it did not go out.
 # When Pushover does not take it, it goes once through devd's notifications too, and says so. Needs only curl, no jq.
 set -euo pipefail
 ETC=${NIGHT_ETC:-/etc/night}
@@ -35,11 +36,13 @@ reason() {   # sets LEVEL TITLE TEXT
   [ -n "$r" ] || r=$(printf 'morning\t%s\tNight\tUnknown reason %s: %%s' "$1" "$1")
   IFS=$'\t' read -r LEVEL _ TITLE TEXT <<< "$r"; TEXT=${TEXT//%s/$2}
 }
+devd() {   # TITLE TEXT
+  curl -fsS -m 15 -o /dev/null -H 'content-type: application/json' -d "$(printf '{"title":"%s","message":"%s"}' "${1//[\"\\]/}" "${2//[\"\\]/}")" "${DEVD_URL:?is not set}/api/notify"
+}
 told() {   # FILE; the second way, once per alarm
-  local n=$S/told/${1##*/} m; [ ! -e "$n" ] || return 0
+  local n=$S/told/${1##*/}; [ ! -e "$n" ] || return 0
   [ -n "${DEVD_URL:-}" ] || { echo "no second way is set (DEVD_URL)" >&2; return 0; }
-  m=$(printf '{"title":"%s","message":"%s (Pushover did not take this alarm.)"}' "${TITLE//[\"\\]/}" "${TEXT//[\"\\]/}")
-  if curl -fsS -m 15 -o /dev/null -H 'content-type: application/json' -d "$m" "$DEVD_URL/api/notify"; then touch "$n"; fi
+  if devd "$TITLE" "$TEXT (Pushover did not take this alarm.)"; then touch "$n"; fi
 }
 wake() {   # FILE; its lines: reason detail | receipt | time of the confirmation
   local r d out id; read -r r d < "$1" || true; reason "$r" "$d"
@@ -68,7 +71,8 @@ if [[ "$cmd" =~ ^(raise|clear|confirmed)$ ]]; then [[ "$why" =~ ^[a-z-]+$ && "$d
 f=$S/active/$why.$detail
 case "$cmd" in
   raise) reason "$why" "$detail"; logger -t night-alarm -- "$LEVEL $why $detail" 2>/dev/null || true
-    if [ "$LEVEL" != wake ]; then printf '%s\n' "$(date +%H:%M) $TITLE: $TEXT" >> "$S/morning"
+    if [ "$LEVEL" = now ]; then devd "$TITLE" "$TEXT"
+    elif [ "$LEVEL" != wake ]; then printf '%s\n' "$(date +%H:%M) $TITLE: $TEXT" >> "$S/morning"
     elif [ ! -e "$f" ]; then printf '%s %s\n' "$why" "$detail" > "$f"; wake "$f"; fi ;;   # the same alarm twice is one alarm
   clear) [ -e "$f" ] || exit 0; id=$(sed -n 2p "$f"); ack=$(sed -n 3p "$f")
     [ -z "$id" ] || [ -n "$ack" ] || [[ "$id" == sent-* ]] || api "receipts/$id/cancel.json" >/dev/null || die "the alarm could not be cancelled"

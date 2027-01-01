@@ -4,7 +4,9 @@
 
 1. the backups in the order of the plan, each followed by a check that it is good and from tonight;
 2. if all of them are good, the updates that were queued during the day, each followed by a check of the service;
-3. if no update failed, a restart of the servers that need one, see [Restarts](#restarts). Off until the plan has a line for it.
+3. if no update failed, a restart of the other servers that need one.
+
+Its own server restarts by day, see [Restarts](#restarts). Both are off until the plan has a line for them.
 
 When an update fails, it goes back where there is a way back, and the rest waits for the next night. Nothing starts that could not
 end by 6:00. An update that is not ready (somebody still works) is asked again every 5 minutes. Only a service that is still broken
@@ -31,7 +33,7 @@ night-window 90    # exit 0: free for at least 90 minutes; exit 1: taken, says u
 | `plan` | `backup\|update\|restart\|restart-here NAME MAX_MINUTES`, in the order they run |
 | `restart`, `restart-idle` | on every server that may restart: when it may, and a program that fails while something must not be cut off |
 | `jobs.d/NAME` | a program, see below |
-| `reasons` | `wake\|morning`, reason, title, text, separated by tabs; the only place that decides what may wake somebody |
+| `reasons` | `wake\|morning\|now`, reason, title, text, separated by tabs; the only place that decides what may wake somebody |
 | `watch` | what `night-watch` looks at every 2 minutes, see its header |
 | `signals` | folders for `night-window` |
 | `env` | `DEVD_URL=…` and, when the keys are elsewhere, `NIGHT_KEYS=…` |
@@ -49,8 +51,8 @@ An update that ended halfway (a crash, a reboot) wakes the owner once and the ne
 An installed kernel works only after a restart. Each server has its own line in the plan, and without the line it never restarts:
 
 ```
-restart server-web 15        # another server; the conductor waits for it
-restart-here server-home 20  # the server of the conductor, always the very last
+restart server-web 15        # another server, at night; the conductor waits for it
+restart-here server-home 20  # the server of the conductor, by day
 ```
 
 The jobs are `night-restart`, which is also installed on the other server, behind its forced command:
@@ -60,26 +62,43 @@ ON='ssh -n … web restart' exec /usr/local/sbin/night-restart "$@"   # jobs.d/s
 exec /usr/local/sbin/night-restart "$@"                             # jobs.d/server-home
 ```
 
-Each server sets `AFTER=05:00 UNTIL=05:45 DAYS=28` in `/etc/night/restart`: the hours, and how long it has to run before the next
-restart. `night-conductor queue NAME` allows one before those days are over, `cancel` takes that back. `restart-idle` exits with 0 only
-when nothing runs that a restart would hurt (a backup, a deployment, a working agent). Without these two files nothing restarts. It is
-asked every 5 minutes; also while packages are being installed or the newest kernel is not complete it does not restart.
+Each server sets `AFTER=02:00 UNTIL=05:30 DAYS=7` in `/etc/night/restart`: the hours it may restart in, and how long it has to run before
+the next restart. `night-conductor queue NAME` allows one before those days are over, `cancel` takes that back. `restart-idle` exits with
+0 only when nothing runs that a restart would hurt (a backup, a deployment). Without these two files nothing restarts. It is asked every
+5 minutes; also while packages are being installed or the newest kernel is not complete it does not restart.
+
+### This server, by day
+
+A restart locks devd's vault and only the owner can open it, so this one comes when the owner is awake. `night-restart-here.timer` is
+the only place with the time: it starts `night-conductor here` at 11:45. When a restart is needed and every backup of the plan is good and
+from this day, the owner gets the message `restart-soon`, and 15 minutes later it restarts. When devd does not take
+the message (whether the phone got it, nobody knows), or an update is half done or broken and not `resolved`, it does not. While something runs, it waits until 13:00 at most, then it tries the next day.
+
+`night-conductor skip NAME` leaves out the next restart, also after the message; the next day it asks again. `cancel NAME` takes that back.
+
+devd tells the owner about the locked vault right after the start and once more after an hour. For a day `devd-watch` does not report the
+lock as an outage (`/var/lib/night/restart/quiet-until`); a devd that does not answer is still reported.
+
+Working agents do not hold it up: Orca writes down the interrupted chats and continues them after the start (its setting "resume work on
+restart"). A chat that waits for an answer keeps waiting, and commands that ran in the background are gone.
+
+### What is checked
 
 Before a restart `night-restart` writes down the containers, enabled units, Incus instances and websites that work, and afterwards all of
 them have to work again. What is missing is in `/var/lib/night/restart/missing`. Containers without a restart policy are checked only
-through their unit. MAX_MINUTES is the time for the restart and again for the check; give another server at least 12.
+through their unit. MAX_MINUTES is the time for the restart and again for the check; give another server at least 12. For this server it is both together.
 
 | What happened | Reason |
 | --- | --- |
+| this server restarts in 15 minutes | `restart-soon`, now |
 | another server is back | `restart-done`, morning |
-| no quiet moment, it refused, or it could not be asked | `restart-waiting`, morning |
+| it was needed and did not come to it | `restart-waiting`, morning |
 | something other than a website is missing, or anything on this server | `restart-incomplete`, morning |
 | another server or its websites did not come back | `update-broken`, wakes |
 | this server is back with everything | only the journal and devd's message about the vault |
 
-The first three have to be in `reasons`. The night ends with the restart of its own server; `night-conductor stuck`, which `night-watch`
-runs every 2 minutes, finishes the check after the start. A restart locks devd's vault. devd tells the owner at 7:30, once, and until then
-`devd-watch` does not report the lock as an outage; both read `/var/lib/night/restart/quiet-until`.
+The first four have to be in `reasons`. `now` is one ordinary message through devd. `night-conductor stuck`, which `night-watch` runs
+every 2 minutes, finishes the check after this server's start.
 
 To switch a restart off, delete its line in the plan. `shutdown -c` stops one in its last minute; for another server the conductor then
 still waits for the new start and raises `update-broken` after MAX_MINUTES, so stop `night-conductor.service` first.
@@ -111,6 +130,7 @@ files above, and only then:
 ```bash
 systemctl enable --now night-conductor.timer night-watch.timer night-morning.timer night-rehearsal.timer
 systemctl disable --now devbox-backup.timer
+systemctl enable --now night-restart-here.timer   # only with a line restart-here
 ```
 
 The new schedule comes first, so that there is no moment without a backup. Back: `touch

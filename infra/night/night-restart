@@ -69,7 +69,7 @@ case "${1:-}" in
   run) [ ! -e "$R/systemd/shutdown/scheduled" ] || { echo "it already restarts"; exit 0; }
     ready "${2:-}"; mkdir -p "$D"; rm -f "$D"/missing
     good > "$D/good"; { grep -v '^kernel ' "$D/good"; echo "kernel $(kernel)"; } | sort > "$D/before"; boot > "$D/boot"
-    date -d 'today 07:30' +%s > "$D/quiet-until"   # devd stays quiet about its locked vault until then
+    echo $(($(date +%s) + 86400)) > "$D/quiet-until"   # until then devd-watch takes devd's locked vault for expected
     shutdown -r +1 ;;
   health) [ "$(boot)" != "$(cat "$D/boot")" ] || { echo "it did not restart"; exit 1; }
     good > "$D/good" || { echo "what runs cannot be read"; exit 1; }

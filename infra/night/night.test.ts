@@ -32,7 +32,7 @@ beforeEach(() => {
   mkdirSync(at("etc", "jobs.d"), { recursive: true }); mkdirSync(at("area")); mkdirSync(at("bin")); mkdirSync(at("steps"));
   writeFileSync(at("keys"), "PUSHOVER_TOKEN=t0ken\nPUSHOVER_USER=us3r\n");
   writeFileSync(at("etc", "signals"), `${at("area")}\n${at("nowhere*")}\n`);
-  writeFileSync(at("etc", "reasons"), "wake\tupdate-broken\tServer\t%s is down.\nwake\ttest-alarm\tTest\tTest.\nmorning\tupdate-failed\tNight\t%s went back.\nmorning\tbackup-failed\tNight\t%s\nwake\tnight-crashed\tNight\t%s\nwake\tserver-dead\tServer\t%s\n");
+  writeFileSync(at("etc", "reasons"), "wake\tupdate-broken\tServer\t%s is down.\nwake\ttest-alarm\tTest\tTest.\nmorning\tupdate-failed\tNight\t%s went back.\nmorning\tbackup-failed\tNight\t%s\nwake\tnight-crashed\tNight\t%s\nwake\tserver-dead\tServer\t%s\nnow\trestart-soon\tServer\t%s restarts.\n");
   program(at("alarm"), `echo "$*" >> ${at("alarms")}`);
   const base = `http://127.0.0.1:${server.port}`;
   env = { ...process.env as any, PATH: `${at("bin")}:${process.env.PATH}`, NIGHT_ETC: at("etc"), NIGHT_STATE: at("state"), NIGHT_ALARM: at("alarm"), NIGHT_KEYS: at("keys"), PUSHOVER_API: base,
@@ -121,7 +121,7 @@ linux("night-conductor", () => {
     jobs(PLAN); env.NIGHT_END = "1 minute ago";
     expect((await sh("night-conductor", "run")).out).toContain("nothing starts");
     env.NIGHT_END = "2 hours"; mkdirSync(at("state"), { recursive: true });
-    const holder = Bun.spawn(["flock", at("state", "lock"), "sleep", "3"]); await Bun.sleep(300);
+    const holder = Bun.spawn(["flock", "-o", at("state", "lock"), "sleep", "3"]); await Bun.sleep(300);
     expect((await sh("night-conductor", "run")).out).toContain("already running"); holder.kill(); await holder.exited; await Bun.sleep(3000);
     writeFileSync(at("etc", "plan"), "backup files 1\nupdate ../x 1\n");
     expect((await sh("night-conductor", "run")).out).toContain("bad line");
@@ -170,71 +170,128 @@ linux("night-conductor", () => {
 linux("night-conductor and restarts", () => {
   const PLAN = "backup files 1\nupdate web 1\nrestart other 1\nrestart-here this 1\n", ID = "proc/sys/kernel/random/boot_id";
   const booted = (id: string) => { mkdirSync(at("proc/sys/kernel/random"), { recursive: true }); writeFileSync(at(ID), `${id}\n`); env.NIGHT_PROC = at("proc"); };
-  const age = (name: string, minutes: number) => utimesSync(at("state", "restarting", name), Date.now() / 1000 - minutes * 60, Date.now() / 1000 - minutes * 60);
-  beforeEach(() => booted("one"));
-  test("after the backups and updates, the other server first, and this one ends the night", async () => {
+  const age = (path: string, minutes: number) => utimesSync(at("state", path), Date.now() / 1000 - minutes * 60, Date.now() / 1000 - minutes * 60);
+  const state = (d: string) => readdirSync(at("state", d));
+  /** The night before, with a good backup. */
+  const night = async () => { await sh("night-conductor", "status"); writeFileSync(at("state", "good", "files"), ""); };
+  const here = () => sh("night-conductor", "here");
+  beforeEach(() => { booted("one"); env.NIGHT_NOTICE = "0"; env.NIGHT_HERE = "3"; });
+  test("at night only the other server restarts, after the backups and updates", async () => {
     jobs(PLAN); await sh("night-conductor", "queue", "web");
     expect((await sh("night-conductor", "run")).code).toBe(0);
-    expect(calls()).toEqual(["files run", "files health", "web ready", "web run", "web health", "other ready", "other run", "other health", "this ready", "this run"]);
-    expect(read("alarms")).toBe("raise restart-done other\n"); expect(read("state", "restarting", "this")).toBe("one 1\n");
-    expect(read("area", "night-window")).toMatch(/^taken /);   // nothing may start in the last minute
-    expect(readdirSync(at("state", "current"))).toEqual([]);
+    expect(calls()).toEqual(["files run", "files health", "web ready", "web run", "web health", "other ready", "other run", "other health"]);
+    expect(read("alarms")).toBe("raise restart-done other\n"); expect(state("current")).toEqual([]);
   });
   test("nothing restarts after a bad backup or a failed update", async () => {
     jobs(PLAN, { files: "health) exit 1 ;;" }); await sh("night-conductor", "run"); expect(read("calls")).not.toContain("ready");
     rmSync(at("calls")); jobs(PLAN, { web: "run) exit 1 ;;" }); await sh("night-conductor", "queue", "web"); await sh("night-conductor", "run");
-    expect(read("calls")).toContain("web run"); expect(read("calls")).not.toMatch(/other|this/);
+    expect(read("calls")).toContain("web run"); expect(read("calls")).not.toContain("other");
   });
   test("a server that needs no restart is left alone, without a word", async () => {
-    jobs(PLAN, { other: "ready) exit 64 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
-    expect(read("calls")).not.toMatch(/(other|this) run/); expect(read("alarms")).toBe(""); expect(readdirSync(at("state", "restarting"))).toEqual([]);
+    jobs(PLAN, { other: "ready) exit 64 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run"); await here();
+    expect(read("calls")).not.toMatch(/(other|this) run/); expect(read("alarms")).toBe(""); expect(state("restarting")).toEqual([]);
   });
   test("it is asked again while something runs, and told in the morning when it did not come to it", async () => {
-    jobs(PLAN, { other: "ready) [ $n -gt 2 ] || exit 75 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
+    jobs(PLAN, { other: "ready) [ $n -gt 2 ] || exit 75 ;;" }); await sh("night-conductor", "run");
     expect(calls().filter((c) => c === "other ready").length).toBe(3); expect(calls()).toContain("other run");
-    rmSync(at("calls")); rmSync(at("alarms")); jobs("restart other 99\nrestart-here this 1\n", { other: "ready) exit 75 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
-    expect(read("alarms")).toBe("raise restart-waiting other\n"); expect(calls()).toEqual(["other ready", "this ready"]);
+    rmSync(at("calls")); rmSync(at("alarms")); jobs("restart other 99\n", { other: "ready) exit 75 ;;" }); await sh("night-conductor", "run");
+    expect(read("alarms")).toBe("raise restart-waiting other\n"); expect(calls()).toEqual(["other ready"]);
   }, 20_000);
-  test("a server whose websites do not come back wakes, a smaller thing waits for the morning, both keep this one running", async () => {
+  test("a server whose websites do not come back wakes, a smaller thing waits for the morning", async () => {
     for (const [code, alarm] of [[1, "update-broken"], [2, "restart-incomplete"]]) {
       jobs(PLAN, { other: `health) exit ${code} ;;` }); await sh("night-conductor", "run");
-      expect(read("alarms")).toBe(`raise ${alarm} other\n`); expect(read("calls")).not.toContain("this"); expect(readdirSync(at("state", "failed"))).toEqual(["other"]);
-      rmSync(at("calls")); rmSync(at("alarms"));
+      expect(read("alarms")).toBe(`raise ${alarm} other\n`); expect(state("failed")).toEqual(["other"]);
+      rmSync(at("alarms"));
     }
     expect((await sh("night-conductor", "resolved", "other")).code).toBe(0);
   });
   test("a server that does not come back in time wakes, one that refused does not", async () => {
     jobs(PLAN, { other: "run) sleep 30 ;;" }); await sh("night-conductor", "run"); expect(read("alarms")).toBe("raise update-broken other\n"); expect(read("calls")).not.toContain("other health");
-    rmSync(at("calls")); rmSync(at("alarms")); jobs(PLAN, { other: "run) exit 75 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
-    expect(read("alarms")).toBe("raise restart-waiting other\n"); expect(readdirSync(at("state", "current"))).toEqual([]);
+    rmSync(at("calls")); rmSync(at("alarms")); jobs(PLAN, { other: "run) exit 75 ;;" }); await sh("night-conductor", "run");
+    expect(read("alarms")).toBe("raise restart-waiting other\n"); expect(state("current")).toEqual([]);
   }, 20_000);
   test("the permission reaches the job and lasts until the restart", async () => {
-    jobs(PLAN, { other: "ready) exit 64 ;;", this: "ready) exit 64 ;;" });
-    expect((await sh("night-conductor", "queue", "this")).code).toBe(0); await sh("night-conductor", "run");
-    expect(calls()).toContain("this ready allowed"); expect(readdirSync(at("state", "queue"))).toEqual(["this"]);
-    jobs(PLAN, { other: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
-    expect(calls()).toContain("this run allowed"); expect(readdirSync(at("state", "queue"))).toEqual([]);
+    jobs(PLAN, { other: "ready) exit 64 ;;", this: "ready) exit 64 ;;" }); await night();
+    for (const name of ["other", "this"]) expect((await sh("night-conductor", "queue", name)).code).toBe(0);
+    await sh("night-conductor", "run"); await here();
+    expect(calls()).toContain("other ready allowed"); expect(calls()).toContain("this ready allowed"); expect(state("queue").sort()).toEqual(["other", "this"]);
+    jobs(PLAN); await sh("night-conductor", "run"); await here();
+    expect(calls()).toContain("other run allowed"); expect(calls()).toContain("this run allowed"); expect(state("queue")).toEqual([]);
   });
   test("a permission taken back while it waits is gone", async () => {
-    jobs(PLAN, { other: "ready) exit 64 ;;", this: `ready) [ "$2" = allowed ] || exit 64; rm ${at("state", "queue", "this")}; exit 75 ;;` });
-    await sh("night-conductor", "queue", "this"); await sh("night-conductor", "run"); expect(calls().slice(-2)).toEqual(["this ready allowed", "this ready"]);
+    jobs(PLAN, { other: `ready) [ "$2" = allowed ] || exit 64; rm ${at("state", "queue", "other")}; exit 75 ;;` });
+    await sh("night-conductor", "queue", "other"); await sh("night-conductor", "run"); expect(calls().slice(-2)).toEqual(["other ready allowed", "other ready"]);
+  });
+
+  test("by day the owner hears about it first, and it asks again before the restart", async () => {
+    jobs(PLAN); await night(); env.NIGHT_NOTICE = "2"; const start = Date.now();
+    expect((await here()).code).toBe(0); expect(Date.now() - start).toBeGreaterThan(1900);
+    expect(read("alarms")).toBe("raise restart-soon this\n"); expect(calls()).toEqual(["this ready", "this ready", "this run"]); expect(read("state", "restarting", "this")).toBe("one 1\n");
+  }, 20_000);
+  test("when the owner cannot be told, it does not restart", async () => {
+    jobs(PLAN); await night(); program(at("alarm"), `echo "$*" >> ${at("alarms")}; [ "$2" != restart-soon ]`); await here();
+    expect(read("alarms")).toBe("raise restart-soon this\nraise restart-waiting this\n"); expect(read("calls")).not.toContain("this run");
+  });
+  test("not without a good backup of this day, nor over something half done or a running night", async () => {
+    jobs(PLAN); await sh("night-conductor", "status"); const no = async (alarms: string) => { await here(); expect(read("alarms")).toBe(alarms); expect(read("calls")).not.toContain("this run"); rmSync(at("alarms"), { force: true }); };
+    await no("raise restart-waiting this\n");
+    await night(); age("good/files", 1500); await no("raise restart-waiting this\n");
+    await night(); for (const d of ["current", "open"]) { writeFileSync(at("state", d, "web"), ""); await no("raise restart-waiting this\n"); rmSync(at("state", d, "web")); }
+    const busy = Bun.spawn(["flock", "-o", at("state", "lock"), "sleep", "3"]); await Bun.sleep(300); await no(""); busy.kill(); await busy.exited;
+    jobs(PLAN, { this: "ready) exit 1 ;;" }); await no("raise restart-waiting this\n");
+  }, 20_000);
+  test("an update that crashed or broke keeps this server running until somebody looked at it, one that went back does not", async () => {
+    const PLAN2 = "backup files 1\nupdate web 1\nrestart-here this 1\n", CASES: [string, boolean][] = [["run) exit 1 ;; health|back) exit 1 ;;", false], ["run) sleep 30 ;;", false], ["run) exit 1 ;;", true]];
+    for (const [web, restarts] of CASES) {
+      jobs(PLAN2, { web }); await sh("night-conductor", "queue", "web"); await sh("night-conductor", "run"); await here();
+      expect(read("calls").includes("this run")).toBe(restarts);
+      await sh("night-conductor", "resolved", "web"); rmSync(at("calls")); await here(); expect(read("calls")).toContain("this run"); rmSync(at("calls"));
+    }
+    jobs(PLAN2); await night(); writeFileSync(at("state", "current", "web"), "");
+    await sh("night-conductor", "run"); await sh("night-conductor", "run"); await here(); expect(read("calls")).not.toContain("this run");
+  }, 30_000);
+  test("a permission taken back after the message is gone, and without a line for the message nothing restarts", async () => {
+    jobs(PLAN, { this: `ready) [ "$2" = allowed ] || exit 64 ;;` }); await night(); await sh("night-conductor", "queue", "this");
+    program(at("alarm"), `rm ${at("state", "queue", "this")}`); await here(); expect(calls()).toEqual(["this ready allowed", "this ready"]);
+    jobs(PLAN); program(at("alarm"), `echo "$*" >> ${at("alarms")}`); writeFileSync(at("etc", "reasons"), "morning\trestart-soon\tServer\t%s\n");
+    await here(); expect(read("alarms")).toBe("raise restart-waiting this\n"); expect(read("calls")).not.toContain("this run");
+  });
+  test("the owner puts it off, before or after the message, and only once", async () => {
+    jobs(PLAN); await night();
+    await sh("night-conductor", "skip", "this"); await sh("night-conductor", "skip", "this"); await here(); expect(read("alarms")).toBe(""); expect(state("skip")).toEqual([]);
+    program(at("alarm"), `echo "$*" >> ${at("alarms")}; touch ${at("state", "skip", "this")}`); await here();
+    expect(read("alarms")).toBe("raise restart-soon this\n"); expect(read("calls")).not.toContain("this run"); expect(state("restarting")).toEqual([]);
+    await sh("night-conductor", "skip", "this"); expect((await sh("night-conductor", "cancel", "this")).code).toBe(0); expect(state("skip")).toEqual([]);
+    for (const bad of ["other", "web", "", "../x"]) expect((await sh("night-conductor", "skip", bad)).code).not.toBe(0);
+    program(at("alarm"), ":"); await here(); expect(calls()).toContain("this run");
+  });
+  test("by day it waits for a quiet moment, tells once, and gives up in time", async () => {
+    jobs(PLAN, { this: "ready) [ $n -gt 3 ] || exit 75 ;;" }); await night(); await here();
+    expect(read("alarms")).toBe("raise restart-soon this\n"); expect(calls()).toContain("this run");
+    rmSync(at("calls")); rmSync(at("alarms")); jobs(PLAN, { this: "ready) exit 75 ;;" }); await here();
+    expect(read("alarms")).toBe("raise restart-soon this\nraise restart-waiting this\n"); expect(read("calls")).not.toContain("this run");
+    rmSync(at("alarms")); jobs(PLAN, { this: "run) exit 75 ;;" }); await here(); expect(read("alarms")).toBe("raise restart-soon this\nraise restart-waiting this\n");
+  }, 30_000);
+  test("without its line in the plan this server never restarts", async () => {
+    jobs("backup files 1\n"); await night(); expect((await here()).code).toBe(0); expect(read("calls")).toBe(""); expect(read("alarms")).toBe("");
   });
   test("a slow start is not reported when everything is back at the first look", async () => {
-    jobs(PLAN, { other: "ready) exit 64 ;;" }); await sh("night-conductor", "run"); booted("two"); age("this", 99); await sh("night-conductor", "stuck");
-    expect(read("alarms")).toBe(""); expect(readdirSync(at("state", "restarting"))).toEqual([]);
+    jobs(PLAN); await night(); await here(); rmSync(at("alarms")); booted("two"); age("restarting/this", 99); await sh("night-conductor", "stuck");
+    expect(read("alarms")).toBe(""); expect(state("restarting")).toEqual([]);
   });
   test("after the start it waits until everything is back, and says nothing when it is", async () => {
-    jobs(PLAN, { other: "ready) exit 64 ;;", this: "health) [ $n -gt 1 ] || exit 2 ;;" }); await sh("night-conductor", "run");
+    jobs(PLAN, { this: "health) [ $n -gt 1 ] || exit 2 ;;" }); await night(); await here(); rmSync(at("alarms"));
+    expect((await sh("night-conductor", "skip", "this")).code).not.toBe(0);
     await sh("night-conductor", "stuck"); expect(read("calls")).not.toContain("this health");   // the minute before the restart
-    booted("two"); await sh("night-conductor", "stuck"); expect(readdirSync(at("state", "restarting"))).toEqual(["this"]);
+    booted("two"); await sh("night-conductor", "stuck"); expect(state("restarting")).toEqual(["this"]);
     await sh("night-conductor", "stuck"); await sh("night-conductor", "stuck");
-    expect(calls().filter((c) => c === "this health").length).toBe(2); expect(readdirSync(at("state", "restarting"))).toEqual([]); expect(read("alarms")).toBe("");
+    expect(calls().filter((c) => c === "this health").length).toBe(2); expect(state("restarting")).toEqual([]); expect(read("alarms")).toBe("");
   });
   test("what is not back in time, and a restart that did not happen, are told in the morning", async () => {
-    jobs(PLAN, { other: "ready) exit 64 ;;", this: "health) exit 1 ;;" }); await sh("night-conductor", "run");
-    age("this", 11); await sh("night-conductor", "stuck"); expect(read("alarms")).toBe("raise restart-waiting this\n");
-    await sh("night-conductor", "run"); booted("two"); age("this", 2); await sh("night-conductor", "stuck"); await sh("night-conductor", "stuck");
-    expect(read("alarms")).toBe("raise restart-waiting this\nraise restart-incomplete this\n"); expect(readdirSync(at("state", "restarting"))).toEqual([]);
+    jobs(PLAN, { this: "health) exit 1 ;;" }); await night(); await here(); rmSync(at("alarms"));
+    age("restarting/this", 11); await sh("night-conductor", "stuck"); expect(read("alarms")).toBe("raise restart-waiting this\n");
+    await here(); rmSync(at("alarms")); booted("two"); age("restarting/this", 2); await sh("night-conductor", "stuck"); await sh("night-conductor", "stuck");
+    expect(read("alarms")).toBe("raise restart-incomplete this\n"); expect(state("restarting")).toEqual([]);
   });
 });
 
@@ -293,7 +350,7 @@ linux("night-restart", () => {
     expect((await sh("night-restart", "run")).code).toBe(0); expect((await sh("night-restart", "run")).code).toBe(0);
     expect(read("calls")).toBe("shutdown -r +1\n");
     expect(read("state/restart/before").trim().split("\n")).toEqual(["container /broken.example.com", "container /db", "container /shop.example.com", "instance house", "kernel 6.12.10", "site shop.example.com", "unit orca@a.service"]);
-    expect(Number(read("state/restart/quiet-until")) % DAY).toBe(7.5 * 3600);
+    expect(Math.abs(Number(read("state/restart/quiet-until")) - Date.now() / 1000 - DAY)).toBeLessThan(60);
     expect((await sh("night-restart", "health")).code).toBe(1);   // the same boot
     boot(NEW, 0); runs("6.12.10", ["shop.example.com", "db", "broken.example.com", "new"], ["orca@a.service"]); expect((await sh("night-restart", "health")).code).toBe(0);
     for (const [kernel, containers, units, code, missing] of [
@@ -393,6 +450,11 @@ linux("night-alarm", () => {
     await sh("night-alarm", "morning"); await sh("night-alarm", "morning");
     expect(sent.length).toBe(1); expect(sent[0].form.priority).toBe("0");
     expect(sent[0].form.message).toMatch(/Night: web went back\.\n.*Unknown reason typo: x/);
+  });
+  test("what has to be known now is one ordinary message, and it fails when nobody got it", async () => {
+    expect((await sh("night-alarm", "raise", "restart-soon", "web")).code).toBe(0); await sh("night-alarm", "tick"); await sh("night-alarm", "morning");
+    expect(sent).toEqual([{ path: "/api/notify", form: { title: "Server", message: "web restarts." } as any }]);
+    for (const url of ["", "http://127.0.0.1:1"]) { env.DEVD_URL = url; expect((await sh("night-alarm", "raise", "restart-soon", "web")).code).not.toBe(0); }
   });
   test("nobody can put free text into an alarm", async () => {
     for (const d of ["a secret", "x\"y", "../x", "A".repeat(5), "x".repeat(41)]) expect((await sh("night-alarm", "raise", "update-broken", d)).code).not.toBe(0);

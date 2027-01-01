@@ -101,7 +101,7 @@ test("heartbeatUrl does not break a URL that already has a query", () => {
   expect(u).toContain("&status=up");
 });
 
-test("a vault locked by a planned restart at night is no outage until the morning, an unreachable devd is", () => {
+test("a vault locked by a planned restart is no outage for a day, an unreachable devd is", () => {
   expect(heartbeat("locked", true).status).toBe("up");
   expect(heartbeat("down", true).status).toBe("down");
   const now = 1_800_000_000_000;

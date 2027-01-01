@@ -68,10 +68,9 @@ export function normalizeLast(v: unknown): WatchState["last"] | null {
 // "devd running and vault unlocked".
 export interface Heartbeat { status: "up" | "down"; msg: string }
 
-/** `quiet`: a planned restart at night locked the vault and the owner hears about it in the morning
- *  (infra/night/night-restart). Only the lock is excused, an unreachable devd never is. */
+/** `quiet`: a planned restart (infra/night/night-restart) locked the vault; devd itself tells the owner and reminds once. Only the lock is excused, an unreachable devd never is. */
 export function heartbeat(health: Health, quiet = false): Heartbeat {
-  if (health === "locked" && quiet) return { status: "up", msg: "vault is locked after a planned restart, reported in the morning" };
+  if (health === "locked" && quiet) return { status: "up", msg: "vault is locked after a planned restart" };
   if (health === "ok") return { status: "up", msg: "devd ok, vault unlocked" };
   if (health === "locked") return { status: "down", msg: "vault is locked — clipboard, notifications and monitoring are not working" };
   return { status: "down", msg: "devd is not responding" };
@@ -126,10 +125,10 @@ async function push(title: string, message: string): Promise<void> {
   if (!r.ok) throw new Error(`Pushover rejected: ${r.status} ${await r.text()}`);
 }
 
-/** devd checks the same file (startDelay in devd/src/vaultNotifier.ts). */
+/** CONTENT: epoch seconds until which a locked vault is expected; anything else, or over a day ahead, is not believed. */
 export function isQuiet(content: string | null, now: number): boolean {
   const ms = Number(content?.trim() || NaN) * 1000 - now;
-  return ms > 0 && ms <= 12 * 3600_000;
+  return ms > 0 && ms <= 24 * 3600_000;
 }
 
 /** Heartbeat to the Kuma push monitor. NEVER throws: an unsent heartbeat IS the alarm (Kuma

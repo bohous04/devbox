@@ -1,9 +1,6 @@
 import { expect, test } from "bun:test";
 import type { NotifyExtra } from "../src/agentEvents";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createVaultNotifier, startDelay, VAULT_LOCK_GRACE_MS } from "../src/vaultNotifier";
+import { createVaultNotifier, VAULT_LOCK_GRACE_MS, VAULT_REMIND_MS } from "../src/vaultNotifier";
 
 // Fake clock: timers are only recorded and `advance` fires those whose time has elapsed.
 function fakeClock() {
@@ -38,15 +35,28 @@ const LOCKED = {
 };
 const UNLOCKED = { title: "Vault unlocked", message: "Devbox is fully working again.", extra: { target: { kind: "vault" } } as NotifyExtra };
 
-test("locked after start and still locked after 30 s → one notification, nothing more", () => {
+test("locked after start and still locked after 30 s → one notification, one reminder after an hour, nothing more", () => {
   const h = harness(true);
   h.n.start();
   h.clock.advance(VAULT_LOCK_GRACE_MS - 1);
   expect(h.sent).toEqual([]);
   h.clock.advance(1);
   expect(h.sent).toEqual([LOCKED]);
-  h.clock.advance(10 * VAULT_LOCK_GRACE_MS);
+  h.clock.advance(VAULT_REMIND_MS - 1);
   expect(h.sent).toHaveLength(1);
+  h.clock.advance(1);
+  expect(h.sent).toEqual([LOCKED, LOCKED]);
+  h.clock.advance(50 * VAULT_REMIND_MS);
+  expect(h.sent).toHaveLength(2);
+});
+
+test("unlocked within the hour → no reminder", () => {
+  const h = harness(true);
+  h.n.start();
+  h.clock.advance(VAULT_LOCK_GRACE_MS);
+  h.setLocked(false); h.n.unlocked();
+  h.clock.advance(2 * VAULT_REMIND_MS);
+  expect(h.sent).toEqual([LOCKED, UNLOCKED]);
 });
 
 test("after a reported lock, the unlock is reported — once", () => {
@@ -92,15 +102,4 @@ test("a manual lock during the 30 s window after start cancels the timer and doe
   h.n.locked();
   h.clock.advance(VAULT_LOCK_GRACE_MS);
   expect(h.sent).toEqual([LOCKED]);
-});
-
-test("after a planned restart at night the message waits until the morning", () => {
-  const dir = mkdtempSync(join(tmpdir(), "quiet-")), file = join(dir, "quiet-until"), now = 1_800_000_000_000;
-  const delay = (content: string) => { writeFileSync(file, content); return startDelay(file, now); };
-  expect(startDelay(file, now)).toBe(VAULT_LOCK_GRACE_MS);
-  expect(delay(`${now / 1000 + 9000}\n`)).toBe(9_000_000);
-  expect(delay(`${now / 1000 - 9000}\n`)).toBe(VAULT_LOCK_GRACE_MS);
-  // A damaged file must not silence the message.
-  for (const bad of ["", "soon", `${now / 1000 + 90_000}`]) expect(delay(bad)).toBe(VAULT_LOCK_GRACE_MS);
-  rmSync(dir, { recursive: true });
 });
