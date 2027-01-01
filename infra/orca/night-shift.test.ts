@@ -109,6 +109,14 @@ test("a message that certainly did not go out is sent at the next tick, with a p
   h.s.chat = true; await h.to(11, "05:05"); expect(h.told.at(-1)).toContain(`Continue the task in ~/dispatcher/night/running/`);
 });
 
+test("the message in the morning waits for a dispatcher that can get it, the report goes out once and at once", async () => {
+  const h = night(); await h.to(11, "01:10"); h.files[`done/${h.id(1, "a.md")}`] = "done\nHotovo"; await h.to(11, "01:15");
+  const over = () => h.told.filter((t) => t.includes("is over")).length;
+  h.s.unclear = true; h.s.chat = false; await expect(h.to(11, "07:00")).rejects.toThrow(); await expect(h.to(11, "07:05")).rejects.toThrow();
+  expect([over(), h.reports.length, h.s.online]).toEqual([0, 1, true]);
+  h.s.unclear = false; h.s.chat = true; await h.to(11, "07:10"); await h.to(11, "07:15"); expect([over(), h.reports.length, h.state().reported]).toEqual([1, 1, true]);
+});
+
 test("a task that hangs ends after an hour and a half", async () => {
   const h = night(); await h.to(10, "22:00"); await h.to(10, "23:35"); expect(h.told.at(-1)).toContain("time for this task is up");
   h.s.awake = ["apps-w1"]; await h.to(10, "23:45"); expect([h.state().running, h.halted]).toEqual([undefined, ["apps-w1"]]);

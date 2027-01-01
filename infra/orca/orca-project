@@ -642,6 +642,8 @@ dispatcher() {
   docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher/.claude && cat > ~/dispatcher/.claude/settings.json' < "$LIB/dispatcher-settings.json"
   # For scripts inside the area. A copy in its home needs no new image.
   docker exec -i "$N" sh -c 'cat > ~/dispatcher/orca-dispatcher && chmod 755 ~/dispatcher/orca-dispatcher' < "$LIB/orca-dispatcher"
+  # Only where bots report findings.
+  docker exec -i "$N" sh -c '[ ! -d ~/bot-files ] || { cat > ~/bot-files/predej.new && chmod 755 ~/bot-files/predej.new && mv ~/bot-files/predej.new ~/bot-files/predej; }' < "$LIB/predej"
   docker exec "$N" orca-ide repo add --path /home/dev/dispatcher --kind folder --json </dev/null >/dev/null
   if [ -n "$bot" ]; then
     home=$(docker exec "$N" sh -c 'for f in ~/.orca/bots/*/bot.json; do [ "$(jq -r .id "$f")" != "$1" ] || dirname "$f"; done' sh "$bot")

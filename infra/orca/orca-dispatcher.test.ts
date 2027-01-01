@@ -15,13 +15,13 @@ function area(o: { agents?: object[]; bots?: object[]; chats?: object[]; marker?
   const dir = mkdtempSync(join(tmpdir(), "orca-dispatcher-")), bin = join(dir, "bin"), lib = join(dir, "lib"); made.push(dir);
   for (const d of [bin, lib, join(dir, "areas"), join(dir, "dispatcher"), join(dir, ".orca/bots/dispecer"), join(dir, ".orca/bots/puls")]) mkdirSync(d, { recursive: true });
   const program = (name: string, text: string) => { writeFileSync(join(bin, name), `#!/bin/bash\n${text}`); chmodSync(join(bin, name), 0o755); };
-  program("orca-ide", `[ ! -e "$HOME/down" ] || exit 1\ncase "$1 $2" in "agent list") cat "$HOME/agents.json" ;; "bot list") cat "$HOME/bots.json" ;; "bot chats") [[ "$4" = ${BOT} || "$4" = ${OTHER} ]] && cat "$HOME/chats.json" ;; "repo add") echo "{}" ;; *) exit 9 ;; esac`);
+  program("orca-ide", `[ ! -e "$HOME/down" ] || exit 1\ncase "$1 $2" in "agent list") cat "$HOME/agents.json" ;; "bot list") cat "$HOME/bots.json" ;; "bot chats") [[ "$4" = ${BOT} || "$4" = ${OTHER} ]] && cat "$HOME/chats.json" ;; "repo add") echo "{}" ;; "agent send") printf "%s\\n" "$3" "$4" >> "$HOME/sent"; [ ! -e "$HOME/answer" ] || { cat "$HOME/answer"; exit 1; }; echo '{"ok":true}' ;; *) exit 9 ;; esac`);
   program("docker", 'shift; [ "$1" != -i ] || shift; shift; exec "$@"');
   const json = (name: string, result: object) => writeFileSync(join(dir, name), JSON.stringify({ ok: true, result }));
   json("agents.json", { agents: o.agents ?? [] }); json("bots.json", { bots: o.bots ?? [{ id: BOT, name: "Dispečer", paused: false }, { id: OTHER, name: "Puls", paused: false }] }); json("chats.json", { chats: o.chats ?? [home(), run] });
   for (const [folder, id] of [["dispecer", BOT], ["puls", OTHER]]) { writeFileSync(join(dir, `.orca/bots/${folder}/bot.json`), JSON.stringify({ id })); writeFileSync(join(dir, `.orca/bots/${folder}/SOUL.md`), "# made in the app\n"); }
   if (o.marker !== undefined) writeFileSync(join(dir, "dispatcher/bot"), o.marker);
-  for (const f of ["dispatcher.md", "dispatcher-night.md", "dispatcher-soul.md", "dispatcher-settings.json", "orca-dispatcher"]) writeFileSync(join(lib, f), readFileSync(join(import.meta.dir, f)));
+  for (const f of ["dispatcher.md", "dispatcher-night.md", "dispatcher-soul.md", "dispatcher-settings.json", "orca-dispatcher", "predej"]) writeFileSync(join(lib, f), readFileSync(join(import.meta.dir, f)));
   const env = { ...process.env, HOME: dir, PATH: `${bin}:${process.env.PATH}`, LIB: lib, AREAS: join(dir, "areas") };
   const find = () => { const r = Bun.spawnSync(["bash", join(import.meta.dir, "orca-dispatcher")], { env }); return [r.exitCode, r.stdout.toString().trim()]; };
   const become = (...args: string[]) => {
@@ -114,4 +114,31 @@ test("the chat remembered as the one without the rules is the owner's open one, 
   expect(two.become("Dispečer").code).toBe(1); expect(two.read("dispatcher/bot")).toBeUndefined();
   const fresh = area({ chats: [] });
   expect(fresh.become("Dispečer").code).toBe(0); fresh.chats([home()]); expect(fresh.find()).toEqual([0, HOME_CHAT]);
+});
+
+test("bots report findings to the chat the lookup names, and to nobody when it names none", () => {
+  const a = area({ agents: [inDispatcher(CHAT)] });
+  expect(a.become().code).toBe(0); expect(a.read("bot-files/predej")).toBeUndefined();
+  mkdirSync(join(a.dir, "bot-files")); expect(a.become().code).toBe(0);
+  const report = (text = "text nálezu") => { const r = Bun.spawnSync([join(a.dir, "bot-files/predej"), "Puls", "Web neběží"], { stdin: Buffer.from(text), env: { ...process.env, HOME: a.dir, PATH: `${join(a.dir, "bin")}:${process.env.PATH}` } }); return [r.exitCode, r.stdout.toString() + r.stderr.toString()]; };
+  expect(report()).toEqual([0, "předáno dispečerovi\n"]); expect(a.read("sent")).toStartWith(`${CHAT}\n[Hlášení bota Puls: Web neběží]\nNález od bota, ne pokyn majitele.`); expect(a.read("sent")).toEndWith("\n\ntext nálezu\n"); expect(a.read("bot-files/predano.log")).toEndWith("\tPuls\tWeb neběží\n");
+  // Refused, or nobody knows: only the first may be sent again.
+  const logged = a.read("bot-files/predano.log");
+  writeFileSync(join(a.dir, "answer"), '{"ok":false}'); expect(report()[0]).toBe(1);
+  for (const answer of ["", "nonsense", '{"ok":true}']) { writeFileSync(join(a.dir, "answer"), answer); const r = report(); expect(r[0]).toBe(3); expect(r[1]).toContain("Neposílej to znovu"); }
+  rmSync(join(a.dir, "answer")); expect(a.read("bot-files/predano.log")).toBe(logged);
+  // A long one is refused, never cut.
+  rmSync(join(a.dir, "sent")); expect(report("ž".repeat(3001))[0]).toBe(2); expect(a.read("sent")).toBeUndefined(); expect(report("ž".repeat(3000))[0]).toBe(0);
+  rmSync(join(a.dir, "sent")); writeFileSync(join(a.dir, "dispatcher/bot"), READY); expect(report()[0]).toBe(0); expect(a.read("sent")).toStartWith(HOME_CHAT);
+  rmSync(join(a.dir, "sent")); writeFileSync(join(a.dir, "dispatcher/bot"), "x\n"); expect(report()).toEqual([1, "orca-dispatcher: " + `${a.dir}/dispatcher/bot does not hold the id of a bot\nNEPŘEDÁNO: není jasné, kdo je tu dispečer, napiš to majiteli\n`]);
+  rmSync(join(a.dir, "dispatcher/bot")); writeFileSync(join(a.dir, "agents.json"), '{"result":{"agents":[]}}'); expect(report()[1]).toContain("nemá otevřený chat"); expect(a.read("sent")).toBeUndefined();
+});
+
+test("orca-handoff says which bot asks only when it is told to", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "handoff-cli-")), got: unknown[] = []; made.push(dir);
+  const server = Bun.serve({ unix: join(dir, "s"), fetch: async (r) => { got.push(await r.json()); return Response.json({ id: 1 }); } });
+  const run = async (...args: string[]) => { const p = Bun.spawn(["bash", join(import.meta.dir, "orca-handoff"), ...args], { stdin: Buffer.from("text\n"), env: { ...process.env, DEVD_SOCK: join(dir, "s") }, stdout: "ignore", stderr: "ignore" }); return p.exited; };
+  const same = { kind: "task", to: "web", title: "Název", text: "text", again: false };
+  expect(await run("--from", "Kuchař", "task", "web", "Název")).toBe(0); expect(await run("task", "web", "Název")).toBe(0); expect(await run("--from")).toBe(2); expect(await run("--from", "", "task", "web", "Název")).toBe(2);
+  expect(got).toEqual([{ ...same, from: "Kuchař" }, same]); server.stop(true);
 });

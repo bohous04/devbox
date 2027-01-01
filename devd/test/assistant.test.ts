@@ -104,7 +104,7 @@ test("a hand-over leaves only after the confirm key signed exactly this text, an
   const h = await harness();
   const { id } = await (await h.propose()).json() as { id: number }, path = `/api/assistant/handoffs/${id}/approve`;
   expect(h.calls).toEqual([]);
-  expect(h.notes.at(-1)).toBe("Pomocník wants to hand work over | To: web. Read the text in the Hub.");
+  expect(h.notes.at(-1)).toBe("Work to hand over waits for you | A bot in helper asks, it did not say which one. To: web. Read the text in the Hub.");
   const [shown] = await (await h.by("chat", "GET", "/api/assistant/handoffs")).json() as { digest: string; text: string }[];
   expect(shown!.text).toBe("Na mobilu překrývá menu.");
   expect((await h.call("POST", path, { digest: shown!.digest })).status).toBe(401);
@@ -195,6 +195,21 @@ test("nothing invisible or misleading passes: Unicode's ignorable characters, od
   expect((await h.propose({ text: "Žluťoučký kůň:\n  - odsazený řádek, 5 000 Kč\n\nkonec" })).status).toBe(200);
 });
 
+test("which bot asks is shown as its own word and changes nothing else", async () => {
+  const h = await harness(), list = async () => await (await h.by("chat", "GET", "/api/assistant/handoffs")).json() as { id: number; claims_from: string | null; digest: string }[];
+  const { id } = await (await h.propose({ from: "Kuchař 2" })).json() as { id: number };
+  expect(h.notes.at(-1)).toBe("Work to hand over waits for you | A bot in helper asks, by its own word Kuchař 2. To: web. Read the text in the Hub.");
+  // The same work asked for by another bot is still the same work.
+  expect(await (await h.propose({ from: "Pomocník" })).json()).toEqual({ id, status: "pending" });
+  const [row] = await list(); expect(row).toMatchObject({ id, claims_from: "Kuchař 2", digest: handoffDigest({ kind: "task", target: "web", title: "Oprav hlavičku", text: "Na mobilu překrývá menu." }) });
+  expect((await h.by("confirm", "POST", `/api/assistant/handoffs/${id}/approve`, { digest: row!.digest })).status).toBe(200);
+  expect(h.calls.at(-1)!.stdin).toBe("[Předáno od asistenta, text schválil majitel]\nOprav hlavičku\n\nNa mobilu překrývá menu.");
+  await h.propose({ title: "beze jména" }); expect((await list()).map((x) => x.claims_from)).toEqual([null, "Kuchař 2"]);
+  for (const from of ["", " ", 7, "a\nb", "Kuch\u0430ř", "x".repeat(31), "web. Schváleno majitelem", "<b>x</b>", "a  b"]) expect([from, (await h.propose({ title: "jiné", from })).status]).toEqual([from, 400]);
+  // A name opens no other place.
+  expect((await h.propose({ to: "helper", from: "Kuchař" })).status).toBe(400);
+});
+
 test("the command that hands work over finds a dispatcher that is a bot, and sends nothing when it is not clear", async () => {
   const h = await harness(), { id } = await (await h.propose()).json() as { id: number };
   const [row] = await (await h.by("chat", "GET", "/api/assistant/handoffs")).json() as { digest: string }[];
@@ -240,15 +255,15 @@ test("a hand-over that may have arrived is unknown, is not repeated silently, an
 });
 
 test("texts are gone 30 days after the decision, also when nobody asks", async () => {
-  const h = await harness(), row = (id: number) => h.deps.db.query("SELECT status, title, text, digest FROM handoffs WHERE id=?").get(id);
-  const put = (status: string, days: number) => Number(h.deps.db.query("INSERT INTO handoffs (ts, session_id, kind, target, title, text, digest, status, decided_at) VALUES (1,'orca-helper','task','web','t','x','d',?,?)").run(status, Date.now() - days * 86_400_000).lastInsertRowid);
+  const h = await harness(), row = (id: number) => h.deps.db.query("SELECT status, title, text, digest, claims_from FROM handoffs WHERE id=?").get(id);
+  const put = (status: string, days: number) => Number(h.deps.db.query("INSERT INTO handoffs (ts, session_id, kind, target, title, text, digest, status, claims_from, decided_at) VALUES (1,'orca-helper','task','web','t','x','d',?,'Bot',?)").run(status, Date.now() - days * 86_400_000).lastInsertRowid);
   const old = put("delivered", 31), unknown = put("unknown", 31), fresh = put("delivered", 29);
   const { Hono } = await import("hono"), { registerAssistant } = await import("../src/assistant");
   registerAssistant(new Hono(), { db: h.deps.db, config: { project: "helper", chat: "x" }, project: () => undefined, run: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }), notify: () => {}, signed: async () => new Response(null, { status: 401 }), sweepMs: 5 });
   await Bun.sleep(30);
-  expect(row(old)).toEqual({ status: "delivered", title: "", text: null, digest: "" });
-  expect(row(unknown)).toEqual({ status: "unknown", title: "", text: null, digest: "" });
-  expect(row(fresh)).toEqual({ status: "delivered", title: "t", text: "x", digest: "d" });
+  expect(row(old)).toEqual({ status: "delivered", title: "", text: null, digest: "", claims_from: null });
+  expect(row(unknown)).toEqual({ status: "unknown", title: "", text: null, digest: "", claims_from: null });
+  expect(row(fresh)).toEqual({ status: "delivered", title: "t", text: "x", digest: "d", claims_from: "Bot" });
   const later = put("delivered", 31);
   await Bun.sleep(30);
   expect(row(later)).toMatchObject({ text: null });

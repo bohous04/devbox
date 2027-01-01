@@ -61,8 +61,8 @@ its workers get the same. The list limits workers, not the GitHub login: that on
 
 ### A bot as the dispatcher
 
-Who the dispatcher is, only `orca-dispatcher` decides. devd, the night shift and scripts in the area (`~/dispatcher/orca-dispatcher`)
-use this one file. With a bot's id in `~/dispatcher/bot` it is that bot's main chat, once a new one was started after the change; without the file it is the only
+Who the dispatcher is, only `orca-dispatcher` decides. devd, the night shift and scripts in the area (`~/dispatcher/orca-dispatcher`),
+such as `~/bot-files/predej` with which its bots report findings, use this one file. With a bot's id in `~/dispatcher/bot` it is that bot's main chat, once a new one was started after the change; without the file it is the only
 open chat in the project `dispatcher`. Two open chats there, an unknown bot or an Orca that does not answer are an error, and
 nothing is sent.
 
@@ -221,11 +221,12 @@ in devd's environment opens two things (`devd/src/assistant.ts`):
 - **Its chat from the owner's phone.** It is the chat that is open in Orca, not a second one. A trusted address is not enough here,
   because agents run on trusted machines too: each phone registers two keys with the vault passphrase and signs every request.
   Texts are never logged and the notification about an answer has none.
-- **Work handed over.** `orca-handoff task AREA "TITLE" < text` in the assistant's area files a request; areas are listed in
+- **Work handed over.** `orca-handoff task AREA "TITLE" < text` in the assistant's area files a request, `--from BOT` in front says which bot asks; areas are listed in
   `handoff` of its entry in `/etc/devd/orca-projects.json`. The owner sees the exact text, and only the key behind Face ID, signing
   the digest of that text, lets it out to the area's dispatcher. Back come two words, the state of the request and of the dispatcher.
   A refused text, or one that waited 24 hours, is deleted, a delivered one after 30 days. When it is not known whether a text arrived,
   the state is `unknown` and nothing repeats it by itself.
+  All bots of the area share one identity, so the name of the bot is only its own word: the owner sees it that way, and it neither opens an area nor goes out with the text.
 
 **Watches** ("tell me about new …") run elsewhere, in an area with the web and without the memory. `orca-watch` is a plain script without
 a model: criteria in, new and cheaper listings out, and `doubts` where it cannot tell. `orca-handoff watch AREA "TITLE" < criteria.json`

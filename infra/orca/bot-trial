@@ -40,6 +40,7 @@ check() {
   # Claude keeps transcripts by folder. The newest one that began after `prepare` is the chat of the trial.
   file=$(docker exec "$N" sh -c 'cd ~/.claude/projects/"$(printf %s "$1" | tr -c "a-zA-Z0-9" -)" && grep -l "$1/.claude/rules/trial.md" $(ls -t ./*.jsonl) | head -1 | sed "s|^\.|$PWD|"' sh "$home" </dev/null) || true
   [ -n "$file" ] || die "FAILED  no chat of the bot has loaded the rules"
+  echo "transcript ${file##*/}, the newest chat with the rules; the trial needs it to be the only one"
   facts=$(docker exec "$N" jq -rs --arg home "$home" --rawfile rules "$home/.claude/rules/trial.md" --rawfile note "$home/trial/state.md" '
     ($rules | capture("(?<w>RULE-[0-9]+)").w) as $rule | ($note | capture("(?<w>NOTE-[0-9]+)").w) as $word |
     def rules: any(.[]; .attachment.type == "instructions" and any(.attachment.files[]?; .path == $home + "/.claude/rules/trial.md" and (.content | contains($rule))));

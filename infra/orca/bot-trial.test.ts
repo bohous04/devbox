@@ -32,7 +32,7 @@ function good(a: ReturnType<typeof area>) {
 
 test("a chat that has everything passes", () => {
   const a = area(); expect(a.run("prepare").code).toBe(0); a.transcript(good(a));
-  const r = a.run("check"); expect(r.said).toContain(`chat ${CHAT}, worktreeId folder:f1\nfolder ${a.home}\n`); expect(r.said.match(/^ok/gm)?.length).toBe(9); expect(r.code).toBe(0);
+  const r = a.run("check"); expect(r.said).toContain(`chat ${CHAT}, worktreeId folder:f1\ntranscript chat.jsonl,`); expect(r.said).toContain(`folder ${a.home}\n`); expect(r.said.match(/^ok/gm)?.length).toBe(9); expect(r.code).toBe(0);
   // The hook that `prepare` wrote prints the notebook from any folder.
   const command = JSON.parse(a.read(".claude/settings.json")).hooks.SessionStart[0].hooks[0].command;
   expect(Bun.spawnSync(["sh", "-c", command], { cwd: "/" }).stdout.toString()).toBe(a.read("trial/state.md"));

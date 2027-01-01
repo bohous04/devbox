@@ -58,7 +58,7 @@ export interface State {
   reach?: { others: string[]; apps: AutoDeploy[] };
   /** The owner opened devd before the morning; an agent cannot. */
   cleared?: boolean;
-  asked?: boolean; stopped?: boolean; closed?: boolean; told?: boolean; reported?: boolean;
+  asked?: boolean; stopped?: boolean; closed?: boolean; told?: boolean; /** The Hub has the report. */ filed?: boolean; reported?: boolean;
 }
 /** Everything outside this file. All of it may throw; the next tick then continues from the stored state. */
 export interface World {
@@ -367,15 +367,22 @@ async function close(w: World, area: string, s: State, last: boolean): Promise<v
     w.save(area, s);
   }
   if (failed) throw failed;
+  let unsent: unknown;
   if (!s.told) {
     s.told = true; w.save(area, s);
     // Not in the evening: "send the requests now" would come as a surprise.
-    if (s.finished.length && placeOf(w.now()).night === s.night) try { w.tell(area, END(s)); } catch (e) { w.log(`${area}: ${message(e)}`); }
+    if (s.finished.length && placeOf(w.now()).night === s.night) try { w.tell(area, END(s)); } catch (e) {
+      w.log(`${area}: ${message(e)}`);
+      // It surely did not go out: the next tick tries again. The report does not wait for that.
+      if (e instanceof NotSent && !last) { s.told = false; w.save(area, s); unsent = e; }
+    }
   }
-  try {
+  if (!s.filed) try {
     const report = w.isPrivate(area) ? undefined : reportOf(area, s, w.ideas(area).length);
     if (report && w.hub) await w.hub.report(`nocni-smena-${area}-${s.night}`, { kind: "report", ...report });
+    s.filed = true; w.save(area, s);
   } catch (e) { if (!last) throw e; w.log(`${area}: the report was given up: ${message(e)}`); }
+  if (unsent) throw unsent;
   s.reported = true; w.save(area, s);
 }
 

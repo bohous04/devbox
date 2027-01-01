@@ -376,6 +376,8 @@ export function openDb(path: string): Database {
   db.run(`CREATE TABLE IF NOT EXISTS handoffs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
     title TEXT NOT NULL, text TEXT, digest TEXT NOT NULL, status TEXT NOT NULL, decided_at INTEGER, error TEXT)`);
+  // The bot's own word about itself. Every bot of the area has the same identity, so nobody can check it.
+  if (!(db.query("PRAGMA table_info(handoffs)").all() as { name: string }[]).some((c) => c.name === "claims_from")) db.run("ALTER TABLE handoffs ADD COLUMN claims_from TEXT");
   db.run(`CREATE TABLE IF NOT EXISTS prod_writes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, session_id TEXT,
     db TEXT NOT NULL, sql TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
