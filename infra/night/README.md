@@ -101,7 +101,8 @@ The first four have to be in `reasons`. `now` is one ordinary message through de
 every 2 minutes, finishes the check after this server's start.
 
 To switch a restart off, delete its line in the plan. `shutdown -c` stops one in its last minute; for another server the conductor then
-still waits for the new start and raises `update-broken` after MAX_MINUTES, so stop `night-conductor.service` first.
+still waits for the new start and raises `update-broken` after MAX_MINUTES, so stop `night-conductor.service`
+first and then run `night-conductor resolved NAME`.
 
 ## The alarm
 
