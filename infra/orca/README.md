@@ -120,13 +120,18 @@ Do not add applications that print other people's data.
 ### The `coolify` MCP server
 
 Gives an area all of one Coolify instance: applications, services, databases, projects, environments, servers,
-deployments, storages and environment variables. The token stays in devd (`devd/src/coolifyRequests.ts`).
+deployments, storages, environment variables and database backup schedules. The token stays in devd (`devd/src/coolifyRequests.ts`).
 
 - Reading needs no approval. Answers contain only listed fields (`devd/src/coolifyCatalog.ts`), so no environment
   values, passwords, compose files or commands; they name what was left out.
 - Every change is one request. The approval screen shows the names devd read from Coolify, every new setting in full,
   for variables only their names (and the value where the name can make something execute, such as `NIXPACKS_*`), and for a deletion what goes with it. devd plans the request again before it runs
   and refuses it when anything shown has changed.
+- Backup schedules of databases (`change_backups`) can hold up to 30 databases in one request. All are tried, each one is looked up in Coolify
+  afterwards, and the result names every one; when any failed, the request counts as failed. Sent again, it skips those that have the schedule.
+  Its lines on the approval screen are in Czech. It is stored as `coolify-create`, `coolify-update` or `coolify-start`, because the Hub app approves only actions it knows.
+  New schedules save only on the database's server. Schedules and copies cannot be deleted here, S3 cannot be set. Coolify's API (checked in
+  4.7.13 and 4.8.0-rc.2) does not reach databases inside services: the owner schedules those in Coolify.
 - Secret values are a request of their own per resource. After the approval the area can read them once within 10 minutes.
 - Waiting requests keep their content only in memory: they end after 24 hours or when devd restarts, and have to be sent again.
 

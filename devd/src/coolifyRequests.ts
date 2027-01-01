@@ -7,8 +7,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { CoolifyError, coolifyJson, rowsOf, type CoolifyInstance } from "./coolify";
+import { AMOUNT, contents, copies, czechTime, ofDatabases, place, RETENTION, sameSchedule, SETTINGS, tighter } from "./coolifyBackups";
 import {
-  CONFIG_FIELDS, CREATIONS, CREDENTIAL_FIELDS, ENV_KEY, ENV_SHAPE, SERVER_RESOURCE_SHAPE, SHAPES, STORAGE_FIELDS, STORAGE_SHAPE, UPDATE_FIELDS, UUID,
+  BACKUP_FIELDS, BACKUP_SHAPE, NEW_BACKUP_FIELDS, CONFIG_FIELDS, CREATIONS, CREDENTIAL_FIELDS, ENV_KEY, ENV_SHAPE, SERVER_RESOURCE_SHAPE, SHAPES, STORAGE_FIELDS, STORAGE_SHAPE, UPDATE_FIELDS, UUID,
   checkField, checkFields, currentValue, describeField, encodeField, executes, invalid, RISK, riskyFirst, setsOrigin, isRow, quoted, rawValue, readable, readableList, safeText, shortList, type Kind, type Row,
 } from "./coolifyCatalog";
 import { getOperation, proposeOperation, type OpRow } from "./operationStore";
@@ -58,6 +59,17 @@ async function readStorages(inst: CoolifyInstance, kind: Resource, uuid: string,
     .map((row) => ({ uuid: typeof row.uuid === "string" ? row.uuid : undefined, id: typeof row.id === "number" ? row.id : undefined, type, row })));
 }
 
+/** Coolify's API finds only standalone databases here, not those inside a service (queryDatabaseByUuidWithinTeam in its source, 4.7 and 4.8). */
+async function readBackups(inst: CoolifyInstance, uuid: string, doFetch: Fetch): Promise<Row[]> {
+  let rows: Row[];
+  try { rows = rowsOf(await call(inst, `/databases/${uuid}/backups`, doFetch), "backup schedules"); }
+  catch (e) { throw e instanceof CoolifyError && e.code === "coolify_not_found" ? noDatabase(uuid) : e; }
+  if (rows.some((r) => typeof r.uuid !== "string" || !UUID.test(r.uuid) || !Array.isArray(r.executions))) throw fail("coolify_invalid_response", "connection", "Coolify: unexpected format of backup schedules.");
+  return rows;
+}
+const noDatabase = (uuid: string) => fail("coolify_not_found", "configuration", `Coolify's API knows no standalone database ${uuid}. It cannot read or schedule backups of a database inside a service; the owner does that in Coolify, in the service under its database.`);
+const SHOWN_RUNS = 10;
+
 // --- Reading without approval ---------------------------------------------------------------------------------------
 
 /** Everything here passes the lists in coolifyCatalog.ts. */
@@ -81,6 +93,16 @@ export async function readCoolify(inst: CoolifyInstance, kind: string, uuid: str
     const storages = await readStorages(inst, resource, uuid, doFetch), { items, left_out } = readableList(storages.map((s) => s.row), STORAGE_SHAPE);
     return { items: items.map((item, i) => ({ type: storages[i]!.type, ...item })), left_out };
   }
+  if (part === "backups" && resource === "database") {
+    const rows = await readBackups(inst, uuid, doFetch), { items, left_out } = readableList(rows, BACKUP_SHAPE);
+    return {
+      items: items.map((item, i) => {
+        const runs = ((item.executions ?? []) as Row[]).sort((a, b) => text(b.created_at).localeCompare(text(a.created_at))), storages = rows[i]!.s3_storage_uuids;
+        return { ...item, ...(Array.isArray(storages) ? { s3_storage_uuids: storages.filter((x) => typeof x === "string" && UUID.test(x)) } : {}), executions_total: runs.length, executions: runs.slice(0, SHOWN_RUNS).map((r) => ({ ...r, status: r.status ?? "unknown" })) };
+      }),
+      left_out: left_out.filter((f) => f !== "s3_storage_uuids"), note: items.length ? `The newest ${SHOWN_RUNS} runs of each schedule. Times of \`frequency\` are in the server's time zone; a retention of 0 means no limit.` : "Coolify has no backup schedule for this database. Backups made outside Coolify are not visible here.",
+    };
+  }
   if (part === "deployments" && resource === "application") {
     const value = await call(inst, `/deployments/applications/${uuid}?skip=0&take=10`, doFetch);
     return { ...readableList(rowsOf(isRow(value) ? value.deployments : value, "deployments"), SHAPES.deployment) };
@@ -90,7 +112,7 @@ export async function readCoolify(inst: CoolifyInstance, kind: string, uuid: str
     const rows = rowsOf(await call(inst, `${base}/domains`, doFetch), "domains");
     return { items: rows.map((r) => ({ ip: typeof r.ip === "string" ? r.ip : "", domains: Array.isArray(r.domains) ? r.domains.filter((x) => typeof x === "string").map(safeText) : [] })), left_out: [] };
   }
-  throw invalid(`part: a ${kind} does not have it. Applications, services and databases have envs and storages, applications also deployments, servers resources and domains`);
+  throw invalid(`part: a ${kind} does not have it. Applications, services and databases have envs and storages, databases also backups, applications also deployments, servers resources and domains`);
 }
 
 // --- Planning a change ----------------------------------------------------------------------------------------------
@@ -101,9 +123,15 @@ interface Plan {
   /** What must still hold when the request runs; only its digest is kept. */
   guard?: unknown;
   reveal?: Reveal;
+  /** Instead of steps: changes that do not depend on each other. All are tried and each has its own result. */
+  parts?: Part[];
+  /** The action under whose name the request is stored and shown. The Hub app refuses to approve an action it does not know. */
+  shownAs?: "create" | "update" | "start";
   /** Destroys something; apps can ask for a second confirmation. */
   irreversible?: boolean;
 }
+/** `check`: the settings that must be there afterwards, in the schedule `uuid` or, when it is new, in any. */
+interface Part { name: string; database: string; step: Step; check?: { uuid?: string; settings: Row } }
 type Reveal = { kind: Resource; uuid: string; envs: { uuid: string; name: string }[] } | { kind: Resource; uuid: string; fields: string[] };
 interface Ctx { inst: CoolifyInstance; fetch: Fetch; input: Row }
 type Action = (c: Ctx) => Promise<Plan>;
@@ -387,6 +415,137 @@ const remove: Action = async ({ inst, fetch, input }) => {
   };
 };
 
+// Two requests per database to plan and again to run, one to change and one to check it: with more, one approval could
+// reach Coolify's limit of 200 requests a minute.
+const MAX_DATABASES = 30;
+const DEFAULT_CONTENTS: Record<string, string | null> = { "standalone-postgresql": "postgres_db", "standalone-mysql": "mysql_database", "standalone-mariadb": "mariadb_database", "standalone-clickhouse": "clickhouse_db", "standalone-mongodb": null };
+async function inGroups<T, R>(list: T[], work: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < list.length; i += 5) out.push(...await Promise.all(list.slice(i, i + 5).map(work)));
+  return out;
+}
+const backups: Action = async ({ inst, fetch, input }) => {
+  only(input, ["change", "databases", "fields"]);
+  const change = input.change, defs = change === "create" ? NEW_BACKUP_FIELDS : BACKUP_FIELDS;
+  if (change !== "create" && change !== "update" && change !== "run") throw invalid("change: must be one of create, update, run");
+  if (!Array.isArray(input.databases) || !input.databases.length || input.databases.length > MAX_DATABASES) throw invalid(`databases: 1 to ${MAX_DATABASES} databases in one request`);
+  if (input.fields !== undefined && !isRow(input.fields)) throw invalid("fields: must be an object");
+  const seen = new Set<string>();
+  const asked = input.databases.map((d) => {
+    if (!isRow(d) || typeof d.uuid !== "string" || !UUID.test(d.uuid)) throw invalid("databases: every one needs its uuid");
+    only(d, ["uuid", ...(change === "create" ? [] : ["backup_uuid"]), ...(change === "run" ? [] : ["fields"])]);
+    if (d.backup_uuid !== undefined && (typeof d.backup_uuid !== "string" || !UUID.test(d.backup_uuid))) throw invalid("backup_uuid: must be a uuid");
+    if (d.fields !== undefined && !isRow(d.fields)) throw invalid("fields: must be an object");
+    if (seen.has(d.uuid)) throw invalid(`databases: ${d.uuid} is there twice`);
+    seen.add(d.uuid);
+    if (change === "run") { if (input.fields !== undefined) throw invalid("fields: not used when a backup is only run"); return { uuid: d.uuid, backup: d.backup_uuid as string | undefined, fields: {} as Row }; }
+    const fields = checkFields({ ...input.fields as Row | undefined, ...d.fields }, defs, "backup schedule");
+    if (change === "create") {
+      if (!fields.frequency) throw invalid("fields: a new backup schedule needs a frequency");
+      if (!RETENTION.some((f) => fields[f])) throw invalid(`fields: say how many copies to keep, for example ${AMOUNT}; without a limit they would fill the server`);
+      if (fields.dump_all === true && fields.databases_to_backup !== undefined) throw invalid("fields: dump_all already means all databases, leave out databases_to_backup");
+    }
+    return { uuid: d.uuid, backup: d.backup_uuid as string | undefined, fields };
+  });
+  const found = await inGroups(asked, async (a) => {
+    let row: Row;
+    try { row = await readOne(inst, "database", a.uuid, fetch); }
+    catch (e) { throw e instanceof CoolifyError && e.code === "coolify_not_found" ? noDatabase(a.uuid) : e; }
+    return { ...a, row, name: nameOf(row), schedules: await readBackups(inst, a.uuid, fetch) };
+  });
+  const parts: Part[] = [], lines: string[] = [], untouched: string[] = [], conflicts: string[] = [];
+  let irreversible = false;
+  for (const { uuid, backup, fields, row, name, schedules } of found) {
+    const path = `/databases/${uuid}/backups`;
+    if (change === "create") {
+      const type = text(row.database_type);
+      if (!Object.hasOwn(DEFAULT_CONTENTS, type)) throw invalid(`${name}: backups of ${type ? type.replace("standalone-", "") : "an unknown type of database"} cannot be scheduled here`);
+      if (type === "standalone-mongodb" && (fields.dump_all !== undefined || fields.databases_to_backup !== undefined) || type === "standalone-clickhouse" && fields.dump_all) throw invalid(`${name}: dump_all and databases_to_backup do not fit this type of database; MongoDB is always backed up whole, ClickHouse by names`);
+      // Sent in full, so that what runs does not depend on a default of Coolify that the owner has not read.
+      const body: Row = { ...Object.fromEntries(RETENTION.map((f) => [f, 0])), enabled: true, dump_all: false, save_s3: false, ...fields }, field = DEFAULT_CONTENTS[type];
+      if (body.dump_all !== true && body.databases_to_backup === undefined && field) {
+        if (!text(row[field])) throw invalid(`${name}: Coolify does not say the name of its database; name it in databases_to_backup`);
+        body.databases_to_backup = row[field];
+      }
+      if (schedules.some((s) => sameSchedule(s, body))) { untouched.push(`${name}: takovou zálohu už má, nic se nezmění.`); continue; }
+      if (schedules.length) { conflicts.push(name); continue; }
+      parts.push({ name, database: uuid, step: { method: "POST", path, body }, check: { settings: body } });
+      const what = type === "standalone-mongodb" ? contents({ dump_all: true }) : contents(body);
+      lines.push(`${name}: ${czechTime(body.frequency)}, ${copies(body)}. Zálohuje ${what}.${body.enabled === false ? " Zatím zůstane vypnutá." : ""}${extras(body)}`);
+      continue;
+    }
+    const schedule = backup ? schedules.find((s) => s.uuid === backup) : schedules.length === 1 ? schedules[0] : undefined;
+    if (!schedule) throw invalid(`${name}: ${!schedules.length ? "has no backup schedule; create one first" : backup ? "has no backup schedule with this backup_uuid" : `has ${schedules.length} backup schedules; say which one in backup_uuid`}`);
+    const where = `${path}/${schedule.uuid}`;
+    if (change === "run") {
+      if (!text(row.status).startsWith("running")) throw invalid(`${name} is not running; Coolify would skip the backup without saying so`);
+      parts.push({ name, database: uuid, step: { method: "PATCH", path: where, body: { backup_now: true } } });
+      lines.push(`${name}: zálohuje ${contents(schedule)}, ${copies(schedule)}. ${place(schedule)}`);
+      continue;
+    }
+    const changed = Object.fromEntries(Object.entries(fields).filter(([k, v]) => !sameSchedule(schedule, { [k]: v })));
+    if (!Object.keys(changed).length) { untouched.push(`${name}: takhle už nastavená je, nic se nezmění.`); continue; }
+    const after = { ...schedule, ...changed }, loses = tighter(schedule, after);
+    if (loses) irreversible = true;
+    const says = [
+      ...changed.enabled === undefined ? [] : [changed.enabled ? "zapnout" : "vypnout, dál se zálohovat nebude"],
+      ...changed.frequency === undefined ? [] : [`čas ${czechTime(changed.frequency)} (teď ${czechTime(schedule.frequency)})`],
+      ...RETENTION.some((f) => changed[f] !== undefined) ? [`${copies(after)} (teď ${copies(schedule)})${loses ? ", starší při příští záloze smaže" : ""}`] : [],
+    ];
+    parts.push({ name, database: uuid, step: { method: "PATCH", path: where, body: changed }, check: { uuid: schedule.uuid as string, settings: changed } });
+    lines.push(`${name}: ${says.join("; ") || "změnit hlídání zálohy"}.${extras(changed)} ${place(schedule)}${after.enabled === false && changed.enabled === undefined ? " Je vypnutá a vypnutá zůstane." : ""}`);
+  }
+  if (conflicts.length) throw fail("coolify_backup_exists", "decision", `These databases already have a backup schedule with other settings: ${conflicts.join(", ")}. Read it and change it with "update", or leave them out.`);
+  if (!parts.length) throw fail("coolify_nothing_to_do", "decision", "All of these databases already have exactly this schedule. Nothing was asked.");
+  const zones = parts.some((p) => p.step.body!.frequency !== undefined) ? await timeZones(inst, found.map((f) => f.row), fetch) : [], n = ofDatabases(parts.length);
+  return {
+    title: { create: `Pravidelná záloha ${n}`, update: `Změna záloh ${n}`, run: `Záloha ${n} hned teď` }[change], shownAs: ({ create: "create", update: "update", run: "start" } as const)[change],
+    ...(found.length === 1 ? { resource: found[0]!.uuid } : {}), steps: [], parts, irreversible,
+    changes: [{ create: `Založí pravidelnou zálohu u ${n}. Kopie zůstanou na serveru, kde databáze běží. Jinam se neposílají.`, update: `Změní nastavení záloh u ${n}.`, run: `Spustí jednu zálohu hned teď u ${n}. Pravidelné časy se nemění.` }[change], ...lines, ...untouched, ...zones],
+    guard: found.map((f) => [f.uuid, f.schedules.map((s) => [s.uuid, SETTINGS.map((k) => s[k] ?? null)])]),
+  };
+};
+const extras = (fields: Row): string => `${fields.timeout === undefined ? "" : ` Smí trvat nejvýš ${fields.timeout} s.`}${fields.missing_backup_notification_days === undefined ? ""
+  : fields.missing_backup_notification_days ? ` Když ${fields.missing_backup_notification_days} dní žádná neproběhne, Coolify upozorní.` : " Na chybějící zálohu Coolify neupozorní."}`;
+/** Coolify runs a schedule by the clock of the database's server. */
+async function timeZones(inst: CoolifyInstance, databases: Row[], fetch: Fetch): Promise<string[]> {
+  const servers = new Set(databases.map((d) => isRow(d.destination) && isRow(d.destination.server) ? text(d.destination.server.uuid) : ""));
+  return Promise.all([...servers].map(async (uuid) => {
+    const unknown = "Pozor, v jakém časovém pásmu ty časy platí, se zjistit nepodařilo";
+    if (!uuid) return `${unknown}, protože Coolify u některé databáze neuvedlo server.`;
+    const server = await readOne(inst, "server", uuid, fetch), zone = isRow(server.settings) ? text(server.settings.server_timezone) : "";
+    return zone ? `Časy platí v časovém pásmu ${quoted(zone)} (server ${nameOf(server)}).` : `${unknown} (server ${nameOf(server)}).`;
+  }));
+}
+/** Every part is tried and then looked up in Coolify. Only when Coolify stops answering, the rest is left alone. */
+async function runParts(inst: CoolifyInstance, parts: Part[], fetch: Fetch): Promise<string> {
+  const good: string[] = [], bad: string[] = [];
+  let silent = false;
+  for (const { name, database, step, check } of parts) {
+    if (silent) { bad.push(`${name}: nezkoušelo se, Coolify přestalo odpovídat.`); continue; }
+    let error: { code: string; category: string; message: string } | undefined;
+    try { await call(inst, step.path, fetch, step.method, step.body); }
+    catch (e) { error = e instanceof CoolifyError ? e : { code: "", category: "connection", message: "Neznámá chyba." }; }
+    // Without a clear refusal it may have been done, or still be on its way.
+    const lost = error?.category === "connection";
+    if (!check) {
+      if (!error) good.push(`${name}: záloha se spustila, jak dopadla, ukáže až čtení záloh.`);
+      else { bad.push(`${name}: ${lost ? "není jisté, jestli se záloha spustila." : "záloha se nespustila."} ${error.message}`); silent = error.code === "coolify_connection"; }
+      continue;
+    }
+    let there: boolean | undefined;
+    try { there = (await readBackups(inst, database, fetch)).some((s) => (check.uuid === undefined || s.uuid === check.uuid) && sameSchedule(s, check.settings)); }
+    catch { silent = error?.code === "coolify_connection"; }
+    if (there) good.push(`${name}: záloha je nastavená.`);
+    else if (there === undefined) bad.push(`${name}: ${error ? `není jisté, jestli se změna provedla, a ověřit to nejde. ${error.message}` : "Coolify změnu potvrdilo, ale ověřit to nejde."}`);
+    else if (!error) bad.push(`${name}: Coolify změnu potvrdilo, ale při kontrole tam není.`);
+    else bad.push(`${name}: ${lost ? "zatím to tam není, ale jestli se změna ještě neprovede, není jisté." : check.uuid ? "nepovedlo se, nastavení zůstalo." : "nepovedlo se, záloha nastavená není."} ${error.message}`);
+  }
+  if (!bad.length) return [parts.length === 1 ? "Hotovo." : `Hotovo u všech ${ofDatabases(parts.length)}.`, ...good].join("\n");
+  const rest = parts[0]!.check ? "Zbytek dokončí stejná žádost, hotové databáze přeskočí." : "Znovu žádej jen o ty, které se nespustily.";
+  throw fail("coolify_partial", "decision", [good.length ? `Hotovo jen u ${good.length} z ${ofDatabases(parts.length)}.` : "Nepovedlo se u žádné databáze.", ...bad, ...good, rest].join("\n"));
+}
+
 const REVEAL_WARNING = "The values go into the agent's conversation. It can read them once, within 10 minutes of the approval.";
 const revealSecrets: Action = async ({ inst, fetch, input }) => {
   only(input, ["kind", "uuid", "what"]);
@@ -408,7 +567,7 @@ const revealSecrets: Action = async ({ inst, fetch, input }) => {
 
 /** The catalogue. A name becomes the operation `coolify-<name>`. */
 export const ACTIONS: Record<string, Action> = {
-  env: changeEnv, update: updateSettings, create, storage: changeStorage, delete: remove, secrets: revealSecrets,
+  env: changeEnv, update: updateSettings, create, storage: changeStorage, delete: remove, secrets: revealSecrets, backups,
   start: lifecycle("start"), stop: lifecycle("stop"), restart: lifecycle("restart"), deploy: lifecycle("deploy"), "cancel-deployment": cancelDeployment,
 };
 const PREFIX = "coolify-";
@@ -475,7 +634,7 @@ export function createCoolifyRequests(d: CoolifyRequestsDeps) {
     const same = mine.find(([, w]) => w.key === key);
     if (same) return { row: getOperation(d.db, same[0])!, created: false };
     if (mine.length >= MAX_WAITING) throw fail("coolify_too_many_waiting", "decision", `${MAX_WAITING} requests of this project already wait for the owner.`);
-    const id = proposeOperation(d.db, { session, op: PREFIX + action, params: {
+    const id = proposeOperation(d.db, { session, op: PREFIX + (plan.shownAs ?? action), params: {
       app: plan.title, instance: name, ...(plan.resource ? { resource: plan.resource } : {}), ...(typeof input.kind === "string" ? { kind: quoted(input.kind) } : {}), why: quoted(reason), ...(plan.irreversible ? { irreversible: "1" } : {}),
       changes: JSON.stringify([`Requested by Orca project ${session}, on Coolify ${quoted(name)}.`, ...plan.changes]), idempotencyKey: randomUUID(),
     } });
@@ -497,6 +656,7 @@ export function createCoolifyRequests(d: CoolifyRequestsDeps) {
       return `Approved. The project can read the values once until ${new Date(until).toISOString()}.`;
     }
     begin?.();
+    if (plan.parts) return runParts(inst, plan.parts, doFetch);
     let answer: unknown;
     for (const [i, step] of plan.steps.entries()) {
       try { answer = await call(inst, step.path, doFetch, step.method, step.body); }
