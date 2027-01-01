@@ -94,7 +94,7 @@ export function check(run: Run, main: string, sha: string, who: Identity): void 
   if (git(run, ["rev-list", "--min-parents=3", ...fresh, "--"]).trim()) throw new Fixable("the branch has a merge of more than two branches", "slučuje víc než dvě větve najednou");
   // Everything below is worth nothing when git stops halfway, and gitleaks does not say so.
   const shown = ["--remerge-diff", "--text", ...fresh];
-  if (run(["sh", "-c", 'ulimit -v 1000000; git "$@" > /dev/null', "sh", "-c", "core.hooksPath=/dev/null", "log", "-p", "-U0", ...shown], { env: ENV }).code !== 0) throw new Error("the commits cannot be read");
+  if (run(["sh", "-c", 'ulimit -v 1000000; git "$@" > /dev/null', "sh", "-c", "core.hooksPath=/dev/null", "-c", "core.packedGitWindowSize=32m", "-c", "core.packedGitLimit=256m", "log", "-p", "-U0", ...shown], { env: ENV }).code !== 0) throw new Error("the commits cannot be read");
   // Inline marks and a configuration in the repository would let the agent excuse a find. Merges show only what they add themselves.
   const scan = (what: string[], input?: string) => {
     const r = run(["gitleaks", ...what, "--no-banner", "--no-color", "--redact", "--ignore-gitleaks-allow", "--exit-code", "9"], { env: ENV, input });

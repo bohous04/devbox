@@ -103,8 +103,8 @@ Turning it on, once per server: a devd that knows the night (`/api/orca-night`),
 `HUB_URL` and `HUB_TOKEN` of an inbox source that may send reports (without the file there is no report), and
 `systemctl enable --now orca-night.timer`; install.sh does not enable it. Per area: `touch /etc/orca-areas/NAME.night`, or write
 `private` into it when nothing about its work may reach the Hub, then `orca-project dispatcher NAME`. `bun /usr/local/lib/orca-project/night-shift.ts status`
-shows the last night. Bots of the area stay awake, but at night they get no further than its agents, and helpers of the host other than `worker-docker` (sockets in `/run/orca-requests/NAME`)
-are closed to them too. A bot that watches websites must therefore skip the night, or it takes all of them for down; it can tell by such a socket belonging to root.
+shows the last night. Bots of the area stay awake, but at night they get no further than its agents, and a service of the host other than `worker-docker` (a socket in
+`/run/orca-requests/NAME`) must answer every request with "night shift" while `/var/lib/orca-night/NAME.cut` exists and does not say `back`. It has to look after it has read the request. No night begins when one does not. A bot that watches websites must therefore skip the night, or it takes all of them for down; it can tell by that answer.
 Do not open the websites with `reach`: behind the same proxy is the panel of Coolify. Not for an area whose bot has to change things at night, nor for the assistant's or the surplus bot's.
 
 ## Production access

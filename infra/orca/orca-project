@@ -508,9 +508,15 @@ night_logout() {
     || echo "$1: its GitHub login could not be removed, the network still refuses it" >&2
 }
 cut_mark() { printf '%s' "$2" > "$NIGHTS/$1.cut.new"; mv "$NIGHTS/$1.cut.new" "$NIGHTS/$1.cut"; }
-# Other helpers of the host may listen next to worker.sock, such as one that installs updates for a bot. They ask neither devd nor
-# the owner, so at night only root can open them; the area has the folder read-only and cannot change that.
-helpers() { local s; for s in "$REQUEST_DIR/$1"/*.sock; do [ -S "$s" ] && [ "${s##*/}" != worker.sock ] || continue; chown "$2" "$s" || die "$s stays as it is"; done; }
+# Other services of the host may listen next to worker.sock, such as one that installs updates for a bot. They ask neither devd nor
+# the owner, so each has to refuse by itself while NAME.cut says so, after it has read a request: a connection may be open since the day.
+helpers_rest() {
+  local s; for s in "$REQUEST_DIR/$1"/*.sock; do
+    [ -S "$s" ] && [ "${s##*/}" != worker.sock ] || continue
+    # Nobody there is fine as well, a service may be restarting; the next tick asks again.
+    case "$(echo night | timeout 20 socat -t 15 - "UNIX-CONNECT:$s" 2>&1)" in *"night shift"*|*"Connection refused"*|*"No such file"*) ;; *) die "$s does not refuse requests at night" ;; esac
+  done
+}
 # nginx passes TLS on by its name and cannot read it. Made anew only when it is not there or its list changed.
 night_gate() {
   local conf=$NIGHTS/$1.gate.conf name names
@@ -545,7 +551,8 @@ night_net() {
       [ ! -e "$AREAS/$area.egress" ] || die "$area has a gate of its own (NAME.egress), that does not go together with the night"
       install -d -m 700 "$NIGHTS"
       if cut_off "$area"; then before=yes; fi
-      cut_mark "$area" off; isolate; helpers "$area" 0   # closed first, then the way out
+      cut_mark "$area" off; isolate   # closed first, then the way out
+      helpers_rest "$area"
       if [ "$(docker inspect -f '{{.State.Running}}' "$N-net" 2>/dev/null)" != true ]; then return 0; fi   # nobody is there
       night_gate "$area"; isolate
       for p in $(awake_of "$area"); do night_logout "$p"; done
@@ -565,7 +572,7 @@ night_net() {
       [ -e "$NIGHTS/$area.cut" ] || return 0
       # A new night may have begun while this waited.
       night_over "$area" || die "$area: the night is not over"
-      cut_mark "$area" back; isolate; helpers "$area" 1000
+      cut_mark "$area" back; isolate
       docker rm -f "$N-gate" >/dev/null 2>&1 || true
       for p in $(awake_of "$area"); do timeout 100 "$0" login "$p" || failed=1; done
       [ $failed = 0 ] || die "$area: not every login is back, tried again in a minute"

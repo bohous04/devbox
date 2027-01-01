@@ -214,7 +214,7 @@ function atNight(state: string, until?: number) {
   writeFileSync(join(bin, "docker"), `#!/bin/bash\n[ "$2" != -i ] || in=$(cat)\necho "docker $* <$in>" >> "${log}"\ncase "$*" in "network inspect"*) echo 0123456789abcdef;; "inspect -f "*IPAddress*) echo 172.27.0.9;; "inspect -f"*-gate*) [ -e "${dir}/gate" ] && echo true;; "start "*) touch "${dir}/gate";; "rm -f "*) rm -f "${dir}/gate";; "inspect -f"*) echo true;; "run --rm --network"*) printf '%s' "$SAYS";; esac\n`, { mode: 0o755 });
   writeFileSync(join(bin, "nft"), `#!/bin/bash\ncat >> "${log}"\n`, { mode: 0o755 }); writeFileSync(join(bin, "ip"), "#!/bin/sh\n", { mode: 0o755 }); writeFileSync(join(bin, "timeout"), '#!/bin/sh\nshift; exec "$@"\n', { mode: 0o755 });
   writeFileSync(join(dir, "self"), `#!/bin/bash\necho "self $*" >> "${log}"\n[ "$1 $2" != "login $BROKEN" ]\n`, { mode: 0o755 });
-  writeFileSync(join(bin, "chown"), `#!/bin/bash\necho "chown $1 \${2##*/}" >> "${log}"\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "socat"), `#!/bin/bash\necho "asked \${4##*/}: $(cat)" >> "${log}"\necho "$HELPER"\n`, { mode: 0o755 });
   // A path for a socket may not be long. Left behind like the one of a service that was killed.
   const requests = mkdtempSync("/tmp/orca-req-"); leftovers.push(requests); mkdirSync(join(requests, "web"));
   for (const n of ["ops", "worker"]) Bun.spawnSync(["python3", "-c", "import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", join(requests, `web/${n}.sock`)]);
@@ -222,9 +222,9 @@ function atNight(state: string, until?: number) {
     writeFileSync(log, "");
     const r = Bun.spawnSync(["bash", "-c", `set -eo pipefail; die() { echo "$*"; exit 3; }; load() { N=orca-$1; AREA=web; WORKER_OF=; [ "$1" = web ] || WORKER_OF=web; B=${dir}/$N; IMAGE=i; }; rpc() { :; }
       ${script.match(/^isolate\(\) \{[\s\S]*?^NFT\n\}/m)![0]}
-      ${take(dir, "marked", "closed", "projects", "cut_off", "night_over", "awake_of", "night_logout", "cut_mark", "helpers", "night_gate", "night_net", "login").replaceAll("/run/orca-projects", `${dir}/run`)}
+      ${take(dir, "marked", "closed", "projects", "cut_off", "night_over", "awake_of", "night_logout", "cut_mark", "helpers_rest", "night_gate", "night_net", "login").replaceAll("/run/orca-projects", `${dir}/run`)}
       ${script.match(/^NIGHT_NAMES=.*\nGATE_IMAGE=.*$/m)![0]}; flock() { :; }\n${call}`, join(dir, "self")],
-      { env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, AREAS: join(dir, "areas"), NIGHTS: join(dir, "nights"), REQUEST_DIR: requests, GH_HOSTS: join(dir, "hosts.yml"), SAYS: "model\nasked\n", BROKEN: "", ...env } });
+      { env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, AREAS: join(dir, "areas"), NIGHTS: join(dir, "nights"), REQUEST_DIR: requests, GH_HOSTS: join(dir, "hosts.yml"), SAYS: "model\nasked\n", HELPER: "refused: a night shift runs", BROKEN: "", ...env } });
     return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString(), log: readFileSync(log, "utf8") };
   };
   return { dir, run, mark: () => { try { return readFileSync(join(dir, "nights/web.cut"), "utf8"); } catch { return undefined; } } };
@@ -239,7 +239,9 @@ test("at night everything an area opens is refused, also what was open already; 
     expect(chain.indexOf(no)).toBeGreaterThan(0); expect(chain.indexOf(no)).toBeLessThan(chain.indexOf("ct state established,related")); expect(chain.slice(0, chain.indexOf(no)).match(/accept$/gm)).toHaveLength(1); expect(chain).toContain("ct direction reply ct state established accept"); expect(chain).not.toContain("dport 22 accept"); expect(chain).not.toContain("saddr");
   }
   expect(r.log).toContain("dnat ip to 172.27.0.9:443"); expect(r.log).toMatch(/docker create --name orca-web-gate --network orca-web [\s\S]*docker network connect --gw-priority 100 bridge orca-web-gate/);
-  expect(r.log).toContain("chown 0 ops.sock\n"); expect(r.log).not.toContain("worker.sock"); // what updates things without asking anybody
+  // A service that installs updates without asking anybody has to refuse by itself; asked at every tick, one that restarts is none.
+  expect(r.log).toContain("asked ops.sock: night\n"); expect(r.log).not.toContain("worker.sock");
+  for (const [HELPER, code] of [["refused: unknown request\nstatus: failed", 3], ["", 3], ["status: ok", 3], ["E connect(, AF=1 ops.sock): Connection refused", 0]] as const) expect([HELPER, h.run("night_net web off", { HELPER }).code]).toEqual([HELPER, code]);
   for (const p of ["web", "web-w1"]) expect(r.log).toMatch(new RegExp(`docker exec orca-${p} .*hosts.yml`)); expect(r.log).not.toContain("orca-web-w2"); // the login leaves everybody who is awake
   expect(h.run("night_net web off").log).not.toContain("docker create"); // the next tick changes nothing
   expect(h.run("night_net web off", { SAYS: "asked\n" }).code).toBe(0); expect(atNight("").run("night_net web off", { SAYS: "asked\n" }).code).toBe(3);
@@ -260,7 +262,7 @@ test("a login at night leaves GitHub out, in the morning everybody gets it back 
   expect(h.run("night_net web on", { BROKEN: "web-w1" }).code).toBe(3); expect(h.mark()).toBe("back");
   expect(h.run("load web; isolate").log).not.toContain("ct direction"); // the network is open again
   const day = h.run("login web").log; expect(day).toContain("owner-login"); expect(day).toContain("one@github.com");
-  const r = h.run("night_net web on"); expect([r.code, h.mark()]).toEqual([0, undefined]); expect(r.log).toContain("chown 1000 ops.sock\n"); expect(r.log).toContain("self login web\n"); expect(r.log).toContain("self login web-w1"); expect(h.run("night_net web on").log).toBe("");
+  const r = h.run("night_net web on"); expect([r.code, h.mark()]).toEqual([0, undefined]); expect(r.log).toContain("self login web\n"); expect(r.log).toContain("self login web-w1"); expect(h.run("night_net web on").log).toBe("");
   const early = atNight("off", Date.now() + 60_000); expect(early.run("night_net web on").out).toContain("not over"); expect(early.mark()).toBe("off"); // a late call must not open a new night
 });
 
