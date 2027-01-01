@@ -15,10 +15,13 @@ else
   ln -s "$dst/host-docker.py" /usr/local/bin/docker
 fi
 
-for task in sample inventory maintenance retention; do
+for task in sample inventory inventory-new maintenance retention; do
   cmd=$task
   burst=6
   if [ "$task" = sample ] || [ "$task" = inventory ]; then burst=60; fi
+  # events.py asks at most every 30 s and such a run is over in seconds, so a container in a
+  # restart loop would use up 60 starts in half an hour and the unit would then refuse to start.
+  [ "$task" != inventory-new ] || burst=300
   [ "$task" != maintenance ] || cmd=sweep
   cat > "/etc/systemd/system/devbox-storage-$task.service" <<EOF
 [Unit]
@@ -152,5 +155,7 @@ systemctl restart systemd-journald.service
 journalctl --rotate
 journalctl --vacuum-size=1G
 systemctl enable --now devbox-storage-sample.timer devbox-storage-inventory.timer devbox-storage-maintenance.timer devbox-storage-retention.timer devbox-storage-events.service
+# enable --now leaves a running observer on the events.py it started with.
+systemctl restart devbox-storage-events.service
 systemctl start --no-block devbox-storage-inventory.service
 echo 'Storage guard installed; no devd, Docker or session restart.'

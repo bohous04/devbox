@@ -102,7 +102,8 @@ Docker daemon or active session restart is needed to install this protection.
 
 ```
 devbox-storage status
-systemctl start devbox-storage-inventory.service
+systemctl start devbox-storage-inventory.service      # full: measures every session (hourly timer)
+systemctl start devbox-storage-inventory-new.service  # after a container start/stop: measures only sessions without a size
 systemctl start devbox-storage-maintenance.service
 journalctl -u devbox-storage-inventory -u devbox-storage-maintenance
 cat /var/lib/devbox-storage/actions.jsonl
