@@ -1,69 +1,42 @@
 import { expect, test } from "bun:test";
-import { deployingRepos, type Reach } from "./push-deploys.ts";
+import { branchDanger, otherServers, workflowDanger, type AutoDeploy } from "./push-deploys.ts";
 
-let made = 0;
-const repo = (name: string, more: object = {}) => ({ id: ++made, full_name: name, default_branch: "main", has_pages: false, archived: false, permissions: { admin: false, push: true }, ...more });
-const file = (text: string) => ({ content: Buffer.from(text).toString("base64") });
-/** A repository of its own answers everything harmlessly unless a test says otherwise. */
-function reach(repos: ReturnType<typeof repo>[], answers: Record<string, unknown> = {}, more: Partial<Reach> = {}): Reach {
-  return {
-    logins: [{ host: "github.com", token: "T" }], harmless: [], autoDeploys: [], ...more,
-    github: async (_t, path) => {
-      if (path in answers) { if (answers[path] instanceof Error) throw answers[path]; return answers[path]; }
-      if (path.startsWith("user/repos")) return repos;
-      if (path.includes("/hooks") || path.includes("/deployments") || path.includes("/rules/")) return [];
-      if (path.includes("/actions/workflows")) return { total_count: 0, workflows: [] };
-      return undefined;
-    },
-  };
-}
+const app = (repository: string, more: Partial<AutoDeploy> = {}): AutoDeploy => ({ repository, branch: "main", push: true, previews: false, ...more });
+const job = "jobs:\n  t:\n    runs-on: ubuntu-latest\n    steps: []\n";
 
-test("a repository that Coolify deploys on a push stops the night, whatever the owner wrote and however it is spelled", async () => {
-  for (const repository of ["o/shop", "https://github.com/O/Shop.git", "git@github.com:o/shop.git"])
-    expect(await deployingRepos(reach([repo("o/shop"), repo("o/lib")], {}, { autoDeploys: [{ repository, branch: "main" }], harmless: ["github.com/o/shop"] }))).toEqual(["o/shop"]);
-  expect(await deployingRepos(reach([repo("o/shop")]))).toEqual([]);
-  expect(await deployingRepos(reach([repo("o/shop", { permissions: { admin: false, push: false } })], {}, { autoDeploys: [{ repository: "o/shop", branch: "main" }] }))).toEqual([]);
+test("workflows that a night branch does not start, or that only test, are fine", () => {
+  for (const on of ["on: workflow_dispatch", "on:\n  push:\n    branches: [main]", "on:\n  push:\n    branches: main\n    paths: ['src/**']", "on:\n  push:\n    tags: ['v*']", "on:\n  schedule:\n    - cron: '0 1 * * *'"])
+    expect([on, workflowDanger(`${on}\n${job}      # secrets.DEPLOY_KEY`, false)]).toEqual([on, undefined]);
+  for (const text of ["on: [push, pull_request]\n" + job, "on: pull_request\npermissions:\n  contents: read\n" + job, "on: pull_request\npermissions: read-all\n" + job, "on: pull_request # ${{ secrets.GITHUB_TOKEN }}\n" + job]) expect([text, workflowDanger(text, true)]).toEqual([text, undefined]);
+  expect(workflowDanger("on: pull_request\npermissions:\n  contents: read\n" + job, false)).toBeUndefined();
 });
 
-test("the rule on the deployed branch lets it through only when the login can neither bypass nor delete it", async () => {
-  const run = (bypass: string, admin: boolean, type = "update", branch = "main") => deployingRepos(reach([repo("o/shop", { permissions: { admin, push: true } })],
-    { "repos/o/shop/rules/branches/main": [{ type, ruleset_id: 5 }], "repos/o/shop/rulesets/5": { current_user_can_bypass: bypass } }, { autoDeploys: [{ repository: "o/shop", branch }] }));
-  expect(await run("never", false)).toEqual([]);
-  for (const bad of [run("always", false), run("never", true), run("never", false, "pull_request"), run("never", false, "update", "production")]) expect(await bad).toEqual(["o/shop"]);
+test("everything that could deploy, write or read a secret from a night branch is refused", () => {
+  for (const text of [
+    "on: push\n" + job + "    env: { K: '${{ secrets.KEY }}' }", "on: push\n" + job + "    env: { K: \"${{ secrets['KEY'] }}\" }", "on: push\njobs:\n  d:\n    uses: o/w/.github/workflows/x.yml@main\n    secrets: inherit",
+    "on: push\njobs:\n  d:\n    uses: ./.github/workflows/x.yml", "on: push\njobs:\n  d:\n    runs-on: self-hosted", "on: push\njobs:\n  d:\n    runs-on: [self-hosted, linux]", "on: push\njobs:\n  d:\n    runs-on: ${{ matrix.os }}",
+    "on: push\npermissions: write-all\n" + job, "on: push\npermissions:\n  id-token: write\n" + job, "on: push\npermissions: read-all\njobs:\n  d:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write",
+    "on: push\njobs:\n  d:\n    runs-on: ubuntu-latest\n    environment: production", "on: pull_request_target\n" + job, "on:\n  workflow_run:\n    workflows: [CI]\n" + job, "on: create\n" + job, "on: check_suite\n" + job,
+    "on:\n  push:\n    branches: ['**']\n" + job + "    environment: p", "on:\n  push:\n    branches: ['night/x']\n" + job + "    environment: p", "on:\n  push:\n    branches-ignore: [main]\n    tags: [v1]\n" + job + "    environment: p", "on: [", "", "on: push",
+  ]) expect([text, typeof workflowDanger(text, true)]).toEqual([text, "string"]);
+  expect(workflowDanger("on: push\n" + job, false)).toContain("write");
 });
 
-test("every other way a push can deploy, and everything that cannot be found out", async () => {
-  const flow = (text: string) => ({ "repos/o/a/actions/workflows?per_page=100": { total_count: 1, workflows: [{ state: "active", path: ".github/workflows/x.yml" }] }, "repos/o/a/contents/.github/workflows/x.yml?ref=main": file(text) });
-  for (const [name, r] of Object.entries({
-    pages: reach([repo("o/a", { has_pages: true })]), hook: reach([repo("o/a")], { "repos/o/a/hooks?per_page=100": [{ active: true, events: ["push"] }] }), hidden: reach([repo("o/a")], { "repos/o/a/hooks?per_page=100": undefined }),
-    vercel: reach([repo("o/a")], { "repos/o/a/deployments?per_page=1": [{}] }), workflow: reach([repo("o/a")], flow("on: [push]")), unreadable: reach([repo("o/a")], { "repos/o/a/actions/workflows?per_page=100": undefined }),
-  })) { expect([name, await deployingRepos(r)]).toEqual([name, ["o/a"]]); expect([name, await deployingRepos({ ...r, harmless: ["github.com/o/a"] })]).toEqual([name, []]); }
-  expect(await deployingRepos(reach([repo("o/a")], flow("on: pull_request")))).toEqual([]);
-  await expect(deployingRepos(reach([], { "user/repos?per_page=100&page=1": undefined }))).rejects.toThrow();
-  await expect(deployingRepos(reach([repo("o/a")], { "repos/o/a/deployments?per_page=1": new Error("500") }))).rejects.toThrow();
+test("a repository gets a branch only when nothing at all would be deployed by it", async () => {
+  const repo = { id: 7, full_name: "o/web", private: true, archived: false };
+  const ask = (answers: Record<string, unknown> = {}, apps: AutoDeploy[] = [], workflows: string[] = []) => branchDanger(async (path) => ({ "repos/o/web": repo, "repos/o/web/hooks?per_page=100": [], "repos/o/web/deployments?per_page=1": [], "repos/o/web/actions/permissions/workflow": { default_workflow_permissions: "read" }, ...answers })[path], "o/web", apps, workflows);
+  // Coolify deploys main by itself, and the host never sends main.
+  expect(await ask({}, [app("https://github.com/O/Web.git"), app("o/other", { previews: true })], ["on: push\n" + job])).toBeUndefined();
+  for (const a of [app("git@github.com:o/web.git", { previews: true, push: false }), app("o/old-name", { id: 7, previews: true }), app("o/web", { branch: "night/x" })]) expect(await ask({}, [a])).toContain("Coolify");
+  for (const [answers, says] of [
+    [{ "repos/o/web": undefined }, "does not show"], [{ "repos/o/web": { ...repo, private: false } }, "public"], [{ "repos/o/web": { ...repo, private: undefined } }, "public"], [{ "repos/o/web": { ...repo, full_name: "o/new" } }, "another name"], [{ "repos/o/web": { ...repo, archived: true } }, "archived"],
+    [{ "repos/o/web/hooks?per_page=100": [{ active: true, events: ["pull_request"] }] }, "webhook"], [{ "repos/o/web/hooks?per_page=100": undefined }, "webhook"], [{ "repos/o/web/deployments?per_page=1": [{}] }, "deploys it"], [{ "repos/o/web/deployments?per_page=1": undefined }, "deploys it"],
+  ] as [Record<string, unknown>, string][]) expect(await ask(answers)).toContain(says);
+  expect(await ask({ "repos/o/web/actions/permissions/workflow": undefined }, [], ["on: push\n" + job])).toContain("write");
 });
 
-test("a closed main does not hide what a branch or a tag starts", async () => {
-  const run = (text: string, more: Record<string, unknown> = {}, own: object = {}) => deployingRepos(reach([repo("o/a", own)], {
-    "repos/o/a/rules/branches/main": [{ type: "update", ruleset_id: 5 }], "repos/o/a/rulesets/5": { current_user_can_bypass: "never" },
-    "repos/o/a/actions/workflows?per_page=100": { total_count: 1, workflows: [{ state: "active", path: "x.yml" }] }, "repos/o/a/contents/x.yml?ref=main": file(text), ...more }));
-  for (const text of ["on: push", "on: [push]", "on:\n  push:", "on:\n  push:\n    tags: ['v*']", "on:\n  push:\n    branches: [main]\n    tags: ['v*']", "on:\n  push:\n    branches: [main, production]", "on:\n  push:\n    branches: ['release/**']",
-    "on:\n  push:\n    branches-ignore: [main]", "on: create", "on:\n  workflow_run:\n    workflows: [CI]", "on: [", ""]) expect([text, await run(text)]).toEqual([text, ["o/a"]]);
-  for (const text of ["on:\n  push:\n    branches: [main]", "on:\n  push:\n    branches: main\n    paths: ['src/**']", "on: pull_request # not push"]) expect([text, await run(text)]).toEqual([text, []]);
-  const quiet = "on: pull_request", pages = (branch: string) => run(quiet, { "repos/o/a/pages": { build_type: "legacy", source: { branch } } }, { has_pages: true });
-  expect([await pages("main"), await pages("gh-pages"), await run(quiet, { "repos/o/a/deployments?per_page=1": [{}] })]).toEqual([[], ["o/a"], ["o/a"]]);
-});
-
-test("a renamed repository is found by its id", async () => {
-  const now = repo("o/new");
-  expect(await deployingRepos(reach([now], {}, { autoDeploys: [{ repository: "o/old", branch: "main", id: now.id }] }))).toEqual(["o/new"]);
-  expect(await deployingRepos(reach([now], { "repos/o/old": now }, { autoDeploys: [{ repository: "https://github.com/o/old.git", branch: "main" }] }))).toEqual(["o/new"]);
-  expect(await deployingRepos(reach([now], {}, { autoDeploys: [{ repository: "o/old", branch: "main", id: 999_999 }] }))).toEqual([]);
-});
-
-test("another git server needs the owner's word, and Coolify still wins", async () => {
-  const other = { logins: [{ host: "git.example.com", token: "T" }], allowed: ["git.example.com/team/*"] };
-  expect(await deployingRepos(reach([], {}, other))).toEqual(["git.example.com"]);
-  expect(await deployingRepos(reach([], {}, { ...other, harmless: ["git.example.com"] }))).toEqual([]);
-  expect(await deployingRepos(reach([], {}, { ...other, harmless: ["git.example.com"], autoDeploys: [{ repository: "https://git.example.com/team/web.git", branch: "main" }] }))).toEqual(["team/web"]);
+test("another git server needs the owner's word, and Coolify still wins", () => {
+  const hosts = ["git.example.com"], allowed = ["git.example.com/team/*"];
+  expect(otherServers([], [], [], [])).toEqual([]); expect(otherServers(hosts, [], allowed, [])).toEqual(hosts); expect(otherServers(hosts, hosts, allowed, [])).toEqual([]);
+  expect(otherServers(hosts, hosts, allowed, [app("https://git.example.com/team/web.git")])).toEqual(["team/web"]);
 });

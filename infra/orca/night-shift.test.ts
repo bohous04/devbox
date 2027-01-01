@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, resultOf, stateOf, stop, VaultLocked, tick, type Agent, type Limits, type State, type World } from "./night-shift.ts";
+import { Fixable } from "./night-git.ts";
+import { FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, pullRequest, Refused, resultOf, stateOf, stop, VaultLocked, tick, type Agent, type Finished, type Limits, type State, type World } from "./night-shift.ts";
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 /** Prague winter time is UTC+1. */
@@ -7,22 +8,26 @@ const at = (day: number, time: string) => Date.parse(`2027-01-${String(day).padS
 const item = (area: string, day: string) => `nocni-smena-${area}-${day}`;
 const roomy = (now: number): Limits => ({ at: now, week: [{ pct: 10, resetsAt: now + 3 * DAY, length: 7 * DAY }], session: { pct: 5, resetsAt: now + 4 * HOUR, length: 5 * HOUR } });
 
-function night(files: Record<string, string> = { "a.md": "Hledání na webu\nowner's words" }) {
-  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, ssh: false, pushes: [] as string[], hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
-  const told: string[] = [], halted: string[] = [], reports: { key: string; title: string; text: string }[] = [], marks: (number | null)[] = [];
+function night(ideas: Record<string, string> = { "a.md": "Hledání na webu\nowner's words" }) {
+  const files = { ...ideas };
+  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, ssh: false, others: [] as string[], online: true, leaky: false, take: (() => "a".repeat(40)) as () => string, send: (async () => "https://github.com/o/web/pull/1") as () => Promise<string>, hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
+  const log: string[] = [], told: string[] = [], halted: string[] = [], reports: { key: string; title: string; text: string }[] = [], marks: (number | null)[] = [];
   let state: string | undefined;
   const w: World = {
     now: () => s.now, enabled: () => s.enabled, log: () => {}, load: () => (state ? stateOf(state) : undefined), save: (_a, x) => { state = JSON.stringify(x); },
     taken: () => s.taken, ideas: () => Object.keys(files).filter((f) => FILE.test(f)).sort(), read: (_a, f) => { if (s.areaDown) throw new Error("down"); return files[f]; }, write: (_a, f, t) => { files[f] = t; },
-    move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, workers: () => s.awake, ssh: async () => s.ssh, pushes: async () => s.pushes, limits: () => (s.limits === null ? undefined : s.limits ?? roomy(s.now)),
-    tell: (_a, t) => { if (!s.chat) throw new NotSent("no open chat"); told.push(t); if (s.lost) throw new Error("timed out"); }, halt: (n) => { if (s.stuck.includes(n)) throw new Error("no answer"); halted.push(n); s.awake = s.awake.filter((x) => x !== n); }, mark: (_a, u) => { marks.push(u); }, isPrivate: () => s.private,
+    move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, workers: () => s.awake, ssh: async () => s.ssh, reach: async () => ({ others: s.others, apps: [] }),
+    offline: () => { log.push("off"); if (s.leaky) throw new Error("reachable"); s.online = false; }, online: () => { log.push("on"); s.online = true; }, allowed: (_a, repo) => repo.startsWith("o/"),
+    feed: (_a, repo) => { log.push(`feed ${repo}`); }, take: (_a, _r, branch) => { log.push(`take ${branch}`); return s.take(); }, send: async (_a, f) => { log.push(`send ${f.branch} ${s.online ? "online" : "offline"}`); return s.send(); },
+    limits: () => (s.limits === null ? undefined : s.limits ?? roomy(s.now)),
+    tell: (_a, t) => { if (!s.chat) throw new NotSent("no open chat"); told.push(t); if (s.lost) throw new Error("timed out"); }, halt: (n) => { log.push(`halt ${n}`); if (s.stuck.includes(n)) throw new Error("no answer"); halted.push(n); s.awake = s.awake.filter((x) => x !== n); }, mark: (_a, u) => { marks.push(u); }, isPrivate: () => s.private,
     hub: { answers: async () => s.answers, report: async (key, i) => { if (s.hubDown) throw new Error("down"); reports.push({ key, title: i.title, text: i.text }); } },
   };
   const to = async (day: number, time: string) => { s.now = at(day, time); await tick(w, "apps"); };
   /** The name under which the n-th task of the night runs. */
   const id = (n: number, file: string, day = "2027-01-11") => `${day}-${n}-${file}`;
   const damage = (text: string) => { state = text; };
-  return { id, damage, s, w, files, told, halted, reports, marks, to, state: () => JSON.parse(state!) as State };
+  return { id, log, damage, s, w, files, told, halted, reports, marks, to, state: () => JSON.parse(state!) as State };
 }
 
 test("the night runs from 22:00 to 7:00 in Prague, also in summer", () => {
@@ -42,7 +47,7 @@ test("one task after another, devd closed until 7:00, one report in the morning"
   h.files[`done/${h.id(2, "b.md")}`] = "something else entirely";
   await h.to(10, "23:00"); await h.to(11, "07:00"); await h.to(11, "07:05");
   expect(h.marks.at(-1)).toBeNull(); expect(h.told.at(-1)).toContain("night is over");
-  expect(h.reports).toEqual([{ key: item("apps", "2027-01-11"), title: "Noční směna apps: hotovo 1 z 2", text: expect.stringContaining("Hotovo: Hledání\nNáhled je na větvi hledani.\n\nNedokončeno: Patička") }]);
+  expect(h.reports).toEqual([{ key: item("apps", "2027-01-11"), title: "Noční směna apps: hotovo 1 z 2", text: expect.stringContaining("Hotovo: Hledání\nNáhled je na větvi hledani.\nNa GitHub nešlo: u úkolu chybí repozitář. Práce zůstala u agenta.\n\nNedokončeno: Patička") }]);
 });
 
 test("nothing starts after 1:15, between 2:00 and 5:00, or after 6:15", async () => {
@@ -159,11 +164,11 @@ test("a task ends when the limits run out while it works, or when nobody knows t
   const h = night(); await h.to(11, "05:00"); h.s.limits = { ...over(at(11, "05:30")), session: { pct: 45, resetsAt: at(11, "09:00"), length: 5 * HOUR } }; await h.to(11, "05:30"); expect(h.told.length).toBe(1);
 });
 
-test("nothing starts with SSH access or where a push may deploy, and the report says which", async () => {
+test("nothing starts with SSH access or where a push to another server may deploy, and the report says which", async () => {
   const h = night(); h.s.ssh = true; await h.to(10, "22:00"); expect([h.told, h.state().why]).toEqual([[], "SSH access is open"]);
-  h.s.ssh = false; h.s.pushes = ["o/shop"]; await h.to(10, "22:05"); expect(h.told).toEqual([]); await h.to(11, "07:00"); expect(h.reports[0]!.text).toContain("o/shop");
-  const down = night(); down.w.pushes = async () => { throw new Error("GitHub answered 500"); }; await down.to(10, "22:00"); expect(down.told).toEqual([]);
-  delete (down.w as Partial<World>).pushes; down.w.pushes = async () => []; await down.to(10, "22:05"); expect(down.told.length).toBe(1);
+  h.s.ssh = false; h.s.others = ["git.example.com"]; await h.to(10, "22:05"); expect(h.told).toEqual([]); await h.to(11, "07:00"); expect(h.reports[0]!.text).toContain("git.example.com");
+  const down = night(); down.w.reach = async () => { throw new Error("devd answered 500"); }; await down.to(10, "22:00"); expect(down.told).toEqual([]);
+  down.w.reach = async () => ({ others: [], apps: [] }); await down.to(10, "22:05"); expect(down.told.length).toBe(1);
 });
 
 test("two readings lost one by one do not end a task", async () => {
@@ -229,4 +234,66 @@ test("a start whose delivery is unknown is never sent twice", async () => {
 
 test("a bot of the area is not the owner at work", async () => {
   const h = night(); h.s.agents = [{ where: "apps", state: "working", worktreeId: "x::/home/dev/.orca/bots/uptime" }]; await h.to(10, "22:00"); expect(h.told.length).toBe(1);
+});
+
+const IDEA = { "a.md": "Hledání\nrepo: https://github.com/o/web\nslova majitele" }, BRANCH = "night/2027-01-11-1-a";
+test("GitHub is gone before the first task starts and comes back at 7:00; only then the host sends what it took at night", async () => {
+  const h = night(IDEA); await h.to(10, "22:00");
+  expect(h.log).toEqual(["off", "feed o/web"]); expect(h.told[0]).toContain(BRANCH);
+  h.s.awake = ["apps-w1"]; h.files[`done/${h.id(1, "a.md")}`] = "done\nx"; await h.to(10, "22:30"); await h.to(11, "03:00");
+  expect(h.log.filter((l) => l !== "off")).toEqual(["feed o/web", `take ${BRANCH}`, "halt apps-w1"]); expect(h.s.online).toBe(false);
+  await h.to(11, "07:00"); expect(h.log.slice(-2)).toEqual(["on", `send ${BRANCH} online`]);
+  expect(h.told.at(-1)).toContain("pull/1"); expect(h.reports[0]!.text).toContain("Hotovo: Hledání\nx\nhttps://github.com/o/web/pull/1");
+});
+
+test("an area that can still reach GitHub starts nothing, and one that can again loses its workers", async () => {
+  const h = night(IDEA); h.s.leaky = true; await expect(h.to(10, "22:00")).rejects.toThrow("reachable");
+  expect([h.told, h.state().started, h.marks.at(-1), h.s.online]).toEqual([[], 0, null, true]);
+  h.s.leaky = false; await h.to(10, "22:05"); h.s.awake = ["apps-w1"]; h.s.leaky = true; await h.to(10, "22:10");
+  expect([h.halted, h.state().running, h.state().stopped]).toEqual([["apps-w1"], undefined, true]); expect(h.marks.at(-1)).toBe(at(11, "08:00"));
+});
+
+test("an agent's stop opens neither devd nor GitHub, the owner's opens both", async () => {
+  const h = night(IDEA); await h.to(10, "22:00"); stop(h.w, "apps", "agent"); expect([h.s.online, h.marks.at(-1)]).toEqual([false, at(11, "08:00")]);
+  stop(h.w, "apps", "owner"); expect([h.s.online, h.marks.at(-1)]).toEqual([true, null]); await h.to(10, "22:10"); expect(h.s.online).toBe(true);
+});
+
+test("a branch the host cannot take goes back once, then the work stays where it is and the report says why", async () => {
+  const h = night(IDEA), done = `done/${h.id(1, "a.md")}`; h.s.take = () => { throw new Fixable("commit abc is not by X", "změny nejsou podepsané tvým jménem"); };
+  await h.to(10, "22:00"); h.files[done] = "done\nx"; await h.to(10, "22:20");
+  expect(h.told.at(-1)).toContain("commit abc is not by X"); expect([done in h.files, !!h.state().running]).toEqual([false, true]);
+  h.files[done] = "done\nx"; await h.to(10, "22:40"); expect(h.state().running).toBeUndefined(); await h.to(11, "07:00");
+  expect(h.log.some((l) => l.startsWith("send"))).toBe(false); expect(h.reports[0]!.text).toContain("změny nejsou podepsané tvým jménem. Práce zůstala u agenta");
+  // No time is left to put it right: the workers stop first.
+  const late = night(IDEA); late.s.take = h.s.take; await late.to(11, "01:10"); late.s.awake = ["apps-w1"]; late.files[done] = "done\nx"; await late.to(11, "01:55"); expect(late.halted).toEqual(["apps-w1"]);
+});
+
+test("unfinished work is taken before its worker stops, and the repository stays known after the break", async () => {
+  const h = night(IDEA); await h.to(11, "01:10"); h.s.awake = ["apps-w1"]; await h.to(11, "01:55"); expect(h.log.slice(-2)).toEqual([`take ${BRANCH}`, "halt apps-w1"]);
+  await h.to(11, "05:00"); expect(h.state().running).toMatchObject({ repo: "o/web" }); h.s.awake = ["apps-w1"]; h.s.take = () => "b".repeat(40);
+  await h.to(11, "06:55"); await h.to(11, "07:00"); expect(h.state().finished[0]).toMatchObject({ result: "unfinished", sha: "b".repeat(40), url: expect.any(String) });
+});
+
+test("what must not go to GitHub is not tried again, an outage is, until 7:55", async () => {
+  const run = async (send: () => Promise<string>) => { const h = night(IDEA); h.s.send = send; await h.to(10, "22:00"); h.files[`done/${h.id(1, "a.md")}`] = "done\nx"; await h.to(10, "22:30"); return h; };
+  const no = await run(async () => { throw new Refused("the repository is public"); }); await no.to(11, "07:00"); await no.to(11, "07:05");
+  expect(no.log.filter((l) => l.startsWith("send")).length).toBe(1); expect(no.reports[0]!.text).toContain("repozitář je veřejný");
+  const down = await run(async () => { throw new Error("502"); }); await expect(down.to(11, "07:00")).rejects.toThrow("502"); expect([down.s.online, down.marks.at(-1), down.reports]).toEqual([true, null, []]);
+  down.s.send = async () => "https://github.com/o/web/pull/2"; await down.to(11, "07:05"); expect(down.reports[0]!.text).toContain("pull/2");
+  const gone = await run(async () => { throw new Error("502"); }); await gone.to(11, "07:55"); expect(gone.reports[0]!.text).toContain("GitHub ráno neodpovídal");
+});
+
+test("a repository of another area is neither copied nor sent, and a task without one says so", async () => {
+  for (const [line, says] of [["repo: https://github.com/taxes/books", "nepatří této oblasti"], ["v tom webu", "chybí repozitář"]] as const) {
+    const h = night({ "a.md": `X\n${line}` }); await h.to(10, "22:00"); h.files[`done/${h.id(1, "a.md")}`] = "done\nx"; await h.to(10, "22:30"); await h.to(11, "07:00");
+    expect(h.log.filter((l) => l !== "off")).toEqual(["on"]); expect(h.reports[0]!.text).toContain(says);
+  }
+});
+
+test("a pull request is a draft, where there are none it says so in the title, and there is only one", async () => {
+  const f: Finished = { title: "Hledání", result: "done", note: "", branch: BRANCH, repo: "o/web" }, sent: any[] = [];
+  const api = (drafts: boolean, before: unknown[] = []) => async (_p: string, body?: any) => { if (!body) return before; sent.push(body); return body.draft && !drafts ? undefined : { html_url: "u" }; };
+  await pullRequest(api(true), "o/web", "main", f); expect(sent.splice(0)).toMatchObject([{ draft: true, head: BRANCH, base: "main", title: "Hledání" }]);
+  await pullRequest(api(false), "o/web", "main", f); expect(sent.splice(0)[1]).toMatchObject({ title: "[Koncept] Hledání" });
+  expect(await pullRequest(api(true, [{ html_url: "old" }]), "o/web", "main", f)).toBe("old"); expect(sent).toEqual([]);
 });

@@ -201,3 +201,50 @@ test("create on a new server takes the marks from the backup when the areas' fil
   writeFileSync(join(dir, "backup/lab/config"), "PORT=1\nCLOSED=1\nMANAGED=1\n");
   expect(run()).toStartWith("DIED"); expect(run()).not.toContain("new ");
 });
+
+/** An area `web` with a worker that is awake and one that sleeps, at night. Notes every call to docker and nft. */
+function atNight(state: string, until?: number) {
+  const dir = join(root, String(made++)), bin = join(dir, "bin"), log = join(dir, "log"); for (const d of ["bin", "areas", "nights", "orca-web", "orca-web-w1", "orca-web-w2"]) mkdirSync(join(dir, d), { recursive: true });
+  for (const p of ["web", "web-w1", "web-w2"]) writeFileSync(join(dir, `orca-${p}/config`), "");
+  writeFileSync(join(dir, "orca-web-w2/asleep"), ""); writeFileSync(join(dir, "areas/web.hosts"), "100.64.1.2:22\n"); writeFileSync(join(dir, "hosts.yml"), "owner-login"); writeFileSync(join(dir, "areas/web.git-credentials"), "https://x:one@github.com\nhttps://x:two@git.example.com\n");
+  writeFileSync(join(dir, "nights/github.nets"), "140.82.112.0/20\n192.30.252.0/22\n");
+  if (state) writeFileSync(join(dir, "nights/web.github"), state); if (until !== undefined) writeFileSync(join(dir, "nights/web.until"), String(until));
+  writeFileSync(join(bin, "docker"), `#!/bin/bash\n[ "$2" != -i ] || in=$(cat)\necho "docker $* <$in>" >> "${log}"\ncase "$*" in "network inspect"*) echo 0123456789abcdef;; "inspect -f"*) echo true;; "run --rm --network"*) printf '%s' "$SAYS";; esac\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "nft"), `#!/bin/bash\ncat >> "${log}"\n`, { mode: 0o755 }); writeFileSync(join(bin, "ip"), "#!/bin/sh\n", { mode: 0o755 }); writeFileSync(join(bin, "timeout"), '#!/bin/sh\nshift; exec "$@"\n', { mode: 0o755 });
+  writeFileSync(join(dir, "self"), `#!/bin/bash\necho "self $*" >> "${log}"\n[ "$1 $2" != "login $BROKEN" ]\n`, { mode: 0o755 });
+  const run = (call: string, env: Record<string, string> = {}) => {
+    writeFileSync(log, "");
+    const r = Bun.spawnSync(["bash", "-c", `set -eo pipefail; die() { echo "$*"; exit 3; }; load() { N=orca-$1; AREA=web; WORKER_OF=; [ "$1" = web ] || WORKER_OF=web; B=${dir}/$N; IMAGE=i; }; rpc() { :; }
+      ${script.match(/^isolate\(\) \{[\s\S]*?^NFT\n\}/m)![0]}
+      ${take(dir, "marked", "closed", "projects", "github_off", "night_over", "awake_of", "night_logout", "github_mark", "night_github", "login")}\n${call}`, join(dir, "self")],
+      { env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, AREAS: join(dir, "areas"), NIGHTS: join(dir, "nights"), GH_HOSTS: join(dir, "hosts.yml"), SAYS: "asked\n", BROKEN: "", ...env } });
+    return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString(), log: readFileSync(log, "utf8") };
+  };
+  return { dir, run, mark: () => { try { return readFileSync(join(dir, "nights/web.github"), "utf8"); } catch { return undefined; } } };
+}
+
+test("at night GitHub, IPv6 and the servers on private networks are refused before any connection that is already open", () => {
+  const h = atNight(""), day = h.run("load web; isolate").log; expect(day).not.toContain("@github"); expect(day).toContain("ip daddr 100.64.1.2 tcp dport 22 accept");
+  const r = h.run("night_github web off"); expect([r.code, h.mark()]).toEqual([0, "off"]);
+  const rules = r.log.slice(r.log.indexOf("chain forward")), open = rules.indexOf("ct state established");
+  for (const no of ["ip daddr @github counter reject", "meta nfproto ipv6 counter reject", "ip daddr 100.64.1.2 tcp dport 22 counter reject"]) { expect(rules).toContain(no); expect(rules.indexOf(no)).toBeLessThan(open); }
+  expect(r.log).toContain("elements = { 140.82.112.0/20,192.30.252.0/22 }"); expect(rules).not.toContain("dport 22 accept");
+  // The login leaves everybody who is awake.
+  for (const p of ["web", "web-w1"]) expect(r.log).toMatch(new RegExp(`docker exec orca-${p} .*hosts.yml`)); expect(r.log).not.toContain("orca-web-w2");
+  for (const SAYS of ["https://github.com\nasked\n", ""]) expect(h.run("night_github web off", { SAYS }).code).toBe(3);
+  rmSync(join(h.dir, "nights/github.nets")); writeFileSync(join(h.dir, "bin/curl"), "#!/bin/sh\nexit 7\n", { mode: 0o755 }); expect(h.run("night_github web off").out).toContain("which addresses"); // and not open without the list
+  expect(h.run("load web; isolate").out).toContain("github.nets is missing");
+});
+
+test("a login at night leaves GitHub out, in the morning everybody gets it back and a failure is tried again", () => {
+  const h = atNight("off"), at = h.run("login web-w1").log; expect(at).not.toContain("owner-login"); expect(at).not.toContain("one@github.com"); expect(at).toContain("two@git.example.com");
+  expect(h.run("night_github web on", { BROKEN: "web-w1" }).code).toBe(3); expect(h.mark()).toBe("back");
+  expect(h.run("load web; isolate").log).not.toContain("@github"); // the network is open again
+  const day = h.run("login web").log; expect(day).toContain("owner-login"); expect(day).toContain("one@github.com");
+  const r = h.run("night_github web on"); expect([r.code, h.mark()]).toEqual([0, undefined]); expect(r.log).toContain("self login web\n"); expect(r.log).toContain("self login web-w1"); expect(h.run("night_github web on").log).toBe("");
+});
+
+test("the night is over only after the time in root's file; what cannot be read is night", () => {
+  for (const [until, is] of [[Date.now() + 60_000, 1], [Date.now() - 60_000, 0], [undefined, 0], [NaN, 1]] as const) expect([until, atNight("off", until).run("night_over web").code]).toEqual([until, is]);
+  expect([...["off", "", "x"].map((s) => { const h = atNight("off"); writeFileSync(join(h.dir, "nights/web.github"), s); return h.run("github_off web").code; }), atNight("back").run("github_off web").code, atNight("").run("github_off web").code]).toEqual([0, 0, 0, 1, 1]);
+});

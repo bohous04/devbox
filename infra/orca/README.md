@@ -73,30 +73,33 @@ keeps them as files in `~/dispatcher/night`; `night-shift.ts` on the host hands 
   the selected Claude account are watched, not Codex.
 - While the shift runs, devd refuses every request of the area but reading. The lock lies in `/run` and in `/var/lib/orca-night`, so
   neither a restart of the server nor an agent can lift it. Nothing starts with a key in the area's ssh-agent or with SSH access granted for longer.
-- **Pushing** goes to GitHub past devd. So nothing starts while a push to the main branch may deploy, in any repository that a login
-  of the area can write to, not only in those of `NAME.repos`: Coolify deploys it by itself, or it has Pages, a webhook, deployments
-  from elsewhere or a workflow that a push starts, of any branch or tag. A ruleset on the main branch excuses only what nothing else than main starts. What cannot be found out counts as yes. `harmless HOST/OWNER/REPO` in `NAME.night` answers for
-  one repository, `harmless HOST` for another git server; neither overrides Coolify. `night-shift.ts check NAME` prints what stands in the way.
+- **GitHub** is out of the area's reach from the first task until 7:00, because its login is usually the owner's and GitHub cannot limit a
+  login to some branches. `orca-project night-github NAME off` refuses GitHub's published addresses, IPv6 and the servers of `NAME.hosts`
+  in the area's network, for its workers too and for connections that are already open, and takes the login from everybody who is awake. The
+  network is the lock: a process may know the login by heart. The shift asks from inside whether it holds, before the first task and at
+  every tick; when it does not, nothing starts or the workers stop. The host brings the branches of GitHub into the clones.
+- **The agent commits, the host sends.** When a task ends, the host takes the branch `night/…` from the worker as a bundle
+  into its own bare copy in `/var/lib/orca-night/repos` (`night-git.ts`; nothing from a repository runs there, every command has a container without rights). It refuses commits
+  under another name than the area's, lines about co-authors or tools, any change in `.github` and whatever `gitleaks` finds in any new commit; the agent may put that right once.
+  At 7:00 it sends exactly that commit to one new branch, never with force, and opens a draft pull request (where the plan has no drafts
+  for private repositories, a usual one with `[Koncept]` in the title). Merging stays with the owner.
+- Not sent is work for a public repository, one where Coolify builds previews, where a webhook or another service would act on the branch, or where
+  a workflow that it starts uses secrets, can write, has an environment or runs on an own machine (`push-deploys.ts`). What cannot be found out counts as yes. Such work stays in
+  the worker and the report says why. `night-shift.ts check NAME` prints it for each repository of `NAME.repos`.
+- A git server other than GitHub stays reachable, so an area with a login to one starts only with `harmless HOST` in `NAME.night`, which does not overrule Coolify.
+- The login returns at 7:00. If the shift does not get to it, as on a server that was down, `orca-project check` gives it back within a minute after 8:00,
+  tries again after a failure and reports it. A restart at night changes nothing: the rules are made before the containers start.
+- What this does not stop: an agent that handed the login to somebody outside in the daytime, or a cloud service with access to
+  GitHub of its own.
 - In the morning the workers stop, the dispatcher sends the requests whose proofs are ready, and one report goes to the Hub's
   inbox. An answer to it is the first task of the next night.
-- `orca-project night-stop NAME` ends one night and opens devd again. The dispatcher's `worker-docker night-stop` only ends it. Deleting `NAME.night` turns it off for good; a shift that runs then ends at the next tick, and devd opens at 7:00 or with `night-stop`.
+- `orca-project night-stop NAME` ends one night and opens devd and GitHub again. The dispatcher's `worker-docker night-stop` only ends it. Deleting `NAME.night` turns it off for good; a shift that runs then ends at the next tick, and devd opens at 7:00 or with `night-stop`.
 
-Turning it on, once per server: `bun` in `/usr/local/bin`, `night-window` in `/usr/local/sbin`, `/etc/orca-night.env` (mode 600) with
+Turning it on, once per server: a devd that knows the night (`/api/orca-night`), `bun` in `/usr/local/bin`, `night-window` in `/usr/local/sbin`, `/etc/orca-night.env` (mode 600) with
 `HUB_URL` and `HUB_TOKEN` of an inbox source that may send reports (without the file there is no report), and
 `systemctl enable --now orca-night.timer`; install.sh does not enable it. Per area: `touch /etc/orca-areas/NAME.night`, or write
 `private` into it when nothing about its work may reach the Hub, then `orca-project dispatcher NAME`. `bun /usr/local/lib/orca-project/night-shift.ts status`
 shows the last night. Not for an area whose bot asks for things at night, nor for the assistant's or the surplus bot's.
-
-**The login of such an area.** GitHub cannot limit a token to some branches, so an area with the owner's login practically never
-passes. The clean way is a machine account that is a collaborator only where the area works, its token in `NAME.git-credentials`, and in
-each of these repositories a ruleset for the main branch with "Restrict updates" and only the admin on its bypass list. The shift checks
-that GitHub says so for that token. Webhooks are visible to admins only, so each repository also needs its `harmless` line, after
-the owner looked at its webhooks and at the workflows of its other branches: only those on the main branch are read. An owner's token does not pass even then, because it can delete the rule. Private
-repositories need GitHub Pro or Team for rulesets. The simple way is to turn off automatic deployment in Coolify; then
-`coolify-deploy` and the owner's approval are the only way out.
-[Rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets),
-[rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets),
-[machine accounts](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service).
 
 ## Production access
 

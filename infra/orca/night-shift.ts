@@ -1,17 +1,21 @@
 #!/usr/bin/env bun
 // Night shift: in an area with /etc/orca-areas/NAME.night it hands the ideas in ~/dispatcher/night to that area's
 // dispatcher, one after another, while the owner sleeps. Everything that must not depend on an agent is decided here:
-// when, how many, and whether there is room in the limits. devd refuses requests of the area until the morning.
+// when, how many, and whether there is room in the limits. devd refuses requests of the area until the morning, and the area
+// cannot reach GitHub: the host takes the commits of a task from its worker (night-git.ts) and sends them in the morning, as the
+// owner, to a new branch night/… with a draft pull request.
 //   night-shift.ts tick          every 5 minutes at night, orca-night.timer
 //   night-shift.ts stop AREA [agent]   ends this night. Asked for by an agent it keeps devd closed until the morning
 //   night-shift.ts status
-//   night-shift.ts check AREA    what would keep the shift from starting
-// NAME.night, one per line: `private` when nothing about its work may leave the server for the Hub; `harmless HOST/OWNER/REPO`
-// (or `harmless HOST`, for a server other than GitHub) when the owner knows that a push there deploys nothing.
+//   night-shift.ts check AREA    what would keep the shift from starting, and which repositories get their branch in the morning
+//   night-shift.ts feed PROJECT REPO_URL [new]   brings the branches of GitHub into a clone that cannot fetch them
+// NAME.night, one per line: `private` when nothing about its work may leave the server for the Hub; `harmless HOST` for a git
+// server other than GitHub, when the owner knows that a push there deploys nothing.
 // /etc/orca-night.env: HUB_URL and HUB_TOKEN of a source allowed to send reports; without it there is no report.
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deployingRepos, type AutoDeploy } from "./push-deploys.ts";
+import { accept, branchOf, check, Fixable, GET, GIVE, githubRemote, heads, mainOf, push, refresh, repoOf, workflowsOf, type Run } from "./night-git.ts";
+import { branchDanger, otherServers, type AutoDeploy } from "./push-deploys.ts";
 
 const MIN = 60_000, HOUR = 60 * MIN;
 const MAX_TASKS = 4;
@@ -34,23 +38,27 @@ export interface Agent { state?: string; kind?: string; worktreeId?: string; orc
 export interface Window { pct: number; resetsAt: number; length: number }
 export interface Limits { at: number; week: Window[]; session?: Window }
 export type Result = "done" | "failed" | "unfinished";
+/** What the host has of a task. `trouble`: why its branch does not get to GitHub, in the owner's language. */
+export interface Work { repo?: string; sha?: string; trouble?: string }
+export interface Finished extends Work { title: string; result: Result; note: string; branch: string; url?: string }
 export interface State {
   /** The day whose morning ends this night. */
   night: string;
   started: number;
-  running?: { file: string; title: string; since: number; told?: "wrap" | "late" | "limit"; /** The last reading of the limits was missing. */ blind?: boolean; paused?: boolean; /** The message surely went out. */ sent?: boolean };
-  finished: { title: string; result: Result; note: string }[];
+  running?: { file: string; title: string; since: number; told?: "wrap" | "late" | "limit"; /** The last reading of the limits was missing. */ blind?: boolean; paused?: boolean; /** The message surely went out. */ sent?: boolean; /** Sent back once, because the host could not take the branch. */ returned?: boolean } & Work;
+  finished: Finished[];
   /** Why ideas were left waiting, the last reason only. */
   why?: string;
   /** Highest `answered` that was read from the Hub. */
   answered: number;
   /** Workers that did not stop when they should have. */
   halt?: string[];
-  /** Repositories where a push deploys, looked up once a night. */
-  pushes?: string[];
+  /** Git servers besides GitHub where a push may deploy, and what Coolify follows. Asked once, in the evening: the vault can be locked
+   *  in the morning. */
+  reach?: { others: string[]; apps: AutoDeploy[] };
   /** The owner opened devd before the morning; an agent cannot. */
   cleared?: boolean;
-  asked?: boolean; stopped?: boolean; closed?: boolean; reported?: boolean;
+  asked?: boolean; stopped?: boolean; closed?: boolean; told?: boolean; reported?: boolean;
 }
 /** Everything outside this file. All of it may throw; the next tick then continues from the stored state. */
 export interface World {
@@ -75,8 +83,18 @@ export interface World {
   tell: (area: string, text: string) => void;
   /** An SSH key in the area's agent, or access granted for longer: with it the area reaches servers past devd. */
   ssh: (area: string) => Promise<boolean>;
-  /** Repositories where a push of this area may deploy. */
-  pushes: (area: string) => Promise<string[]>;
+  reach: (area: string) => Promise<NonNullable<State["reach"]>>;
+  /** Cuts the area off GitHub, asked from inside; throws when it can still be reached. Can run again and again. */
+  offline: (area: string) => void;
+  /** Gives it back, with the login. */
+  online: (area: string) => void;
+  allowed: (area: string, repo: string) => boolean;
+  /** Brings the branches of GitHub into the area's clones. */
+  feed: (area: string, repo: string) => void;
+  /** The checked commit of that branch, from the one worker that has it. Throws Fixable when the agent can put it right. */
+  take: (area: string, repo: string, branch: string) => string;
+  /** Sends it to GitHub and returns the address of the pull request. Throws Refused when it must not go there. */
+  send: (area: string, f: Finished, apps: AutoDeploy[]) => Promise<string>;
   /** Stops a worker although its agent works. Its files stay. */
   halt: (worker: string) => void;
   /** Until when devd refuses requests of the area; null ends it. */
@@ -88,6 +106,7 @@ export interface World {
 
 export class NotSent extends Error {}
 export class VaultLocked extends Error {}
+export class Refused extends Error {}
 const UNKNOWN = "the limits are not known";
 
 const clock = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Prague", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -130,7 +149,7 @@ const WORDS: Record<Result, string> = { done: "Hotovo", failed: "Nevyšlo", unfi
 export function reportOf(area: string, s: State, waiting: number): { title: string; text: string } | undefined {
   if (!s.finished.length && !(waiting && s.why)) return undefined;
   const done = s.finished.filter((f) => f.result === "done").length;
-  const lines = s.finished.map((f) => `${WORDS[f.result]}: ${f.title}${f.note ? `\n${f.note}` : ""}`);
+  const lines = s.finished.map((f) => [`${WORDS[f.result]}: ${f.title}`, f.note, f.url ?? (f.trouble && f.result !== "failed" ? `Na GitHub nešlo: ${f.trouble}. Práce zůstala u agenta.` : "")].filter(Boolean).join("\n"));
   if (waiting) lines.push(`Čeká dál: ${waiting}.${s.why ? ` Důvod: ${REASONS[s.why] ?? s.why}.` : ""}`);
   lines.push("Nic se nesloučilo ani nenasadilo. Co potřebuje tvoje schválení, je ve Schválení.");
   const text = lines.join("\n\n");
@@ -141,7 +160,15 @@ const REASONS: Record<string, string> = {
   "the five-hour limit is needed in the morning": "pětihodinový limit by ráno chyběl tobě", "somebody works in the area": "v oblasti se pracovalo",
   "the server is taken": "na serveru běžely zálohy nebo aktualizace", "enough for one night": "víc úkolů za jednu noc nedělám", "stopped": "směna byla zastavená", "too late": "na další úkol už nebyl čas",
   "the area does not answer": "oblast neodpovídala", "SSH access is open": "oblast má otevřený přístup přes SSH", "the dispatcher has no open chat": "dispečer nemá otevřený chat", "what the area can reach is not known": "nešlo ověřit, kam oblast dosáhne", "the vault is locked": "trezor v devd je zamčený", "the state of the shift was damaged": "stav směny byl poškozený",
+  "GitHub could still be reached": "oblast se nepodařilo odpojit od GitHubu",
 };
+const REFUSED: Record<string, string> = {
+  "GitHub does not show the repository": "GitHub repozitář neukazuje", "the repository has another name now": "repozitář se mezitím přejmenoval", "the repository is archived": "repozitář je archivovaný",
+  "the repository is public": "repozitář je veřejný a nikdo to ještě nečetl", "Coolify would build a preview of it": "Coolify by z ní samo nasadilo náhled", "a webhook would be told about it": "repozitář ji hlásí jiné službě",
+  "something else than Coolify deploys it": "repozitář nasazuje i jiná služba než Coolify", "a workflow cannot be read": "nejde přečíst automatiku na GitHubu", "a workflow that would start uses secrets": "automatika na GitHubu by při ní použila hesla",
+  "a workflow would run outside GitHub's own machines": "automatika by kód pustila na vlastním serveru", "a workflow that would start deploys to an environment": "automatika by ji nasadila", "a workflow that would start can write to the repository": "automatika by mohla zapisovat do repozitáře",
+};
+const czech = (why: string) => REFUSED[why] ?? why;
 
 // Bots of the area have their own schedule; they are neither the owner's work nor the shift's.
 const work = (agents: Agent[]) => agents.some((a) => a.state === "working" && !a.worktreeId?.includes("/.orca/bots/"));
@@ -165,19 +192,22 @@ export async function tick(w: World, area: string): Promise<void> {
   }
   if (!s || s.night !== night) { s = { night, started: 0, finished: [], answered: s?.answered ?? 0 }; w.save(area, s); }
   // Before anything that can fail: a restart of the server empties /run. An hour longer, so that at 7:00 the workers stop first.
-  if (s.started && !s.cleared) w.mark(area, morningOf(night) + HOUR);
+  if (s.started && !s.cleared) {
+    w.mark(area, morningOf(night) + HOUR);
+    try { w.offline(area); } catch (e) { w.log(`${area}: ${message(e)}`); if (!s.stopped) end(w, area, s, "GitHub could still be reached"); }
+  }
   if (s.halt?.length && !s.cleared) stopWorkers(w, area, s, s.halt);
   // An area that does not answer must not keep the next step from its workers.
-  if (s.running) try { collect(w, area, s); } catch (e) { w.log(`${area}: ${message(e)}`); }
+  const part = PARTS.find((p) => minute >= p.from && minute < p.to), left = part ? part.to - minute : 0;
+  if (s.running) try { if (collect(w, area, s, !s.stopped && left > WRAP)) return; } catch (e) { w.log(`${area}: ${message(e)}`); }
   if (s.started && !s.cleared && (minute >= PARTS[0].to - CUT && minute < PARTS[1].from || minute >= PARTS[1].to - CUT && !s.stopped)) {
     // All of them, whatever they say and whatever this file thinks is running.
-    if (s.running) s.running.paused = true;
+    if (s.running) { grab(w, area, s); s.running.paused = true; }
     return stopWorkers(w, area, s);
   }
   if (!s.asked) try { await answers(w, area, s); } catch (e) { w.log(`${area}: ${message(e)}`); } // tried again at the next tick
   if (s.stopped) return;
 
-  const part = PARTS.find((p) => minute >= p.from && minute < p.to), left = part ? part.to - minute : 0;
   if (s.running) return follow(w, area, s, left);
 
   const file = w.ideas(area)[0];
@@ -185,21 +215,28 @@ export async function tick(w: World, area: string): Promise<void> {
   const why = s.started >= MAX_TASKS ? "enough for one night" : left < ROOM ? "too late" : await blocked(w, area, s);
   if (s.why !== why) { s.why = why; w.save(area, s); }
   if (why) return;
-  const title = oneLine(firstLine(w.read(area, file) ?? "") || file, 80), id = `${night}-${s.started + 1}-${file}`;
+  const idea = w.read(area, file) ?? "", title = oneLine(firstLine(idea) || file, 80), id = `${night}-${s.started + 1}-${file}`;
   w.mark(area, morningOf(night) + HOUR);
+  if (!s.started) try { w.offline(area); } catch (e) { s.why = "GitHub could still be reached"; w.save(area, s); open(w, area); throw e; }
   if (w.read(area, `done/${id}`) !== undefined) w.move(area, `done/${id}`, `archive/${now}-${id}`);
   // Stored before the move and the message: a tick that dies here must not start the task twice.
-  s.running = { file: id, title, since: now }; s.started++; w.save(area, s);
+  const repo = repoOf(idea);
+  s.running = { file: id, title, since: now, ...(!repo ? { trouble: "u úkolu chybí repozitář" } : w.allowed(area, repo) ? { repo } : { trouble: "repozitář nepatří této oblasti" }) }; s.started++; w.save(area, s);
   w.move(area, file, `running/${id}`);
+  // Without it the agent works on what its clone has.
+  if (s.running.repo) try { w.feed(area, s.running.repo); } catch (e) { w.log(`${area}: ${message(e)}`); }
   try { w.tell(area, START(id)); } catch (e) {
     if (e instanceof NotSent) {
       w.move(area, `running/${id}`, file); s.running = undefined; s.started--; s.why = "the dispatcher has no open chat"; w.save(area, s);
-      if (!s.started) w.mark(area, null);
+      if (!s.started) open(w, area);
     }
     throw e;
   }
   s.running.sent = true; w.save(area, s);
 }
+
+/** devd first: a login that does not return at once must not keep it closed, and orca-project tries the login again every minute. */
+function open(w: World, area: string): void { w.mark(area, null); try { w.online(area); } catch (e) { w.log(`${area}: ${message(e)}`); } }
 
 async function blocked(w: World, area: string, s: State): Promise<string | undefined> {
   const now = w.now();
@@ -213,10 +250,10 @@ async function blocked(w: World, area: string, s: State): Promise<string | undef
   if (full) return full;
   try {
     if (await w.ssh(area)) return "SSH access is open";
-    if (!s.pushes) { s.pushes = await w.pushes(area); w.save(area, s); }
+    if (!s.reach) { s.reach = await w.reach(area); w.save(area, s); }
   } catch (e) { w.log(`${area}: ${message(e)}`); return e instanceof VaultLocked ? "the vault is locked" : "what the area can reach is not known"; }
-  const p = s.pushes;
-  return p.length ? `push do hlavní větve by mohl nasadit: ${p.slice(0, 5).join(", ")}${p.length > 5 ? ` a další (${p.length - 5})` : ""}` : undefined;
+  const p = s.reach.others;
+  return p.length ? `push jinam než na GitHub by mohl nasadit: ${p.slice(0, 5).join(", ")}${p.length > 5 ? ` a další (${p.length - 5})` : ""}` : undefined;
 }
 function room(w: World, area: string, at: typeof START_AT): string | undefined {
   let l: Limits | undefined;
@@ -229,7 +266,7 @@ function follow(w: World, area: string, s: State, left: number): void {
   if (r.paused) {
     // Also in the second part it has to fit into the limits and the window.
     if (left < ROOM || w.taken(ROOM) || room(w, area, START_AT)) return;
-    s.running = { file: r.file, title: r.title, since: now, sent: true }; w.save(area, s);
+    s.running = { file: r.file, title: r.title, since: now, sent: true, returned: r.returned, repo: r.repo, trouble: r.trouble }; w.save(area, s);
     return w.tell(area, `[Night shift] Continue the task in night/running/${r.file}. Its worker was put to sleep before 2:00: wake it and send its agent on. The same rules hold.`);
   }
   if (r.told === "limit") return giveUp(w, area, s, "Došel by limit předplatného.");
@@ -239,18 +276,18 @@ function follow(w: World, area: string, s: State, left: number): void {
   if (!!r.blind !== (full === UNKNOWN)) { r.blind = !r.blind; w.save(area, s); }
   if (full && !lost) {
     r.told = "limit"; s.why = full; w.save(area, s);
-    return w.tell(area, `[Night shift] The limits run out: in 5 minutes the workers stop. Have the agent commit and push to its branch now, then write night/done/${r.file} with "unfinished" and what is missing.`);
+    return w.tell(area, `[Night shift] The limits run out: in 5 minutes the workers stop. Have the agent commit to its branch now, then write night/done/${r.file} with "unfinished" and what is missing.`);
   }
   if (left <= WRAP && r.told !== "wrap") {
     r.told = "wrap"; w.save(area, s);
-    return w.tell(area, `[Night shift] In ${left - CUT} minutes the workers stop. Have the agent commit and push to its branch now. If the task is finished, write night/done/${r.file}.`);
+    return w.tell(area, `[Night shift] In ${left - CUT} minutes the workers stop. Have the agent commit to its branch now. If the task is finished, write night/done/${r.file}.`);
   }
   // Never sent again: the dispatcher may have it, and a task done twice is worse than one not done.
   if (!r.sent && now - r.since >= QUIET && !busy(w, area)) return giveUp(w, area, s, "Není jisté, jestli se úkol dostal k dispečerovi, a nikdo na něm nepracuje.");
   if (now - r.since > LONGEST + GRACE) return giveUp(w, area, s, "Nestihlo se to za hodinu a půl.");
   if (now - r.since > LONGEST && !r.told) {
     r.told = "late"; w.save(area, s);
-    w.tell(area, `[Night shift] The time for this task is up. Have the agent push what it has and write night/done/${r.file} with "unfinished" and what is missing.`);
+    w.tell(area, `[Night shift] The time for this task is up. Have the agent commit what it has and write night/done/${r.file} with "unfinished" and what is missing.`);
   }
 }
 function busy(w: World, area: string): boolean { try { return work(w.agents(area)); } catch { return true; } }
@@ -263,15 +300,40 @@ function stopWorkers(w: World, area: string, s: State, names = w.workers(area)):
   for (const name of [...s.halt]) try { w.halt(name); s.halt = s.halt.filter((n) => n !== name); } catch (e) { w.log(`${name}: ${message(e)}`); }
   w.save(area, s);
 }
-function collect(w: World, area: string, s: State): void {
-  const text = w.read(area, `done/${s.running!.file}`);
-  if (text !== undefined) { s.finished.push({ title: s.running!.title, ...resultOf(text) }); s.running = undefined; w.save(area, s); }
+/** What the agent has committed so far, while its worker still runs: the host cannot ask one that was stopped. */
+function grab(w: World, area: string, s: State): Error | undefined {
+  const r = s.running!;
+  if (!r.repo || r.paused) return undefined;
+  try { r.sha = w.take(area, r.repo, branchOf(r.file)); r.trouble = undefined; return undefined; } catch (e) {
+    w.log(`${area}: ${message(e)}`);
+    // Not an older state of the branch either: nobody would see that something is missing.
+    r.sha = undefined; r.trouble = e instanceof Fixable ? e.cs : "změny se nepodařilo převzít";
+    return e as Error;
+  } finally { w.save(area, s); }
+}
+function finish(w: World, area: string, s: State, result: Result, note: string): void {
+  const { title, file, repo, sha, trouble } = s.running!;
+  s.finished.push({ title, result, note, branch: branchOf(file), repo, sha, trouble }); s.running = undefined; w.save(area, s);
+}
+/** True when the task went back to the dispatcher, once, because the host could not take its branch. */
+function collect(w: World, area: string, s: State, again = false): boolean {
+  const r = s.running!, text = w.read(area, `done/${r.file}`);
+  if (text === undefined) return false;
+  const { result, note } = resultOf(text), wrong = grab(w, area, s);
+  if (again && wrong instanceof Fixable && result === "done" && !r.returned) {
+    w.move(area, `done/${r.file}`, `archive/${w.now()}-${r.file}`);
+    r.returned = true; w.save(area, s);
+    w.tell(area, `[Night shift] The host cannot take the branch ${branchOf(r.file)}: ${wrong.message}. Have the same agent put that right without changing anything else, then write night/done/${r.file} again. It is not asked a second time.`);
+    return true;
+  }
+  finish(w, area, s, result, note);
+  return false;
 }
 function giveUp(w: World, area: string, s: State, note: string, workers = true): void {
-  const r = s.running!;
-  s.finished.push({ title: r.title, result: "unfinished", note }); s.running = undefined; w.save(area, s);
+  const { file } = s.running!;
+  grab(w, area, s); finish(w, area, s, "unfinished", note);
   if (workers) stopWorkers(w, area, s);
-  w.write(area, `done/${r.file}`, `unfinished\n${note}\n`);
+  w.write(area, `done/${file}`, `unfinished\n${note}\n`);
 }
 
 /** The end of a night. Can run again: every step is remembered or changes nothing the second time. The `last` time nothing stops
@@ -282,14 +344,27 @@ async function close(w: World, area: string, s: State, last: boolean): Promise<v
   if (!s.closed) {
     // Whoever works in the area after an early stop, or in the evening after a morning without ticks, is not the shift.
     const same = placeOf(w.now()).night === s.night;
+    // At 6:55 this was done already, unless the server was down.
+    if (same && s.running && !s.running.paused) { grab(w, area, s); s.running.paused = true; }
     if (same && !s.cleared) { if (s.started && !s.stopped) stopWorkers(w, area, s); else if (s.halt?.length) stopWorkers(w, area, s, s.halt); }
     if (s.halt?.length && !s.cleared && !last) throw new Error("a worker did not stop, devd stays closed");
     if (s.running) must(() => collect(w, area, s));
     if (s.running) must(() => giveUp(w, area, s, "Do rána se to nestihlo.", false));
-    w.mark(area, null);
+    open(w, area);
     s.closed = true; w.save(area, s);
+  }
+  // GitHub belongs to the area again, so what it is down for delays only this.
+  for (const f of s.finished) if (f.sha && !f.url && !f.trouble) {
+    try { f.url = await w.send(area, f, s.reach?.apps ?? []); } catch (e) {
+      if (!(e instanceof Refused) && !last) throw e;
+      w.log(`${area}: ${f.branch}: ${message(e)}`); f.trouble = e instanceof Refused ? czech(message(e)) : "GitHub ráno neodpovídal";
+    }
+    w.save(area, s);
+  }
+  if (!s.told) {
+    s.told = true; w.save(area, s);
     // Not in the evening: "send the requests now" would come as a surprise.
-    if (s.finished.length && !last) try { w.tell(area, END); } catch (e) { w.log(`${area}: ${message(e)}`); }
+    if (s.finished.length && placeOf(w.now()).night === s.night) try { w.tell(area, END(s)); } catch (e) { w.log(`${area}: ${message(e)}`); }
   }
   try {
     const report = w.isPrivate(area) ? undefined : reportOf(area, s, w.ideas(area).length);
@@ -323,18 +398,20 @@ export function stop(w: World, area: string, by: "owner" | "agent"): void {
     if (!s || s.closed) return;
     if (owner) s.cleared = true;
     end(w, area, s);
-  } finally { if (owner) w.mark(area, null); }
+  } finally { if (owner) open(w, area); }
 }
-function end(w: World, area: string, s: State): void {
-  s.stopped = true; s.why = "stopped"; w.save(area, s);
+function end(w: World, area: string, s: State, why = "stopped"): void {
+  s.stopped = true; s.why = why; w.save(area, s);
   if (s.running) giveUp(w, area, s, "Směna byla zastavená."); else if (s.started) stopWorkers(w, area, s);
 }
 
-const START = (file: string) => `[Night shift] Start the task in night/running/${file} now, by the section "Night shift" of your rules. The owner sleeps: ask nothing, merge nothing, deploy nothing. When it ends, write night/done/${file}.`;
-const END = `[Night shift] The night is over and requests to production work again. For every task finished tonight whose proof is ready, have its worker send the request now (coolify-deploy … --proof). Then write the owner a short summary: what is finished, what is not and why, what waits for them.`;
+const START = (file: string) => `[Night shift] Start the task in night/running/${file} now, by the section "Night shift" of your rules. The owner sleeps: ask nothing, merge nothing, deploy nothing. GitHub cannot be reached; the agent commits to the branch ${branchOf(file)} and the host takes it from there. When it ends, write night/done/${file}.`;
+const END = (s: State) => `[Night shift] The night is over; GitHub and requests to production work again. ${s.finished.map((f) => (f.url ? `${f.branch} is on GitHub: ${f.url}.` : f.trouble && f.result !== "failed" ? `${f.branch} was not sent to GitHub (${f.trouble}); do not push it yourself, the owner decides.` : "")).filter(Boolean).join(" ")} For every task finished tonight whose branch is on GitHub and whose proof is ready, have its worker send the request now (coolify-deploy … --proof). Then write the owner a short summary: what is finished, what is not and why, what waits for them.`;
 
 // ---- The real server ----
 
+/** One bundle. A whole history of a big repository has no business in the work of a night. */
+const MAX_BUNDLE = 200 * 1024 * 1024;
 const LIB = import.meta.dir, AREAS = "/etc/orca-areas", STATE = "/var/lib/orca-night", GATE = "/run/devd-orca";
 export const FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.md$/;
 const NAME = /^[a-z][a-z0-9-]{0,30}$/;
@@ -365,11 +442,11 @@ export function limitsOf(answer: string): Limits | undefined {
   return week.length ? { at: c.updatedAt, week, session: of(c.session)[0] } : undefined;
 }
 
-/** What `orca-project login` copies into the area. A closed area (feat/orca-restricted-area) does not get the owner's GitHub login. */
+/** What `orca-project login` copies into the area in the daytime. A closed area does not get the owner's GitHub login. */
 function loginsOf(area: string): { host: string; token: string }[] {
   const out: { host: string; token: string }[] = [], own = join(AREAS, `${area}.git-credentials`);
   const gh = sh(["bash", "-c", '. /etc/orca-projects.env; printf %s "${GH_HOSTS:-}"']);
-  if (gh && existsSync(gh) && !/^CLOSED=1$/m.test(readFileSync(`/var/lib/orca-${area}/config`, "utf8"))) {
+  if (gh && existsSync(gh) && !existsSync(join(AREAS, `${area}.closed`)) && !/^CLOSED=1$/m.test(readFileSync(`/var/lib/orca-${area}/config`, "utf8"))) {
     const tokens = [...readFileSync(gh, "utf8").matchAll(/oauth_token:\s*["']?([^\s"']+)/g)].map((m) => m[1]!);
     if (!tokens.length) throw new Error(`no login found in ${gh}`);
     out.push(...[...new Set(tokens)].map((token) => ({ host: "github.com", token })));
@@ -380,6 +457,36 @@ function loginsOf(area: string): { host: string; token: string }[] {
     const u = new URL(line.trim()); out.push({ host: u.host.toLowerCase(), token: decodeURIComponent(u.password) });
   }
   return out;
+}
+
+const githubToken = (area: string): string => {
+  const token = loginsOf(area).find((l) => l.host === "github.com")?.token;
+  if (!token) throw new Error(`${area} has no login to GitHub`);
+  return token;
+};
+/** The identity the area's commits have anyway, see `orca-project login`. */
+function identityOf(area: string) {
+  const own = join(AREAS, `${area}.gitconfig`), get = (key: string) => sh(["git", "config", ...(existsSync(own) ? ["-f", own] : ["--global"]), key]).trim();
+  return { name: get("user.name"), email: get("user.email") };
+}
+/** The host's own copy of a repository and a throwaway container to work on it: no rights, no login, a network only to fetch and send. */
+function copyOf(area: string, repo: string): { dir: string; run: Run } {
+  const dir = join(STATE, "repos", repo.toLowerCase().replace("/", "__")), image = /^IMAGE=(\S+)$/m.exec(readFileSync(`/var/lib/orca-${area}/config`, "utf8"))?.[1];
+  if (!image) throw new Error(`${area} has no image`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 }); chownSync(dir, 1000, 1000);
+  return { dir, run: (cmd, o = {}) => {
+    const env = o.env ?? {};
+    const r = Bun.spawnSync(["docker", "run", "--rm", "-i", "--init", "--user", "1000:1000", "--network", o.net ? "bridge" : "none", "--read-only", "--tmpfs", "/tmp", "--memory", "2g", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+      "-v", `${dir}:/repo`, "-w", "/repo", ...Object.keys(env).flatMap((k) => ["-e", k]), image, ...cmd], { stdin: Buffer.from(o.input ?? ""), env: { ...process.env, ...env }, timeout: 150_000 });
+    return { code: r.exitCode ?? 1, out: r.stdout.toString(), err: r.stderr.toString() };
+  } };
+}
+function feed(project: string, repo: string, fresh: boolean): void {
+  const area = project.replace(/-w[0-9]+$/, ""), { dir, run } = copyOf(area, repo), main = refresh(run, githubRemote(repo, githubToken(area)));
+  const made = run(["git", "bundle", "create", "-q", "out.bundle", "--branches"]);
+  if (made.code !== 0) throw new Error(`${repo}: no copy for ${project}: ${made.err.trim().slice(0, 200)}`);
+  try { sh(["bash", "-c", 'docker exec -i "orca-$1" sh -c "$2" sh "$3" "$4" "$5" "$6" < "$7"', "-", project, GET, repo.split("/")[1]!, repo, fresh ? "new" : "", main, join(dir, "out.bundle")], "", 150); }
+  finally { rmSync(join(dir, "out.bundle"), { force: true }); }
 }
 
 function server(): World {
@@ -425,18 +532,39 @@ function server(): World {
       if (existsSync(sock)) { const r = Bun.spawnSync(["ssh-add", "-l"], { env: { ...process.env, SSH_AUTH_SOCK: sock }, timeout: 10_000 }); if (r.exitCode !== 1 && r.exitCode !== 2) return true; }
       return (await devd(area)).ssh !== false;
     },
-    pushes: async (area) => {
-      const list = join(AREAS, `${area}.repos`), logins = loginsOf(area);
-      return deployingRepos({
-        allowed: existsSync(list) ? readFileSync(list, "utf8").split("\n").map((l) => l.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/(\.git)?\/*$/, "")).filter(Boolean) : undefined,
-        logins, harmless: settings(area).filter(([word]) => word === "harmless").map((l) => l[1]?.toLowerCase() ?? ""), autoDeploys: (await devd(area)).autoDeploys,
-        github: async (token, path) => {
-          const r = await fetch(`https://api.github.com/${path}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "night-shift" }, signal: AbortSignal.timeout(20_000), redirect: "follow" }); // a renamed repository answers with a redirect
-          if (r.status === 404 || r.status === 403 && r.headers.get("x-ratelimit-remaining") !== "0") return undefined;
-          if (!r.ok) throw new Error(`GitHub answered ${r.status}`);
-          return r.json();
-        },
-      });
+    reach: async (area) => {
+      const list = join(AREAS, `${area}.repos`), apps = (await devd(area)).autoDeploys;
+      return { apps, others: otherServers([...new Set(loginsOf(area).map((l) => l.host))].filter((h) => h !== "github.com"), settings(area).filter(([word]) => word === "harmless").map((l) => l[1]?.toLowerCase() ?? ""),
+        existsSync(list) ? readFileSync(list, "utf8").split("\n").map((l) => l.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/(\.git)?\/*$/, "")).filter(Boolean) : [], apps) };
+    },
+    offline: (area) => { sh(["orca-project", "night-github", area, "off"], "", 120); },
+    online: (area) => { sh(["orca-project", "night-github", area, "on"], "", 180); },
+    allowed: (area, repo) => Bun.spawnSync(["orca-project", "repo-allowed", area, `https://github.com/${repo}`], { timeout: 20_000 }).exitCode === 0,
+    feed: (area, repo) => { for (const project of [area, ...workers(area)]) feed(project, repo, false); },
+    take: (area, repo, branch) => {
+      const { dir, run } = copyOf(area, repo), known = run(["git", "symbolic-ref", "-q", "HEAD"]).code === 0 && heads(run).length ? mainOf(run) : refresh(run, githubRemote(repo, githubToken(area)));
+      const input = heads(run).map((h) => `${h}\n`).join(""), found = new Set<string>(), file = join(dir, "in.bundle");
+      for (const project of [area, ...workers(area)]) try {
+        // The size is limited out here: whatever runs in there belongs to the agent.
+        const r = Bun.spawnSync(["bash", "-c", 'set -o pipefail; docker exec -i "orca-$1" sh -c "$2" sh "$3" "$4" | head -c "$5" > "$6"', "-", project, GIVE, repo.split("/")[1]!, branch, String(MAX_BUNDLE), file], { stdin: Buffer.from(input), timeout: 120_000 });
+        if (r.exitCode === 3) continue;
+        if (r.stderr.toString().includes("empty bundle")) throw new Fixable("the branch has no new commit", "na větvi není žádná nová změna");
+        if (statSync(file).size >= MAX_BUNDLE) throw new Fixable("the new commits are too big", "změny jsou moc velké");
+        if (r.exitCode !== 0) throw new Error(`${project} did not hand over ${branch}: ${r.stderr.toString().trim().slice(0, 200)}`);
+        found.add(accept(run, "in.bundle", branch));
+      } finally { rmSync(file, { force: true }); }
+      if (!found.size) throw new Fixable(`no worker that is awake has it in ~/projects/${repo.split("/")[1]}`, "větev s prací chybí");
+      if (found.size > 1) throw new Fixable("two workers have it with different commits", "stejnou větev mají dva agenti");
+      const [sha] = [...found] as [string];
+      check(run, known, sha, identityOf(area));
+      return sha;
+    },
+    send: async (area, f, apps) => {
+      const repo = f.repo!, token = githubToken(area), { run } = copyOf(area, repo), remote = githubRemote(repo, token), github = api(token);
+      const main = refresh(run, remote), why = await branchDanger(github, repo, apps, workflowsOf(run, main, f.sha!));
+      if (why) throw new Refused(why);
+      push(run, remote, f.sha!, f.branch);
+      return pullRequest(github, repo, main, f);
     },
     tell: (area, text) => {
       const chat = agentsIn(area).filter(isDispatcher).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]?.orcaSessionId;
@@ -459,6 +587,24 @@ function server(): World {
   };
 }
 
+/** Undefined for 403 and 404, also for a POST that GitHub does not accept (422). */
+export type Api = (path: string, body?: object) => Promise<any>;
+const api = (token: string): Api => async (path, body) => {
+  const r = await fetch(`https://api.github.com/${path}`, { method: body ? "POST" : "GET", body: body && JSON.stringify(body), headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "night-shift" }, signal: AbortSignal.timeout(20_000), redirect: body ? "error" : "follow" }); // a renamed repository answers with a redirect
+  if (r.status === 404 || r.status === 403 && r.headers.get("x-ratelimit-remaining") !== "0" || body && r.status === 422) return undefined;
+  if (!r.ok) throw new Error(`GitHub answered ${r.status}`);
+  return r.json();
+};
+/** Draft, or where the plan has none for private repositories, a usual one that says so in its title. */
+export async function pullRequest(github: Api, repo: string, main: string, f: Finished): Promise<string> {
+  const before = await github(`repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${repo.split("/")[0]}:${f.branch}`)}`);
+  if (Array.isArray(before) && before[0]) return before[0].html_url;
+  const text = { head: f.branch, base: main, body: `Work of the night shift${f.result === "done" ? "" : ", not finished"}. Nobody has read it yet; it is merged only by the owner.` };
+  const made = await github(`repos/${repo}/pulls`, { ...text, title: f.title, draft: true }) ?? await github(`repos/${repo}/pulls`, { ...text, title: `[Koncept] ${f.title}` });
+  if (typeof made?.html_url !== "string") throw new Error("GitHub did not accept the pull request");
+  return made.html_url;
+}
+
 if (import.meta.main) {
   const [cmd, area, by] = process.argv.slice(2), w = server();
   if (cmd === "tick") {
@@ -468,7 +614,16 @@ if (import.meta.main) {
   } else if (cmd === "stop" && area && NAME.test(area)) {
     stop(w, area, by === "agent" ? "agent" : "owner");
     console.log(by === "agent" ? "The night shift is over. Requests to production stay refused until the morning; only the owner can open them, with `orca-project night-stop` on the host." : "The night shift is over and requests to production work again.");
-  } else if (cmd === "check" && area && areas().includes(area)) console.log(JSON.stringify({ ssh: await w.ssh(area), limits: w.limits(area) ?? null, pushMayDeploy: await w.pushes(area) }, null, 2));
+  } else if (cmd === "feed" && area && by && repoOf(`repo: ${by}`)) feed(area, repoOf(`repo: ${by}`)!, process.argv[5] === "new");
+  else if (cmd === "check" && area && areas().includes(area)) {
+    const { others, apps } = await w.reach(area), github = api(githubToken(area)), branches: Record<string, string> = {};
+    for (const repo of readFileSync(join(AREAS, `${area}.repos`), "utf8").split("\n").flatMap((l) => repoOf(`repo: ${l.trim()}`) ?? [])) {
+      const files = await github(`repos/${repo}/contents/.github/workflows`), texts: string[] = [];
+      for (const f of Array.isArray(files) ? files : []) if (/\.ya?ml$/i.test(f.name)) texts.push(Buffer.from((await github(`repos/${repo}/contents/${f.path}`))?.content ?? "", "base64").toString());
+      branches[repo] = await branchDanger(github, repo, apps, texts) ?? "yes";
+    }
+    console.log(JSON.stringify({ ssh: await w.ssh(area), limits: w.limits(area) ?? null, otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
+  }
   else if (cmd === "status") for (const a of areas()) try { console.log(a, JSON.stringify(w.load(a) ?? {})); } catch (e) { console.log(a, message(e)); }
   else { console.error(`usage: ${LIB}/night-shift.ts tick | stop AREA [agent] | check AREA | status`); process.exit(2); }
 }

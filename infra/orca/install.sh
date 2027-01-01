@@ -25,7 +25,7 @@ systemctl enable -q --now docker
 docker info >/dev/null || die "Docker does not run"
 
 install -d "$lib"
-for f in orca-project orca-rpc.js ws-port coolify-deploy gate-forward worker-docker coolify-logs coolify-mcp orca-watch orca-handoff mac-sync mac-transport.py unsaved-work guide.md dispatcher.md dispatcher-night.md night-shift.ts push-deploys.ts dispatcher-settings.json Dockerfile; do cp -p --remove-destination "$here/$f" "$lib/$f"; done   # a new file: bash may be reading the old one
+for f in orca-project orca-rpc.js ws-port coolify-deploy gate-forward worker-docker coolify-logs coolify-mcp orca-watch orca-handoff mac-sync mac-transport.py unsaved-work guide.md dispatcher.md dispatcher-night.md night-shift.ts night-git.ts push-deploys.ts dispatcher-settings.json Dockerfile; do cp -p --remove-destination "$here/$f" "$lib/$f"; done   # a new file: bash may be reading the old one
 ln -sfn "$lib/orca-project" /usr/local/bin/orca-project
 install -m 644 "$here"/*.service "$here"/*.timer /etc/systemd/system/
 install -D -m 644 "$here/nftables.conf" /etc/systemd/system/nftables.service.d/orca.conf

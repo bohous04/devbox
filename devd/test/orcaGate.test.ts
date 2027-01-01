@@ -786,12 +786,12 @@ test("night shift: the host learns what an area could do past the gate; the area
   let apps: object[] = [], locked = false;
   const h = await harness({
     coolifyInstances: () => ({ acme: { name: "acme", url: "https://coolify.invalid", token: "NEVER_RETURN", headers: {} } }), vault: { isLocked: () => locked } as never,
-    coolifyFetch: async (r) => { const u = new URL(r.url).pathname; if (u.endsWith("/down")) return new Response("", { status: 500 }); return Response.json(u.endsWith("/applications") ? apps : { uuid: "x", settings: { is_auto_deploy_enabled: !u.endsWith("/off") } }); },
+    coolifyFetch: async (r) => { const u = new URL(r.url).pathname; if (u.endsWith("/down")) return new Response("", { status: 500 }); return Response.json(u.endsWith("/applications") ? apps : { uuid: "x", settings: { is_auto_deploy_enabled: !u.endsWith("/off"), is_preview_deployments_enabled: u.endsWith("/previews") } }); },
   });
-  const app = (uuid: string, on?: boolean) => ({ uuid, git_repository: `o/${uuid}`, git_branch: "main", ...(on === undefined ? {} : { settings: { is_auto_deploy_enabled: on } }) });
-  apps = [{ ...app("on", true), repository_project_id: 77 }, app("quiet", false), app("unsaid"), app("off"), { uuid: "image" }];
+  const app = (uuid: string, on?: boolean) => ({ uuid, git_repository: `o/${uuid}`, git_branch: "main", ...(on === undefined ? {} : { settings: { is_auto_deploy_enabled: on, is_preview_deployments_enabled: false } }) });
+  apps = [{ ...app("on", true), repository_project_id: 77 }, app("quiet", false), app("unsaid"), app("off"), app("previews"), { ...app("half"), settings: { is_auto_deploy_enabled: false } }, { uuid: "image" }];
   const ask = () => h.owner("GET", "/api/orca-night/alpha");
-  expect(await ask()).toEqual({ status: 200, json: { ssh: false, autoDeploys: [{ repository: "o/on", branch: "main", id: 77 }, { repository: "o/unsaid", branch: "main" }] } });
+  expect(await ask()).toEqual({ status: 200, json: { ssh: false, autoDeploys: [{ repository: "o/on", branch: "main", push: true, previews: false, id: 77 }, { repository: "o/unsaid", branch: "main", push: true, previews: false }, { repository: "o/previews", branch: "main", push: true, previews: true }, { repository: "o/half", branch: "main", push: true, previews: false }] } });
   h.deps.db.query("INSERT INTO ssh_approvals (id, session_id, title, why, status, created_at, expires_at, grant_permanent) VALUES ('g','orca-alpha','k','w','approved',1,1,1)").run();
   expect((await ask()).json.ssh).toBe(true); expect((await h.owner("GET", "/api/orca-night/beta")).json.ssh).toBe(false);
   expect((await h.alpha("GET", "/api/orca-night/alpha")).status).toBe(403);
