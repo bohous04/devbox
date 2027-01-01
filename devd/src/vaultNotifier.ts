@@ -7,12 +7,27 @@
 // After startup we wait VAULT_LOCK_GRACE_MS: a deploy with a quick manual unlock should not
 // make the phone ring needlessly. A manual lock (POST /api/vault/lock) is a deliberate step,
 // it is reported immediately.
+//
+// After a planned restart of the server at night (infra/night/night-restart) the message waits until the time in
+// its file, so that the owner gets it in the morning instead of a phone that rings at 5:00.
+import { existsSync, readFileSync } from "node:fs";
 import type { NotifyFn } from "./agentEvents";
 
 export const VAULT_LOCK_GRACE_MS = 30_000;
 
+const QUIET_MAX_MS = 12 * 3600_000;
+/** How long devd stays quiet about a locked vault after startup. FILE holds the end in epoch seconds. */
+export function startDelay(file: string, now: number): number {
+  if (!existsSync(file)) return VAULT_LOCK_GRACE_MS;
+  const ms = Number(readFileSync(file, "utf8").trim() || NaN) * 1000 - now;
+  if (!(ms <= QUIET_MAX_MS)) { console.error(`devd: ${file} does not hold a near time, a locked vault is reported now`); return VAULT_LOCK_GRACE_MS; }
+  return Math.max(VAULT_LOCK_GRACE_MS, ms);
+}
+
 export interface VaultNotifierDeps {
   isLocked: () => boolean;
+  /** How long start() waits; VAULT_LOCK_GRACE_MS unless given. */
+  startDelay?: () => number;
   notify: NotifyFn;
   /** Injected timers — tests run on fake clocks. */
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -47,7 +62,7 @@ export function createVaultNotifier(d: VaultNotifierDeps): VaultNotifier {
     start() {
       if (!d.isLocked()) return;
       cancel();
-      timer = setTimer(() => { timer = null; if (d.isLocked()) sendLocked(); }, VAULT_LOCK_GRACE_MS);
+      timer = setTimer(() => { timer = null; if (d.isLocked()) sendLocked(); }, d.startDelay?.() ?? VAULT_LOCK_GRACE_MS);
     },
     unlocked() {
       cancel();

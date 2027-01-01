@@ -47,7 +47,7 @@ async function sh(script: string, ...args: string[]) {
 /** A job that writes down what it was asked and answers with the given exit codes. */
 function jobs(plan: string, codes: Record<string, string> = {}) {
   writeFileSync(at("etc", "plan"), plan);
-  for (const [, name] of plan.matchAll(/^(?:backup|update) (\S+)/gm))
+  for (const [, name] of plan.matchAll(/^(?:backup|update|restart|restart-here) (\S+)/gm))
     program(at("etc", "jobs.d", name), `echo "${name} $*" >> ${at("calls")}\nn=$(grep -c "^${name} $1" ${at("calls")})\ncase "$1" in ${codes[name] ?? "x) ;;"} esac`);
 }
 const calls = () => read("calls").trim().split("\n");
@@ -164,6 +164,163 @@ linux("night-conductor", () => {
     expect((await sh("night-conductor", "has", "web")).code).toBe(0);
     expect((await sh("night-conductor", "cancel", "web")).code).toBe(0);
     expect((await sh("night-conductor", "has", "web")).code).toBe(1);
+  });
+});
+
+linux("night-conductor and restarts", () => {
+  const PLAN = "backup files 1\nupdate web 1\nrestart other 1\nrestart-here this 1\n", ID = "proc/sys/kernel/random/boot_id";
+  const booted = (id: string) => { mkdirSync(at("proc/sys/kernel/random"), { recursive: true }); writeFileSync(at(ID), `${id}\n`); env.NIGHT_PROC = at("proc"); };
+  const age = (name: string, minutes: number) => utimesSync(at("state", "restarting", name), Date.now() / 1000 - minutes * 60, Date.now() / 1000 - minutes * 60);
+  beforeEach(() => booted("one"));
+  test("after the backups and updates, the other server first, and this one ends the night", async () => {
+    jobs(PLAN); await sh("night-conductor", "queue", "web");
+    expect((await sh("night-conductor", "run")).code).toBe(0);
+    expect(calls()).toEqual(["files run", "files health", "web ready", "web run", "web health", "other ready", "other run", "other health", "this ready", "this run"]);
+    expect(read("alarms")).toBe("raise restart-done other\n"); expect(read("state", "restarting", "this")).toBe("one 1\n");
+    expect(read("area", "night-window")).toMatch(/^taken /);   // nothing may start in the last minute
+    expect(readdirSync(at("state", "current"))).toEqual([]);
+  });
+  test("nothing restarts after a bad backup or a failed update", async () => {
+    jobs(PLAN, { files: "health) exit 1 ;;" }); await sh("night-conductor", "run"); expect(read("calls")).not.toContain("ready");
+    rmSync(at("calls")); jobs(PLAN, { web: "run) exit 1 ;;" }); await sh("night-conductor", "queue", "web"); await sh("night-conductor", "run");
+    expect(read("calls")).toContain("web run"); expect(read("calls")).not.toMatch(/other|this/);
+  });
+  test("a server that needs no restart is left alone, without a word", async () => {
+    jobs(PLAN, { other: "ready) exit 64 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
+    expect(read("calls")).not.toMatch(/(other|this) run/); expect(read("alarms")).toBe(""); expect(readdirSync(at("state", "restarting"))).toEqual([]);
+  });
+  test("it is asked again while something runs, and told in the morning when it did not come to it", async () => {
+    jobs(PLAN, { other: "ready) [ $n -gt 2 ] || exit 75 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
+    expect(calls().filter((c) => c === "other ready").length).toBe(3); expect(calls()).toContain("other run");
+    rmSync(at("calls")); rmSync(at("alarms")); jobs("restart other 99\nrestart-here this 1\n", { other: "ready) exit 75 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
+    expect(read("alarms")).toBe("raise restart-waiting other\n"); expect(calls()).toEqual(["other ready", "this ready"]);
+  }, 20_000);
+  test("a server whose websites do not come back wakes, a smaller thing waits for the morning, both keep this one running", async () => {
+    for (const [code, alarm] of [[1, "update-broken"], [2, "restart-incomplete"]]) {
+      jobs(PLAN, { other: `health) exit ${code} ;;` }); await sh("night-conductor", "run");
+      expect(read("alarms")).toBe(`raise ${alarm} other\n`); expect(read("calls")).not.toContain("this"); expect(readdirSync(at("state", "failed"))).toEqual(["other"]);
+      rmSync(at("calls")); rmSync(at("alarms"));
+    }
+    expect((await sh("night-conductor", "resolved", "other")).code).toBe(0);
+  });
+  test("a server that does not come back in time wakes, one that refused does not", async () => {
+    jobs(PLAN, { other: "run) sleep 30 ;;" }); await sh("night-conductor", "run"); expect(read("alarms")).toBe("raise update-broken other\n"); expect(read("calls")).not.toContain("other health");
+    rmSync(at("calls")); rmSync(at("alarms")); jobs(PLAN, { other: "run) exit 75 ;;", this: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
+    expect(read("alarms")).toBe("raise restart-waiting other\n"); expect(readdirSync(at("state", "current"))).toEqual([]);
+  }, 20_000);
+  test("the permission reaches the job and lasts until the restart", async () => {
+    jobs(PLAN, { other: "ready) exit 64 ;;", this: "ready) exit 64 ;;" });
+    expect((await sh("night-conductor", "queue", "this")).code).toBe(0); await sh("night-conductor", "run");
+    expect(calls()).toContain("this ready allowed"); expect(readdirSync(at("state", "queue"))).toEqual(["this"]);
+    jobs(PLAN, { other: "ready) exit 64 ;;" }); await sh("night-conductor", "run");
+    expect(calls()).toContain("this run allowed"); expect(readdirSync(at("state", "queue"))).toEqual([]);
+  });
+  test("a permission taken back while it waits is gone", async () => {
+    jobs(PLAN, { other: "ready) exit 64 ;;", this: `ready) [ "$2" = allowed ] || exit 64; rm ${at("state", "queue", "this")}; exit 75 ;;` });
+    await sh("night-conductor", "queue", "this"); await sh("night-conductor", "run"); expect(calls().slice(-2)).toEqual(["this ready allowed", "this ready"]);
+  });
+  test("a slow start is not reported when everything is back at the first look", async () => {
+    jobs(PLAN, { other: "ready) exit 64 ;;" }); await sh("night-conductor", "run"); booted("two"); age("this", 99); await sh("night-conductor", "stuck");
+    expect(read("alarms")).toBe(""); expect(readdirSync(at("state", "restarting"))).toEqual([]);
+  });
+  test("after the start it waits until everything is back, and says nothing when it is", async () => {
+    jobs(PLAN, { other: "ready) exit 64 ;;", this: "health) [ $n -gt 1 ] || exit 2 ;;" }); await sh("night-conductor", "run");
+    await sh("night-conductor", "stuck"); expect(read("calls")).not.toContain("this health");   // the minute before the restart
+    booted("two"); await sh("night-conductor", "stuck"); expect(readdirSync(at("state", "restarting"))).toEqual(["this"]);
+    await sh("night-conductor", "stuck"); await sh("night-conductor", "stuck");
+    expect(calls().filter((c) => c === "this health").length).toBe(2); expect(readdirSync(at("state", "restarting"))).toEqual([]); expect(read("alarms")).toBe("");
+  });
+  test("what is not back in time, and a restart that did not happen, are told in the morning", async () => {
+    jobs(PLAN, { other: "ready) exit 64 ;;", this: "health) exit 1 ;;" }); await sh("night-conductor", "run");
+    age("this", 11); await sh("night-conductor", "stuck"); expect(read("alarms")).toBe("raise restart-waiting this\n");
+    await sh("night-conductor", "run"); booted("two"); age("this", 2); await sh("night-conductor", "stuck"); await sh("night-conductor", "stuck");
+    expect(read("alarms")).toBe("raise restart-waiting this\nraise restart-incomplete this\n"); expect(readdirSync(at("state", "restarting"))).toEqual([]);
+  });
+});
+
+linux("night-restart", () => {
+  const OLD = "11111111-1111-1111-1111-111111111111", NEW = "22222222-2222-2222-2222-222222222222";
+  const box = { names: [] as string[], units: [] as string[] };
+  const boot = (id: string, days = 40) => { writeFileSync(at("proc/sys/kernel/random/boot_id"), `${id}\n`); writeFileSync(at("proc/uptime"), `${days * DAY}.5 1.0\n`); };
+  /** What runs on the server; a name with a dot is a container with a website. */
+  const runs = (kernel: string, containers: string[], units: string[]) => {
+    Object.assign(box, { names: containers, units });
+    program(at("bin", "docker"), `case "$*" in "ps -q") echo ${containers.join(" ")} ;; *Labels*) printf '%s\n' ${containers.filter((c) => c.includes(".")).map((c) => `'{"rule":"Host(\\u0060${c}\\u0060) \&\& PathPrefix(x)"}'`.replaceAll("\\u0060", "`").replaceAll("\\&", "&")).join(" ") || "'{}'"} ;;
+      *) printf '%s\n' ${containers.map((c) => `"unless-stopped healthy /${c}"`).join(" ")} "no healthy /once" "always starting /slow" ;; esac`);
+    program(at("bin", "systemctl"), `case "$1" in list-units) printf '%s loaded active running x\n' ${units.join(" ")} passing.service ;; is-enabled) [ "$2" = passing.service ] && echo static || echo enabled ;; esac`);
+    program(at("bin", "curl"), `case "$*" in *broken*) echo 503 ;; *) echo 302 ;; esac`);
+    program(at("bin", "uname"), `echo ${kernel}`);
+  };
+  beforeEach(() => {
+    for (const d of ["proc/sys/kernel/random", "boot", "run/systemd/shutdown"]) mkdirSync(at(d), { recursive: true });
+    for (const k of ["6.12.9", "6.12.10"]) for (const f of ["vmlinuz", "initrd.img"]) writeFileSync(at("boot", `${f}-${k}`), "x");
+    boot(OLD); writeFileSync(at("run", "reboot-required"), "");
+    writeFileSync(at("etc", "restart"), "AFTER=00:00 UNTIL=23:59 DAYS=28\n"); program(at("etc", "restart-idle"), "exit 0");
+    program(at("bin", "shutdown"), `echo "shutdown $*" >> ${at("calls")}; touch ${at("run/systemd/shutdown/scheduled")}`);
+    program(at("bin", "dpkg"), "exit 0"); program(at("bin", "pgrep"), "exit 1"); program(at("bin", "incus"), "printf 'house,RUNNING\\nold,STOPPED\\n'");
+    runs("6.12.9", ["shop.example.com", "db", "broken.example.com"], ["orca@a.service"]);
+    Object.assign(env, { NIGHT_PROC: at("proc"), NIGHT_BOOT: at("boot"), NIGHT_RUN_ROOT: at("run"), NIGHT_ASK: "0.2", NIGHT_WAIT: "1" });
+  });
+  const ready = async (...a: string[]) => (await sh("night-restart", "ready", ...a)).code;
+  test("it restarts only when it has to, in its hours and after its days", async () => {
+    expect(await ready()).toBe(0);
+    boot(OLD, 5); expect(await ready()).toBe(64); expect(await ready("allowed")).toBe(0);
+    writeFileSync(at("etc", "restart"), "AFTER=00:00 UNTIL=00:00 DAYS=0\n"); expect(await ready()).toBe(75);
+    rmSync(at("run", "reboot-required")); expect(await ready("allowed")).toBe(64);
+  });
+  test("not while something runs, with half installed packages or with a kernel that would not start", async () => {
+    program(at("etc", "restart-idle"), "exit 1"); expect(await ready()).toBe(75); program(at("etc", "restart-idle"), "exit 0");
+    program(at("bin", "pgrep"), "exit 0"); expect(await ready()).toBe(75); program(at("bin", "pgrep"), "exit 1");
+    program(at("bin", "dpkg"), "echo linux-image"); expect(await ready()).toBe(75); program(at("bin", "dpkg"), "exit 0");
+    writeFileSync(at("boot", "initrd.img-6.12.10"), ""); expect(await ready()).toBe(75);
+  });
+  test("the service that waits for a shutdown is no installation, a real one is", async () => {
+    rmSync(at("bin", "pgrep"));
+    for (const [name, code] of [["unattended-upgrade-shutdown", 0], ["unattended-upgrade", 75]] as const) {
+      program(at("bin", name), "sleep 20; :"); const p = Bun.spawn([at("bin", name)]); await Bun.sleep(200);
+      expect(await ready()).toBe(code); p.kill(); await p.exited;
+    }
+  });
+  test("another server that does not answer before the restart is not a broken one", async () => {
+    program(at("far"), "exit 124"); env.ON = at("far"); expect((await sh("night-restart", "run")).code).toBe(75);
+  });
+  test("without its settings nothing restarts", async () => {
+    rmSync(at("etc", "restart-idle")); expect(await ready()).not.toBe(0);
+    for (const bad of ["", "AFTER=5 UNTIL=6 DAYS=1\n", "AFTER=05:00 UNTIL=06:00\n"]) { writeFileSync(at("etc", "restart"), bad); expect(await ready()).toBe(1); }
+    rmSync(at("etc", "restart")); expect(await ready()).toBe(1); expect((await sh("night-restart", "run")).code).not.toBe(0); expect(read("calls")).toBe("");
+  });
+  test("it writes down what works, restarts once and finds everything again", async () => {
+    expect((await sh("night-restart", "run")).code).toBe(0); expect((await sh("night-restart", "run")).code).toBe(0);
+    expect(read("calls")).toBe("shutdown -r +1\n");
+    expect(read("state/restart/before").trim().split("\n")).toEqual(["container /broken.example.com", "container /db", "container /shop.example.com", "instance house", "kernel 6.12.10", "site shop.example.com", "unit orca@a.service"]);
+    expect(Number(read("state/restart/quiet-until")) % DAY).toBe(7.5 * 3600);
+    expect((await sh("night-restart", "health")).code).toBe(1);   // the same boot
+    boot(NEW, 0); runs("6.12.10", ["shop.example.com", "db", "broken.example.com", "new"], ["orca@a.service"]); expect((await sh("night-restart", "health")).code).toBe(0);
+    for (const [kernel, containers, units, code, missing] of [
+      ["6.12.9", box.names, box.units, 2, "kernel 6.12.10\n"],
+      ["6.12.10", ["shop.example.com", "broken.example.com"], box.units, 2, "container /db\n"],
+      ["6.12.10", box.names, [], 2, "unit orca@a.service\n"],
+      ["6.12.10", ["db", "broken.example.com"], box.units, 1, "container /shop.example.com\nsite shop.example.com\n"],
+    ] as [string, string[], string[], number, string][]) {
+      runs(kernel, containers, units); expect((await sh("night-restart", "health")).code).toBe(code); expect(read("state/restart/missing")).toBe(missing);
+      runs("6.12.10", ["shop.example.com", "db", "broken.example.com"], ["orca@a.service"]);
+    }
+    program(at("bin", "docker"), "exit 1"); expect((await sh("night-restart", "health")).code).toBe(1);
+  });
+  test("another server: it asks once, waits for a new start and then for the health", async () => {
+    program(at("far"), `echo "$*" >> ${at("calls")}; n=$(grep -c "^$1" ${at("calls")})
+case $1 in boot) case $n in 1|2) echo ${OLD} ;; 3|4) exit 255 ;; *) echo ${NEW} ;; esac ;; health) [ $n -gt 2 ] || exit 2 ;; esac`);
+    env.ON = `${at("far")}`; env.NIGHT_WAIT = "20";
+    expect((await sh("night-restart", "run", "allowed")).code).toBe(0); expect(calls()).toEqual(["boot", "boot", "run allowed", "boot", "boot", "boot"]);
+    expect((await sh("night-restart", "health")).code).toBe(0); expect(calls().filter((c) => c === "health").length).toBe(3);
+  });
+  test("another server: a lost connection is asked again, a refusal and a bad health are passed on", async () => {
+    env.ON = at("far"); env.NIGHT_WAIT = "1";
+    program(at("far"), `echo "$*" >> ${at("calls")}; n=$(grep -c "^$1" ${at("calls")})
+case $1 in boot) [ $n -lt 4 ] && echo ${OLD} || echo ${NEW} ;; run) [ $n -gt 1 ] || exit 255 ;; health) exit 2 ;; esac`);
+    expect((await sh("night-restart", "run")).code).toBe(0); expect(calls().filter((c) => c === "run").length).toBe(2);
+    expect((await sh("night-restart", "health")).code).toBe(2);
+    program(at("far"), `case $1 in boot) echo ${OLD} ;; *) exit 75 ;; esac`); expect((await sh("night-restart", "run")).code).toBe(75); expect((await sh("night-restart", "ready")).code).toBe(75);
   });
 });
 
@@ -323,7 +480,7 @@ linux("rehearsal.d/restore-orca", () => {
 
 test("every script passes shellcheck", async () => {
   if (!Bun.which("shellcheck")) return console.warn("shellcheck is missing, skipped");
-  const files = ["night-conductor", "night-window", "night-alarm", "night-watch", "night-rehearsal", "rehearsal.d/way-back", "rehearsal.d/restore-orca"];
+  const files = ["night-conductor", "night-restart", "night-window", "night-alarm", "night-watch", "night-rehearsal", "rehearsal.d/way-back", "rehearsal.d/restore-orca"];
   expect(Bun.spawnSync(["shellcheck", "-S", "warning", "-e", "SC1091", ...files], { cwd: import.meta.dir }).stdout.toString()).toBe("");
 });
 

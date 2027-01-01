@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import type { NotifyExtra } from "../src/agentEvents";
-import { createVaultNotifier, VAULT_LOCK_GRACE_MS } from "../src/vaultNotifier";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createVaultNotifier, startDelay, VAULT_LOCK_GRACE_MS } from "../src/vaultNotifier";
 
 // Fake clock: timers are only recorded and `advance` fires those whose time has elapsed.
 function fakeClock() {
@@ -89,4 +92,15 @@ test("a manual lock during the 30 s window after start cancels the timer and doe
   h.n.locked();
   h.clock.advance(VAULT_LOCK_GRACE_MS);
   expect(h.sent).toEqual([LOCKED]);
+});
+
+test("after a planned restart at night the message waits until the morning", () => {
+  const dir = mkdtempSync(join(tmpdir(), "quiet-")), file = join(dir, "quiet-until"), now = 1_800_000_000_000;
+  const delay = (content: string) => { writeFileSync(file, content); return startDelay(file, now); };
+  expect(startDelay(file, now)).toBe(VAULT_LOCK_GRACE_MS);
+  expect(delay(`${now / 1000 + 9000}\n`)).toBe(9_000_000);
+  expect(delay(`${now / 1000 - 9000}\n`)).toBe(VAULT_LOCK_GRACE_MS);
+  // A damaged file must not silence the message.
+  for (const bad of ["", "soon", `${now / 1000 + 90_000}`]) expect(delay(bad)).toBe(VAULT_LOCK_GRACE_MS);
+  rmSync(dir, { recursive: true });
 });
