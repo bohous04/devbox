@@ -20,7 +20,7 @@ async function harness() {
   let answer: (cmd: string[]) => { code: number; stdout: string; timedOut?: boolean } = () => ({ code: 0, stdout: '{"ok":true,"result":{"requestId":"r1"}}' });
   const deps = fakeDeps({
     remoteAddr: (c) => (c.env as { from?: string } | undefined)?.from,
-    orcaProject: (n) => projects[n], notify: (t, m) => { notes.push(`${t} | ${m}`); },
+    orcaProject: (n) => projects[n], notify: (t, m, x) => { notes.push(`${t} | ${m}${x?.important ? " (repeats)" : ""}`); },
     vault: { isLocked: () => true, unlock() {}, lock() {}, secrets: () => { throw new Error("locked"); }, update() {}, verify: (p) => p === "right phrase" },
     assistant: { project: "helper", chat: "Pomocník", run: async (cmd: string[], o: RunOpts) => { calls.push({ cmd, stdin: o.stdin }); return { stderr: SECRET, timedOut: false, ...answer(cmd) }; } },
   });
@@ -81,6 +81,7 @@ test("a phone is added only with the passphrase, and guessing is limited", async
   for (let i = 0; i < 4; i++) expect(await add("guess")).toBe(401);
   expect(await add("right phrase")).toBe(429);
   expect(h.notes.filter((n) => n.startsWith("A phone was connected"))).toHaveLength(1);
+  expect(h.notes.some((n) => n.includes("(repeats)"))).toBe(false); // the Hub cannot acknowledge, so it would ring for ten minutes
 });
 
 test("reading separates the owner from the assistant and leaves tools out", async () => {
