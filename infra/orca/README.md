@@ -72,7 +72,7 @@ keeps them as files in `~/dispatcher/night`; `night-shift.ts` on the host hands 
   such a window. Readings over 20 minutes old do not count; without one nothing starts, and what runs ends after two missing in a row. Only the limits of
   the selected Claude account are watched, not Codex.
 - While the shift runs, devd refuses every request of the area but reading. The lock lies in `/run` and in `/var/lib/orca-night`, so
-  neither a restart of the server nor an agent can lift it. Nothing starts with a key in the area's ssh-agent or with SSH access granted for longer.
+  neither a restart of the server nor an agent can lift it. SSH access that the owner granted for longer stays, but the closed network below lets no SSH connection out.
 - **The network** is closed from the first task until 7:00, above all to GitHub, because the area's login there is usually the owner's and GitHub
   cannot limit a login to some branches. `orca-project night-net NAME off` refuses every connection that the area or its workers open, also
   those open since the day, such as a tunnel to a server. Only TLS to the names in `NIGHT_NAMES` (the models, npm, Docker Hub) passes, through a gate

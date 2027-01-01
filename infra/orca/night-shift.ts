@@ -81,8 +81,6 @@ export interface World {
   limits: (area: string) => Limits | undefined;
   /** Throws NotSent when nothing went out; after another error nobody knows. */
   tell: (area: string, text: string) => void;
-  /** An SSH key in the area's agent, or access granted for longer: with it the area reaches servers past devd. */
-  ssh: (area: string) => Promise<boolean>;
   reach: (area: string) => Promise<NonNullable<State["reach"]>>;
   /** Cuts the area off GitHub, asked from inside; throws when it can still be reached. Can run again and again. */
   offline: (area: string) => void;
@@ -248,7 +246,6 @@ async function blocked(w: World, area: string, s: State): Promise<string | undef
   const full = room(w, area, START_AT);
   if (full) return full;
   try {
-    if (await w.ssh(area)) return "SSH access is open";
     if (!s.reach) { s.reach = await w.reach(area); w.save(area, s); }
   } catch (e) { w.log(`${area}: ${message(e)}`); return e instanceof VaultLocked ? "the vault is locked" : "what the area can reach is not known"; }
   const p = s.reach.others;
@@ -504,7 +501,7 @@ function server(): World {
   const file = (area: string) => join(STATE, `${area}.json`);
   const workers = (area: string) => readdirSync("/var/lib").map((d) => new RegExp(`^orca-(${area}-w[0-9]+)$`).exec(d)?.[1]).filter((n): n is string => !!n && existsSync(`/var/lib/orca-${n}/config`) && !existsSync(`/var/lib/orca-${n}/asleep`));
   const settings = (area: string) => readFileSync(join(AREAS, `${area}.night`), "utf8").split("\n").map((l) => l.trim().split(/\s+/));
-  const devd = async (area: string): Promise<{ ssh: boolean; autoDeploys: AutoDeploy[] }> => {
+  const devd = async (area: string): Promise<{ autoDeploys: AutoDeploy[] }> => {
     const r = await fetch(`${env.DEVD_URL ?? "http://127.0.0.1:4300"}/api/orca-night/${area}`, { signal: AbortSignal.timeout(120_000), redirect: "error" });
     if (r.status === 423) throw new VaultLocked("the vault is locked");
     if (!r.ok) throw new Error(`devd answered ${r.status}`);
@@ -528,12 +525,6 @@ function server(): World {
       // Orca answers after 10 s at the latest or not; the new reading is then in its list a moment later.
       try { sh(["docker", "exec", "-i", `orca-${area}`, "node", "-e", readFileSync(join(LIB, "orca-rpc.js"), "utf8"), "accounts.list"], '{"refreshProvider":"claude"}'); } catch (e) { console.error(`${area}: ${message(e)}`); }
       return read();
-    },
-    ssh: async (area) => {
-      const sock = join(GATE, area, "agent", "ssh-agent.sock");
-      // 1: it holds nothing, 2: nobody listens there any more.
-      if (existsSync(sock)) { const r = Bun.spawnSync(["ssh-add", "-l"], { env: { ...process.env, SSH_AUTH_SOCK: sock }, timeout: 10_000 }); if (r.exitCode !== 1 && r.exitCode !== 2) return true; }
-      return (await devd(area)).ssh !== false;
     },
     reach: async (area) => {
       const list = join(AREAS, `${area}.repos`), apps = (await devd(area)).autoDeploys;
@@ -626,7 +617,7 @@ if (import.meta.main) {
       for (const f of Array.isArray(files) ? files : []) if (/\.ya?ml$/i.test(f.name)) texts.push(Buffer.from((await github(`repos/${repo}/contents/${f.path}`))?.content ?? "", "base64").toString());
       branches[repo] = await branchDanger(github, repo, apps, texts) ?? "yes";
     }
-    console.log(JSON.stringify({ ssh: await w.ssh(area), limits: w.limits(area) ?? null, otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
+    console.log(JSON.stringify({ limits: w.limits(area) ?? null, otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
   }
   else if (cmd === "status") for (const a of areas()) try { console.log(a, JSON.stringify(w.load(a) ?? {})); } catch (e) { console.log(a, message(e)); }
   else { console.error(`usage: ${LIB}/night-shift.ts tick | stop AREA [agent] | check AREA | status`); process.exit(2); }
