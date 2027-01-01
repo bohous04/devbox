@@ -2,31 +2,33 @@
 # Runs everything that changes a server at night, one thing after another: first the backups, then the updates that
 # somebody queued during the day. It decides when; what to update is decided by whoever queues it.
 #   night-conductor run                  one night, started by night-conductor.timer
-#   night-conductor queue NAME [ARG…]    asks for an update that the plan knows
-#   night-conductor cancel NAME          only while it waits
+#   night-conductor queue NAME [ARG…]    asks for an update that the plan knows; for a restart: it may come before its days are over
+#   night-conductor cancel NAME          takes back `queue` (only while it waits) or `skip`
 #   night-conductor has NAME             exit 0 while it waits or runs
+#   night-conductor here                 restarts this server when it needs it, started by night-restart-here.timer
+#   night-conductor skip NAME            leaves the next restart of this server out, the one after that happens
 #   night-conductor status
 #   night-conductor resolved NAME        somebody looked after an interrupted or broken update; ends its alarm
 #   night-conductor stuck                every 2 minutes from night-watch: did an update end halfway, for example by a reboot?
 #   night-conductor crashed              called by systemd when a night ended without finishing
-# Files: PLAN has lines "backup|update NAME MAX_MINUTES" in the order they run; JOBS/NAME is a program, see README.md.
+# Files: PLAN has lines "backup|update|restart|restart-here NAME MAX_MINUTES" in the order they run; JOBS/NAME is a program, see README.md.
 set -euo pipefail
 export TZ=${NIGHT_TZ:-Europe/Prague}
 ETC=${NIGHT_ETC:-/etc/night} S=${NIGHT_STATE:-/var/lib/night} ALARM=${NIGHT_ALARM:-/usr/local/sbin/night-alarm}
 END=${NIGHT_END:-today 06:00} RETRY=${NIGHT_RETRY:-300} GRACE=${NIGHT_GRACE:-60}
-UNCLEAR='' PLAN=$ETC/plan JOBS=$ETC/jobs.d
+UNCLEAR='' PLAN=$ETC/plan JOBS=$ETC/jobs.d BOOT_ID=${NIGHT_PROC:-/proc}/sys/kernel/random/boot_id
 die() { echo "night-conductor: $*" >&2; exit 1; }
 log() { echo "$(date '+%F %T') $*"; }
 raise() { "$ALARM" raise "$@" || log "the alarm could not be stored: $*"; }
 planned() { awk -v k="$1" '$1 == k { print $2, $3 }' "$PLAN"; }
-mkdir -p "$S"/{queue,current,crashed,failed,good}; chmod 700 "$S"
+mkdir -p "$S"/{queue,current,crashed,failed,good,restarting,skip,open}; chmod 700 "$S"
 
 # The plan is checked as a whole before anything starts: a typo must not cost the backup in the middle of a night.
 check_plan() {
   local kind name max rest
   while read -r kind name max rest; do
     [[ -n "$kind" && "$kind" != \#* ]] || continue
-    [[ "$kind" =~ ^(backup|update)$ && "$name" =~ ^[a-z0-9-]+$ && "$max" =~ ^[1-9][0-9]{0,2}$ && -z "$rest" ]] || die "bad line in the plan: $kind $name $max $rest"
+    [[ "$kind" =~ ^(backup|update|restart|restart-here)$ && "$name" =~ ^[a-z0-9-]+$ && "$max" =~ ^[1-9][0-9]{0,2}$ && -z "$rest" ]] || die "bad line in the plan: $kind $name $max $rest"
     [ -x "$JOBS/$name" ] || die "$JOBS/$name is missing"
   done < "$PLAN"
 }
@@ -54,25 +56,96 @@ job() {   # NAME MAX_MINUTES ACTION [ARG…]
 interrupted() {
   local f n; for f in "$S"/current/*; do
     [ -e "$f" ] || continue; n=${f##*/}
-    log "$n was interrupted"; raise night-crashed "$n"; mv "$f" "$S/crashed/$n"
+    log "$n was interrupted"; raise night-crashed "$n"; touch "$S/open/$n"; mv "$f" "$S/crashed/$n"
   done
 }
 
 update() {   # NAME MAX ARG…; fails when nothing else may run tonight
   local name=$1 max=$2 rc=0; shift 2
   job "$name" "$max" run "$@" || rc=$?
-  if [ $rc = 0 ] && job "$name" 5 health "$@"; then log "$name: OK"; rm "$S/current/$name"; return 0; fi
+  if [ $rc = 0 ] && job "$name" 5 health "$@"; then log "$name: OK"; rm -f "$S/current/$name" "$S/open/$name"; return 0; fi
+  touch "$S/open/$name"   # this server does not restart until somebody looked at it, or the service is known to work
   if [ $rc = 124 ] || [ $rc = 137 ]; then
     # It may still be changing things: a second hand in it would make it worse, and nobody else may start heavy work either.
     UNCLEAR=1
     if job "$name" 5 health "$@"; then log "$name: did not end in time, the service works"; raise update-unclear "$name"
     else log "$name: did not end in time, BROKEN"; raise update-broken "$name"; fi
   # The updates go back by themselves when they can, so first look whether there is anything left to repair.
-  elif [ $rc != 0 ] && job "$name" 5 health "$@"; then log "$name: failed, the service works"; raise update-failed "$name"
-  elif job "$name" "$max" back "$@" && job "$name" 5 health "$@"; then log "$name: failed, went back"; raise update-failed "$name"
+  elif [ $rc != 0 ] && job "$name" 5 health "$@"; then log "$name: failed, the service works"; rm "$S/open/$name"; raise update-failed "$name"
+  elif job "$name" "$max" back "$@" && job "$name" 5 health "$@"; then log "$name: failed, went back"; rm "$S/open/$name"; raise update-failed "$name"
   else log "$name: BROKEN"; raise update-broken "$name"; fi
   mv "$S/current/$name" "$S/failed/$name"
   return 1
+}
+
+# Restarts of other servers come last and are not queued: every night the job says whether its server needs one.
+restarts() {   # END; fails when nothing else may run tonight
+  local end=$1 name max rc allowed
+  while read -r name max <&3; do
+    while rc=0 allowed=(); [ ! -e "$S/queue/$name" ] || allowed=(allowed); job "$name" 5 ready "${allowed[@]}" || rc=$?; [ $rc != 64 ]; do
+      if [ $(($(date +%s) + (2 * max + 5) * 60)) -gt "$end" ]; then log "$name: not before $END"; raise restart-waiting "$name"; break; fi
+      if [ $rc = 1 ]; then log "$name: its settings are wrong"; raise restart-waiting "$name"; break; fi
+      if [ $rc = 0 ]; then restart "$name" "$max" "${allowed[@]}" || return 1; break; fi
+      sleep "$RETRY"
+    done
+  done 3< <(planned restart)
+}
+restart() {   # this one waits until the other server is back
+  local name=$1 max=$2 rc=0; shift 2
+  touch "$S/current/$name"
+  job "$name" "$max" run "$@" || rc=$?
+  if [ $rc != 0 ] && [ $rc != 124 ] && [ $rc != 137 ]; then log "$name: did not restart"; raise restart-waiting "$name"; rm "$S/current/$name"; return 0; fi
+  rm -f "$S/queue/$name"
+  [ $rc != 0 ] || job "$name" "$max" health || rc=$?
+  case $rc in
+    0) log "$name: OK"; raise restart-done "$name"; rm "$S/current/$name"; return 0 ;;
+    2) log "$name: not everything came back"; raise restart-incomplete "$name" ;;
+    *) log "$name: BROKEN"; raise update-broken "$name" ;;
+  esac
+  mv "$S/current/$name" "$S/failed/$name"
+  return 1
+}
+
+# This server restarts by day, when the owner can unlock the vault: night-restart-here.timer starts this 15 minutes before.
+here() {
+  local name max b rc allowed told='' end
+  read -r name max < <(planned restart-here) || { log "the plan restarts nothing here"; return 0; }
+  exec 9> "$S/lock"; flock -n 9 || { log "the night still runs, tomorrow again"; return 0; }
+  check_plan
+  end=$(($(date +%s) + ${NIGHT_HERE:-4500}))
+  while rc=0 allowed=(); [ ! -e "$S/queue/$name" ] || allowed=(allowed); job "$name" 5 ready "${allowed[@]}" || rc=$?; [ $rc != 64 ]; do
+    if [ -e "$S/skip/$name" ]; then log "$name: put off"; rm "$S/skip/$name"; return 0; fi
+    # Only after a good backup of this day, and never over something half done.
+    for b in $(planned backup | cut -d' ' -f1); do
+      [ "$(date -r "$S/good/$b" +%F 2>/dev/null)" = "$(date +%F)" ] || { log "$name: no good backup $b from tonight"; raise restart-waiting "$name"; return 0; }
+    done
+    if compgen -G "$S/current/*" >/dev/null || compgen -G "$S/open/*" >/dev/null; then log "$name: an update is half done or broken, see status"; raise restart-waiting "$name"; return 0; fi
+    if [ $rc != 0 ] && [ $rc != 75 ]; then log "$name: cannot be asked"; raise restart-waiting "$name"; return 0; fi
+    if [ -z "$told" ]; then
+      # An unknown reason would only be a line for the next morning.
+      { grep -q "^now"$'\t'"restart-soon"$'\t' "$ETC/reasons" && "$ALARM" raise restart-soon "$name"; } || { log "$name: the owner could not be told"; raise restart-waiting "$name"; return 0; }
+      told=1; sleep "${NIGHT_NOTICE:-900}"; continue
+    fi
+    if [ $rc = 0 ]; then
+      echo "$(cat "$BOOT_ID") $max" > "$S/restarting/$name"
+      if job "$name" 5 run "${allowed[@]}"; then log "$name: this server restarts"; rm -f "$S/queue/$name"   # `stuck` finishes it after the start
+      else log "$name: did not restart"; raise restart-waiting "$name"; rm "$S/restarting/$name"; fi
+      return 0
+    fi
+    if [ "$(date +%s)" -ge "$end" ]; then log "$name: no quiet moment"; raise restart-waiting "$name"; return 0; fi
+    sleep "$RETRY"
+  done
+}
+restarted() {
+  local f n boot max age; for f in "$S"/restarting/*; do
+    [ -e "$f" ] || continue; n=${f##*/}; read -r boot max < "$f"; age=$((($(date +%s) - $(stat -c %Y "$f")) / 60))
+    if [ "$boot" = "$(cat "$BOOT_ID")" ]; then [ $age -ge 10 ] || continue; log "$n: did not restart"; rm -f "$S/restart/quiet-until"; raise restart-waiting "$n"
+    # night-watch ends this after 30 seconds. devd's message about the vault is the owner's sign of a good restart.
+    elif NIGHT_MINUTE=20 job "$n" 1 health; then logger -t night-conductor -- "$n: OK, everything is back" 2>/dev/null || true
+    elif [ $age -ge "$max" ]; then log "$n: not everything came back"; raise restart-incomplete "$n"
+    else continue; fi
+    rm "$f"
+  done
 }
 
 run() {
@@ -105,9 +178,10 @@ run() {
     [ $waiting = 1 ] || break
     sleep "$RETRY"
   done
+  restarts "$end" || log "nothing else tonight"
 }
 
-known() { [[ "${1:-}" =~ ^[a-z0-9-]+$ ]] && planned update | grep -q "^$1 " || die "the plan has no update '${1:-}'"; }
+known() { [[ "${1:-}" =~ ^[a-z0-9-]+$ ]] && { planned update; planned restart; planned restart-here; } | grep "^$1 " >/dev/null || die "the plan has no update '${1:-}'"; }
 has() { [ -e "$S/queue/$1" ] || [ -e "$S/current/$1" ]; }
 case "${1:-}" in
   run) run; log "the night is over" ;;
@@ -115,13 +189,17 @@ case "${1:-}" in
     [[ "$*" =~ ^[A-Za-z0-9@._\ -]*$ ]] || die "bad characters"
     ! has "$name" || die "$name already waits or runs"
     printf '%s\n' "$*" > "$S/queue/.$name.$$"; mv "$S/queue/.$name.$$" "$S/queue/$name"; echo "queued: $name $*" ;;
-  cancel) known "${2:-}"; rm "$S/queue/$2" 2>/dev/null || die "$2 does not wait"; echo "cancelled: $2" ;;
+  cancel) known "${2:-}"; [ -e "$S/queue/$2" ] || [ -e "$S/skip/$2" ] || die "$2 does not wait"; rm -f "$S"/{queue,skip}/"$2"; echo "cancelled: $2" ;;
   has) known "${2:-}"; has "$2" ;;
-  status) for d in queue current crashed failed good; do for f in "$S/$d"/*; do [ ! -e "$f" ] || echo "$d ${f##*/} $(cat "$f") ($(date -r "$f" '+%F %H:%M'))"; done; done ;;
+  status) for d in queue skip current restarting open crashed failed good; do for f in "$S/$d"/*; do [ ! -e "$f" ] || echo "$d ${f##*/} $(cat "$f") ($(date -r "$f" '+%F %H:%M'))"; done; done ;;
+  here) here ;;
+  skip) planned restart-here | grep "^${2:-} " >/dev/null || die "the plan does not restart '${2:-}' here"
+    [ ! -e "$S/restarting/$2" ] || die "too late, it restarts now; shutdown -c stops it in the last minute"
+    touch "$S/skip/$2"; echo "the next restart is left out: $2" ;;
   resolved) known "${2:-}"; exec 9> "$S/lock"; flock -n 9 || die "the night is running"
     [ -e "$S/current/$2" ] || [ -e "$S/crashed/$2" ] || [ -e "$S/failed/$2" ] || die "$2 neither crashed nor failed"
-    rm -f "$S"/{current,crashed,failed}/"$2"; for r in night-crashed update-broken; do "$ALARM" clear $r "$2"; done; echo "resolved: $2" ;;
-  stuck) [ -n "$(ls "$S/current")" ] || exit 0; exec 9> "$S/lock"; flock -n 9 || exit 0; interrupted ;;
+    rm -f "$S"/{current,crashed,failed,open}/"$2"; for r in night-crashed update-broken; do "$ALARM" clear $r "$2"; done; echo "resolved: $2" ;;
+  stuck) restarted; [ -n "$(ls "$S/current")" ] || exit 0; exec 9> "$S/lock"; flock -n 9 || exit 0; interrupted ;;
   crashed) if [ -n "$(ls "$S/current")" ]; then exec 9> "$S/lock"; flock -w 30 9 || die "still running"; interrupted; else raise night-unfinished; fi ;;
-  *) die "usage: run | queue NAME [ARG…] | cancel NAME | has NAME | resolved NAME | status" ;;
+  *) die "usage: run | queue NAME [ARG…] | cancel NAME | has NAME | here | skip NAME | resolved NAME | status" ;;
 esac

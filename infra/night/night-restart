@@ -1,0 +1,81 @@
+#!/bin/bash
+# Restarts the server it runs on when installed updates ask for it, and checks that everything came back.
+# Both are a job of night-conductor (plan lines "restart" and "restart-here"):
+#   night-restart ready [allowed]   0 = it may restart now, 64 = it does not need to, 75 = not now; "allowed" ignores DAYS
+#   night-restart run [allowed]     writes down what works and restarts in a minute
+#   night-restart health            0 = everything is back, 1 = a website is not, 2 = something else is not
+#   night-restart boot              which start of the server this is
+# With ON="ssh …" it asks the night-restart of another server and waits until that one is back.
+# ETC/restart sets AFTER and UNTIL (hours HH:MM) and DAYS (at least this long since the last start); ETC/restart-idle is a
+# program that fails while something runs that a restart would hurt. Without them nothing restarts.
+set -euo pipefail
+export TZ=${NIGHT_TZ:-Europe/Prague} LC_ALL=C
+ETC=${NIGHT_ETC:-/etc/night} D=${NIGHT_STATE:-/var/lib/night}/restart BOOT=${NIGHT_BOOT:-/boot} PROC=${NIGHT_PROC:-/proc} R=${NIGHT_RUN_ROOT:-/run}
+not_now() { echo "not now: $*"; exit 75; }
+
+if [ -n "${ON:-}" ]; then
+  # The command and its options are separate words.
+  # shellcheck disable=SC2206
+  on=($ON); ask() { timeout -k 5 120 "${on[@]}" "$@" < /dev/null; }
+  case "${1:-}" in
+    ready) ask "$@" ;;
+    run) old=$(ask boot) && [[ "$old" =~ ^[0-9a-f-]{36}$ ]] || not_now "the server does not answer"
+      sent=no
+      until now=$(ask boot) && [[ "$now" =~ ^[0-9a-f-]{36}$ ]] && [ "$now" != "$old" ]; do
+        # 255 is a broken connection: it may have been accepted or not, and asking twice restarts only once.
+        if [ $sent = no ]; then rc=0; ask "$@" || rc=$?; case $rc in 0) sent=yes ;; 124|255) ;; *) exit $rc ;; esac; fi
+        sleep "${NIGHT_ASK:-15}"
+      done ;;
+    health) end=$(($(date +%s) + ${NIGHT_WAIT:-600}))
+      until rc=0; ask health || rc=$?; [ $rc = 0 ]; do [ "$(date +%s)" -lt $end ] || exit $rc; sleep "${NIGHT_ASK:-15}"; done ;;
+    *) exit 64 ;;
+  esac
+  exit
+fi
+
+boot() { cat "$PROC/sys/kernel/random/boot_id"; }
+kernel() { local k; k=$(printf '%s\n' "$BOOT"/vmlinuz-* | sort -V | tail -1); echo "${k##*/vmlinuz-}"; }
+ready() {
+  local AFTER='' UNTIL='' DAYS='' now up
+  # shellcheck disable=SC1091
+  . "$ETC/restart"
+  [[ "$AFTER $UNTIL $DAYS" =~ ^[0-2][0-9]:[0-5][0-9]\ [0-2][0-9]:[0-5][0-9]\ [0-9]+$ ]] || { echo "bad $ETC/restart"; exit 1; }
+  [ -e "$R/reboot-required" ] || { echo "no restart is needed"; exit 64; }
+  up=$(cut -d. -f1 "$PROC/uptime")
+  [ "${1:-}" = allowed ] || [ "$up" -ge $((DAYS * 86400)) ] || { echo "it needs a restart, but the last one was less than $DAYS days ago"; exit 64; }
+  now=$(date +%H:%M); [[ ! "$now" < "$AFTER" && "$now" < "$UNTIL" ]] || not_now "it is not between $AFTER and $UNTIL"
+  # A half installed kernel may not start.
+  # Not unattended-upgrade-shutdown, which always runs.
+  ! { pgrep -x 'apt|apt-get|dpkg' || pgrep -f 'unattended-upgrade( |$)'; } >/dev/null || not_now "packages are being installed"
+  [ -z "$(dpkg --audit)" ] || not_now "a package is half installed"
+  [ -s "$BOOT/vmlinuz-$(kernel)" ] && [ -s "$BOOT/initrd.img-$(kernel)" ] || not_now "the kernel $(kernel) is not complete"
+  "$ETC/restart-idle" || not_now "something still runs"
+}
+good() {   # a line for everything that works now
+  local u
+  echo "kernel $(uname -r)"
+  # Without a restart policy a container comes back only through its unit, and that is checked.
+  docker ps -q | xargs -r docker inspect -f '{{.HostConfig.RestartPolicy.Name}} {{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}} {{.Name}}' | awk '$1 != "no" && $2 == "healthy" { print "container", $3 }'
+  systemctl list-units --type=service --state=active --plain --no-legend | awk '{ print $1 }' | while read -r u; do
+    [ "$(systemctl is-enabled "$u" 2>/dev/null)" != enabled ] || echo "unit $u"
+  done
+  if command -v incus >/dev/null; then incus list -f csv -c ns | sed -n 's/^\(.*\),RUNNING$/instance \1/p'; fi
+  # The names that the proxy knows, asked on this server. 404 and 5xx are what the proxy says when nobody is behind it.
+  docker ps -q | xargs -r docker inspect -f '{{json .Config.Labels}}' | { grep -oE 'Host\([^)]*\)' || [ $? = 1 ]; } | { grep -oE '[a-z0-9-]+(\.[a-z0-9-]+)+' || [ $? = 1 ]; } | sort -u |
+    xargs -r -P 20 -I{} bash -c 'case $(curl -sk -m 10 -o /dev/null -w "%{http_code}" --resolve "$1:443:127.0.0.1" "https://$1/") in 2??|3??|401|403) echo "site $1" ;; esac' _ {}
+}
+case "${1:-}" in
+  ready) ready "${2:-}" ;;
+  run) [ ! -e "$R/systemd/shutdown/scheduled" ] || { echo "it already restarts"; exit 0; }
+    ready "${2:-}"; mkdir -p "$D"; rm -f "$D"/missing
+    good > "$D/good"; { grep -v '^kernel ' "$D/good"; echo "kernel $(kernel)"; } | sort > "$D/before"; boot > "$D/boot"
+    echo $(($(date +%s) + 86400)) > "$D/quiet-until"   # until then devd-watch takes devd's locked vault for expected
+    shutdown -r +1 ;;
+  health) [ "$(boot)" != "$(cat "$D/boot")" ] || { echo "it did not restart"; exit 1; }
+    good > "$D/good" || { echo "what runs cannot be read"; exit 1; }
+    sort "$D/good" | comm -23 "$D/before" - > "$D/missing"; [ -s "$D/missing" ] || exit 0
+    echo "not back:"; cat "$D/missing"; ! grep -q '^site ' "$D/missing" || exit 1
+    exit 2 ;;
+  boot) boot ;;
+  *) exit 64 ;;
+esac

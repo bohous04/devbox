@@ -1,0 +1,10 @@
+[Unit]
+Description=Tells the owner at 11:45 and restarts this server at 12:00
+
+[Timer]
+# The only place with the time. Not persistent: after a longer outage nothing restarts at another hour.
+OnCalendar=*-*-* 11:45:00 Europe/Prague
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decide, heartbeat, heartbeatUrl, INITIAL, normalizeLast, type WatchState } from "./devd-watch";
+import { decide, heartbeat, heartbeatUrl, INITIAL, isQuiet, normalizeLast, type WatchState } from "./devd-watch";
 
 const s = (last: WatchState["last"], downTicks = 0): WatchState => ({ last, downTicks });
 
@@ -99,4 +99,12 @@ test("heartbeatUrl does not break a URL that already has a query", () => {
   const u = heartbeatUrl("https://x/api/push/T?ping=1", heartbeat("ok"));
   expect(u).toContain("ping=1");
   expect(u).toContain("&status=up");
+});
+
+test("a vault locked by a planned restart is no outage for a day, an unreachable devd is", () => {
+  expect(heartbeat("locked", true).status).toBe("up");
+  expect(heartbeat("down", true).status).toBe("down");
+  const now = 1_800_000_000_000;
+  expect(isQuiet(`${now / 1000 + 60}\n`, now)).toBe(true);
+  for (const c of [null, "", "soon", `${now / 1000 - 1}`, `${now / 1000 + 90_000}`]) expect(isQuiet(c, now)).toBe(false);
 });

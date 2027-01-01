@@ -68,7 +68,9 @@ export function normalizeLast(v: unknown): WatchState["last"] | null {
 // "devd running and vault unlocked".
 export interface Heartbeat { status: "up" | "down"; msg: string }
 
-export function heartbeat(health: Health): Heartbeat {
+/** `quiet`: a planned restart (infra/night/night-restart) locked the vault; devd itself tells the owner and reminds once. Only the lock is excused, an unreachable devd never is. */
+export function heartbeat(health: Health, quiet = false): Heartbeat {
+  if (health === "locked" && quiet) return { status: "up", msg: "vault is locked after a planned restart" };
   if (health === "ok") return { status: "up", msg: "devd ok, vault unlocked" };
   if (health === "locked") return { status: "down", msg: "vault is locked — clipboard, notifications and monitoring are not working" };
   return { status: "down", msg: "devd is not responding" };
@@ -123,6 +125,12 @@ async function push(title: string, message: string): Promise<void> {
   if (!r.ok) throw new Error(`Pushover rejected: ${r.status} ${await r.text()}`);
 }
 
+/** CONTENT: epoch seconds until which a locked vault is expected; anything else, or over a day ahead, is not believed. */
+export function isQuiet(content: string | null, now: number): boolean {
+  const ms = Number(content?.trim() || NaN) * 1000 - now;
+  return ms > 0 && ms <= 24 * 3600_000;
+}
+
 /** Heartbeat to the Kuma push monitor. NEVER throws: an unsent heartbeat IS the alarm (Kuma
  *  flags it itself), and it must not abort the run before Pushover is tried. Without
  *  `KUMA_PUSH_URL` it is a no-op, so the watchdog works even before the monitor is set up. */
@@ -130,7 +138,9 @@ async function beat(health: Health): Promise<void> {
   const url = process.env.KUMA_PUSH_URL;
   if (!url) return;
   try {
-    const r = await fetch(heartbeatUrl(url, heartbeat(health)), { signal: AbortSignal.timeout(10_000) });
+    const file = Bun.file(process.env.DEVD_QUIET_FILE ?? "/var/lib/night/restart/quiet-until");
+    const quiet = await file.exists() ? await file.text() : null;
+    const r = await fetch(heartbeatUrl(url, heartbeat(health, isQuiet(quiet, Date.now()))), { signal: AbortSignal.timeout(10_000) });
     if (!r.ok) console.error(`Kuma heartbeat: HTTP ${r.status}`);
   } catch (e) {
     console.error(`Kuma heartbeat not sent: ${(e as Error).message}`);

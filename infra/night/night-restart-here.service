@@ -1,0 +1,8 @@
+[Unit]
+Description=Restarts this server by day when it needs it
+OnFailure=night-conductor-crashed.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/night-conductor here
+TimeoutStartSec=2h

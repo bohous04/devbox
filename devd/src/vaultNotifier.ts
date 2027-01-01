@@ -3,13 +3,16 @@
 // devd-watch directly via Pushover; the APNs channel, however, does not depend on the vault (see index.ts),
 // so devd can also report its own locking.
 //
-// One "lock episode" = at most one notification about locking and one about unlocking.
+// One "lock episode" = at most one notification about locking (plus one reminder) and one about unlocking.
 // After startup we wait VAULT_LOCK_GRACE_MS: a deploy with a quick manual unlock should not
 // make the phone ring needlessly. A manual lock (POST /api/vault/lock) is a deliberate step,
 // it is reported immediately.
+//
+// A vault still locked an hour after the startup message is reported once more, and then never again in that episode.
 import type { NotifyFn } from "./agentEvents";
 
 export const VAULT_LOCK_GRACE_MS = 30_000;
+export const VAULT_REMIND_MS = 3600_000;
 
 export interface VaultNotifierDeps {
   isLocked: () => boolean;
@@ -36,18 +39,24 @@ export function createVaultNotifier(d: VaultNotifierDeps): VaultNotifier {
   let notified = false;
 
   const cancel = () => { if (timer !== null) { clearTimer(timer); timer = null; } };
+  const tell = () => d.notify("Vault is locked", "Unlock it in the Devbox app, otherwise SSH keys and secrets will not work.",
+    { target: { kind: "vault" }, blocked: true, sound: true });
   const sendLocked = () => {
     if (notified) return;
     notified = true;
-    d.notify("Vault is locked", "Unlock it in the Devbox app, otherwise SSH keys and secrets will not work.",
-      { target: { kind: "vault" }, blocked: true, sound: true });
+    tell();
   };
 
   return {
     start() {
       if (!d.isLocked()) return;
       cancel();
-      timer = setTimer(() => { timer = null; if (d.isLocked()) sendLocked(); }, VAULT_LOCK_GRACE_MS);
+      timer = setTimer(() => {
+        timer = null;
+        if (!d.isLocked()) return;
+        sendLocked();
+        timer = setTimer(() => { timer = null; if (d.isLocked()) tell(); }, VAULT_REMIND_MS);
+      }, VAULT_LOCK_GRACE_MS);
     },
     unlocked() {
       cancel();
