@@ -70,6 +70,10 @@ Orca gives every bot a folder of its own, `~/.orca/bots/…`. A project chosen i
 it does not move the bot's chats there. `orca-project dispatcher NAME BOT` therefore puts the same rules and the same hook into the bot's folder.
 The notebook stays in `~/dispatcher`. A bot can be created only by the owner, in the app.
 
+Nobody has tried this with a real bot yet. Before the first change, try one that only looks: the owner creates a bot for it, `bot-trial prepare NAME BOT`
+puts harmless rules and a hook into its folder, the owner has it use the tools, start one worker and summarize the chat with `/compact`, and
+`bot-trial check NAME BOT` reads from Orca and the transcript what worked. The dispatcher goes on meanwhile.
+
 The change, at a time when the old chat is idle and no night shift runs. The running devd and `/usr/local/lib/orca-project` must already
 have `orca-dispatcher`, and so must any other program that sends messages to dispatchers; an older one keeps writing to the old chat.
 
