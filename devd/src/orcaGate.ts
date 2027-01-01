@@ -64,6 +64,17 @@ export function orcaKeyAllowed(project: OrcaProject, servers: SshServer[], key: 
   return using.length > 0 && using.every((s) => project.servers.includes(s.name));
 }
 
+/** Whether a night shift runs in the project (infra/orca/night-shift.ts). Both files hold the time of its end in ms and only root
+ *  can write them: NAME/night in /run, and NAME.until in `kept`, which outlives a restart of the server. One is enough, and one that
+ *  cannot be understood counts as running. A night has nine hours: a time far ahead comes from a wrong clock and locks nobody out. */
+export function orcaNight(root: string, kept: string, name: string, now = Date.now()): boolean {
+  return [join(root, name, "night"), join(kept, `${name}.until`)].some((file) => {
+    let text: string;
+    try { text = readFileSync(file, "utf8").trim(); } catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; }
+    return !/^\d{13}$/.test(text) || Number(text) > now && Number(text) < now + 12 * 3_600_000;
+  });
+}
+
 const ROUTES: { method: string; re: RegExp }[] = [
   { method: "GET", re: /^\/api\/health$/ },
   { method: "GET", re: /^\/api\/op\/ssh-keys$/ },
@@ -93,7 +104,7 @@ const WRITE = /^\/api\/prod-db\/writes\/([0-9]+)$/;
 
 /** Before every route. A request from an Orca socket passes only to ROUTES and only as its own project;
  *  a request from anywhere else may not claim to be one. */
-export function orcaGuard(d: { db: Database; project: (name: string) => OrcaProject | undefined }): MiddlewareHandler {
+export function orcaGuard(d: { db: Database; project: (name: string) => OrcaProject | undefined; night?: (name: string) => boolean }): MiddlewareHandler {
   // Every POST can end in a prompt on the owner's phone.
   const posts = createRateLimiter(40, 10 * 60_000), coolifyReads = createRateLimiter(300, 10 * 60_000);
   return async (c, next) => {
@@ -105,6 +116,8 @@ export function orcaGuard(d: { db: Database; project: (name: string) => OrcaProj
     if (!ROUTES.some((r) => r.method === c.req.method && r.re.test(c.req.path))) {
       return c.json({ error: "not available to Orca projects" }, 403);
     }
+    // Before anything is stored, so that a request made at night does not ring in the morning by itself either.
+    if (c.req.method !== "GET" && d.night?.(caller)) return c.json({ error: "the night shift only reads; keep the request and send it after the shift ends in the morning", code: "night_shift" }, 403);
     // The handlers below these paths compare the session too, except reading an SSH request by its id.
     const approval = APPROVAL.exec(c.req.path), write = WRITE.exec(c.req.path);
     if (approval && getApproval(d.db, approval[1]!)?.session_id !== claimed) return c.json({ error: "unknown request" }, 404);

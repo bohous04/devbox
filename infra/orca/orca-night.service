@@ -1,0 +1,11 @@
+[Unit]
+Description=Night shift of the Orca areas
+
+[Service]
+Type=oneshot
+# For git and docker; a system service has none.
+Environment=HOME=/root
+# One at a time with `orca-project night-stop`.
+ExecStart=/usr/bin/flock -w 240 /run/orca-night.lock /usr/local/bin/bun /usr/local/lib/orca-project/night-shift.ts tick
+# Copies of repositories and the check of the commits take their time.
+TimeoutStartSec=25min

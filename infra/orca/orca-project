@@ -13,6 +13,8 @@
 #   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
 #   orca-project share NAME              the project's files in SHARE_DIR (a network share); `up` does it too
 #   orca-project sleep|wake|remove NAME-wN              such a worker; remove refuses unpushed work
+#   orca-project night-stop NAME         ends tonight's shift of NAME, opens devd and GitHub to it; an agent can only end it
+#   orca-project night-net NAME on|off   the area's way out, for the night shift; it and `check` do this
 #   orca-project list | check | backup   all projects
 #   orca-project update VERSION SHA256   new Orca image for all projects; rolls back a project that does not come up
 #
@@ -40,6 +42,7 @@ DEVD_CONFIG=/etc/devd/config/config.json
 # NAME.plugins: the plugins of a closed area; NAME.managed/: read-only in its containers, its settings.json binds every Claude there;
 # NAME.hosts: addresses on private networks it may connect to, one IP:PORT per line.
 AREAS=/etc/orca-areas
+NIGHTS=/var/lib/orca-night   # night-shift.ts
 
 load() {
   [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "bad project name: $1"
@@ -77,7 +80,7 @@ wait_for() { for _ in $(seq 1 "$2"); do "$1" && return 0; sleep 1; done; return 
 
 # Agents may reach the internet, but not this host nor private networks (devd, database proxy, tailnet).
 isolate() {
-  local br t=${N//-/_} host hosts='' gate nat='' only=''
+  local br t=${N//-/_} host hosts='' gate nat='' only='' night=''
   if [ -e "$AREAS/$AREA.hosts" ]; then
     while read -r host || [ -n "$host" ]; do
       [ -n "$host" ] || continue
@@ -97,6 +100,16 @@ isolate() {
     iifname \"$br\" oifname != \"$br\" tcp dport != 443 counter drop
     iifname \"$br\" oifname != \"$br\" meta l4proto != tcp counter drop"
   fi
+  if cut_off "$AREA"; then
+    # Everything the area itself opens is refused, also what has been open since the day; answers to the owner's devices pass. The
+    # only way out is the gate, which goes out through another network, so no address in this one is an exception.
+    night="    iifname \"$br\" oifname != \"$br\" ct direction reply ct state established accept"$'\n'"    iifname \"$br\" oifname != \"$br\" counter reject"; hosts=''
+    gate=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$N\").IPAddress}}" "$N-gate" 2>/dev/null || true)
+    if [[ "$gate" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+      nat="  chain to_gate { type nat hook prerouting priority -110; iifname \"$br\" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } tcp dport 443 dnat ip to $gate:443; }
+  chain via_host { type nat hook postrouting priority 90; iifname \"$br\" oifname \"$br\" ip daddr $gate tcp dport 443 masquerade; }"
+    fi
+  fi
   hosts=${hosts//BRIDGE/$br}
   # add + delete + define is one transaction: a restart never leaves a moment without the rules.
   nft -f - <<NFT
@@ -110,6 +123,7 @@ table inet $t {
   }
   chain forward {
     type filter hook forward priority -5; policy accept;
+$night
     iifname "$br" ct state established,related accept
 $hosts    iifname "$br" oifname != "$br" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
     iifname "$br" oifname != "$br" ip6 daddr { fc00::/7, fe80::/10 } counter drop
@@ -304,7 +318,7 @@ up() {
 down() { load "$1"; lock; flock 8; remove "$N-docker" "$N" "$N-net"; }
 
 create() {
-  [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ && ! "$1" =~ -(net|docker|w[0-9]+)$ ]] || die "bad project name: $1"
+  [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ && ! "$1" =~ -(net|docker|gate|w[0-9]+)$ ]] || die "bad project name: $1"
   local gb=${2:-40}
   [[ "$gb" =~ ^[1-9][0-9]{1,2}$ ]] || die "bad size of the home in GB: $gb"
   # On a new server the backup may be there before /etc/orca-areas is.
@@ -413,24 +427,43 @@ worker_setup() {
   login "$1"
   # The shared logins link to the agents' folders in the home, which are empty links in a new one.
   docker exec "$N" sh -c 'for l in "$CLAUDE_CONFIG_DIR"/* "$CODEX_HOME"/*; do [ ! -L "$l" ] || [ -e "$l" ] || case "$l" in *.*) ;; *) mkdir -p "$(readlink "$l")" ;; esac; done'
-  docker exec "$N" git clone -q -- "$REPO" "/home/dev/projects/$dir" </dev/null
+  if night_copy "$REPO"; then /usr/local/bin/bun "$LIB/night-shift.ts" feed "$1" "$REPO" new
+  else docker exec "$N" git clone -q -- "$REPO" "/home/dev/projects/$dir" </dev/null; fi
   docker exec "$N" orca-ide repo add --path "/home/dev/projects/$dir" --json </dev/null >/dev/null
   url=$(docker exec "$N" orca-ide pair --json --address "$N-net" </dev/null | jq -r .result.pairingUrl)
   docker exec "orca-$WORKER_OF" orca-ide environment add --name "$1" --pairing-code "$url" --json </dev/null >/dev/null
 }
+# Whether the host has to bring a repository, because the area cannot fetch it now.
+night_copy() { [[ "$1" =~ ^https://github\.com/ ]] && cut_off "$AREA"; }
 need_worker() { load "$1"; [ -n "$WORKER_OF" ] || die "$1 is not a worker"; }
 sleep_worker() {
   local busy
   need_worker "$1"; if asleep; then echo "$1 sleeps"; return 0; fi
+  # `now`: the night shift ends whatever its agent does. Its files stay.
+  if [ "${2:-}" != now ]; then
   busy=$(timeout 20 docker exec "$N" orca-ide agent list --json </dev/null | jq '[.result.agents[] | select(.state != "done" and .state != "idle")] | length') || die "$1 does not answer, left running"
   [ "$busy" = 0 ] || die "an agent in $1 is still working or waits for an answer"
-  touch "$B/asleep"; systemctl disable -q --now "orca@$1.service"; echo "$1 sleeps"
+  fi
+  # The mark comes last: whoever reads it, the lock of the night shift too, takes the worker for stopped.
+  systemctl disable -q --now "orca@$1.service" || true
+  # Also when the unit was not active, which stops nothing.
+  "$0" down "$1" || true
+  gone "$N" || { systemctl enable -q "orca@$1.service" || true; die "$1 did not stop"; }
+  touch "$B/asleep"; echo "$1 sleeps"
 }
+# Without an answer from Docker nobody knows.
+gone() { local left; left=$(docker ps -aq --filter "name=^$1(-net|-docker)?\$") && [ -z "$left" ]; }
 wake() {
   need_worker "$1"
   if ! asleep; then echo "$1 is awake"; return 0; fi
   exec 7> "/run/orca-projects/orca-$WORKER_OF.workers"; flock 7
-  room "$WORKER_OF"; rm "$B/asleep"; systemctl enable -q --now "orca@$1.service"; echo "$1 is awake"
+  room "$WORKER_OF"; rm "$B/asleep"; systemctl enable -q --now "orca@$1.service"
+  # It may have gone to sleep with a login at night, or without one in the morning.
+  if cut_off "$WORKER_OF"; then
+    night_logout "$1"
+    if night_copy "$REPO"; then /usr/local/bin/bun "$LIB/night-shift.ts" feed "$1" "$REPO" || echo "$1: its copy of the repository is from before the night"; fi
+  else "$0" login "$1" || echo "$1: its logins were not renewed"; fi
+  echo "$1 is awake"
 }
 # Everything of a worker is gone after this. Only for one that never worked or that remove() has checked.
 wipe() {
@@ -460,6 +493,94 @@ remove_worker() {
   echo "$1 removed"
 }
 
+# At night (night-shift.ts) an area reaches only the names in NIGHT_NAMES and the `reach` lines of its NAME.night, never GitHub.
+# NAME.cut in NIGHTS says so: `off`, or `back` while the logins return. The network is the lock, because a process may know the login by
+# heart, and a list of what is refused would leave out everybody who passes requests on. Taking the file away only makes the refusal clear.
+# Every name here is a way out: a service that fetches or forwards for others must not be on the list.
+NIGHT_NAMES="api.anthropic.com platform.claude.com chatgpt.com auth.openai.com registry.npmjs.org registry-1.docker.io auth.docker.io production.cloudflare.docker.com production.cloudfront.docker.com"
+GATE_IMAGE=nginx:1.29-alpine
+cut_off() { [ -e "$NIGHTS/$1.cut" ] && [ "$(cat "$NIGHTS/$1.cut" 2>/dev/null)" != back ]; }
+# NAME.until: when the night ends, in ms. Without it, or after it, the area must have its login again.
+night_over() { local t; t=$(cat "$NIGHTS/$1.until" 2>/dev/null) || return 0; [[ "$t" =~ ^[0-9]{13}$ ]] && [ "${t%???}" -le "$(date +%s)" ]; }
+awake_of() { local p; echo "$1"; for p in $(projects); do if [[ "$p" =~ ^$1-w[0-9]+$ ]] && [ ! -e "/var/lib/orca-$p/asleep" ]; then echo "$p"; fi; done; }
+night_logout() {
+  timeout 20 docker exec "orca-$1" sh -c 'rm -f ~/.config/gh/hosts.yml; [ ! -f ~/.git-credentials ] || sed -i "/github\.com/d" ~/.git-credentials' </dev/null \
+    || echo "$1: its GitHub login could not be removed, the network still refuses it" >&2
+}
+cut_mark() { printf '%s' "$2" > "$NIGHTS/$1.cut.new"; mv "$NIGHTS/$1.cut.new" "$NIGHTS/$1.cut"; }
+# Other services of the host may listen next to worker.sock, such as one that installs updates for a bot. They ask neither devd nor
+# the owner, so each has to refuse by itself while NAME.cut says so, after it has read a request: a connection may be open since the day.
+helpers_rest() {
+  local s; for s in "$REQUEST_DIR/$1"/*.sock; do
+    [ -S "$s" ] && [ "${s##*/}" != worker.sock ] || continue
+    # Nobody there is fine as well, a service may be restarting; the next tick asks again.
+    case "$(echo night | timeout 20 socat -t 15 - "UNIX-CONNECT:$s" 2>&1)" in *"night shift"*|*"Connection refused"*|*"No such file"*) ;; *) die "$s does not refuse requests at night" ;; esac
+  done
+}
+# nginx passes TLS on by its name and cannot read it. Made anew only when it is not there or its list changed.
+night_gate() {
+  local conf=$NIGHTS/$1.gate.conf name names
+  names=$NIGHT_NAMES
+  [ ! -e "$AREAS/$1.night" ] || names="$names $(awk '$1 == "reach" {print tolower($2)}' "$AREAS/$1.night" | tr '\n' ' ')"
+  for name in $names; do
+    [[ "$name" =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+$ ]] && [[ ! "$name" =~ (^|\.)(github\.com|github\.io|githubusercontent\.com|githubcopilot\.com|ghcr\.io)$ ]] || die "$1.night: the night cannot reach $name"
+  done
+  { printf 'error_log /dev/stderr crit;\nevents {}\nstream {\n  resolver 127.0.0.11 ipv6=off valid=60s;\n  map $ssl_preread_server_name $to {\n    default blocked;\n'
+    for name in $names; do echo "$name"; done | sort -u | sed 's/.*/    & &:443;/'
+    printf '  }\n  server { listen 443; ssl_preread on; proxy_connect_timeout 10s; proxy_timeout 15m; proxy_pass $to; }\n}\n'
+  } > "$conf.new"
+  chmod 644 "$conf.new"
+  if cmp -s "$conf.new" "$conf" && [ "$(docker inspect -f '{{.State.Running}}' "$N-gate" 2>/dev/null)" = true ]; then rm -f "$conf.new"; return 0; fi
+  docker rm -f "$N-gate" >/dev/null 2>&1 || true
+  mv "$conf.new" "$conf"
+  docker create --name "$N-gate" --network "$N" --restart unless-stopped --sysctl net.ipv4.ip_forward=0 --memory 128m --pids-limit 64 --read-only --tmpfs /var/cache/nginx --tmpfs /run \
+    --cap-drop ALL --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges --log-opt max-size=5m \
+    -v "$conf:/etc/nginx/nginx.conf:ro" "$GATE_IMAGE" nginx -g 'daemon off;' >/dev/null
+  # Its own way out. Were the area's network to win, nothing would get out at all.
+  docker network connect --gw-priority 100 bridge "$N-gate"
+  docker start "$N-gate" >/dev/null
+}
+# Can run again and again: the shift does so at every tick.
+night_net() {
+  local area=$1 p open failed=0 before=''
+  load "$area"; [ -z "$WORKER_OF" ] || die "$area is a worker"
+  # `check` and the shift must not undo each other halfway.
+  mkdir -p /run/orca-projects; exec 5> "/run/orca-projects/$N.night"; flock -w 150 5 || die "$area: its network is being changed"
+  case "$2" in
+    off)
+      [ ! -e "$AREAS/$area.egress" ] || die "$area has a gate of its own (NAME.egress), that does not go together with the night"
+      install -d -m 700 "$NIGHTS"
+      if cut_off "$area"; then before=yes; fi
+      cut_mark "$area" off; isolate   # closed first, then the way out
+      helpers_rest "$area"
+      if [ "$(docker inspect -f '{{.State.Running}}' "$N-net" 2>/dev/null)" != true ]; then return 0; fi   # nobody is there
+      night_gate "$area"; isolate
+      for p in $(awake_of "$area"); do night_logout "$p"; done
+      # Asked from the area's own network, but not from a container its agents can change. The gate may need a moment.
+      # 1.1.1.1 stands for everybody who is not on the list; the model has to answer, or the night would be for nothing.
+      open=$(timeout 90 docker run --rm --network "container:$N-net" --read-only --cap-drop ALL --security-opt no-new-privileges "$IMAGE" sh -c '
+        code() { curl -q -sk -m 5 -o /dev/null -w "%{http_code}" "$1"; }
+        for i in 1 2 3 4 5 6; do [ "$(code https://api.anthropic.com)" = 000 ] || { echo model; break; }; sleep 2; done
+        for u in https://github.com https://api.github.com https://uploads.github.com https://ssh.github.com https://ghcr.io https://one.one.one.one https://1.1.1.1 http://1.1.1.1; do [ "$(code $u)" = 000 ] || echo "$u"; done; echo asked') || die "$area: nobody knows what it can reach"
+      case "$open" in
+        $'model\nasked') ;;
+        # A short outage of the model is no reason to end a night that runs.
+        asked) [ -n "$before" ] || die "$area cannot reach the model through the gate"; echo "$area: the model does not answer" >&2 ;;
+        *) die "$area still reaches more than it should: $(paste -sd' ' <<< "$open")" ;;
+      esac ;;
+    on)
+      [ -e "$NIGHTS/$area.cut" ] || return 0
+      # A new night may have begun while this waited.
+      night_over "$area" || die "$area: the night is not over"
+      cut_mark "$area" back; isolate
+      docker rm -f "$N-gate" >/dev/null 2>&1 || true
+      for p in $(awake_of "$area"); do timeout 100 "$0" login "$p" || failed=1; done
+      [ $failed = 0 ] || die "$area: not every login is back, tried again in a minute"
+      rm -f "$NIGHTS/$area.cut" ;;
+    *) die "usage: orca-project night-net NAME on|off" ;;
+  esac
+}
+
 # What agents of a project may ask the host for. The socket is the project's identity, so they reach only
 # their own workers. One line in, text out; see worker-docker.
 requests() {
@@ -471,11 +592,20 @@ request() {
   local area=$1 cmd arg p; load "$area"
   read -r -t 10 -n 300 cmd arg || true
   case "$cmd" in
-    new) detached worker "$area" "$arg" ;;
+    new) no_night_work "$area"; detached worker "$area" "$arg" ;;
     list) for p in $(projects); do [[ "$p" =~ ^$area-w[0-9]+$ ]] || continue; load "$p"; printf '%s\t%s\t%s\n' "$p" "$(if asleep; then echo asleep; else echo awake; fi)" "$REPO"; done; echo "status: ok" ;;
-    sleep|wake|remove) [[ "$arg" =~ ^$area-w[0-9]+$ ]] || die "not a worker of this project"; detached "$cmd" "$arg" ;;
+    night-stop) detached night-stop "$area" agent ;;
+    sleep|wake|remove) [ "$cmd" != wake ] || no_night_work "$area"; [[ "$arg" =~ ^$area-w[0-9]+$ ]] || die "not a worker of this project"; detached "$cmd" "$arg" ;;
     *) die "unknown request" ;;
   esac
+}
+# The night shift stops workers at 1:55 and nothing may start them again before 5:00, backups and updates need the server.
+no_night_work() {
+  local now
+  # The second is the lock of a shift that still runs although it was turned off.
+  [ -e "$AREAS/$1.night" ] || [ -e "$NIGHTS/$1.until" ] || return 0
+  now=$((10#$(TZ=Europe/Prague date +%H%M)))
+  if [ $now -ge 155 ] && [ $now -lt 500 ]; then die "from 1:55 to 5:00 no worker starts here, backups and updates run"; fi
 }
 # Not a child of the connection: an agent whose shell gives up must not kill the work halfway.
 detached() {
@@ -494,6 +624,7 @@ dispatcher() {
     set -e
     cat "$LIB/dispatcher.md"
     if [ -e "$AREAS/$1.repos" ]; then printf '\n## Repositories of this area\n\nThe host opens no others. A line that ends in /* means every repository of that owner, also one you have just created,\nexcept those that belong to another area. If a task needs any other, tell the owner.\n\n'; sed 's/^/- /' "$AREAS/$1.repos"; fi
+    if [ -e "$AREAS/$1.night" ]; then echo; cat "$LIB/dispatcher-night.md"; fi
     if [ -e "$AREAS/$1.md" ]; then echo; cat "$AREAS/$1.md"; fi
   )
   docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md state.md' <<< "$rules"
@@ -539,8 +670,8 @@ login() {
   local have add key value names=${MCP_SERVERS:-} hosts=${GH_HOSTS:-}
   if closed "$AREA"; then hosts='' names=''; fi
   [ -r "$hosts" ] || hosts=''
-  if [ -n "$hosts" ]; then
-    docker exec -i "$N" sh -c 'umask 077; mkdir -p ~/.config/gh && cat > ~/.config/gh/hosts.yml && gh auth setup-git' < "$hosts"
+  if [ -n "$hosts" ] && ! cut_off "$AREA"; then
+    timeout 20 docker exec -i "$N" sh -c 'umask 077; mkdir -p ~/.config/gh && rm -f ~/.config/gh/hosts.yml && cat > ~/.config/gh/hosts.yml && gh auth setup-git' < "$hosts"
     echo "$1: GitHub login copied"
   fi
   if [ -n "$hosts" ] || [ -e "$AREAS/$AREA.gitconfig" ]; then
@@ -548,16 +679,17 @@ login() {
       # An area with its own file must have both keys in it: commits under a wrong name cannot be taken back.
       if [ -e "$AREAS/$AREA.gitconfig" ]; then
         value=$(git config -f "$AREAS/$AREA.gitconfig" "$key") || die "$AREAS/$AREA.gitconfig has no $key"
-        docker exec "$N" git config --global "$key" "$value"
+        timeout 20 docker exec "$N" git config --global "$key" "$value"
         continue
       fi
       value=$(HOME=/root git config --global "$key" || true)
-      if [ -n "$value" ]; then docker exec "$N" sh -c 'git config --global "$1" >/dev/null || git config --global "$1" "$2"' sh "$key" "$value"; fi
+      if [ -n "$value" ]; then timeout 20 docker exec "$N" sh -c 'git config --global "$1" >/dev/null || git config --global "$1" "$2"' sh "$key" "$value"; fi
     done
   fi
   # Other git servers, one https://USER:TOKEN@HOST per line. Only this area and its workers get them.
   if [ -r "$AREAS/$AREA.git-credentials" ]; then
-    docker exec -i "$N" sh -c 'umask 077; cat > ~/.git-credentials && git config --global --replace-all credential.helper store' < "$AREAS/$AREA.git-credentials"
+    timeout 20 docker exec -i "$N" sh -c 'umask 077; rm -f ~/.git-credentials; cat > ~/.git-credentials && git config --global --replace-all credential.helper store' \
+      < <(if cut_off "$AREA"; then sed '/github\.com/d' "$AREAS/$AREA.git-credentials"; else cat "$AREAS/$AREA.git-credentials"; fi)
     echo "$1: git credentials copied"
   fi
   [ ! -e "$AREAS/$AREA.mcp" ] || names="$names $(tr -s '[:space:]' ' ' < "$AREAS/$AREA.mcp")"
@@ -597,6 +729,7 @@ problems() {
   done
   orca_ready || echo "Orca does not answer"
   docker_ready || echo "Docker does not answer"
+  if [ -e "$NIGHTS/$AREA.cut" ] && night_over "$AREA"; then echo "the GitHub login is not back after the night"; fi
   for c in data docker; do
     mountpoint -q "$B/$c" || { echo "disk $c is not mounted"; continue; }
     use=$(df --output=pcent "$B/$c" | tail -1 | tr -dc 0-9)
@@ -620,6 +753,8 @@ check() {
         remove "$N-docker" "$N" "$N-net"; notify "$p: network isolation cannot be restored, project stopped"
       fi
     fi
+    # Also when the shift never came to its end, as after a server that was down in the morning.
+    if [ -z "$WORKER_OF" ] && [ -e "$NIGHTS/$p.cut" ] && night_over "$p"; then timeout 300 "$0" night-net "$p" on || true; fi
     now=$(problems | paste -sd ';'); before=$(cat "/run/orca-projects/$p" 2>/dev/null || true)
     if [ "$now" != "$before" ]; then notify "$p: ${now:-OK again}"; fi
     printf '%s' "$now" > "/run/orca-projects/$p"
@@ -704,10 +839,13 @@ case "$cmd" in
     fi ;;
   worker) [ $# = 2 ] || die "usage: orca-project worker NAME REPO_URL"; worker "$@" ;;
   worker-setup) worker_setup "$1" ;;
-  sleep) sleep_worker "${1:?}" ;;
+  repo-allowed) [ $# = 2 ] || die "usage: orca-project repo-allowed NAME REPO_URL"; load "$1"; repo_allowed "$1" "$2" ;;
+  night-net) [ $# = 2 ] || die "usage: orca-project night-net NAME on|off"; night_net "$@" ;;
+  sleep) sleep_worker "${1:?}" "${2:-}" ;;
+  night-stop) [ $# = 1 ] || [ "$#:${2:-}" = 2:agent ] || die "usage: orca-project night-stop NAME"; load "$1"; exec flock -w 240 /run/orca-night.lock /usr/local/bin/bun "$LIB/night-shift.ts" stop "$@" ;;
   remove) remove_worker "${1:?}" ;;
   wake|requests|request|dispatcher) "$cmd" "${1:?}" ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;
-  *) sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 1 ;;
+  *) sed -n '2,19s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

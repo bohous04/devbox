@@ -3,4 +3,6 @@ Description=Check the Orca projects
 
 [Service]
 Type=oneshot
+# A container that hangs must not end the checks of all the others.
+TimeoutStartSec=15min
 ExecStart=/usr/local/bin/orca-project check

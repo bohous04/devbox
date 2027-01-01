@@ -253,3 +253,24 @@ export async function discoverDatabaseTargets(opts: {
   if (matches.length > 1) blocks.push({ code: "target_choice", category: "decision", message: "More than one matching database was found.", action: "Select the database by name, server and environment." });
   return { candidates, blocks };
 }
+
+/** `id` is the repository's number at GitHub, when Coolify has it: a name changes, and the old one still leads to the repository. */
+export interface AutoDeploy { repository: string; branch: string; id?: number; push: boolean; previews: boolean }
+/** Applications that a push to their branch or a pull request deploys, in every instance. An unclear setting counts as on; an instance that does not
+ *  answer throws, because then nobody knows. */
+export async function autoDeploys(instances: Record<string, CoolifyInstance>, doFetch?: Fetch): Promise<AutoDeploy[]> {
+  if (!Object.keys(instances).length) throw new CoolifyError("coolify_missing", "configuration", "No Coolify configuration is available.");
+  const lists = await Promise.all(Object.values(instances).map(async (inst) => {
+    const apps = await coolifyJson(inst, "/applications", doFetch), out: AutoDeploy[] = [];
+    if (!Array.isArray(apps)) throw new CoolifyError("coolify_invalid_response", "connection", `Coolify ${inst.name}: the list of applications is not a list.`);
+    for (const a of apps as Record<string, any>[]) {
+      if (typeof a?.git_repository !== "string" || !a.git_repository) continue; // an image, nothing to push to
+      const known = typeof a.settings?.is_auto_deploy_enabled === "boolean" && typeof a.settings.is_preview_deployments_enabled === "boolean";
+      const settings = (known ? a : await coolifyJson(inst, `/applications/${encodeURIComponent(String(a.uuid))}`, doFetch) as Record<string, any>)?.settings;
+      const push = settings?.is_auto_deploy_enabled !== false, previews = settings?.is_preview_deployments_enabled !== false;
+      if (push || previews) out.push({ repository: a.git_repository, branch: String(a.git_branch || "main"), push, previews, ...(Number.isSafeInteger(a.repository_project_id) && a.repository_project_id > 0 ? { id: a.repository_project_id } : {}) });
+    }
+    return out;
+  }));
+  return lists.flat();
+}
