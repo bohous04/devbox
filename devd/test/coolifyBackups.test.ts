@@ -143,7 +143,7 @@ test("a partial failure is a failure, named per database, and the same request f
   expect(JSON.parse(done.json.error_details).code).toBe("coolify_partial");
   expect(done.json.error.split("\n")).toEqual(["Hotovo jen u 2 databází, celkem jich mělo být 4.",
     '"shop-2": zatím to tam není, ale jestli se změna ještě neprovede, není jisté. Coolify acme responded with 500.', '"shop-3": nepovedlo se, záloha nastavená není. Coolify acme refused these fields: frequency.',
-    '"shop-1": záloha je nastavená.', '"shop-4": záloha je nastavená.', "Než o to někdo požádá znovu, musí si stav záloh přečíst v Coolify, jinak by mohly vzniknout dvakrát."]);
+    '"shop-1": záloha je nastavená.', '"shop-4": záloha je nastavená.', "Než o to někdo požádá znovu, musí si v Coolify přečíst, jak na tom zálohy jsou. Změna mohla projít."]);
   expect(done.text + h.stored()).not.toContain(S);
   delete h.coolify.broken.db2; delete h.coolify.broken.db3;
   const before = h.coolify.changes().length, again = await h.ask(daily(4));
@@ -162,7 +162,7 @@ test("a lost answer is checked in Coolify, and when that fails it is called unkn
   const done = await h.approve((await h.ask(daily(3))).json.id);
   expect(done.json.error.split("\n")).toEqual(["Hotovo jen u 1 databáze, celkem jich mělo být 3.",
     '"shop-2": není jisté, jestli se změna provedla, a ověřit to nejde. Coolify acme: the connection failed or timed out.', '"shop-3": nezkoušelo se, Coolify přestalo odpovídat.',
-    '"shop-1": záloha je nastavená.', "Než o to někdo požádá znovu, musí si stav záloh přečíst v Coolify, jinak by mohly vzniknout dvakrát."]);
+    '"shop-1": záloha je nastavená.', "Než o to někdo požádá znovu, musí si v Coolify přečíst, jak na tom zálohy jsou. Změna mohla projít."]);
   expect(h.coolify.backups.db1).toHaveLength(1);
   const said = harness(1);
   said.coolify.broken.db1 = "ignored"; // says yes and does nothing
@@ -274,7 +274,7 @@ test("a schedule of a part of MongoDB does not pass for the whole", async () => 
 test("copies only in S3: the limits of the server are not passed off as theirs", async () => {
   const h = harness(1), line = async (change: object) => { const r = await h.ask({ databases: [{ uuid: "db1" }], ...change }); return [h.shown(r.json)[1], JSON.parse(r.json.params).irreversible]; };
   h.coolify.backups.db1 = [schedule({ databases_to_backup: "a,b", save_s3: true, disable_local_backup: true, database_backup_retention_days_s3: 2 })];
-  expect(await line({ change: "run" })).toEqual(['"shop-1": zálohuje databáze "a,b", limity kopií platí pro každou zvlášť, v S3 smaže kopie starší než 2 dny. Ukládá jen do úložiště S3, které má nastavené.', undefined]);
+  expect(await line({ change: "run" })).toEqual(['"shop-1": zálohuje databáze "a,b", počet a stáří kopií platí pro každou zvlášť, v S3 smaže kopie starší než 2 dny. Ukládá jen do úložiště S3, které má nastavené.', undefined]);
   expect(await line({ change: "update", fields: { database_backup_retention_amount_locally: 3 } })).toEqual(['"shop-1": jiný limit kopií na serveru, který se neprojeví, protože kopie jsou jen v S3. Ukládá jen do úložiště S3, které má nastavené.', undefined]);
   expect((await line({ change: "update", fields: { timeout: 600, missing_backup_notification_days: 2 } }))[0]).toStartWith('"shop-1": smí trvat nejvýš 600 s (teď 3600); upozorní, když 2 dny žádná neproběhne (teď na chybějící neupozorní).');
 });

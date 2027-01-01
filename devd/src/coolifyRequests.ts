@@ -547,7 +547,7 @@ async function runParts(inst: CoolifyInstance, parts: Part[], fetch: Fetch): Pro
     else bad.push(`${name}: ${lost ? "zatím to tam není, ale jestli se změna ještě neprovede, není jisté." : check.uuid ? "nepovedlo se, nastavení zůstalo." : "nepovedlo se, záloha nastavená není."} ${error.message}`);
   }
   if (!bad.length) return [parts.length === 1 ? "Hotovo." : `Hotovo u všech ${ofDatabases(parts.length)}.`, ...good].join("\n");
-  const rest = unsure ? "Než o to někdo požádá znovu, musí si stav záloh přečíst v Coolify, jinak by mohly vzniknout dvakrát."
+  const rest = unsure ? "Než o to někdo požádá znovu, musí si v Coolify přečíst, jak na tom zálohy jsou. Změna mohla projít."
     : parts[0]!.check ? "Zbytek dokončí stejná žádost, hotové databáze přeskočí." : "Znovu stačí žádat jen o ty, které se nespustily.";
   throw fail("coolify_partial", "decision", [good.length ? `Hotovo jen u ${ofDatabases(good.length)}, celkem jich mělo být ${parts.length}.` : "Nepovedlo se u žádné databáze.", ...bad, ...good, rest].join("\n"));
 }

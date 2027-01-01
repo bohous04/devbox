@@ -46,7 +46,7 @@ export function copies(row: Row): string {
 export const tighter = (before: Row, after: Row): boolean => keepsLocally(after) && RETENTION.some((f) => (Number(after[f]) || Infinity) < (Number(before[f]) || Infinity));
 export const contents = (row: Row): string => row.dump_all === true ? "všechny databáze v ní"
   : typeof row.databases_to_backup !== "string" || !row.databases_to_backup ? "to, co má Coolify jako výchozí"
-  : row.databases_to_backup.includes(",") ? `databáze ${quoted(row.databases_to_backup)}, limity kopií platí pro každou zvlášť` : `databázi ${quoted(row.databases_to_backup)}`;
+  : row.databases_to_backup.includes(",") ? `databáze ${quoted(row.databases_to_backup)}, počet a stáří kopií platí pro každou zvlášť` : `databázi ${quoted(row.databases_to_backup)}`;
 export const place = (row: Row): string => row.save_s3 !== true ? "Ukládá na server."
   : keepsLocally(row) ? "Ukládá na server a do úložiště S3, které má nastavené." : "Ukládá jen do úložiště S3, které má nastavené.";
 
