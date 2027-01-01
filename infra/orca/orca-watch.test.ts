@@ -174,3 +174,24 @@ test("a missing robots.txt stops the source, and advertisements that are all gon
   const one = await w.run(mac, {}, { get: web((u) => u.includes("/inzerat/1/")), now: 1000 });
   expect([one.found.length, one.problems]).toEqual([1, []]);
 });
+
+test("a permanent redirect means a removed advertisement, any other stops the source", async () => {
+  const get = (status: number) => w.reader(async (u: string) => u.endsWith("robots.txt") ? new Response("User-agent: *\nDisallow: /tajne") : new Response(null, { status, headers: { location: "/inzeraty/x/" } }), 0);
+  const ad = "https://pc.bazos.cz/inzerat/227000000/macbook.php";
+  for (const status of [301, 308]) await expect(get(status)(ad)).rejects.toMatchObject({ gone: true });
+  const other = await get(302)(ad).catch((e: unknown) => e) as Error & { gone?: boolean };
+  expect([other.message, other.gone]).toEqual(["pc.bazos.cz answered 302", undefined]);
+  await expect(get(301)("https://www.bazos.cz/rss.php?rub=pc&cat=10")).rejects.toThrow("answered 301");
+});
+
+test("a broken connection is tried once more, a refusal is not", async () => {
+  let asked = 0;
+  const broken = (times: number) => async (u: string) => { if (u.endsWith("robots.txt")) return new Response("User-agent: *\nDisallow: /x"); if (asked++ < times) throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }); return new Response("ok"); };
+  expect(await w.reader(broken(1), 0)("https://www.bazos.cz/rss.php")).toBe("ok");
+  asked = 0;
+  await expect(w.reader(broken(9), 0)("https://www.bazos.cz/rss.php")).rejects.toThrow("ECONNRESET");
+  expect(asked).toBe(2);
+  asked = 0;
+  await expect(w.reader(async (u: string) => { asked++; return new Response("User-agent: *\nDisallow: /x", { status: u.endsWith("robots.txt") ? 200 : 403 }); }, 0)("https://www.bazos.cz/rss.php")).rejects.toThrow("403");
+  expect(asked).toBe(2); // robots.txt and the page
+});
