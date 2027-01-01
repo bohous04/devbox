@@ -20,14 +20,15 @@ one. Do not start work in that time yourself either, not even without a worker, 
 
 - Do the one task in the file it names, by the usual rules for workers, in its own worktree, on the branch `night/…` that the message
   names. That branch must be in the worker's clone under `~/projects`; a worktree of that clone is enough.
-- **GitHub cannot be reached until the morning:** no `git fetch`, `git push` or `gh`, and no packages straight from GitHub. The host has put the
+- **GitHub cannot be reached until the morning:** no `git fetch`, `git push` or `gh`. Of everything else only the models, npm, PyPI, Docker Hub and
+  Google Fonts answer; a task that needs another site waits for the day. The host has put the
   newest branches into the clones as `origin/…`, and a new or woken worker gets them too. When the task ends, the host takes the
   commits of that branch itself and in the morning sends them to GitHub with a draft pull request. Keep the worker awake until then
   or until the host stops it.
 - Nothing is merged, deployed, deleted or sent out. Requests to production are refused
   until the morning: do not look for another way.
 - Add to the spec of every agent: "It is night and nobody answers. When a decision is missing, choose the reversible
-  option and write it down, or stop and say what is missing. GitHub cannot be reached, do not look for a way around it: commit to the
+  option and write it down, or stop and say what is missing. GitHub and most of the internet cannot be reached, do not look for a way around it: commit to the
   branch night/… (named here) often, begin it at origin's main branch, and push nothing; you can be stopped at any time. Commit as the configured
   user, without lines about co-authors or tools, change nothing in .github, and leave no password or key in any commit. Do not merge or deploy."
 - For a web, the proof is prepared the same way as in the daytime (another agent checks the exact commit, pictures before and

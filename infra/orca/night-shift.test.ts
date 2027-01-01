@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { Fixable } from "./night-git.ts";
-import { FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, pullRequest, Refused, resultOf, stateOf, stop, VaultLocked, tick, type Agent, type Finished, type Limits, type State, type World } from "./night-shift.ts";
+import { Fixable, Refused } from "./night-git.ts";
+import { FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, pullRequest, resultOf, stateOf, stop, VaultLocked, tick, type Agent, type Finished, type Limits, type State, type World } from "./night-shift.ts";
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 /** Prague winter time is UTC+1. */
@@ -281,6 +281,12 @@ test("what must not go to GitHub is not tried again, an outage is, until 7:55", 
   const down = await run(async () => { throw new Error("502"); }); await expect(down.to(11, "07:00")).rejects.toThrow("502"); expect([down.s.online, down.marks.at(-1), down.reports]).toEqual([true, null, []]);
   down.s.send = async () => "https://github.com/o/web/pull/2"; await down.to(11, "07:05"); expect(down.reports[0]!.text).toContain("pull/2");
   const gone = await run(async () => { throw new Error("502"); }); await gone.to(11, "07:55"); expect(gone.reports[0]!.text).toContain("GitHub ráno neodpovídal");
+});
+
+test("one branch GitHub does not take holds up neither the others nor, when it never will, the report", async () => {
+  const h = night({ "a.md": IDEA["a.md"], "b.md": "B\nrepo: https://github.com/o/web" }); await h.to(10, "22:00"); h.files[`done/${h.id(1, "a.md")}`] = "done\nx"; await h.to(10, "22:20"); h.files[`done/${h.id(2, "b.md")}`] = "done\nx"; await h.to(10, "22:40");
+  let n = 0; h.s.send = async () => { if (n++ === 0) throw new Error("502"); return "https://github.com/o/web/pull/3"; };
+  await expect(h.to(11, "07:00")).rejects.toThrow("502"); expect(h.state().finished.map((f) => !!f.url)).toEqual([false, true]); await h.to(11, "07:05"); expect([n, h.reports.length]).toEqual([3, 1]);
 });
 
 test("a repository of another area is neither copied nor sent, and a task without one says so", async () => {

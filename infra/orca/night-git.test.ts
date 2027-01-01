@@ -8,7 +8,7 @@ const root = mkdtempSync(join(tmpdir(), "night-git-")); afterAll(() => rmSync(ro
 const ME = { name: "Owner", email: "owner@example.com" }, scanner = !!Bun.which("gitleaks");
 /** The server runs this in a container; here it runs beside the test, with the same arguments. */
 const runIn = (dir: string): Run => (cmd, o = {}) => {
-  if (cmd[0] === "gitleaks" && !scanner) return { code: 0, out: "", err: "1 commits scanned" };
+  if (cmd[0] === "gitleaks" && !scanner) return { code: 0, out: "", err: "" };
   const r = Bun.spawnSync(cmd, { cwd: dir, env: { PATH: process.env.PATH!, HOME: join(root, "nobody"), ...o.env }, stdin: Buffer.from(o.input ?? "") });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 };
@@ -98,6 +98,19 @@ test.skipIf(!scanner)("a key in any commit stops it, also one deleted later, exc
     `git checkout -qb side; echo s > s; git add s; git commit -qm s; git checkout -q night/x; echo 2 > a; git commit -qam a; git merge -q --no-commit side; echo 'k=${key}' > k; git add k; git commit -qm merge`]) {
     const h = world(); h.agent(how); expect(() => h.take()).toThrow("password or a key");
   }
+});
+
+test("work that only deletes or renames is taken, and a check that stops halfway is none", () => {
+  const h = world(); h.agent("echo b > b; git add b; git commit -qm b; git push -q origin HEAD:main; git mv b c; git commit -qm renamed; git rm -q a; git commit -qm gone"); refresh(h.run, h.remote); const sha = h.take();
+  const broken = (what: string, answer: object): Run => (cmd, o) => (cmd[0] === what ? { code: 0, out: "", err: "", ...answer } : h.run(cmd, o));
+  expect(() => check(broken("sh", { code: 137 }), "main", sha, ME)).toThrow("cannot be read");
+  for (const answer of [{ err: "5:12PM ERR failed to scan" }, { code: 1 }]) expect(() => check(broken("gitleaks", answer), "main", sha, ME)).toThrow("could not be checked");
+});
+
+test.skipIf(!scanner)("a key in a message or a file name stops it too; one that GitHub has already does not", () => {
+  const key = ["ghp", "R8dK2mPq7XvLz4NwYt6BcJh3FgSa9EuWr5Tx"].join("_");
+  for (const how of [`echo 2 > a; git commit -qam 'token=${key}'`, `echo 2 > 'token=${key}'; git add .; git commit -qm x`]) { const h = world(); h.agent(how); expect(() => h.take()).toThrow("password or a key"); }
+  const h = world(); h.agent(`echo 2 > a; git commit -qam a; git checkout -q -B main origin/main; echo 'k=${key}' > k; git add k; git commit -qm k; git push -q origin main; git checkout -q night/x; git merge -q main -m merge`); refresh(h.run, h.remote); expect(h.take()).toMatch(/^[0-9a-f]{40}$/);
 });
 
 test("the agent's clone gets the branches of GitHub without a network, and a new worker a whole clone", () => {

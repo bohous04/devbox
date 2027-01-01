@@ -7,6 +7,8 @@ export interface Ran { code: number; out: string; err: string }
 /** In the bare copy. `net`: with a network. `env` must not show up in a list of processes. */
 export type Run = (cmd: string[], o?: { net?: boolean; env?: Record<string, string>; input?: string }) => Ran;
 export interface Identity { name: string; email: string }
+/** Must not go to GitHub; trying again changes nothing. */
+export class Refused extends Error {}
 /** Something the agent can put right itself; `cs` is for the owner's report. */
 export class Fixable extends Error { constructor(text: string, readonly cs: string) { super(text); } }
 
@@ -88,12 +90,17 @@ export function check(run: Run, main: string, sha: string, who: Identity): void 
   const base = mergeBase(run, main, sha);
   // The branch decides which workflows run for it, so it has to have the ones of the main branch, also as a link or a submodule.
   if (tree(run, base) !== tree(run, sha)) throw new Fixable("the branch changes something in .github, which only the owner may do", "mění automatiku na GitHubu, to smíš jen ty");
-  // Inline marks and a configuration in the repository would let the agent excuse a find. -m: also what only a merge brings in.
-  const leaks = run(["gitleaks", "git", ".", "--no-banner", "--redact", "--ignore-gitleaks-allow", "--exit-code", "9", `--log-opts=-m --text ${fresh.join(" ")}`], { env: ENV });
-  // It ends with 0 as well when its git failed.
-  const scanned = Number(/(\d+) commits scanned/.exec(leaks.err)?.[1] ?? 0);
-  if (leaks.code === 9) throw new Fixable("gitleaks found something like a password or a key in the commits", "ve změnách je něco, co vypadá jako heslo nebo klíč");
-  if (leaks.code !== 0 || !scanned || /\bERR\b/.test(leaks.err)) throw new Error("the commits could not be checked for passwords");
+  // Everything below is worth nothing when git stops halfway, and gitleaks does not say so.
+  const shown = ["--remerge-diff", "--text", ...fresh];
+  if (run(["sh", "-c", 'git "$@" > /dev/null', "sh", "-c", "core.hooksPath=/dev/null", "log", "-p", "-U0", ...shown], { env: ENV }).code !== 0) throw new Error("the commits cannot be read");
+  // Inline marks and a configuration in the repository would let the agent excuse a find. Merges show only what they add themselves.
+  const scan = (what: string[], input?: string) => {
+    const r = run(["gitleaks", ...what, "--no-banner", "--no-color", "--redact", "--ignore-gitleaks-allow", "--exit-code", "9"], { env: ENV, input });
+    if (r.code === 9) throw new Fixable("gitleaks found something like a password or a key in the commits", "ve změnách je něco, co vypadá jako heslo nebo klíč");
+    if (r.code !== 0 || / (ERR|FTL) /.test(r.err)) throw new Error("the commits could not be checked for passwords");
+  };
+  scan(["git", ".", `--log-opts=${shown.join(" ")}`]);
+  scan(["stdin"], git(run, ["log", "--format=%B", "--name-only", "-m", ...fresh, "--"]));
 }
 function mergeBase(run: Run, main: string, sha: string): string {
   const r = raw(run, ["merge-base", `refs/heads/${main}`, sha]);
@@ -112,6 +119,6 @@ export function push(run: Run, remote: Remote, sha: string, branch: string): voi
   if (!SHA.test(sha) || !BRANCH.test(branch)) throw new Error("only a commit to night/… is ever sent");
   const there = raw(run, ["rev-parse", "-q", "--verify", `refs/heads/${branch}`]).out.trim();
   if (there === sha) return; // an earlier try got through
-  if (there) throw new Error("the branch already exists with something else");
+  if (there) throw new Refused("the branch already exists");
   git(run, ["push", "-q", "--no-verify", "--no-signed", "--no-follow-tags", "--recurse-submodules=no", remote.url, `${sha}:refs/heads/${branch}`], { net: true, env: remote.env });
 }

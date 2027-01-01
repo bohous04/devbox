@@ -105,11 +105,12 @@ test("login gives a closed area only what its own files hold", () => {
   const dir = join(root, String(made++)), bin = join(dir, "bin"); mkdirSync(bin, { recursive: true });
   // Notes what would go into the container, with its input.
   writeFileSync(join(bin, "docker"), `#!/bin/bash\n[ "$2" != -i ] || in=$(cat)\necho "docker $* <$in>" >> "${dir}/log"\n`, { mode: 0o755 });
+  writeFileSync(join(bin, "timeout"), '#!/bin/sh\nshift; exec "$@"\n', { mode: 0o755 });
   mkdirSync(join(dir, "rules")); writeFileSync(join(dir, "rules/.claude.json"), JSON.stringify({ mcpServers: { tasks: { command: "tasks" }, browser: { command: "browser" } } }));
   writeFileSync(join(dir, "hosts.yml"), "owner-login");
   const run = () => {
     writeFileSync(join(dir, "log"), "");
-    const r = Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo "$*"; exit 3; }; load() { N=orca-lab; AREA=lab; }; rpc() { if [ "$1" = mcpServers.list ]; then echo '{}'; else cat >> "$LOG"; fi; }; ${take(dir, "marked", "closed", "login")}\nlogin lab`],
+    const r = Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo "$*"; exit 3; }; load() { N=orca-lab; AREA=lab; }; rpc() { if [ "$1" = mcpServers.list ]; then echo '{}'; else cat >> "$LOG"; fi; }; NIGHTS=$AREAS/none; ${take(dir, "marked", "closed", "cut_off", "login")}\nlogin lab`],
       { env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, AREAS: dir, LOG: join(dir, "log"), GH_HOSTS: join(dir, "hosts.yml"), MCP_SERVERS: "tasks", RULES_DIR: join(dir, "rules") } });
     return { code: r.exitCode, log: readFileSync(join(dir, "log"), "utf8") };
   };
@@ -207,44 +208,55 @@ function atNight(state: string, until?: number) {
   const dir = join(root, String(made++)), bin = join(dir, "bin"), log = join(dir, "log"); for (const d of ["bin", "areas", "nights", "orca-web", "orca-web-w1", "orca-web-w2"]) mkdirSync(join(dir, d), { recursive: true });
   for (const p of ["web", "web-w1", "web-w2"]) writeFileSync(join(dir, `orca-${p}/config`), "");
   writeFileSync(join(dir, "orca-web-w2/asleep"), ""); writeFileSync(join(dir, "areas/web.hosts"), "100.64.1.2:22\n"); writeFileSync(join(dir, "hosts.yml"), "owner-login"); writeFileSync(join(dir, "areas/web.git-credentials"), "https://x:one@github.com\nhttps://x:two@git.example.com\n");
-  writeFileSync(join(dir, "nights/github.nets"), "140.82.112.0/20\n192.30.252.0/22\n");
-  if (state) writeFileSync(join(dir, "nights/web.github"), state); if (until !== undefined) writeFileSync(join(dir, "nights/web.until"), String(until));
-  writeFileSync(join(bin, "docker"), `#!/bin/bash\n[ "$2" != -i ] || in=$(cat)\necho "docker $* <$in>" >> "${log}"\ncase "$*" in "network inspect"*) echo 0123456789abcdef;; "inspect -f"*) echo true;; "run --rm --network"*) printf '%s' "$SAYS";; esac\n`, { mode: 0o755 });
+  if (state) writeFileSync(join(dir, "nights/web.cut"), state); if (until !== undefined) writeFileSync(join(dir, "nights/web.until"), String(until));
+  writeFileSync(join(bin, "docker"), `#!/bin/bash\n[ "$2" != -i ] || in=$(cat)\necho "docker $* <$in>" >> "${log}"\ncase "$*" in "network inspect"*) echo 0123456789abcdef;; "inspect -f "*IPAddress*) echo 172.27.0.9;; "inspect -f"*-gate*) [ -e "${dir}/gate" ] && echo true;; "start "*) touch "${dir}/gate";; "rm -f "*) rm -f "${dir}/gate";; "inspect -f"*) echo true;; "run --rm --network"*) printf '%s' "$SAYS";; esac\n`, { mode: 0o755 });
   writeFileSync(join(bin, "nft"), `#!/bin/bash\ncat >> "${log}"\n`, { mode: 0o755 }); writeFileSync(join(bin, "ip"), "#!/bin/sh\n", { mode: 0o755 }); writeFileSync(join(bin, "timeout"), '#!/bin/sh\nshift; exec "$@"\n', { mode: 0o755 });
   writeFileSync(join(dir, "self"), `#!/bin/bash\necho "self $*" >> "${log}"\n[ "$1 $2" != "login $BROKEN" ]\n`, { mode: 0o755 });
   const run = (call: string, env: Record<string, string> = {}) => {
     writeFileSync(log, "");
     const r = Bun.spawnSync(["bash", "-c", `set -eo pipefail; die() { echo "$*"; exit 3; }; load() { N=orca-$1; AREA=web; WORKER_OF=; [ "$1" = web ] || WORKER_OF=web; B=${dir}/$N; IMAGE=i; }; rpc() { :; }
       ${script.match(/^isolate\(\) \{[\s\S]*?^NFT\n\}/m)![0]}
-      ${take(dir, "marked", "closed", "projects", "github_off", "night_over", "awake_of", "night_logout", "github_mark", "night_github", "login")}\n${call}`, join(dir, "self")],
-      { env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, AREAS: join(dir, "areas"), NIGHTS: join(dir, "nights"), GH_HOSTS: join(dir, "hosts.yml"), SAYS: "asked\n", BROKEN: "", ...env } });
+      ${take(dir, "marked", "closed", "projects", "cut_off", "night_over", "awake_of", "night_logout", "cut_mark", "night_gate", "night_net", "login").replaceAll("/run/orca-projects", `${dir}/run`)}
+      ${script.match(/^NIGHT_NAMES=.*\nGATE_IMAGE=.*$/m)![0]}; flock() { :; }\n${call}`, join(dir, "self")],
+      { env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, AREAS: join(dir, "areas"), NIGHTS: join(dir, "nights"), GH_HOSTS: join(dir, "hosts.yml"), SAYS: "model\nasked\n", BROKEN: "", ...env } });
     return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString(), log: readFileSync(log, "utf8") };
   };
-  return { dir, run, mark: () => { try { return readFileSync(join(dir, "nights/web.github"), "utf8"); } catch { return undefined; } } };
+  return { dir, run, mark: () => { try { return readFileSync(join(dir, "nights/web.cut"), "utf8"); } catch { return undefined; } } };
 }
 
-test("at night GitHub, IPv6 and the servers on private networks are refused before any connection that is already open", () => {
-  const h = atNight(""), day = h.run("load web; isolate").log; expect(day).not.toContain("@github"); expect(day).toContain("ip daddr 100.64.1.2 tcp dport 22 accept");
-  const r = h.run("night_github web off"); expect([r.code, h.mark()]).toEqual([0, "off"]);
-  const rules = r.log.slice(r.log.indexOf("chain forward")), open = rules.indexOf("ct state established");
-  for (const no of ["ip daddr @github counter reject", "meta nfproto ipv6 counter reject", "ip daddr 100.64.1.2 tcp dport 22 counter reject"]) { expect(rules).toContain(no); expect(rules.indexOf(no)).toBeLessThan(open); }
-  expect(r.log).toContain("elements = { 140.82.112.0/20,192.30.252.0/22 }"); expect(rules).not.toContain("dport 22 accept");
-  // The login leaves everybody who is awake.
-  for (const p of ["web", "web-w1"]) expect(r.log).toMatch(new RegExp(`docker exec orca-${p} .*hosts.yml`)); expect(r.log).not.toContain("orca-web-w2");
-  for (const SAYS of ["https://github.com\nasked\n", ""]) expect(h.run("night_github web off", { SAYS }).code).toBe(3);
-  rmSync(join(h.dir, "nights/github.nets")); writeFileSync(join(h.dir, "bin/curl"), "#!/bin/sh\nexit 7\n", { mode: 0o755 }); expect(h.run("night_github web off").out).toContain("which addresses"); // and not open without the list
-  expect(h.run("load web; isolate").out).toContain("github.nets is missing");
-});
+test("at night everything an area opens is refused, also what was open already; the one way out is a gate in another network", () => {
+  const h = atNight(""), day = h.run("load web; isolate").log; expect(day).not.toContain("ct direction"); expect(day).not.toContain("to_gate"); expect(day).toContain("ip daddr 100.64.1.2 tcp dport 22 accept");
+  const r = h.run("night_net web off"); expect([r.out, r.code, h.mark()]).toEqual(["", 0, "off"]);
+  const sets = r.log.split("add table inet").slice(1); expect(sets.length).toBe(2); expect(r.log.indexOf("add table")).toBeLessThan(r.log.indexOf("docker create")); // closed before anything else
+  for (const s of sets) {
+    const chain = s.slice(s.indexOf("chain forward")), no = 'oifname != "br-0123456789ab" ct direction original counter reject';
+    expect(chain.indexOf(no)).toBeGreaterThan(0); expect(chain.indexOf(no)).toBeLessThan(chain.indexOf("ct state established")); expect(chain).not.toContain("dport 22 accept"); expect(chain).not.toContain("saddr");
+  }
+  expect(r.log).toContain("dnat ip to 172.27.0.9:443"); expect(r.log).toMatch(/docker create --name orca-web-gate --network orca-web [\s\S]*docker network connect --gw-priority 100 bridge orca-web-gate/);
+  for (const p of ["web", "web-w1"]) expect(r.log).toMatch(new RegExp(`docker exec orca-${p} .*hosts.yml`)); expect(r.log).not.toContain("orca-web-w2"); // the login leaves everybody who is awake
+  expect(h.run("night_net web off").log).not.toContain("docker create"); // the next tick changes nothing
+  expect(h.run("night_net web off", { SAYS: "asked\n" }).code).toBe(0); expect(atNight("").run("night_net web off", { SAYS: "asked\n" }).code).toBe(3);
+  for (const SAYS of ["model\nhttps://1.1.1.1\nasked\n", "https://github.com\nasked\n", "model\n", ""]) expect([SAYS, h.run("night_net web off", { SAYS }).code]).toEqual([SAYS, 3]);
+  writeFileSync(join(h.dir, "areas/web.egress"), "172.30.1.1"); expect(h.run("night_net web off").out).toContain("gate of its own");
+}, 30_000);
+
+test("the gate lets through the listed names and the area's own, never GitHub", () => {
+  const h = atNight(""), conf = () => readFileSync(join(h.dir, "nights/web.gate.conf"), "utf8"); h.run("night_net web off");
+  const names = [...conf().matchAll(/^    (\S+) (\S+):443;$/gm)].map((m) => [m[1], m[2]]); expect(names).toContainEqual(["api.anthropic.com", "api.anthropic.com"]); expect(names.every(([a, b]) => a === b)).toBe(true); expect(conf()).toContain("default blocked;"); expect(conf()).not.toContain("github");
+  writeFileSync(join(h.dir, "areas/web.night"), "private\nreach CDN.example.com\n"); expect(h.run("night_net web off").log).toContain("docker create"); expect(conf()).toContain("    cdn.example.com cdn.example.com:443;\n");
+  for (const bad of ["github.com", "api.github.com", "raw.githubusercontent.com", "x;y.com", "*.example.com", "localhost"]) { writeFileSync(join(h.dir, "areas/web.night"), `reach ${bad}\n`); expect([bad, h.run("night_net web off").code]).toEqual([bad, 3]); }
+}, 30_000);
 
 test("a login at night leaves GitHub out, in the morning everybody gets it back and a failure is tried again", () => {
-  const h = atNight("off"), at = h.run("login web-w1").log; expect(at).not.toContain("owner-login"); expect(at).not.toContain("one@github.com"); expect(at).toContain("two@git.example.com");
-  expect(h.run("night_github web on", { BROKEN: "web-w1" }).code).toBe(3); expect(h.mark()).toBe("back");
-  expect(h.run("load web; isolate").log).not.toContain("@github"); // the network is open again
+  const h = atNight("off", Date.now() - 1000), at = h.run("login web-w1").log; expect(at).not.toContain("owner-login"); expect(at).not.toContain("one@github.com"); expect(at).toContain("two@git.example.com");
+  expect(h.run("night_net web on", { BROKEN: "web-w1" }).code).toBe(3); expect(h.mark()).toBe("back");
+  expect(h.run("load web; isolate").log).not.toContain("ct direction"); // the network is open again
   const day = h.run("login web").log; expect(day).toContain("owner-login"); expect(day).toContain("one@github.com");
-  const r = h.run("night_github web on"); expect([r.code, h.mark()]).toEqual([0, undefined]); expect(r.log).toContain("self login web\n"); expect(r.log).toContain("self login web-w1"); expect(h.run("night_github web on").log).toBe("");
+  const r = h.run("night_net web on"); expect([r.code, h.mark()]).toEqual([0, undefined]); expect(r.log).toContain("self login web\n"); expect(r.log).toContain("self login web-w1"); expect(h.run("night_net web on").log).toBe("");
+  const early = atNight("off", Date.now() + 60_000); expect(early.run("night_net web on").out).toContain("not over"); expect(early.mark()).toBe("off"); // a late call must not open a new night
 });
 
 test("the night is over only after the time in root's file; what cannot be read is night", () => {
   for (const [until, is] of [[Date.now() + 60_000, 1], [Date.now() - 60_000, 0], [undefined, 0], [NaN, 1]] as const) expect([until, atNight("off", until).run("night_over web").code]).toEqual([until, is]);
-  expect([...["off", "", "x"].map((s) => { const h = atNight("off"); writeFileSync(join(h.dir, "nights/web.github"), s); return h.run("github_off web").code; }), atNight("back").run("github_off web").code, atNight("").run("github_off web").code]).toEqual([0, 0, 0, 1, 1]);
+  expect([...["off", "", "x"].map((s) => { const h = atNight("off"); writeFileSync(join(h.dir, "nights/web.cut"), s); return h.run("cut_off web").code; }), atNight("back").run("cut_off web").code, atNight("").run("cut_off web").code]).toEqual([0, 0, 0, 1, 1]);
 });
