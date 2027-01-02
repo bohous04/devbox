@@ -39,7 +39,7 @@ export function createVaultNotifier(d: VaultNotifierDeps): VaultNotifier {
   let notified = false;
 
   const cancel = () => { if (timer !== null) { clearTimer(timer); timer = null; } };
-  const tell = () => d.notify("Vault is locked", "Unlock it in the Devbox app, otherwise SSH keys and secrets will not work.",
+  const tell = () => d.notify("Trezor je zamčený", "Odemkni ho v Hubu. Do té doby agenti nedostanou klíče ani hesla.",
     { target: { kind: "vault" }, blocked: true, sound: true });
   const sendLocked = () => {
     if (notified) return;
@@ -62,7 +62,7 @@ export function createVaultNotifier(d: VaultNotifierDeps): VaultNotifier {
       cancel();
       if (!notified) return;
       notified = false;
-      d.notify("Vault unlocked", "Devbox is fully working again.", { target: { kind: "vault" } });
+      d.notify("Trezor je odemčený", "Agenti zase dostávají klíče a hesla.", { target: { kind: "vault" } });
     },
     locked() {
       cancel();
