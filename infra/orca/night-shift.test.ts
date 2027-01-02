@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Fixable, Refused } from "./night-git.ts";
-import { FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, pullRequest, resultOf, stateOf, stop, VaultLocked, tick, type Agent, type Finished, type Limits, type State, type World } from "./night-shift.ts";
+import { elsewhere, FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, pullRequest, resultOf, stateOf, stop, VaultLocked, tick, type Agent, type Finished, type Limits, type State, type World } from "./night-shift.ts";
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 /** Prague winter time is UTC+1. */
@@ -10,7 +10,7 @@ const roomy = (now: number): Limits => ({ at: now, week: [{ pct: 10, resetsAt: n
 
 function night(ideas: Record<string, string> = { "a.md": "Hledání na webu\nowner's words" }) {
   const files = { ...ideas };
-  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, chat: true, unclear: false, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, others: [] as string[], online: true, leaky: false, take: (() => "a".repeat(40)) as () => string, send: (async () => "https://github.com/o/web/pull/1") as () => Promise<string>, hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
+  const s = { now: at(10, "22:00"), taken: undefined as string | undefined, agents: [] as (Agent & { where: string })[], limits: undefined as Limits | null | undefined, workersLimits: [] as (Limits | undefined)[], chat: true, unclear: false, lost: false, awake: [] as string[], stuck: [] as string[], areaDown: false, enabled: true, others: [] as string[], online: true, leaky: false, take: (() => "a".repeat(40)) as () => string, send: (async () => "https://github.com/o/web/pull/1") as () => Promise<string>, hubDown: false, private: false, answers: [] as { key: string; state: string; answer: string | null; answered: number }[] };
   const log: string[] = [], told: string[] = [], halted: string[] = [], reports: { key: string; title: string; text: string }[] = [], marks: (number | null)[] = [];
   let state: string | undefined;
   const w: World = {
@@ -19,7 +19,7 @@ function night(ideas: Record<string, string> = { "a.md": "Hledání na webu\nown
     move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, dispatcher: () => { if (s.unclear) throw new NotSent("two chats", "it is not clear who the dispatcher is"); return "chat"; }, workers: () => s.awake, reach: async () => ({ others: s.others, apps: [] }),
     offline: () => { log.push("off"); if (s.leaky) throw new Error("reachable"); s.online = false; }, online: () => { log.push("on"); s.online = true; }, allowed: (_a, repo) => repo.startsWith("o/"),
     feed: (_a, repo) => { log.push(`feed ${repo}`); }, take: (_a, _r, branch) => { log.push(`take ${branch}`); return s.take(); }, send: async (_a, f) => { log.push(`send ${f.branch} ${s.online ? "online" : "offline"}`); return s.send(); },
-    limits: () => (s.limits === null ? undefined : s.limits ?? roomy(s.now)),
+    limits: () => [s.limits === null ? undefined : s.limits ?? roomy(s.now), ...s.workersLimits],
     tell: (_a, t) => { if (!s.chat) throw new NotSent("no open chat"); told.push(t); if (s.lost) throw new Error("timed out"); }, halt: (n) => { log.push(`halt ${n}`); if (s.stuck.includes(n)) throw new Error("no answer"); halted.push(n); s.awake = s.awake.filter((x) => x !== n); }, mark: (_a, u) => { marks.push(u); }, isPrivate: () => s.private,
     hub: { answers: async () => s.answers, report: async (key, i) => { if (s.hubDown) throw new Error("down"); reports.push({ key, title: i.title, text: i.text }); } },
   };
@@ -324,4 +324,21 @@ test("a pull request is a draft, where there are none it says so in the title, a
   await pullRequest(api(true), "o/web", "main", f); expect(sent.splice(0)).toMatchObject([{ draft: true, head: BRANCH, base: "main", title: "Hledání" }]);
   await pullRequest(api(false), "o/web", "main", f); expect(sent.splice(0)[1]).toMatchObject({ title: "[Koncept] Hledání" });
   expect(await pullRequest(api(true, [{ html_url: "old" }]), "o/web", "main", f)).toBe("old"); expect(sent).toEqual([]);
+});
+
+test("a worker on another account counts with that account", async () => {
+  const full = (now: number): Limits => ({ at: now, week: [{ pct: 100, resetsAt: now + 3 * DAY, length: 7 * DAY }] });
+  const h = night(); h.s.workersLimits = [full(at(10, "22:00"))]; await h.to(10, "22:00"); expect([h.told, h.state().why]).toEqual([[], "the weekly limit runs out faster than the week"]);
+  h.s.workersLimits = [undefined]; await h.to(10, "22:05"); expect([h.told, h.state().why]).toEqual([[], "the limits are not known"]);
+  h.s.workersLimits = [roomy(at(10, "22:10"))]; await h.to(10, "22:10"); expect(h.told.length).toBe(1);
+  // Known to be full outweighs a reading that got lost, which would get one more tick.
+  h.s.limits = null; h.s.workersLimits = [full(at(10, "22:15"))]; await h.to(10, "22:15"); expect(h.told.at(-1)).toContain("limits run out");
+});
+
+test("which account a reading is of", () => {
+  const of = (active: string | null, reading: string | null | undefined) => limitsOf(JSON.stringify({ result: { claude: { activeAccountId: active }, rateLimits: { claude: { status: "ok", updatedAt: 5, weekly: { usedPercent: 4, resetsAt: 8 }, usageMetadata: reading === undefined ? {} : { readingAccount: { accountId: reading } } } } } })) !== undefined;
+  expect([of("b2", "b2"), of(null, null), of("b2", "a1"), of("b2", undefined)]).toEqual([true, true, false, false]);
+  const workers = [{ name: "web-w1", env: ["A=1", "CLAUDE_CONFIG_DIR=/logins/claude-profiles/a1/home"] }, { name: "web-w2", env: ["CLAUDE_CONFIG_DIR=/logins/claude-profiles/b2/home"] }];
+  const asks = (active: string | null) => elsewhere(JSON.stringify({ result: { claude: { activeAccountId: active } } }), workers);
+  expect([asks("b2"), asks("a1"), asks(null)]).toEqual([["web-w1"], ["web-w2"], ["web-w1", "web-w2"]]);
 });

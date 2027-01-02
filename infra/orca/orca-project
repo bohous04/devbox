@@ -212,6 +212,40 @@ worker_logins() {
   [ -z "$claude" ] || RUN_ARGS+=(-e "CLAUDE_CONFIG_DIR=/logins/claude-profiles/$claude/home")
   [ -z "$codex" ] || RUN_ARGS+=(-e "CODEX_HOME=/logins/codex-accounts/$codex/home")
 }
+# Nothing runs in the worker and nobody has touched its agents for two minutes. An agent that stopped on a usage limit is `done`.
+resting() {
+  timeout 20 docker exec "$N" orca-ide agent list --json </dev/null \
+    | jq -e '((now - 120) * 1000) as $quiet | [.result.agents[] | select((.state != "done" and .state != "idle") or (.updatedAt // infinite) > $quiet)] == []' >/dev/null
+}
+# A worker keeps the accounts it started with. When its area has moved to another one, as Orca does by itself when a limit runs out,
+# a worker that rests starts again with the new one; files and chats stay. Repointing a link instead would be quicker, but an agent
+# that runs could then write the renewed token of its old account into the folder of the new one.
+follow() {
+  local RUN_ARGS=() state arg old='' inner kept="/run/orca-projects/$1.stays"
+  need_worker "$1"; if asleep || night_shift "$AREA" || early_morning; then return 0; fi
+  ( N=orca-$AREA; orca_ready ) || return 0   # its own check reports that
+  worker_logins
+  state=$(docker inspect "$N")
+  for arg in "${RUN_ARGS[@]}"; do
+    case "$arg" in *=/logins/*) jq -e --arg e "$arg" '.[0].Config.Env | index($e)' <<< "$state" >/dev/null || old=yes ;; esac
+  done
+  [ -n "$old" ] || { rm -f "$kept"; return 0; }
+  # At most every ten minutes, should the area go back and forth.
+  jq -e '.[0].State.StartedAt | sub("\\..*"; "Z") | fromdateiso8601 < now - 600' <<< "$state" >/dev/null || return 0
+  resting || return 0
+  inner=$(timeout 20 docker exec "$N" docker ps -q </dev/null)
+  if [ -n "$inner" ]; then
+    # Starting again would stop them. Said once per change of the account: a forgotten database would hold the worker back for good.
+    if [ "$(cat "$kept" 2>/dev/null)" != "${RUN_ARGS[*]}" ]; then
+      printf '%s' "${RUN_ARGS[*]}" > "$kept"
+      notify "$1: $AREA uses another account now, but this worker stays on the old one while containers run in it. Stop them, or put it to sleep and wake it."
+    fi
+    return 0
+  fi
+  lock; flock -n 8 || return 0
+  echo "$1: $AREA uses another account now, starting the worker again"
+  up "$1" resting
+}
 
 lock() { mkdir -p /run/orca-projects; exec 8> "/run/orca-projects/$N.lock"; }
 
@@ -274,6 +308,8 @@ up() {
   [ -n "$WORKER_OF" ] || isolate
   # Docker resolves names from the host, past the rules above, so names could carry data out. The gate answers them instead.
   [ ! -e "$AREAS/$AREA.egress" ] || NET_ARGS=(--dns "$(<"$AREAS/$AREA.egress")")
+  # Asked again at the last moment: what came before took a while, and somebody may have put the worker to sleep meanwhile.
+  if [ "${2:-}" = resting ] && ! resting; then echo "$1: somebody works there again, left as it is"; return 0; fi
   remove "$N-docker" "$N" "$N-net"
   # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
   install_rules || notify "$1: rules and skills were not updated, the project's home is full or damaged"
@@ -502,6 +538,8 @@ GATE_IMAGE=nginx:1.29-alpine
 cut_off() { [ -e "$NIGHTS/$1.cut" ] && [ "$(cat "$NIGHTS/$1.cut" 2>/dev/null)" != back ]; }
 # NAME.until: when the night ends, in ms. Without it, or after it, the area must have its login again.
 night_over() { local t; t=$(cat "$NIGHTS/$1.until" 2>/dev/null) || return 0; [[ "$t" =~ ^[0-9]{13}$ ]] && [ "${t%???}" -le "$(date +%s)" ]; }
+# A shift that has begun decides by itself what its workers do.
+night_shift() { [ -e "$NIGHTS/$1.cut" ] || ! night_over "$1"; }
 awake_of() { local p; echo "$1"; for p in $(projects); do if [[ "$p" =~ ^$1-w[0-9]+$ ]] && [ ! -e "/var/lib/orca-$p/asleep" ]; then echo "$p"; fi; done; }
 night_logout() {
   timeout 20 docker exec "orca-$1" sh -c 'rm -f ~/.config/gh/hosts.yml; [ ! -f ~/.git-credentials ] || sed -i "/github\.com/d" ~/.git-credentials' </dev/null \
@@ -601,12 +639,11 @@ request() {
 }
 # The night shift stops workers at 1:55 and nothing may start them again before 5:00, backups and updates need the server.
 no_night_work() {
-  local now
   # The second is the lock of a shift that still runs although it was turned off.
   [ -e "$AREAS/$1.night" ] || [ -e "$NIGHTS/$1.until" ] || return 0
-  now=$((10#$(TZ=Europe/Prague date +%H%M)))
-  if [ $now -ge 155 ] && [ $now -lt 500 ]; then die "from 1:55 to 5:00 no worker starts here, backups and updates run"; fi
+  if early_morning; then die "from 1:55 to 5:00 no worker starts here, backups and updates run"; fi
 }
+early_morning() { local now; now=$((10#$(TZ=Europe/Prague date +%H%M))); [ $now -ge 155 ] && [ $now -lt 500 ]; }
 # Not a child of the connection: an agent whose shell gives up must not kill the work halfway.
 detached() {
   local out status=ok
@@ -798,7 +835,12 @@ check() {
     fi
     # Also when the shift never came to its end, as after a server that was down in the morning.
     if [ -z "$WORKER_OF" ] && [ -e "$NIGHTS/$p.cut" ] && night_over "$p"; then timeout 300 "$0" night-net "$p" on || true; fi
-    now=$(problems | paste -sd ';'); before=$(cat "/run/orca-projects/$p" 2>/dev/null || true)
+    now=$(problems | paste -sd ';')
+    # It may start the worker again, which needs the lock. A separate process for set -e.
+    if [ -z "$now" ] && [ -n "$WORKER_OF" ]; then
+      flock -u 8; timeout 300 "$0" follow "$p" || now="could not follow the account of its area, see journalctl -u orca-check"
+    fi
+    before=$(cat "/run/orca-projects/$p" 2>/dev/null || true)
     if [ "$now" != "$before" ]; then notify "$p: ${now:-OK again}"; fi
     printf '%s' "$now" > "/run/orca-projects/$p"
   done
@@ -887,7 +929,7 @@ case "$cmd" in
   sleep) sleep_worker "${1:?}" "${2:-}" ;;
   night-stop) [ $# = 1 ] || [ "$#:${2:-}" = 2:agent ] || die "usage: orca-project night-stop NAME"; load "$1"; exec flock -w 240 /run/orca-night.lock /usr/local/bin/bun "$LIB/night-shift.ts" stop "$@" ;;
   remove) remove_worker "${1:?}" ;;
-  wake|requests|request) "$cmd" "${1:?}" ;;
+  wake|follow|requests|request) "$cmd" "${1:?}" ;;
   dispatcher) [ $# = 1 ] || [ $# = 2 ] || die "usage: orca-project dispatcher NAME [BOT|chat]"; dispatcher "$@" ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;

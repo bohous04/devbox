@@ -80,7 +80,8 @@ export interface World {
   agents: (area: string) => (Agent & { where: string })[];
   /** The session of the area's dispatcher. Throws NotSent when there is none or it is not clear which one it is. */
   dispatcher: (area: string) => string;
-  limits: (area: string) => Limits | undefined;
+  /** Of every Claude account that agents of the area use now. */
+  limits: (area: string) => (Limits | undefined)[];
   /** Throws NotSent when nothing went out; after another error nobody knows. */
   tell: (area: string, text: string) => void;
   reach: (area: string) => Promise<NonNullable<State["reach"]>>;
@@ -254,9 +255,11 @@ async function blocked(w: World, area: string, s: State): Promise<string | undef
   return p.length ? `push jinam než na GitHub by mohl nasadit: ${p.slice(0, 5).join(", ")}${p.length > 5 ? ` a další (${p.length - 5})` : ""}` : undefined;
 }
 function room(w: World, area: string, at: typeof START_AT): string | undefined {
-  let l: Limits | undefined;
-  try { l = w.limits(area); } catch (e) { w.log(`${area}: ${message(e)}`); }
-  return noRoom(l, w.now(), morningOf(placeOf(w.now()).night), at);
+  let all: (Limits | undefined)[] = [undefined];
+  try { all = w.limits(area); } catch (e) { w.log(`${area}: ${message(e)}`); }
+  const why = all.map((l) => noRoom(l, w.now(), morningOf(placeOf(w.now()).night), at));
+  // A limit that surely runs out counts at once, one missing reading does not.
+  return why.find((x) => x && x !== UNKNOWN) ?? why.find(Boolean);
 }
 
 /** When it is certain that nothing went out, `undo` forgets the message, so that the next tick sends it. Not for the one about the
@@ -448,13 +451,21 @@ function sh(cmd: string[], input = "", seconds = 30): string {
 const inside = (area: string, script: string, args: string[] = [], input = "") =>
   sh(["docker", "exec", "-i", `orca-${area}`, "sh", "-c", `mkdir -p ~/dispatcher/night/running ~/dispatcher/night/done ~/dispatcher/night/archive && cd ~/dispatcher/night && ${script}`, "sh", ...args], input);
 
-/** From `orca-ide account list --json`, for the Claude account in use. */
+/** From `orca-ide account list --json`, for the Claude account in use. A worker has none selected, its reading is of the login it started with. */
 export function limitsOf(answer: string): Limits | undefined {
-  const c = JSON.parse(answer).result?.rateLimits?.claude as Record<string, any> | undefined;
+  const r = JSON.parse(answer).result, c = r?.rateLimits?.claude as Record<string, any> | undefined;
   if (c?.status !== "ok" || !(c.updatedAt > 0)) return undefined;
+  // Right after a switch the reading is still of the account before.
+  if ((c.usageMetadata?.readingAccount?.accountId ?? null) !== (r.claude?.activeAccountId ?? null)) return undefined;
   const of = (w: any): Window[] => typeof w?.usedPercent === "number" && typeof w.resetsAt === "number" ? [{ pct: w.usedPercent, resetsAt: w.resetsAt, length: (w.windowMinutes ?? 10_080) * MIN }] : [];
   const week = Object.entries(c).flatMap(([k, v]) => (/^(weekly|.+Weekly)$/.test(k) ? of(v) : []));
   return week.length ? { at: c.updatedAt, week, session: of(c.session)[0] } : undefined;
+}
+
+/** The workers whose agents use another Claude account than the one selected in the area. `env` is what the host started a worker with. */
+export function elsewhere(answer: string, workers: { name: string; env: string[] }[]): string[] {
+  const active = JSON.parse(answer).result?.claude?.activeAccountId;
+  return workers.filter((w) => !active || !w.env.includes(`CLAUDE_CONFIG_DIR=/logins/claude-profiles/${active}/home`)).map((w) => w.name);
 }
 
 /** What `orca-project login` copies into the area in the daytime. A closed area does not get the owner's GitHub login. */
@@ -541,12 +552,18 @@ function server(): World {
     agents: (area) => [area, ...workers(area)].flatMap((where) => agentsIn(where).map((a) => ({ ...a, where }))),
     dispatcher: dispatcherOf,
     limits: (area) => {
-      const read = () => limitsOf(sh(["docker", "exec", `orca-${area}`, "orca-ide", "account", "list", "--json"]));
-      const known = read();
-      if (known && Date.now() - known.at < ASK_AFTER) return known;
-      // Orca answers after 10 s at the latest or not; the new reading is then in its list a moment later.
-      try { sh(["docker", "exec", "-i", `orca-${area}`, "node", "-e", readFileSync(join(LIB, "orca-rpc.js"), "utf8"), "accounts.list"], '{"refreshProvider":"claude"}'); } catch (e) { console.error(`${area}: ${message(e)}`); }
-      return read();
+      const list = (project: string) => sh(["docker", "exec", `orca-${project}`, "orca-ide", "account", "list", "--json"]);
+      const of = (project: string): Limits | undefined => {
+        const known = limitsOf(list(project));
+        if (known && Date.now() - known.at < ASK_AFTER) return known;
+        // Orca answers after 10 s at the latest or not; the new reading is then in its list a moment later.
+        try { sh(["docker", "exec", "-i", `orca-${project}`, "node", "-e", readFileSync(join(LIB, "orca-rpc.js"), "utf8"), "accounts.list"], '{"refreshProvider":"claude"}'); } catch (e) { console.error(`${project}: ${message(e)}`); }
+        return limitsOf(list(project));
+      };
+      // The work runs in the workers, and one keeps its account until it rests (`orca-project follow`). The area's counts too: its dispatcher
+      // uses it, and so does every worker that is woken. The others are not asked, Anthropic refuses who asks about one account too often.
+      const envs = workers(area).map((name) => ({ name, env: JSON.parse(sh(["docker", "inspect", "-f", "{{json .Config.Env}}", `orca-${name}`])) as string[] }));
+      return [area, ...elsewhere(list(area), envs)].map(of);
     },
     reach: async (area) => {
       const list = join(AREAS, `${area}.repos`), apps = (await devd(area)).autoDeploys;
@@ -638,7 +655,7 @@ if (import.meta.main) {
       for (const f of Array.isArray(files) ? files : []) if (/\.ya?ml$/i.test(f.name)) texts.push(Buffer.from((await github(`repos/${repo}/contents/${f.path}`))?.content ?? "", "base64").toString());
       branches[repo] = await branchDanger(github, repo, apps, texts) ?? "yes";
     }
-    console.log(JSON.stringify({ limits: w.limits(area) ?? null, otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
+    console.log(JSON.stringify({ limits: w.limits(area).map((l) => l ?? null), otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
   }
   else if (cmd === "status") for (const a of areas()) try { console.log(a, JSON.stringify(w.load(a) ?? {})); } catch (e) { console.log(a, message(e)); }
   else { console.error(`usage: ${LIB}/night-shift.ts tick | stop AREA [agent] | check AREA | status`); process.exit(2); }
