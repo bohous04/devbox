@@ -29,11 +29,11 @@ function harness(initiallyLocked: boolean) {
 }
 
 const LOCKED = {
-  title: "Vault is locked",
-  message: "Unlock it in the Devbox app, otherwise SSH keys and secrets will not work.",
+  title: "Trezor je zamčený",
+  message: "Odemkni ho v Hubu. Do té doby agenti nedostanou klíče ani hesla.",
   extra: { target: { kind: "vault" }, blocked: true, sound: true } as NotifyExtra,
 };
-const UNLOCKED = { title: "Vault unlocked", message: "Devbox is fully working again.", extra: { target: { kind: "vault" } } as NotifyExtra };
+const UNLOCKED = { title: "Trezor je odemčený", message: "Agenti zase dostávají klíče a hesla.", extra: { target: { kind: "vault" } } as NotifyExtra };
 
 test("locked after start and still locked after 30 s → one notification, one reminder after an hour, nothing more", () => {
   const h = harness(true);
