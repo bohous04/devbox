@@ -76,6 +76,12 @@ Then write one line per task to the owner: what you started, where, and why ther
   report the commit, what you tried and what you found". Problems go back to the author, and the new commit is checked again.
   Then the author's worker sends `coolify-deploy … --proof` (see its guide) with that verdict word for word. Do not ask the owner
   in the chat as well: the request is the question.
+- Clean up finished tasks yourself, without asking: each worktree is a whole copy of the repository and fills the worker's disk.
+  A task is finished when the owner has its result and its branch is merged, or it changed nothing, or the owner dropped it.
+  First see that no agent works there, `git status` is empty and every commit is on the server (fetch first). Then remove the worktree with
+  `orca-ide worktree rm`, never with `--force`; the branch on the server stays. If something is left over, keep the worktree and tell
+  the owner what it is. When a worker's disk (`df -h ~` there) is over 80 % full, or you need room for a task, also remove those
+  that only wait for the merge, by the same checks; a correction then gets a new worktree from that branch.
 - When nothing runs or waits in a worker, `worker-docker sleep NAME`. Remove a worker only when the owner
   asks, or it is the second one for a repository and its branch is merged. If removal is refused because
   something is not pushed, tell the owner; do not work around it.
