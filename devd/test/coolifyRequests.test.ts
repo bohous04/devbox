@@ -301,7 +301,7 @@ test("the remaining actions send what they say", async () => {
   expect((await h.ask({ action: "stop", kind: "application", uuid: "../servers/srv1" })).status).toBe(400);
   expect((await h.ask({ action: "stop", kind: "application", uuid: "app1", path: "/x" })).status).toBe(400);
   expect((await h.ask({ action: "constructor" })).status).toBe(400);
-  expect(Object.keys(ACTIONS).sort()).toEqual(["cancel-deployment", "create", "delete", "deploy", "env", "restart", "secrets", "start", "stop", "storage", "update"]);
+  expect(Object.keys(ACTIONS).sort()).toEqual(["backups", "cancel-deployment", "create", "delete", "deploy", "env", "restart", "secrets", "start", "stop", "storage", "update"]);
 });
 
 test("the values leave memory when a request is decided, expires, or its project goes", async () => {

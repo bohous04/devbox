@@ -64,6 +64,12 @@ const SHORT: Partial<Record<Kind, string[]>> = {
 };
 export const ENV_SHAPE: Shape = { fields: ["uuid", "key", "is_preview", "is_buildtime", "is_runtime", "is_literal", "is_multiline", "is_shown_once", "is_shared", ...TIMES] };
 export const STORAGE_SHAPE: Shape = { fields: ["uuid", "id", "name", "mount_path", "host_path", "fs_path", "is_directory", "is_readonly", "is_preview_suffix_enabled", "resource_uuid"] };
+/** The output of a run is left out: it can repeat a command with a password. */
+export const BACKUP_SHAPE: Shape = {
+  fields: ["uuid", "enabled", "frequency", "databases_to_backup", "dump_all", "save_s3", "disable_local_backup", "s3_storage_uuid", "timeout", "missing_backup_notification_days", "last_execution_at",
+    ...["amount", "days", "max_storage"].flatMap((x) => [`database_backup_retention_${x}_locally`, `database_backup_retention_${x}_s3`]), ...TIMES],
+  nested: { executions: { fields: ["uuid", "status", "database_name", "size", "filename", "finished_at", "local_storage_deleted", "s3_uploaded", "s3_storage_deleted", ...TIMES] } },
+};
 export const SERVER_RESOURCE_SHAPE: Shape = { fields: ["uuid", "name", "type", "status", ...TIMES] };
 
 export const isRow = (v: unknown): v is Row => !!v && typeof v === "object" && !Array.isArray(v);
@@ -127,7 +133,7 @@ const ALIAS: Record<string, string> = { domains: "fqdn", use_build_server: "is_b
 // --- Settings that can be asked for -------------------------------------------------------------------------------
 
 export interface FieldDef {
-  type: "bool" | "int" | "line" | "text" | "secret" | "uuid" | "choice" | "name" | "urls";
+  type: "bool" | "int" | "line" | "text" | "secret" | "uuid" | "choice" | "name" | "urls" | "cron" | "databases";
   choices?: string[]; min?: number; max?: number;
   /** Coolify wants the text encoded. */
   base64?: boolean;
@@ -225,6 +231,14 @@ export const STORAGE_FIELDS: Fields = {
   type: choice("persistent", "file"), resource_uuid: id, name: { type: "name" }, mount_path: risky, fs_path: risky, is_directory: bool, content: { type: "text", danger: "commands" }, is_preview_suffix_enabled: bool,
 };
 
+/** Where else a schedule saves (S3) is not among them: devd could not show the owner whose storage it is. */
+export const BACKUP_FIELDS: Fields = {
+  frequency: { type: "cron" }, enabled: bool, database_backup_retention_amount_locally: int(0, 1000), database_backup_retention_days_locally: int(0, 3650),
+  database_backup_retention_max_storage_locally: int(0, 10_000), timeout: int(60, 36_000), missing_backup_notification_days: int(0, 365),
+};
+/** Only for a new schedule: taking a database out of one would let Coolify delete its copies bit by bit. */
+export const NEW_BACKUP_FIELDS: Fields = { ...BACKUP_FIELDS, databases_to_backup: { type: "databases" }, dump_all: bool };
+
 /** Read only after the owner approved it for this resource. */
 export const CREDENTIAL_FIELDS = ["postgres_user", "postgres_password", "mysql_user", "mysql_password", "mysql_root_password", "mariadb_user", "mariadb_password", "mariadb_root_password",
   "mongo_initdb_root_username", "mongo_initdb_root_password", "redis_username", "redis_password", "keydb_password", "dragonfly_password", "clickhouse_admin_user", "clickhouse_admin_password", "internal_db_url", "external_db_url"];
@@ -244,6 +258,27 @@ const SECRET = /^[^\p{Cc}]{1,4096}$/u;
 const TEXT_LINES = 600, TEXT_CHARS = 40_000;
 
 export const invalid = (message: string): CoolifyError => new CoolifyError("coolify_request_invalid", "configuration", message);
+
+export const EVERY_MINUTE = "* * * * *";
+/** Coolify's own words for a frequency. */
+const CRON_NAMES: Record<string, string> = {
+  every_minute: EVERY_MINUTE, hourly: "0 * * * *", daily: "0 0 * * *", weekly: "0 0 * * 0", monthly: "0 0 1 * *", yearly: "0 0 1 1 *",
+};
+export const namedCron = (v: string): string => { const name = v.replace(/^@/, ""); return Object.hasOwn(CRON_NAMES, name) ? CRON_NAMES[name]! : v; };
+const RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]] as const;
+
+/** The expression with five numeric fields, or undefined. Coolify checks it too, but only after the owner's approval. */
+export function checkCron(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cron = namedCron(value), parts = cron.split(" ");
+  const ok = parts.length === 5 && parts.every((part, i) => part.split(",").every((x) => {
+    const m = /^(?:\*|(\d{1,2})(?:-(\d{1,2}))?)(?:\/(\d{1,2}))?$/.exec(x), [min, max] = RANGES[i]!;
+    if (!m) return false;
+    const from = m[1] === undefined ? min : Number(m[1]), to = m[2] === undefined ? from : Number(m[2]);
+    return from >= min && to <= max && from <= to && (m[3] === undefined || Number(m[3]) > 0);
+  }));
+  return ok ? cron : undefined;
+}
 
 /** The checked value. Errors name the field, never the value. */
 export function checkField(name: string, def: FieldDef, value: unknown): unknown {
@@ -265,6 +300,12 @@ export function checkField(name: string, def: FieldDef, value: unknown): unknown
       if (text.length > TEXT_CHARS || text.split("\n").length > TEXT_LINES) throw bad(`is too long for the owner to check (at most ${TEXT_LINES} lines and ${TEXT_CHARS} characters)`);
       return text;
     }
+    case "cron": {
+      const cron = checkCron(value);
+      if (!cron) throw bad("must be a cron expression of five fields with numbers, such as \"5 2 * * *\", or hourly, daily, weekly, monthly, yearly");
+      return cron;
+    }
+    case "databases": if (typeof value !== "string" || !/^[\w.-]{1,63}(?:,[\w.-]{1,63}){0,49}$/.test(value)) throw bad("must be names of databases separated by commas, without spaces"); return value;
     case "urls":
       if (!Array.isArray(value) || !value.length || value.length > 50) throw bad("must be a list of {name, url}");
       return value.map((v) => {

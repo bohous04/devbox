@@ -40,7 +40,7 @@ test("speaks MCP and offers every action of devd's catalogue", async () => {
   expect(tools.create.inputSchema.properties.kind.enum.sort()).toEqual(Object.keys(CREATIONS).sort());
   const changing = Object.keys(tools).filter((n) => tools[n].inputSchema.properties.why);
   for (const n of changing) expect(tools[n].description).toContain("the owner sees the request");
-  const args = { instance: "acme", kind: "application", uuid: "app1", why: "x", fields: {}, change: "add", what: "env" };
+  const args = { instance: "acme", kind: "application", uuid: "app1", why: "x", fields: {}, change: "add", what: "env", databases: [] };
   seen.length = 0;
   for (const n of changing.filter((n) => n !== "control")) await call(n, args);
   for (const action of tools.control.inputSchema.properties.action.enum) await call("control", { ...args, action });

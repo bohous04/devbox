@@ -43,7 +43,7 @@ You run in an isolated container that belongs to one project. Several workspaces
     `--deployment` the last deployment, when it did not start. Logs can hold personal data: quote only what you need.
   - Everything else in Coolify (only where you have the `coolify` MCP server): reading is free and never shows
     secrets. Changes, deletions and reading secret values wait for the owner; check `request_status`. Put all changes
-    of one resource's variables into one request, and never write a secret into `why`, a setting or a
+    of one resource's variables into one request, also all databases whose backups you schedule (`change_backups`), and never write a secret into `why`, a setting or a
     variable that can run something (`NIXPACKS_*`, `NODE_OPTIONS`, `PATH`, …): they are shown and stored.
   - "Not allowed for this project" means the owner has to add the server, application or Coolify instance on the host.
 - **iOS apps** (only where you have the `xcode` MCP server): it builds and tests on a real Mac. Run `mac-sync` in
