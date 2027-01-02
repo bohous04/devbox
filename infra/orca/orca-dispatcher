@@ -1,0 +1,31 @@
+#!/bin/bash
+# Prints the Orca session of this area's dispatcher, the only one that may be sent work. Runs inside the area's container: devd
+# and the night shift send this same file in, scripts in the area have a copy in ~/dispatcher, so everybody means the same chat.
+#   ~/dispatcher/bot holds a bot's id: the chat its owner sees as the bot's main one, never one that an automation opened. Behind the
+#   id is the main chat the bot had before it got the rules. Claude reads them when a chat starts, so that one never counts.
+#   No such file: the only open chat in the project ~/dispatcher.
+# 44: nobody has such a chat open. 46: it is not clear who the dispatcher is. It never picks one of several.
+set -uo pipefail
+none() { echo "orca-dispatcher: $*" >&2; exit 44; }
+unclear() { echo "orca-dispatcher: $*" >&2; exit 46; }
+marker=~/dispatcher/bot
+if [ -e "$marker" ]; then
+  read -r bot without_rules < "$marker" && [ "$(wc -l < "$marker")" -eq 1 ] || unclear "$marker is damaged"
+  [[ "$bot" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || unclear "$marker does not hold the id of a bot"
+  # Orca also takes a name here, and a bot could be named like the id of a deleted one.
+  bots=$(orca-ide bot list --json </dev/null) || unclear "Orca does not list its bots"
+  jq -e --arg id "$bot" '.result.bots | any(.id == $id)' <<< "$bots" >/dev/null || unclear "the bot in $marker does not exist"
+  jq -e --arg id "$bot" '.result.bots | any(.id == $id and .paused == false)' <<< "$bots" >/dev/null || none "the bot is paused"
+  chats=$(orca-ide bot chats --bot "$bot" --json </dev/null) || unclear "Orca does not list the chats of the bot"
+  ids=$(jq -r '.result.chats[] | select(.home == true and .homeOf == "owner" and .closed == false) | .id' <<< "$chats") || unclear "the list of chats makes no sense"
+  [ -z "$ids" ] || [ "$ids" != "$without_rules" ] || none "the bot does not know the rules yet, start a new chat with it"
+  where="the bot"
+else
+  agents=$(orca-ide agent list --json </dev/null) || unclear "Orca does not list its chats"
+  ids=$(jq -r '.result.agents[] | select(.kind == "chat" and (.worktreeId // "" | endswith("::/home/dev/dispatcher"))) | .orcaSessionId // "without an id"' <<< "$agents") || unclear "the list of chats makes no sense"
+  where="the project dispatcher"
+fi
+[ -n "$ids" ] || none "$where has no open chat"
+[[ "$ids" != *$'\n'* ]] || unclear "$where has more than one open chat, close those that are not the dispatcher"
+[[ "$ids" =~ ^[0-9a-f-]{36}$ ]] || unclear "the chat in $where has no id"
+echo "$ids"

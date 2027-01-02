@@ -15,8 +15,8 @@ Agents reach the internet but neither the host nor private networks (`isolate()`
 
 ## Dispatcher and workers
 
-`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. A
-chat there (or a bot the owner creates for that project in the app) splits the owner's messages into tasks and
+`orca-project dispatcher NAME` adds the folder project `dispatcher` with the rules from `dispatcher.md`. The
+chat there, or a bot (see below), splits the owner's messages into tasks and
 starts an agent for each. It keeps running tasks, open questions and decisions in `state.md` there. Claude
 gets that file at the start of a chat and after each summary of a long one, which `dispatcher-settings.json`
 makes happen at 150,000 tokens, so a chat can go on for good and a new one knows the same. The agents run in
@@ -59,6 +59,35 @@ and each awake worker after changing the others; to take access away, revoke the
 `NAME.repos` any repository is allowed. For big repositories give the project a bigger home, `orca-project create NAME 150`;
 its workers get the same. The list limits workers, not the GitHub login: that one opens whatever the account can.
 
+### A bot as the dispatcher
+
+Who the dispatcher is, only `orca-dispatcher` decides. devd, the night shift and scripts in the area (`~/dispatcher/orca-dispatcher`),
+such as `~/bot-files/predej` with which its bots report findings, use this one file. With a bot's id in `~/dispatcher/bot` it is that bot's main chat, once a new one was started after the change; without the file it is the only
+open chat in the project `dispatcher`. Two open chats there, an unknown bot or an Orca that does not answer are an error, and
+nothing is sent.
+
+Orca gives every bot a folder of its own, `~/.orca/bots/…`. A project chosen in the bot's settings adds only skills, secrets and MCP servers,
+it does not move the bot's chats there. `orca-project dispatcher NAME BOT` therefore puts the same rules and the same hook into the bot's folder.
+The notebook stays in `~/dispatcher`. A bot can be created only by the owner, in the app.
+
+Nobody has tried this with a real bot yet. Before the first change, try one that only looks: the owner creates a bot for it, `bot-trial prepare NAME BOT`
+puts harmless rules and a hook into its folder, the owner has it use the tools, start one worker and summarize the chat with `/compact`, and
+`bot-trial check NAME BOT` reads from Orca and the transcript what worked. The dispatcher goes on meanwhile.
+
+The change, at a time when the old chat is idle and no night shift runs. The running devd and `/usr/local/lib/orca-project` must already
+have `orca-dispatcher`, and so must any other program that sends messages to dispatchers; an older one keeps writing to the old chat.
+
+1. The owner creates the bot: agent Claude, full access, in its settings under Tools the host's MCP servers on. No project, no automations.
+2. The old chat writes everything that runs or waits into `state.md`. Note the run from `orca-ide orchestration run-list`.
+3. `orca-project dispatcher NAME BOT`. Messages are refused from now on, none goes to a chat without the rules.
+4. The owner starts a new chat with the bot, which makes it the dispatcher, and writes: "Take the work over:
+   `orca-ide orchestration run-use --id RUN`, then compare `worker-list` with `state.md` and tell me what runs." Workers keep running,
+   and from `run-use` on their reports go to the bot.
+5. The owner closes the old chat. Until the bot holds the run, the old chat still gets the workers' reports.
+
+Back: `orca-project dispatcher NAME chat`, pause the bot, open a chat in the project `dispatcher`, and take the run over there the same way.
+The bot gets its old `SOUL.md` back; the notebook does not move.
+
 ### Night shift
 
 An area with `/etc/orca-areas/NAME.night` works at night on ideas the owner gave its dispatcher in the evening. The dispatcher
@@ -72,7 +101,7 @@ keeps them as files in `~/dispatcher/night`; `night-shift.ts` on the host hands 
   such a window. Readings over 20 minutes old do not count; without one nothing starts, and what runs ends after two missing in a row. Only the limits of
   the selected Claude account are watched, not Codex.
 - While the shift runs, devd refuses every request of the area but reading. The lock lies in `/run` and in `/var/lib/orca-night`, so
-  neither a restart of the server nor an agent can lift it. Nothing starts with a key in the area's ssh-agent or with SSH access granted for longer.
+  neither a restart of the server nor an agent can lift it. SSH access that the owner granted for longer stays, but the closed network below lets no SSH connection out.
 - **The network** is closed from the first task until 7:00, above all to GitHub, because the area's login there is usually the owner's and GitHub
   cannot limit a login to some branches. `orca-project night-net NAME off` refuses every connection that the area or its workers open, also
   those open since the day, such as a tunnel to a server. Only TLS to the names in `NIGHT_NAMES` (the models, npm, Docker Hub) passes, through a gate
@@ -192,11 +221,12 @@ in devd's environment opens two things (`devd/src/assistant.ts`):
 - **Its chat from the owner's phone.** It is the chat that is open in Orca, not a second one. A trusted address is not enough here,
   because agents run on trusted machines too: each phone registers two keys with the vault passphrase and signs every request.
   Texts are never logged and the notification about an answer has none.
-- **Work handed over.** `orca-handoff task AREA "TITLE" < text` in the assistant's area files a request; areas are listed in
+- **Work handed over.** `orca-handoff task AREA "TITLE" < text` in the assistant's area files a request, `--from BOT` in front says which bot asks; areas are listed in
   `handoff` of its entry in `/etc/devd/orca-projects.json`. The owner sees the exact text, and only the key behind Face ID, signing
   the digest of that text, lets it out to the area's dispatcher. Back come two words, the state of the request and of the dispatcher.
   A refused text, or one that waited 24 hours, is deleted, a delivered one after 30 days. When it is not known whether a text arrived,
   the state is `unknown` and nothing repeats it by itself.
+  All bots of the area share one identity, so the name of the bot is only its own word: the owner sees it that way, and it neither opens an area nor goes out with the text.
 
 **Watches** ("tell me about new …") run elsewhere, in an area with the web and without the memory. `orca-watch` is a plain script without
 a model: criteria in, new and cheaper listings out, and `doubts` where it cannot tell. `orca-handoff watch AREA "TITLE" < criteria.json`

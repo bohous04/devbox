@@ -4,12 +4,14 @@
 #   orca-handoff task AREA "SHORT TITLE" < text
 #   orca-handoff watch AREA "SHORT TITLE" < criteria.json
 #   orca-handoff state ID
+# --from BOT as the first words says which bot asks. The owner sees it as your own word, nobody checks it.
 # With `again` at the end a text that may have been delivered already is filed once more; ask the owner first.
 set -euo pipefail
-usage() { sed -n '4,6s/^# *//p' "$0" >&2; exit 2; }
+usage() { sed -n '4,7s/^# *//p' "$0" >&2; exit 2; }
 devd() { curl -sS --fail-with-body -m 60 --unix-socket "${DEVD_SOCK:-/run/devd/api.sock}" -H 'content-type: application/json' "$@"; }
+from=''; if [ "${1:-}" = --from ]; then from=${2:-}; [ -n "$from" ] || usage; shift 2; fi
 case "${1:-}" in
-  task|watch) [ $# = 3 ] || [[ $# = 4 && "$4" = again ]] || usage; jq -Rsc --argjson again "$([ $# = 4 ] && echo true || echo false)" --arg k "$1" --arg to "$2" --arg t "$3" '{kind: $k, to: $to, title: $t, text: sub("\n+$"; ""), again: $again}' | devd -d @- http://devd/api/handoffs ;;
+  task|watch) [ $# = 3 ] || [[ $# = 4 && "$4" = again ]] || usage; jq -Rsc --argjson again "$([ $# = 4 ] && echo true || echo false)" --arg k "$1" --arg to "$2" --arg t "$3" --arg from "$from" '{kind: $k, to: $to, title: $t, text: sub("\n+$"; ""), again: $again} + if $from == "" then {} else {from: $from} end' | devd -d @- http://devd/api/handoffs ;;
   state) [[ $# = 2 && "$2" =~ ^[1-9][0-9]*$ ]] || usage; devd "http://devd/api/handoffs/$2" ;;
   *) usage ;;
 esac

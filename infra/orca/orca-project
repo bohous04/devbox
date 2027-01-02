@@ -9,7 +9,7 @@
 #   orca-project allow|deny NAME logs INSTANCE/UUID     a Coolify application whose logs it may read, without asking
 #   orca-project allow|deny NAME return INSTANCE/UUID   an application devd may put back by itself after a deployment that broke it
 #   orca-project allow|deny NAME coolify INSTANCE       a Coolify instance its agents may read, and ask to change
-#   orca-project dispatcher NAME         rules for a chat or bot that splits the owner's work and starts agents for it
+#   orca-project dispatcher NAME [BOT|chat]  rules for the chat or bot that splits the owner's work and starts agents for it; BOT or chat changes who it is
 #   orca-project worker NAME REPO_URL    another Docker for NAME, for one big task next to running work
 #   orca-project share NAME              the project's files in SHARE_DIR (a network share); `up` does it too
 #   orca-project sleep|wake|remove NAME-wN              such a worker; remove refuses unpushed work
@@ -615,10 +615,21 @@ detached() {
   cat "$out"; rm -f "$out"; echo "status: $status"
 }
 
-# A folder with the dispatcher's rules. Only the owner can create a bot, so the app does that part.
+# A folder with the dispatcher's rules and its notebook. Who the dispatcher is, orca-dispatcher reads from there: a chat in that
+# folder, or the bot in ~/dispatcher/bot. A bot works in a folder of its own, whose CLAUDE.md belongs to Orca, so it gets the same
+# rules and hooks there. Only the owner can create a bot, so the app does that part.
 dispatcher() {
-  local rules
+  local rules name=${2:-} bots bot='' old home before=''
   load "$1"; [ -z "$WORKER_OF" ] || die "$1 is a worker"
+  old=$(docker exec "$N" sh -c 'if [ -s ~/dispatcher/bot ]; then cut -d" " -f1 ~/dispatcher/bot; elif [ -e ~/dispatcher/bot ]; then echo damaged; fi') || die "$1 does not answer"
+  case "$name" in
+    '') bot=$old ;;
+    chat) ;;
+    *)
+      bots=$(docker exec "$N" orca-ide bot list --json </dev/null) || die "$1 does not list its bots"
+      bot=$(jq -r --arg n "$name" '[.result.bots[] | select(.name == $n) | .id] | if length == 1 then .[0] else "" end' <<< "$bots")
+      [ -n "$bot" ] || die "$1 has no bot named $name, create it in the app first" ;;
+  esac
   # Complete before it replaces the old rules.
   rules=$(
     set -e
@@ -629,8 +640,40 @@ dispatcher() {
   )
   docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher && cd ~/dispatcher && cat > CLAUDE.md && cp CLAUDE.md AGENTS.md && touch queue.md state.md' <<< "$rules"
   docker exec -i "$N" sh -c 'mkdir -p ~/dispatcher/.claude && cat > ~/dispatcher/.claude/settings.json' < "$LIB/dispatcher-settings.json"
+  # For scripts inside the area. A copy in its home needs no new image.
+  docker exec -i "$N" sh -c 'cat > ~/dispatcher/orca-dispatcher && chmod 755 ~/dispatcher/orca-dispatcher' < "$LIB/orca-dispatcher"
+  # Only where bots report findings.
+  docker exec -i "$N" sh -c '[ ! -d ~/bot-files ] || { cat > ~/bot-files/predej.new && chmod 755 ~/bot-files/predej.new && mv ~/bot-files/predej.new ~/bot-files/predej; }' < "$LIB/predej"
   docker exec "$N" orca-ide repo add --path /home/dev/dispatcher --kind folder --json </dev/null >/dev/null
-  echo "$1: open a chat in the project \"dispatcher\", or create a bot for that project in the app"
+  if [ -n "$bot" ]; then
+    home=$(docker exec "$N" sh -c 'for f in ~/.orca/bots/*/bot.json; do [ "$(jq -r .id "$f")" != "$1" ] || dirname "$f"; done' sh "$bot")
+    [[ -n "$home" && "$home" != *$'\n'* ]] || die "$1: the folder of the bot was not found"
+    if [ "$bot" != "$old" ]; then
+      # Its own hooks would be lost; ours are there after a change that stopped halfway.
+      docker exec -i "$N" sh -c '[ ! -e "$1/.claude/settings.json" ] || cmp -s - "$1/.claude/settings.json"' sh "$home" < "$LIB/dispatcher-settings.json" || die "$home/.claude/settings.json exists already, look at it first"
+      before=$(docker exec "$N" orca-ide bot chats --bot "$bot" --json </dev/null | jq -r '[.result.chats[] | select(.home == true and .homeOf == "owner" and .closed == false) | .id] | if length > 1 then error("more than one main chat") else first // "none" end') || die "$1 does not say which chat is the main one of the bot"
+      docker exec -i "$N" sh -c 'cd "$1" && { [ -e SOUL.before.md ] || cp SOUL.md SOUL.before.md; } && cat > SOUL.md' sh "$home" < "$LIB/dispatcher-soul.md"
+    fi
+    docker exec -i "$N" sh -c 'mkdir -p "$1/.claude/rules" && cat > "$1/.claude/rules/dispatcher.md"' sh "$home" <<< "$rules"
+    docker exec -i "$N" sh -c 'cat > "$1/.claude/settings.json"' sh "$home" < "$LIB/dispatcher-settings.json"
+  fi
+  # Two dispatchers with the same rules would both start the work, so every other bot that got them loses them, also after a change
+  # that stopped halfway. Before the change itself: if this fails, it can be run again.
+  docker exec "$N" sh -ec 'for f in ~/.orca/bots/*/bot.json; do
+    [ -e "$f" ] || continue
+    id=$(jq -r .id "$f"); cd "${f%/bot.json}"
+    if [ "$id" != "$1" ] && { [ -e SOUL.before.md ] || [ -e .claude/rules/dispatcher.md ]; }; then
+      rm -f .claude/settings.json .claude/rules/dispatcher.md
+      if [ -e SOUL.before.md ]; then mv SOUL.md SOUL.dispatcher.md; mv SOUL.before.md SOUL.md; fi
+    fi
+  done' sh "$bot"
+  if [ "$bot" != "$old" ]; then
+    # Last, when everything the new dispatcher needs is in its place.
+    docker exec "$N" sh -ec 'cd ~/dispatcher; if [ -n "$1" ]; then echo "$1 $2" > bot.new; mv bot.new bot; else rm -f bot; fi' sh "$bot" "$before"
+    [ -z "$old" ] || echo "$1: pause the bot that was the dispatcher; its open chat still knows the rules"
+  fi
+  if [ -n "$bot" ]; then echo "$1: the dispatcher is a bot; start a new chat with it now, rules are read only then"
+  else echo "$1: the dispatcher is the chat in the project \"dispatcher\"; exactly one may be open there"; fi
 }
 
 # Changes the gate file in one step; devd picks it up within seconds.
@@ -844,7 +887,8 @@ case "$cmd" in
   sleep) sleep_worker "${1:?}" "${2:-}" ;;
   night-stop) [ $# = 1 ] || [ "$#:${2:-}" = 2:agent ] || die "usage: orca-project night-stop NAME"; load "$1"; exec flock -w 240 /run/orca-night.lock /usr/local/bin/bun "$LIB/night-shift.ts" stop "$@" ;;
   remove) remove_worker "${1:?}" ;;
-  wake|requests|request|dispatcher) "$cmd" "${1:?}" ;;
+  wake|requests|request) "$cmd" "${1:?}" ;;
+  dispatcher) [ $# = 1 ] || [ $# = 2 ] || die "usage: orca-project dispatcher NAME [BOT|chat]"; dispatcher "$@" ;;
   check|backup) "$cmd" ;;
   list) for p in $(projects); do load "$p"; printf '%s\t%s:%s\tpreviews %s-%s\t%s\n' "$p" "$BIND_IP" "$PORT" "$PREVIEW" $((PREVIEW + 4)) "$IMAGE"; done ;;
   *) sed -n '2,19s/^# \{0,1\}//p' "$0"; exit 1 ;;

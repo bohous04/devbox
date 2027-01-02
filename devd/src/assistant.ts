@@ -6,8 +6,9 @@
 //    has keys of its own and signs every request (phoneKeys.ts). Adding a phone takes the vault passphrase.
 //  - The assistant can never send anything itself. It files a text, the owner sees exactly that text, and only the key
 //    behind Face ID lets it out. Back comes one word of state, never what the other agent wrote.
-// Texts are never logged and never go into a notification. A text that was refused or expired is deleted.
+// Texts are never logged and never go into a notification; of a hand-over it names only the place and the bot that says it asks. A text that was refused or expired is deleted.
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { Database } from "bun:sqlite";
 import type { Context, Hono } from "hono";
 import type { NotifyFn } from "./agentEvents";
@@ -40,7 +41,10 @@ export interface AssistantDeps {
 export interface Handoff {
   id: number; ts: number; session_id: string; kind: "task" | "watch"; target: string; title: string; text: string | null;
   digest: string; status: "pending" | "delivering" | "delivered" | "rejected" | "expired" | "failed" | "unknown"; decided_at: number | null; error: string | null;
+  /** Which bot asks, by its own word. Shown, never trusted: it decides nothing and does not go out with the text. */
+  claims_from: string | null;
 }
+const BOT_NAME = /^\p{L}[\p{L}\d]*(?:[ -][\p{L}\d]+)*$/u;
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 export const handoffDigest = (h: Pick<Handoff, "kind" | "target" | "title" | "text">): string => sha(JSON.stringify([h.kind, h.target, h.title, h.text]));
 
@@ -92,7 +96,9 @@ export function privateHints(s: string): string[] {
 // Scripts for the containers. Every text comes on stdin; nothing from outside is ever part of a command.
 const FROM_PHONE = "[Z telefonu]", FROM_ASSISTANT = "[Předáno od asistenta, text schválil majitel]";
 const pickByTitle = `id=$(orca-ide agent list --json </dev/null | jq -r --arg t "$1" '[.result.agents[]|select(.kind=="chat" and .title==$t)]|sort_by(.updatedAt)|last|.orcaSessionId // empty'); [ -n "$id" ] || exit 44; `;
-const pickDispatcher = `id=$(orca-ide agent list --json </dev/null | jq -r '[.result.agents[]|select(.kind=="chat" and (.worktreeId|endswith("::/home/dev/dispatcher")))]|sort_by(.updatedAt)|last|.orcaSessionId // empty'); [ -n "$id" ] || exit 44; `;
+// The same file the night shift and the area's own scripts use. It gets no stdin: that is the text to send.
+const FIND_DISPATCHER = readFileSync(new URL("../../infra/orca/orca-dispatcher", import.meta.url), "utf8");
+const pickDispatcher = `id=$(bash -c "$1" </dev/null) || exit $?; `;
 const SEND = `text=$(cat); orca-ide agent send "$id" "$text" --json </dev/null`;
 const SCRIPTS = {
   say: `${pickByTitle}${SEND}`,
@@ -119,6 +125,7 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     // The output may hold private text, so an error carries only a code.
     if (r.code === 44) throw new Error("the chat is not open in Orca");
     if (r.code === 45) throw new Error("a watch with this id already exists");
+    if (r.code === 46) throw new Error("it is not clear which chat is the dispatcher, nothing was sent");
     if (r.timedOut) throw new Unsure("Orca did not answer in time", true);
     if (r.code !== 0) throw new Unsure(`the command in the container failed (code ${r.code})`);
     return r.stdout;
@@ -164,7 +171,7 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
   const expire = () => {
     d.db.query("UPDATE handoffs SET status='expired', text=NULL, decided_at=? WHERE status='pending' AND ts<?").run(now(), now() - LIFETIME);
     // The dispatcher's chat has the text; here only the fact stays.
-    d.db.query("UPDATE handoffs SET title='', text=NULL, digest='' WHERE digest<>'' AND status NOT IN ('pending','delivering') AND decided_at<?").run(now() - KEEP);
+    d.db.query("UPDATE handoffs SET title='', text=NULL, digest='', claims_from=NULL WHERE digest<>'' AND status NOT IN ('pending','delivering') AND decided_at<?").run(now() - KEEP);
   };
   // Also when nobody asks for anything.
   const sweep = setInterval(() => {
@@ -182,6 +189,8 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     if (kind !== "task" && kind !== "watch") return c.json({ error: "kind: task or watch" }, 400);
     if (typeof b.to !== "string" || !targets.includes(b.to)) return c.json({ error: `to: one of ${targets.join(", ")}` }, 400);
     const title = unclear(b.title, 90, false); if (title) return c.json({ error: `title: ${title}` }, 400);
+    const from = b.from ?? null;
+    if (from !== null && (unclear(from, 30, false) || !BOT_NAME.test(from as string))) return c.json({ error: "from: the name of the bot, at most 30 letters and digits" }, 400);
     let body = b.text;
     if (kind === "watch") {
       // Stored the way it is shown and run: no field can hide in formatting. orca-watch checks the meaning.
@@ -195,9 +204,9 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     const unsure = d.db.query("SELECT id, status FROM handoffs WHERE digest=? AND status='unknown' ORDER BY id DESC").get(digest) as { id: number } | null;
     if (unsure && b.again !== true) return c.json({ ...unsure, error: "the same hand-over may have been delivered already; ask the owner, then file it with again: true" }, 409);
     if ((d.db.query("SELECT COUNT(*) n FROM handoffs WHERE status='pending'").get() as { n: number }).n >= MAX_WAITING) return c.json({ error: "too many hand-overs already wait for the owner" }, 429);
-    const id = Number(d.db.query("INSERT INTO handoffs (ts, session_id, kind, target, title, text, digest, status) VALUES (?,?,?,?,?,?,?,'pending')")
-      .run(now(), session, h.kind, h.target, h.title, h.text, digest).lastInsertRowid);
-    d.notify(`${d.config.chat} wants to hand work over`, `To: ${h.target}. Read the text in the Hub.`, { target: { kind: "assistant", id: String(id) }, blocked: true });
+    const id = Number(d.db.query("INSERT INTO handoffs (ts, session_id, kind, target, title, text, digest, status, claims_from) VALUES (?,?,?,?,?,?,?,'pending',?)")
+      .run(now(), session, h.kind, h.target, h.title, h.text, digest, from as string | null).lastInsertRowid);
+    d.notify("Work to hand over waits for you", `A bot in ${caller} asks, ${from === null ? "it did not say which one" : `by its own word ${from}`}. To: ${h.target}. Read the text in the Hub.`, { target: { kind: "assistant", id: String(id) }, blocked: true });
     return c.json({ id, status: "pending" });
   });
   /** One word about the hand-over and one about the dispatcher. Never an error text or anything the other side wrote. */
@@ -206,7 +215,7 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     if (caller === null || !h || h.session_id !== orcaSession(caller)) return c.json({ error: "unknown hand-over" }, 404);
     let agent = "unknown";
     if (h.status === "delivered" && h.kind === "task") {
-      const word = await inside(h.target, SCRIPTS.state, []).then((s) => s.trim(), () => "");
+      const word = await inside(h.target, SCRIPTS.state, [FIND_DISPATCHER]).then((s) => s.trim(), () => "");
       agent = { working: "working", blocked: "waits for the owner", waiting: "waits for the owner", done: "idle" }[word] ?? "unknown";
     }
     return c.json({ id: h.id, status: h.status, agent });
@@ -234,7 +243,7 @@ export function registerAssistant(app: Hono, d: AssistantDeps): void {
     const end = (status: Handoff["status"], error: string | null) => d.db.query("UPDATE handoffs SET status=?, error=? WHERE id=?").run(status, error, h.id);
     try {
       if (h.kind === "watch") await inside(h.target, SCRIPTS.watch, [], h.text);
-      else sent(await inside(h.target, SCRIPTS.hand, [], `${FROM_ASSISTANT}\n${h.title}\n\n${h.text}`));
+      else sent(await inside(h.target, SCRIPTS.hand, [FIND_DISPATCHER], `${FROM_ASSISTANT}\n${h.title}\n\n${h.text}`));
       end("delivered", null);
     } catch (e) {
       // A watch is written at the very end, so any refusal but a timeout means that nothing happened.

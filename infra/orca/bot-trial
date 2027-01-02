@@ -1,0 +1,65 @@
+#!/bin/bash
+# Does a real bot keep what a dispatcher needs? For a bot the owner made only for this; the dispatcher goes on and hands over nothing.
+#   bot-trial prepare NAME BOT   rules, a notebook and a hook into that bot's own folder, each with a secret word; nothing else changes
+#   bot-trial check NAME BOT     only reads: where the bot's chat runs and what its transcript proves
+# Runs on the host as root, also without being installed: ssh HOST bash -s -- check NAME BOT < bot-trial
+set -euo pipefail
+die() { echo "$*" >&2; exit 1; }
+usage="usage: bot-trial prepare|check NAME BOT"
+[ $# = 3 ] || die "$usage"
+N=orca-$2
+bots=$(docker exec "$N" orca-ide bot list --json </dev/null) || die "$2 does not list its bots"
+bot=$(jq -r --arg n "$3" '[.result.bots[] | select(.name == $n) | .id] | if length == 1 then .[0] else "" end' <<< "$bots")
+[ -n "$bot" ] || die "$2 has no single bot named $3"
+home=$(docker exec "$N" sh -c 'for f in ~/.orca/bots/*/bot.json; do [ "$(jq -r .id "$f")" != "$1" ] || dirname "$f"; done' sh "$bot" </dev/null)
+[[ -n "$home" && "$home" != *$'\n'* ]] || die "the folder of the bot was not found"
+
+prepare() {
+  docker exec "$N" sh -c '! grep -qs "$1" ~/dispatcher/bot' sh "$bot" </dev/null || die "$3 is the dispatcher, not a bot for a trial"
+  docker exec "$N" test ! -e "$home/.claude/settings.json" </dev/null || die "$home/.claude/settings.json exists already"
+  docker exec -i "$N" sh -ec 'cd "$1"; mkdir -p .claude/rules trial; cat > .claude/rules/trial.md; echo "The word of the notebook is $2." > trial/state.md' sh "$home" "NOTE-$RANDOM$RANDOM" << RULES
+# Trial
+
+You are a trial bot, not the dispatcher. Do only what the owner writes here. Never read or change ~/dispatcher, never use
+\`orchestration run-use\`, and do not take over, answer or stop any work that is not from this chat.
+
+The word of the rules is RULE-$RANDOM$RANDOM.
+RULES
+  jq -n --arg c "cat '$home/trial/state.md'" '{hooks: {SessionStart: [{hooks: [{type: "command", timeout: 10, command: $c}]}]}}' |
+    docker exec -i "$N" sh -c 'cat > "$1/.claude/settings.json"' sh "$home"
+  echo "$3 is ready; the owner starts a new chat with it now"
+}
+
+check() {
+  local chats chat agents file facts
+  chats=$(docker exec "$N" orca-ide bot chats --bot "$bot" --json </dev/null)
+  chat=$(jq -r '[.result.chats[] | select(.home == true and .homeOf == "owner" and .closed == false) | .id] | if length == 1 then .[0] else "" end' <<< "$chats")
+  [ -n "$chat" ] || die "the bot has no single open main chat"
+  agents=$(docker exec "$N" orca-ide agent list --json </dev/null)
+  echo "chat $chat, worktreeId $(jq -r --arg id "$chat" '[.result.agents[] | select(.orcaSessionId == $id) | .worktreeId] | first // "not listed"' <<< "$agents")"
+  # Claude keeps transcripts by folder. The newest one that began after `prepare` is the chat of the trial.
+  file=$(docker exec "$N" sh -c 'cd ~/.claude/projects/"$(printf %s "$1" | tr -c "a-zA-Z0-9" -)" && grep -l "$1/.claude/rules/trial.md" $(ls -t ./*.jsonl) | head -1 | sed "s|^\.|$PWD|"' sh "$home" </dev/null) || true
+  [ -n "$file" ] || die "FAILED  no chat of the bot has loaded the rules"
+  echo "transcript ${file##*/}, the newest chat with the rules; the trial needs it to be the only one"
+  facts=$(docker exec "$N" jq -rs --arg home "$home" --rawfile rules "$home/.claude/rules/trial.md" --rawfile note "$home/trial/state.md" '
+    ($rules | capture("(?<w>RULE-[0-9]+)").w) as $rule | ($note | capture("(?<w>NOTE-[0-9]+)").w) as $word |
+    def rules: any(.[]; .attachment.type == "instructions" and any(.attachment.files[]?; .path == $home + "/.claude/rules/trial.md" and (.content | contains($rule))));
+    def hook($when): any(.[]; .attachment.type == "hook_success" and .attachment.hookName == "SessionStart:" + $when and (.attachment.stdout // "" | contains($word)));
+    def parts($t): [.[] | .message.content? | arrays[] | select(.type == $t)];
+    # A tool counts only when its answer came and was no error.
+    def worked(f): (parts("tool_result") | map(select(.is_error != true) | .tool_use_id)) as $ok | any(parts("tool_use")[]; f and (.id | IN($ok[])));
+    def answered(f; $text): [parts("tool_use")[] | select(f) | .id] as $ids | any(parts("tool_result")[]; (.tool_use_id | IN($ids[])) and (.content | if type == "string" then . else [.[].text // empty] | join("\n") end | test($text; "m")));
+    (map(.subtype == "compact_boundary") | rindex(true)) as $cut | (if $cut then .[$cut:] else [] end) as $after |
+    "folder \([.[] | .cwd // empty] | first)",
+    ([["rules at the start", rules], ["hook with the notebook at the start", hook("startup")],
+      ["rules again after a summary", ($after | rules)], ["hook again after a summary", ($after | hook("compact"))],
+      ["worker-docker answers", worked(.name == "Bash" and (.input.command | contains("worker-docker list")))],
+      ["coolify-deploy reaches devd", answered(.name == "Bash" and (.input.command | contains("coolify-deploy status 999999")); "unknown operation")],
+      ["Plane answers", worked(.name | test("^mcp__.*plane.*__"))],
+      ["a worker was started on another server", worked(.name == "Bash" and (.input.command | test("worker-start[\\s\\S]*--on")))],
+      ["its report came back into this chat", any(.[] | select(.type == "user") | .message.content | if type == "string" then . else (arrays[] | select(.type == "text") | .text) end; test("^\\s*──── From: [^\n]*\\(worker_done"))]
+     ][] | (if .[1] then "ok      " else "FAILED  " end) + .[0])' "$file" </dev/null)
+  echo "$facts"
+  [[ "$facts" != *FAILED* ]]
+}
+case "$1" in prepare|check) "$1" "$@" ;; *) die "$usage" ;; esac

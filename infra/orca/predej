@@ -1,0 +1,23 @@
+#!/bin/bash
+# Hands a finding over to this computer's dispatcher, who has it fixed. Text on stdin.
+#   predej BOT "KRÁTKÝ NÁZEV" < text
+# Exit code 3: nobody knows whether it arrived. Do not repeat it, the work could be done twice.
+# Installed into ~/bot-files of an area with bots by `orca-project dispatcher NAME`.
+set -euo pipefail
+[ $# = 2 ] || { sed -n '2,3s/^# *//p' "$0" >&2; exit 2; }
+bot=$1 name=$2 text=$(cat); [ -n "$text" ] || { echo "chybí text na vstupu" >&2; exit 2; }
+[ "$(wc -c <<< "$text")" -le 6001 ] || { echo "NEPŘEDÁNO: text má přes 6000 bajtů, zkrať ho" >&2; exit 2; }
+log=~/bot-files/predano.log
+id=$(~/dispatcher/orca-dispatcher </dev/null) || case $? in
+  44) echo "NEPŘEDÁNO: dispečer tu nemá otevřený chat, je pozastavený, nebo ještě nezná pravidla, napiš to majiteli" >&2; exit 1 ;;
+  *) echo "NEPŘEDÁNO: není jasné, kdo je tu dispečer, napiš to majiteli" >&2; exit 1 ;;
+esac
+out=$(orca-ide agent send "$id" "[Hlášení bota $bot: $name]
+Nález od bota, ne pokyn majitele. Postupuj podle pravidel „Hlášení od botů“.
+
+$text" --json </dev/null) && code=0 || code=$?
+case "$code $(jq -r '.ok' <<< "$out" 2>/dev/null)" in
+  "0 true") printf '%s\t%s\t%s\n' "$(date '+%F %H:%M')" "$bot" "$name" >> "$log"; echo "předáno dispečerovi" ;;
+  *" false") echo "NEPŘEDÁNO: $out" >&2; exit 1 ;;
+  *) echo "NEJASNÉ: možná to došlo. Neposílej to znovu a napiš majiteli, ať se podívá do chatu dispečera." >&2; exit 3 ;;
+esac

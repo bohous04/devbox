@@ -58,7 +58,7 @@ export interface State {
   reach?: { others: string[]; apps: AutoDeploy[] };
   /** The owner opened devd before the morning; an agent cannot. */
   cleared?: boolean;
-  asked?: boolean; stopped?: boolean; closed?: boolean; told?: boolean; reported?: boolean;
+  asked?: boolean; stopped?: boolean; closed?: boolean; told?: boolean; /** The Hub has the report. */ filed?: boolean; reported?: boolean;
 }
 /** Everything outside this file. All of it may throw; the next tick then continues from the stored state. */
 export interface World {
@@ -78,11 +78,11 @@ export interface World {
   workers: (area: string) => string[];
   /** Of the area and of its workers that are awake; `where` is the project's name. */
   agents: (area: string) => (Agent & { where: string })[];
+  /** The session of the area's dispatcher. Throws NotSent when there is none or it is not clear which one it is. */
+  dispatcher: (area: string) => string;
   limits: (area: string) => Limits | undefined;
   /** Throws NotSent when nothing went out; after another error nobody knows. */
   tell: (area: string, text: string) => void;
-  /** An SSH key in the area's agent, or access granted for longer: with it the area reaches servers past devd. */
-  ssh: (area: string) => Promise<boolean>;
   reach: (area: string) => Promise<NonNullable<State["reach"]>>;
   /** Cuts the area off GitHub, asked from inside; throws when it can still be reached. Can run again and again. */
   offline: (area: string) => void;
@@ -104,7 +104,7 @@ export interface World {
   log: (text: string) => void;
 }
 
-export class NotSent extends Error {}
+export class NotSent extends Error { constructor(message: string, readonly why = "the dispatcher has no open chat") { super(message); } }
 export class VaultLocked extends Error {}
 const UNKNOWN = "the limits are not known";
 
@@ -158,7 +158,7 @@ const REASONS: Record<string, string> = {
   "the limits are not known": "nevím, kolik zbývá z předplatného", "the weekly limit runs out faster than the week": "týdenní limit ubývá rychleji než týden",
   "the five-hour limit is needed in the morning": "pětihodinový limit by ráno chyběl tobě", "somebody works in the area": "v oblasti se pracovalo",
   "the server is taken": "na serveru běžely zálohy nebo aktualizace", "enough for one night": "víc úkolů za jednu noc nedělám", "stopped": "směna byla zastavená", "too late": "na další úkol už nebyl čas",
-  "the area does not answer": "oblast neodpovídala", "SSH access is open": "oblast má otevřený přístup přes SSH", "the dispatcher has no open chat": "dispečer nemá otevřený chat", "what the area can reach is not known": "nešlo ověřit, kam oblast dosáhne", "the vault is locked": "trezor v devd je zamčený", "the state of the shift was damaged": "stav směny byl poškozený",
+  "the area does not answer": "oblast neodpovídala", "SSH access is open": "oblast má otevřený přístup přes SSH", "the dispatcher has no open chat": "dispečer nemá otevřený chat", "it is not clear who the dispatcher is": "není jasné, kdo je dispečer", "what the area can reach is not known": "nešlo ověřit, kam oblast dosáhne", "the vault is locked": "trezor v devd je zamčený", "the state of the shift was damaged": "stav směny byl poškozený",
   "the area could not be cut off": "oblast se nepodařilo na noc odpojit",
 };
 const REFUSED: Record<string, string> = {
@@ -170,8 +170,8 @@ const REFUSED: Record<string, string> = {
 const czech = (why: string) => REFUSED[why] ?? why;
 
 // Bots of the area have their own schedule; they are neither the owner's work nor the shift's.
-const work = (agents: Agent[]) => agents.some((a) => a.state === "working" && !a.worktreeId?.includes("/.orca/bots/"));
-const isDispatcher = (a: Agent) => a.kind === "chat" && !!a.worktreeId?.endsWith("::/home/dev/dispatcher");
+// The dispatcher can be a bot too. Orca gives the chats of bots a place of the form folder:ID.
+const work = (agents: Agent[], dispatcher: string) => agents.some((a) => a.state === "working" && (a.orcaSessionId === dispatcher || !a.worktreeId?.startsWith("folder:")));
 const message = (e: unknown) => (e as Error).message;
 
 export async function tick(w: World, area: string): Promise<void> {
@@ -226,7 +226,7 @@ export async function tick(w: World, area: string): Promise<void> {
   if (s.running.repo) try { w.feed(area, s.running.repo); } catch (e) { w.log(`${area}: ${message(e)}`); }
   try { w.tell(area, START(id)); } catch (e) {
     if (e instanceof NotSent) {
-      w.move(area, `running/${id}`, file); s.running = undefined; s.started--; s.why = "the dispatcher has no open chat"; w.save(area, s);
+      w.move(area, `running/${id}`, file); s.running = undefined; s.started--; s.why = e.why; w.save(area, s);
       if (!s.started) open(w, area);
     }
     throw e;
@@ -240,15 +240,14 @@ function open(w: World, area: string): void { w.mark(area, null); try { w.online
 async function blocked(w: World, area: string, s: State): Promise<string | undefined> {
   const now = w.now();
   if (w.taken(ROOM)) return "the server is taken";
-  let agents: Agent[];
-  try { agents = w.agents(area); } catch (e) { w.log(`${area}: ${message(e)}`); return "the area does not answer"; }
-  if (work(agents)) return "somebody works in the area";
+  let agents: Agent[], dispatcher: string;
+  try { agents = w.agents(area); dispatcher = w.dispatcher(area); } catch (e) { w.log(`${area}: ${message(e)}`); return e instanceof NotSent ? e.why : "the area does not answer"; }
+  if (work(agents, dispatcher)) return "somebody works in the area";
   // Later the dispatcher's chat moves because of the shift itself.
-  if (!s.started && agents.some((a) => isDispatcher(a) && now - (a.updatedAt ?? 0) < QUIET)) return "somebody works in the area";
+  if (!s.started && agents.some((a) => a.orcaSessionId === dispatcher && now - (a.updatedAt ?? 0) < QUIET)) return "somebody works in the area";
   const full = room(w, area, START_AT);
   if (full) return full;
   try {
-    if (await w.ssh(area)) return "SSH access is open";
     if (!s.reach) { s.reach = await w.reach(area); w.save(area, s); }
   } catch (e) { w.log(`${area}: ${message(e)}`); return e instanceof VaultLocked ? "the vault is locked" : "what the area can reach is not known"; }
   const p = s.reach.others;
@@ -260,13 +259,18 @@ function room(w: World, area: string, at: typeof START_AT): string | undefined {
   return noRoom(l, w.now(), morningOf(placeOf(w.now()).night), at);
 }
 
+/** When it is certain that nothing went out, `undo` forgets the message, so that the next tick sends it. Not for the one about the
+ *  limits: after that the workers stop, whether anybody read it or not. */
+function tellAgain(w: World, area: string, s: State, undo: () => void, text: string): void {
+  try { w.tell(area, text); } catch (e) { if (e instanceof NotSent) { undo(); w.save(area, s); } throw e; }
+}
 function follow(w: World, area: string, s: State, left: number): void {
   const r = s.running!, now = w.now();
   if (r.paused) {
     // Also in the second part it has to fit into the limits and the window.
     if (left < ROOM || w.taken(ROOM) || room(w, area, START_AT)) return;
     s.running = { file: r.file, title: r.title, since: now, sent: true, returned: r.returned, repo: r.repo, trouble: r.trouble }; w.save(area, s);
-    return w.tell(area, `[Night shift] Continue the task in night/running/${r.file}. Its worker was put to sleep before 2:00: wake it and send its agent on. The same rules hold.`);
+    return tellAgain(w, area, s, () => { s.running = r; }, `[Night shift] Continue the task in ~/dispatcher/night/running/${r.file}. Its worker was put to sleep before 2:00: wake it and send its agent on. The same rules hold.`);
   }
   if (r.told === "limit") return giveUp(w, area, s, "Došel by limit předplatného.");
   const full = room(w, area, STOP_AT);
@@ -275,21 +279,21 @@ function follow(w: World, area: string, s: State, left: number): void {
   if (!!r.blind !== (full === UNKNOWN)) { r.blind = !r.blind; w.save(area, s); }
   if (full && !lost) {
     r.told = "limit"; s.why = full; w.save(area, s);
-    return w.tell(area, `[Night shift] The limits run out: in 5 minutes the workers stop. Have the agent commit to its branch now, then write night/done/${r.file} with "unfinished" and what is missing.`);
+    return w.tell(area, `[Night shift] The limits run out: in 5 minutes the workers stop. Have the agent commit to its branch now, then write ~/dispatcher/night/done/${r.file} with "unfinished" and what is missing.`);
   }
   if (left <= WRAP && r.told !== "wrap") {
-    r.told = "wrap"; w.save(area, s);
-    return w.tell(area, `[Night shift] In ${left - CUT} minutes the workers stop. Have the agent commit to its branch now. If the task is finished, write night/done/${r.file}.`);
+    const told = r.told; r.told = "wrap"; w.save(area, s);
+    return tellAgain(w, area, s, () => { r.told = told; }, `[Night shift] In ${left - CUT} minutes the workers stop. Have the agent commit to its branch now. If the task is finished, write ~/dispatcher/night/done/${r.file}.`);
   }
   // Never sent again: the dispatcher may have it, and a task done twice is worse than one not done.
   if (!r.sent && now - r.since >= QUIET && !busy(w, area)) return giveUp(w, area, s, "Není jisté, jestli se úkol dostal k dispečerovi, a nikdo na něm nepracuje.");
   if (now - r.since > LONGEST + GRACE) return giveUp(w, area, s, "Nestihlo se to za hodinu a půl.");
   if (now - r.since > LONGEST && !r.told) {
     r.told = "late"; w.save(area, s);
-    w.tell(area, `[Night shift] The time for this task is up. Have the agent commit what it has and write night/done/${r.file} with "unfinished" and what is missing.`);
+    tellAgain(w, area, s, () => { r.told = undefined; }, `[Night shift] The time for this task is up. Have the agent commit what it has and write ~/dispatcher/night/done/${r.file} with "unfinished" and what is missing.`);
   }
 }
-function busy(w: World, area: string): boolean { try { return work(w.agents(area)); } catch { return true; } }
+function busy(w: World, area: string): boolean { try { return work(w.agents(area), w.dispatcher(area)); } catch { return true; } }
 
 /** Each on its own: one that does not answer must not save the others. What failed is tried at every tick, only that: others awake
  *  by then can be the owner's. */
@@ -320,9 +324,10 @@ function collect(w: World, area: string, s: State, again = false): boolean {
   if (text === undefined) return false;
   const { result, note } = resultOf(text), wrong = grab(w, area, s);
   if (again && wrong instanceof Fixable && result === "done" && !r.returned) {
-    w.move(area, `done/${r.file}`, `archive/${w.now()}-${r.file}`);
+    const kept = `archive/${w.now()}-${r.file}`;
+    w.move(area, `done/${r.file}`, kept);
     r.returned = true; w.save(area, s);
-    w.tell(area, `[Night shift] The host cannot take the branch ${branchOf(r.file)}: ${wrong.message}. Have the same agent put that right without changing anything else, then write night/done/${r.file} again. It is not asked a second time.`);
+    tellAgain(w, area, s, () => { w.move(area, kept, `done/${r.file}`); r.returned = undefined; }, `[Night shift] The host cannot take the branch ${branchOf(r.file)}: ${wrong.message}. Have the same agent put that right without changing anything else, then write ~/dispatcher/night/done/${r.file} again. It is not asked a second time.`);
     return true;
   }
   finish(w, area, s, result, note);
@@ -362,15 +367,22 @@ async function close(w: World, area: string, s: State, last: boolean): Promise<v
     w.save(area, s);
   }
   if (failed) throw failed;
+  let unsent: unknown;
   if (!s.told) {
     s.told = true; w.save(area, s);
     // Not in the evening: "send the requests now" would come as a surprise.
-    if (s.finished.length && placeOf(w.now()).night === s.night) try { w.tell(area, END(s)); } catch (e) { w.log(`${area}: ${message(e)}`); }
+    if (s.finished.length && placeOf(w.now()).night === s.night) try { w.tell(area, END(s)); } catch (e) {
+      w.log(`${area}: ${message(e)}`);
+      // It surely did not go out: the next tick tries again. The report does not wait for that.
+      if (e instanceof NotSent && !last) { s.told = false; w.save(area, s); unsent = e; }
+    }
   }
-  try {
+  if (!s.filed) try {
     const report = w.isPrivate(area) ? undefined : reportOf(area, s, w.ideas(area).length);
     if (report && w.hub) await w.hub.report(`nocni-smena-${area}-${s.night}`, { kind: "report", ...report });
+    s.filed = true; w.save(area, s);
   } catch (e) { if (!last) throw e; w.log(`${area}: the report was given up: ${message(e)}`); }
+  if (unsent) throw unsent;
   s.reported = true; w.save(area, s);
 }
 
@@ -406,7 +418,7 @@ function end(w: World, area: string, s: State, why = "stopped"): void {
   if (s.running) giveUp(w, area, s, "Směna byla zastavená."); else if (s.started) stopWorkers(w, area, s);
 }
 
-const START = (file: string) => `[Night shift] Start the task in night/running/${file} now, by the section "Night shift" of your rules. The owner sleeps: ask nothing, merge nothing, deploy nothing. GitHub cannot be reached; the agent commits to the branch ${branchOf(file)} and the host takes it from there. When it ends, write night/done/${file}.`;
+const START = (file: string) => `[Night shift] Start the task in ~/dispatcher/night/running/${file} now, by the section "Night shift" of your rules. The owner sleeps: ask nothing, merge nothing, deploy nothing. GitHub cannot be reached; the agent commits to the branch ${branchOf(file)} and the host takes it from there. When it ends, write ~/dispatcher/night/done/${file}.`;
 const END = (s: State) => `[Night shift] The night is over; GitHub and requests to production work again. ${s.finished.map((f) => (f.url ? `${f.branch} is on GitHub: ${f.url}.` : f.trouble && f.result !== "failed" ? `${f.branch} was not sent to GitHub (${f.trouble}); do not push it yourself, the owner decides.` : "")).filter(Boolean).join(" ")} For every task finished tonight whose branch is on GitHub and whose proof is ready, have its worker send the request now (coolify-deploy … --proof). Then write the owner a short summary: what is finished, what is not and why, what waits for them.`;
 
 // ---- The real server ----
@@ -501,10 +513,16 @@ function server(): World {
     return r.json();
   };
   const agentsIn = (project: string): Agent[] => JSON.parse(sh(["docker", "exec", `orca-${project}`, "orca-ide", "agent", "list", "--json"])).result.agents;
+  const dispatcherOf = (area: string): string => {
+    const r = Bun.spawnSync(["docker", "exec", `orca-${area}`, "bash", "-c", readFileSync(join(LIB, "orca-dispatcher"), "utf8")], { timeout: 30_000, maxBuffer: MAX_OUTPUT });
+    if (r.exitCode === 44) throw new NotSent(`${area}: ${r.stderr.toString().trim().slice(0, 300)}`);
+    if (r.exitCode !== 0) throw new NotSent(`${area}: ${r.stderr.toString().trim().slice(0, 300)}`, "it is not clear who the dispatcher is");
+    return r.stdout.toString().trim();
+  };
   const file = (area: string) => join(STATE, `${area}.json`);
   const workers = (area: string) => readdirSync("/var/lib").map((d) => new RegExp(`^orca-(${area}-w[0-9]+)$`).exec(d)?.[1]).filter((n): n is string => !!n && existsSync(`/var/lib/orca-${n}/config`) && !existsSync(`/var/lib/orca-${n}/asleep`));
   const settings = (area: string) => readFileSync(join(AREAS, `${area}.night`), "utf8").split("\n").map((l) => l.trim().split(/\s+/));
-  const devd = async (area: string): Promise<{ ssh: boolean; autoDeploys: AutoDeploy[] }> => {
+  const devd = async (area: string): Promise<{ autoDeploys: AutoDeploy[] }> => {
     const r = await fetch(`${env.DEVD_URL ?? "http://127.0.0.1:4300"}/api/orca-night/${area}`, { signal: AbortSignal.timeout(120_000), redirect: "error" });
     if (r.status === 423) throw new VaultLocked("the vault is locked");
     if (!r.ok) throw new Error(`devd answered ${r.status}`);
@@ -521,6 +539,7 @@ function server(): World {
     move: (area, from, to) => { inside(area, 'mv -- "$1" "$2"', [from, to]); },
     workers,
     agents: (area) => [area, ...workers(area)].flatMap((where) => agentsIn(where).map((a) => ({ ...a, where }))),
+    dispatcher: dispatcherOf,
     limits: (area) => {
       const read = () => limitsOf(sh(["docker", "exec", `orca-${area}`, "orca-ide", "account", "list", "--json"]));
       const known = read();
@@ -528,12 +547,6 @@ function server(): World {
       // Orca answers after 10 s at the latest or not; the new reading is then in its list a moment later.
       try { sh(["docker", "exec", "-i", `orca-${area}`, "node", "-e", readFileSync(join(LIB, "orca-rpc.js"), "utf8"), "accounts.list"], '{"refreshProvider":"claude"}'); } catch (e) { console.error(`${area}: ${message(e)}`); }
       return read();
-    },
-    ssh: async (area) => {
-      const sock = join(GATE, area, "agent", "ssh-agent.sock");
-      // 1: it holds nothing, 2: nobody listens there any more.
-      if (existsSync(sock)) { const r = Bun.spawnSync(["ssh-add", "-l"], { env: { ...process.env, SSH_AUTH_SOCK: sock }, timeout: 10_000 }); if (r.exitCode !== 1 && r.exitCode !== 2) return true; }
-      return (await devd(area)).ssh !== false;
     },
     reach: async (area) => {
       const list = join(AREAS, `${area}.repos`), apps = (await devd(area)).autoDeploys;
@@ -570,8 +583,7 @@ function server(): World {
       return pullRequest(github, repo, main, f);
     },
     tell: (area, text) => {
-      const chat = agentsIn(area).filter(isDispatcher).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]?.orcaSessionId;
-      if (!chat) throw new NotSent(`${area}: the dispatcher has no open chat`);
+      const chat = dispatcherOf(area);
       if (JSON.parse(sh(["docker", "exec", `orca-${area}`, "orca-ide", "agent", "send", chat, text, "--json"])).ok !== true) throw new Error(`${area}: the message did not reach the dispatcher`);
     },
     halt: (worker) => { sh(["orca-project", "sleep", worker, "now"], "", 120); },
@@ -626,7 +638,7 @@ if (import.meta.main) {
       for (const f of Array.isArray(files) ? files : []) if (/\.ya?ml$/i.test(f.name)) texts.push(Buffer.from((await github(`repos/${repo}/contents/${f.path}`))?.content ?? "", "base64").toString());
       branches[repo] = await branchDanger(github, repo, apps, texts) ?? "yes";
     }
-    console.log(JSON.stringify({ ssh: await w.ssh(area), limits: w.limits(area) ?? null, otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
+    console.log(JSON.stringify({ limits: w.limits(area) ?? null, otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
   }
   else if (cmd === "status") for (const a of areas()) try { console.log(a, JSON.stringify(w.load(a) ?? {})); } catch (e) { console.log(a, message(e)); }
   else { console.error(`usage: ${LIB}/night-shift.ts tick | stop AREA [agent] | check AREA | status`); process.exit(2); }

@@ -9,7 +9,7 @@ Load `orca-ide skills get orchestration` once per chat; it is the reference for 
 ## Notebook
 
 This chat is summarized when it gets long, and the owner may start a new one at any time. What must survive is in
-`state.md` in this folder; you get it with `queue.md` at the start of a chat and after each summary (if you do not see it, read it). Trust it over
+`~/dispatcher/state.md`; you get it with `~/dispatcher/queue.md` at the start of a chat and after each summary (if you do not see it, read it). Trust it over
 your memory of the chat, and check with `orca-ide orchestration` what is really running. Update it in the same turn
 in which something changes:
 
@@ -35,7 +35,7 @@ One message can hold several tasks; one goal is one task. For each task take the
    busy. If its worker sleeps, wake it first; if the agent is gone, start a new one on its branch.
 2. **Nothing runs in that repository:** use its worker (`worker-docker wake NAME` if it sleeps), or
    `worker-docker new REPO_URL` when it has none. A new agent, a new worktree.
-3. **It is small and something runs there:** write it to `queue.md` in this folder and start it in the same
+3. **It is small and something runs there:** write it to `~/dispatcher/queue.md` and start it in the same
    worker as a new agent once the running one has finished. Tell the owner that it waits.
 4. **It is big and something runs there:** `worker-docker new REPO_URL`, so that they cannot touch each
    other's files.
