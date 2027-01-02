@@ -1,5 +1,5 @@
 import { afterAll, expect, test, setDefaultTimeout } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -274,7 +274,7 @@ test("the night is over only after the time in root's file; what cannot be read 
 /** The worker `web-w1` of the area `web`, started half an hour ago with `a1` while the area uses `b2` by now. */
 function moved() {
   const dir = join(root, String(made++)), log = join(dir, "log"); for (const d of ["nights", "run", "orca-web-w1"]) mkdirSync(join(dir, d), { recursive: true });
-  const s = { selected: "b2" as string | null, codex: "c3" as string | null, env: ["CLAUDE_CONFIG_DIR=/logins/claude-profiles/a1/home", "CODEX_HOME=/logins/codex-accounts/c3/home"], started: 30, agents: [] as object[] | null, later: undefined as object[] | undefined, git: 1 as number | null, inner: "", areaUp: true, time: "1200", locked: false, setup: false, push: true };
+  const s = { selected: "b2" as string | null, codex: "c3" as string | null, env: ["CLAUDE_CONFIG_DIR=/logins/claude-profiles/a1/home", "CODEX_LOGIN=/logins/codex-accounts/c3/home"], started: 30, agents: [] as object[] | null, later: undefined as object[] | undefined, git: 1 as number | null, inner: "", areaUp: true, time: "1200", locked: false, setup: false, push: true };
   const ago = (minutes: number) => Date.now() - minutes * 60_000;
   const run = () => {
     const agents = (a: object[] | null) => (a ? JSON.stringify({ result: { agents: a } }) : "");
@@ -299,6 +299,26 @@ test("a worker at rest starts again when its area has moved to another account",
   h.s.selected = "a1"; expect(h.run()).toMatchObject(stays); h.s.codex = "d4"; expect(h.run()).toMatchObject(again);
   // Nobody selected is not another account.
   h.s.codex = null; expect(h.run()).toMatchObject(stays); h.s.selected = null; expect(h.run()).toMatchObject(stays);
+});
+
+test("Codex in a worker uses the area's login through a link, in the home that Orca uses too", () => {
+  const dir = join(root, String(made++)), home = join(dir, "home"), file = join(home, ".codex/auth.json"); mkdirSync(home, { recursive: true });
+  const link = (login: string) => Bun.spawnSync(["bash", "-c", `set -euo pipefail; docker() { while [ "$1" != image ]; do shift; done; shift; "$@"; }; ${take(dir, "link_codex")}\nlink_codex || exit 4`], { env: { PATH: process.env.PATH!, HOME: home, H: home, IMAGE: "image", CODEX_LOGIN: login } }).exitCode;
+  const c3 = "/logins/codex-accounts/c3/home", d4 = "/logins/codex-accounts/d4/home";
+  expect([link(""), existsSync(join(home, ".codex"))]).toEqual([0, false]);
+  for (const login of [c3, c3, d4]) expect([link(login), readlinkSync(file)]).toEqual([0, `${login}/auth.json`]);
+  expect(link("")).toBe(0); expect(() => lstatSync(file)).toThrow(); // the area has no Codex account any more
+  // What the worker has of its own stays, and is reported when it hides the area's login.
+  writeFileSync(file, "own"); expect([link(""), link(c3), readFileSync(file, "utf8")]).toEqual([0, 4, "own"]);
+  rmSync(file); symlinkSync("/elsewhere/auth.json", file); expect([link(c3), readlinkSync(file)]).toEqual([4, "/elsewhere/auth.json"]);
+  // Any other CODEX_HOME than the image's makes Orca copy the login. The old containers must be gone before the link changes.
+  expect(script).not.toMatch(/-e "?CODEX_HOME=/);
+  expect(take(dir, "up")).toMatch(/\n  remove "\$N-docker" "\$N" "\$N-net"\n[\s\S]*\n  \[ -z "\$WORKER_OF" \] \|\| link_codex \|\| notify [\s\S]*\n  docker run -d/);
+});
+
+test("a worker started before CODEX_LOGIN, with the login as CODEX_HOME, starts again", () => {
+  const h = moved(); h.s.selected = "a1"; h.s.env[1] = "CODEX_HOME=/logins/codex-accounts/c3/home";
+  const { log } = h.run(); expect(log).toContain("up web-w1 resting"); expect(log).toContain("CODEX_LOGIN=/logins/codex-accounts/c3/home"); expect(log).not.toContain("CODEX_HOME=");
 });
 
 test("a worker is left alone while anybody works in it, at night, and right after a start", () => {
