@@ -251,13 +251,13 @@ follow() {
   if [ -n "$inner" ]; then
     # Starting again would stop them. Said once per change of the account: a forgotten database would hold the worker back for good.
     if [ "$(cat "$notes.stays" 2>/dev/null)" != "${RUN_ARGS[*]}" ]; then
-      notify "$1: $AREA uses another account now, but this worker stays on the old one while containers run in it. Stop them, or put it to sleep and wake it."
+      notify "$1: it must start again to use the logins that $AREA uses now, but containers run in it. Stop them, or put it to sleep and wake it."
       printf '%s' "${RUN_ARGS[*]}" > "$notes.stays"
     fi
     return 0
   fi
   lock; flock -n 8 || return 0
-  echo "$1: $AREA uses another account now, starting the worker again"
+  echo "$1: starting again, to use the logins that $AREA uses now"
   up "$1" resting
 }
 # A single failure is only in the log, the owner hears of the tenth; `follow` forgets them once the accounts agree.
@@ -337,7 +337,9 @@ up() {
   remove "$N-docker" "$N" "$N-net"
   # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
   install_rules || notify "$1: rules and skills were not updated, the project's home is full or damaged"
-  [ -z "$WORKER_OF" ] || link_codex || notify "$1: Codex does not use the login of $AREA. ~/.codex/auth.json is the worker's own, or the home is full or damaged" || true
+  # Said once, not at every start, until it works again.
+  if [ -z "$WORKER_OF" ] || link_codex; then rm -f "/run/orca-projects/$1.codex"
+  elif [ ! -e "/run/orca-projects/$1.codex" ] && notify "$1: Codex does not use the login of $AREA. ~/.codex/auth.json is the worker's own, or the home is full or damaged"; then touch "/run/orca-projects/$1.codex"; fi
   if [ -e "$B/plugins.new/settings.json" ]; then rm -rf "$B/plugins"; mv "$B/plugins.new" "$B/plugins"; fi
   if [ -n "${PLUGINS:-}" ] && [ -e "$B/plugins/settings.json" ]; then
     RUN_ARGS+=(-v "$B/plugins/seed:/opt/claude-plugins:ro" -v "$B/plugins/settings.json:/etc/claude-code/managed-settings.d/orca.json:ro" -e CLAUDE_CODE_PLUGIN_SEED_DIR=/opt/claude-plugins)
@@ -532,7 +534,7 @@ wipe() {
   remove "$N-docker" "$N" "$N-net"
   unshare_files "${N#orca-}"
   for d in data docker; do if mountpoint -q "$B/$d"; then umount "$B/$d"; fi; done
-  rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rm -rf "$B/plugins" "$B/plugins.new"; rm -f "/run/orca-projects/${N#orca-}".{stays,failed}; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
+  rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rm -rf "$B/plugins" "$B/plugins.new"; rm -f "/run/orca-projects/${N#orca-}".{stays,failed,codex}; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
 }
 remove_worker() {
   local left stamp
@@ -844,7 +846,7 @@ problems() {
 
 # Notifies when the state changes, not on every run.
 check() {
-  local p c now before
+  local p c now broken before
   for p in $(projects); do
     load "$p"; lock
     flock -n 8 || continue   # being started or stopped right now
@@ -860,9 +862,10 @@ check() {
     fi
     # Also when the shift never came to its end, as after a server that was down in the morning.
     if [ -z "$WORKER_OF" ] && [ -e "$NIGHTS/$p.cut" ] && night_over "$p"; then timeout 300 "$0" night-net "$p" on || true; fi
-    now=$(problems | paste -sd ';')
-    # It may start the worker again, which needs the lock. A separate process for set -e.
-    if [ -z "$now" ] && [ -n "$WORKER_OF" ]; then flock -u 8; timeout 300 "$0" follow "$p" || follow_failed "$p"; fi
+    now=$(problems); broken=$(sed '/^disk .* full$/d' <<< "$now"); now=$(paste -sd ';' <<< "$now")
+    # A disk that fills up can stay so for weeks, which must not keep the worker on an old account.
+    # Following may start the worker again, which needs the lock. A separate process for set -e.
+    if [ -z "$broken" ] && [ -n "$WORKER_OF" ]; then flock -u 8; timeout 300 "$0" follow "$p" || follow_failed "$p"; fi
     before=$(cat "/run/orca-projects/$p" 2>/dev/null || true)
     if [ "$now" != "$before" ]; then notify "$p: ${now:-OK again}"; fi
     printf '%s' "$now" > "/run/orca-projects/$p"

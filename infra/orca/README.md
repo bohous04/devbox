@@ -27,12 +27,12 @@ would touch each other's files.
   the gate to production and the agents' logins, so treat a project and its workers as one zone of trust.
 - The logins of Claude and Codex are in `/var/lib/orca-NAME/data/logins`, mounted into the project and its
   workers. Copies would log each other out, because refresh tokens rotate. In a worker `~/.codex/auth.json` links there, and `CODEX_HOME`
-  stays `~/.codex`: with any other, Orca runs Codex chats on a copy. A worker's own `auth.json` is left alone and reported. A worker uses the accounts that were
+  stays `~/.codex`: with any other, Orca runs Codex chats on a copy. A worker's own `auth.json` is left alone and reported once. A worker uses the accounts that were
   selected when it started. When the area moves to another one, by hand or by Orca's "Switch accounts automatically", `orca-project check`
   starts the worker again with the new one (about ten seconds, files and chats stay) once it rests: its agents are done for two minutes, one that
   stopped on a limit too, and neither git nor a container runs in it. Of containers the owner is told once, because a forgotten database would hold the
   worker back for good. Nothing else counts as work: a command in a plain terminal or a process that an agent left running on its own is stopped, as by `sleep`.
-  Not within ten minutes of its last start, while a worker of the area is being made or woken, from 1:55 to 5:00, or during a night shift. After a failure the
+  Not within ten minutes of its last start, while a worker of the area is being made or woken, from 1:55 to 5:00, or during a night shift, nor while its Orca, Docker or a disk is down; a disk that is only nearly full does not matter. After a failure the
   old containers may be gone; then systemd starts the worker again. An agent that stopped on a limit goes on with the new account after the next
   message. Without one Orca continues it by itself at the time when the old account's limit resets (its setting "continue after usage limit", on by default); it keeps that
   plan in the chat, so starting again does not lose it. By hand: put the worker to sleep and wake it.

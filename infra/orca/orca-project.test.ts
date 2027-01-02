@@ -151,7 +151,7 @@ test("create notes that an area is closed and gives it no gate; up starts it wit
       echo "docker $*" >&2
       # The check of the managed folder runs for real, only outside a container and as the user of the test.
       case "$*" in *"--user 1000:1000"*) local c="\${!#}"; c=\${c//\\/etc\\/claude-code\\/managed-settings.d\\/area.json/$AREAS\\/lab.managed\\/settings.json}; sh -c "\${c//\\/opt\\/orca-area/$AREAS\\/lab.managed}" ;; esac; }; gate() { echo "gate $*"; }; new_project() { echo "new $*"; shift 2; printf '%s\\n' "$@" > "$AREAS/orca-lab/config"; }
-    load() { N=orca-lab; AREA=lab; WORKER_OF=\${AS_WORKER:-}; B=$AREAS/orca-lab; H=$B/home; LOGINS=$B/logins; PORT=1; PREVIEW=2; IMAGE=i; DOCKER_IMAGE=d; }; worker_logins() { :; }`.replaceAll("\\$", "$");
+    load() { N=orca-lab; AREA=lab; WORKER_OF=\${AS_WORKER:-}; B=$AREAS/orca-lab; H=$B/home; LOGINS=$B/logins; PORT=1; PREVIEW=2; IMAGE=i; DOCKER_IMAGE=d; }; worker_logins() { :; }; link_codex() { :; }`.replaceAll("\\$", "$");
   // Without -u: the bash of macOS takes an empty array for an unset one.
   const run = (call: string, env: Record<string, string> = {}) => {
     const r = Bun.spawnSync(["bash", "-c", `set -eo pipefail; ${stubs}\n${take(dir, "marked", "closed", "managed_args", "managed_ok", "up", "create")}\n${call}`],
@@ -313,7 +313,14 @@ test("Codex in a worker uses the area's login through a link, in the home that O
   rmSync(file); symlinkSync("/elsewhere/auth.json", file); expect([link(c3), readlinkSync(file)]).toEqual([4, "/elsewhere/auth.json"]);
   // Any other CODEX_HOME than the image's makes Orca copy the login. The old containers must be gone before the link changes.
   expect(script).not.toMatch(/-e "?CODEX_HOME=/);
-  expect(take(dir, "up")).toMatch(/\n  remove "\$N-docker" "\$N" "\$N-net"\n[\s\S]*\n  \[ -z "\$WORKER_OF" \] \|\| link_codex \|\| notify [\s\S]*\n  docker run -d/);
+  expect(take(dir, "up")).toMatch(/\n  remove "\$N-docker" "\$N" "\$N-net"\n[\s\S]*\n  if \[ -z "\$WORKER_OF" \] \|\| link_codex; [\s\S]*\n  docker run -d/);
+});
+
+test("a worker with a Codex login of its own is reported once, not at every start", () => {
+  const dir = join(root, String(made++)); mkdirSync(dir);
+  const start = (links: boolean, push = true) => Bun.spawnSync(["bash", "-c", `set -eo pipefail; WORKER_OF=web; AREA=web; link_codex() { ${links}; }; notify() { echo told; ${push}; }; part() { ${script.match(/^  if \[ -z "\$WORKER_OF" \] \|\| link_codex[\s\S]*?; fi$/m)![0].replaceAll("/run/orca-projects", dir)}\n}; part web-w1; echo up`]).stdout.toString();
+  // A message that did not get through is tried again; once the link works, the next failure is news.
+  expect([start(false, false), start(false), start(false), start(true), start(false)]).toEqual(["told\nup\n", "told\nup\n", "up\n", "up\n", "told\nup\n"]);
 });
 
 test("a worker started before CODEX_LOGIN, with the login as CODEX_HOME, starts again", () => {
@@ -360,6 +367,9 @@ test("check has every worker follow its area, starts one again that a failure to
     expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]); return readFileSync(log, "utf8");
   };
   const fine = run(); expect(fine.match(/^self .*$/gm)).toEqual(["self follow web-w1"]); expect(fine).toContain("flock -u 8\nself follow"); expect(run({ trouble: "down" })).not.toContain("follow");
+  const full = "disk data is over 85 % full"; // alone it does not hold the worker back, and is reported as before
+  const filled = run({ trouble: full }); expect(filled).toContain("self follow web-w1"); expect(filled).toContain(`told web-w1: ${full}`);
+  for (const t of ["Orca does not answer", "Docker does not answer", "disk data is not mounted"]) expect([t, run({ trouble: `${t}\n${full}` })]).toEqual([t, expect.not.stringContaining("follow")]); run();
   expect(run({ fails: true })).not.toMatch(/cannot|restart/); // its containers run, somebody may work there
   const again = "systemctl restart --no-block orca@web-w1.service";
   expect(run({ fails: true, containers: "" })).toContain(again);
