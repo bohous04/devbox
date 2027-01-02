@@ -3,7 +3,8 @@ USER root
 # These devbox shims talk to devd services that are closed to Orca projects.
 RUN rm -f /usr/local/bin/git /usr/local/bin/docker /usr/local/bin/open /usr/local/bin/preview
 COPY --from=docker:29-dind-rootless /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends socat >/dev/null && rm -rf /var/lib/apt/lists/*
+# Codex warns in every chat when the system has no bubblewrap.
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends bubblewrap socat >/dev/null && rm -rf /var/lib/apt/lists/*
 # Nobody can confirm a new server's fingerprint for an agent, so `srv` would always fail on the first connection.
 # A new fingerprint is stored, a changed one is still refused.
 RUN printf 'Host *\n  StrictHostKeyChecking accept-new\n' > /etc/ssh/ssh_config.d/orca.conf
