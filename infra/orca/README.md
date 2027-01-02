@@ -26,7 +26,8 @@ would touch each other's files.
 - A worker (`NAME-w1`, …) has its own home, Docker, disks and limits. With its project it shares the network,
   the gate to production and the agents' logins, so treat a project and its workers as one zone of trust.
 - The logins of Claude and Codex are in `/var/lib/orca-NAME/data/logins`, mounted into the project and its
-  workers. Copies would log each other out, because refresh tokens rotate. A worker uses the accounts that were
+  workers. Copies would log each other out, because refresh tokens rotate. In a worker `~/.codex/auth.json` links there, and `CODEX_HOME`
+  stays `~/.codex`: with any other, Orca runs Codex chats on a copy. A worker's own `auth.json` is left alone and reported. A worker uses the accounts that were
   selected when it started. When the area moves to another one, by hand or by Orca's "Switch accounts automatically", `orca-project check`
   starts the worker again with the new one (about ten seconds, files and chats stay) once it rests: its agents are done for two minutes, one that
   stopped on a limit too, and neither git nor a container runs in it. Of containers the owner is told once, because a forgotten database would hold the

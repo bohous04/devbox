@@ -210,7 +210,17 @@ worker_logins() {
   [ -n "$claude$codex" ] || return 1
   RUN_ARGS+=(-v "$LOGINS:/logins")
   [ -z "$claude" ] || RUN_ARGS+=(-e "CLAUDE_CONFIG_DIR=/logins/claude-profiles/$claude/home")
-  [ -z "$codex" ] || RUN_ARGS+=(-e "CODEX_HOME=/logins/codex-accounts/$codex/home")
+  [ -z "$codex" ] || { CODEX_LOGIN=/logins/codex-accounts/$codex/home; RUN_ARGS+=(-e "CODEX_LOGIN=$CODEX_LOGIN"); }
+}
+# Codex in a worker uses the area's login through a link, which Codex follows when it renews the token. CODEX_HOME must stay ~/.codex, as the
+# image sets it: with any other, Orca runs its chats in a home of its own with a copy of the login, and the first renewal there logs all others out.
+# CODEX_LOGIN only tells `follow` which account the worker started with. A login of the worker's own is left alone, then this fails.
+link_codex() {
+  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v "$H:/home/dev" "$IMAGE" sh -c '
+    f=~/.codex/auth.json
+    case "$(readlink "$f")" in /logins/*) rm "$f" || exit ;; esac
+    [ -n "$1" ] || exit 0
+    [ ! -e "$f" ] && [ ! -L "$f" ] && mkdir -p ~/.codex && ln -s "$1/auth.json" "$f"' sh "$CODEX_LOGIN"
 }
 # Nothing runs in the worker and nobody has touched its agents for two minutes. An agent that stopped on a usage limit is `done`.
 # Git counts as well: a new worker clones its repository without any agent. The number is printed, because docker fails with 1 too.
@@ -223,7 +233,7 @@ resting() {
 # a worker that rests starts again with the new one; files and chats stay. Repointing a link instead would be quicker, but an agent
 # that runs could then write the renewed token of its old account into the folder of the new one.
 follow() {
-  local RUN_ARGS=() state arg old='' inner notes="/run/orca-projects/$1"
+  local RUN_ARGS=() CODEX_LOGIN state arg old='' inner notes="/run/orca-projects/$1"
   need_worker "$1"; if asleep || night_shift "$AREA" || early_morning; then return 0; fi
   ( N=orca-$AREA; orca_ready ) || return 0   # its own check reports that
   worker_logins || return 0                  # nobody selected is no other account
@@ -280,7 +290,7 @@ unshare_files() {
 }
 
 up() {
-  local net dir RUN_ARGS=() NET_ARGS=() MANAGED_ARGS
+  local net dir RUN_ARGS=() NET_ARGS=() MANAGED_ARGS CODEX_LOGIN=''
   load "$1"; lock; flock 8
   if asleep; then echo "$1 is asleep"; return 0; fi
   if closed "$AREA"; then
@@ -327,6 +337,7 @@ up() {
   remove "$N-docker" "$N" "$N-net"
   # The agent can break its own home (full disk, ~/.claude as a file). That must not keep the project down.
   install_rules || notify "$1: rules and skills were not updated, the project's home is full or damaged"
+  [ -z "$WORKER_OF" ] || link_codex || notify "$1: Codex does not use the login of $AREA. ~/.codex/auth.json is the worker's own, or the home is full or damaged" || true
   if [ -e "$B/plugins.new/settings.json" ]; then rm -rf "$B/plugins"; mv "$B/plugins.new" "$B/plugins"; fi
   if [ -n "${PLUGINS:-}" ] && [ -e "$B/plugins/settings.json" ]; then
     RUN_ARGS+=(-v "$B/plugins/seed:/opt/claude-plugins:ro" -v "$B/plugins/settings.json:/etc/claude-code/managed-settings.d/orca.json:ro" -e CLAUDE_CODE_PLUGIN_SEED_DIR=/opt/claude-plugins)
@@ -476,7 +487,7 @@ worker_setup() {
   rpc settings.update <<< '{"agentDefaultSurface":"chat"}' >/dev/null
   login "$1"
   # The shared logins link to the agents' folders in the home, which are empty links in a new one.
-  docker exec "$N" sh -c 'for l in "$CLAUDE_CONFIG_DIR"/* "$CODEX_HOME"/*; do [ ! -L "$l" ] || [ -e "$l" ] || case "$l" in *.*) ;; *) mkdir -p "$(readlink "$l")" ;; esac; done'
+  docker exec "$N" sh -c 'for l in "$CLAUDE_CONFIG_DIR"/*; do [ ! -L "$l" ] || [ -e "$l" ] || case "$l" in *.*) ;; *) mkdir -p "$(readlink "$l")" ;; esac; done'
   if night_copy "$REPO"; then /usr/local/bin/bun "$LIB/night-shift.ts" feed "$1" "$REPO" new
   else docker exec "$N" git clone -q -- "$REPO" "/home/dev/projects/$dir" </dev/null; fi
   docker exec "$N" orca-ide repo add --path "/home/dev/projects/$dir" --json </dev/null >/dev/null
