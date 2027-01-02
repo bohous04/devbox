@@ -28,9 +28,13 @@ would touch each other's files.
 - The logins of Claude and Codex are in `/var/lib/orca-NAME/data/logins`, mounted into the project and its
   workers. Copies would log each other out, because refresh tokens rotate. A worker uses the accounts that were
   selected when it started. When the area moves to another one, by hand or by Orca's "Switch accounts automatically", `orca-project check`
-  starts the worker again with the new one (about ten seconds, files and chats stay) once it rests: its agents are done for two minutes, one that stopped on a limit too, and no
-  container runs in it; the owner is told once about the last, because a forgotten database would hold the worker back for good. Not within ten minutes of
-  its last start, not from 1:55 to 5:00 and not during a night shift. An agent that stopped goes on after the next message. By hand: put the worker to sleep and wake it.
+  starts the worker again with the new one (about ten seconds, files and chats stay) once it rests: its agents are done for two minutes, one that
+  stopped on a limit too, and neither git nor a container runs in it. Of containers the owner is told once, because a forgotten database would hold the
+  worker back for good. Nothing else counts as work: a command in a plain terminal or a process that an agent left running on its own is stopped, as by `sleep`.
+  Not within ten minutes of its last start, while a worker of the area is being made or woken, from 1:55 to 5:00, or during a night shift. After a failure the
+  old containers may be gone; then systemd starts the worker again. An agent that stopped on a limit goes on with the new account after the next
+  message. Without one Orca continues it by itself at the time when the old account's limit resets (its setting "continue after usage limit", on by default); it keeps that
+  plan in the chat, so starting again does not lose it. By hand: put the worker to sleep and wake it.
 - The dispatcher has no access to the host's Docker. `worker-docker new|list|sleep|wake|remove` sends one line
   to `orca-requests@NAME.service`, which knows only workers of that project. At most 3 are awake and a new one
   needs 16 GB of free memory.
@@ -102,7 +106,7 @@ keeps them as files in `~/dispatcher/night`; `night-shift.ts` on the host hands 
 - Nothing starts when the weekly limit is used faster than the week passes, when the five-hour window would be needed in the
   morning (over 30 %, if it lasts past 7:00), or when somebody works in the area. A running task ends at 3 % over the week or at 45 % of
   such a window. Readings over 20 minutes old do not count; without one nothing starts, and what runs ends after two missing in a row. Every Claude account that
-  the area or an awake worker uses must have room; Codex is not watched.
+  the area or an awake worker uses must have room, and the report names the worker whose account has none; Codex is not watched.
 - While the shift runs, devd refuses every request of the area but reading. The lock lies in `/run` and in `/var/lib/orca-night`, so
   neither a restart of the server nor an agent can lift it. SSH access that the owner granted for longer stays, but the closed network below lets no SSH connection out.
 - **The network** is closed from the first task until 7:00, above all to GitHub, because the area's login there is usually the owner's and GitHub

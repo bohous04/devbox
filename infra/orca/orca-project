@@ -200,51 +200,65 @@ share_logins() {
     }
   done
 }
-# The accounts selected in the project, as environment for a worker. The ids come from the agent's container.
+# The accounts selected in the project, as environment for a worker. The ids come from the agent's container. Fails when none is selected.
 worker_logins() {
   local json claude codex
   json=$(timeout 20 docker exec "orca-$AREA" orca-ide account list --json </dev/null) || die "$AREA does not answer, its logins are unknown"
-  claude=$(jq -r '.claude.activeAccountId // .result.claude.activeAccountId // empty' <<< "$json")
-  codex=$(jq -r '.codex.activeAccountId // .result.codex.activeAccountId // empty' <<< "$json")
+  claude=$(jq -r '.claude.activeAccountId // .result.claude.activeAccountId // empty' <<< "$json") || die "$AREA does not say which account it uses"
+  codex=$(jq -r '.codex.activeAccountId // .result.codex.activeAccountId // empty' <<< "$json") || die "$AREA does not say which account it uses"
   [[ "$claude$codex" =~ ^[0-9a-f-]*$ ]] || die "bad account id"
-  [ -n "$claude$codex" ] || die "$AREA has no selected account"
+  [ -n "$claude$codex" ] || return 1
   RUN_ARGS+=(-v "$LOGINS:/logins")
   [ -z "$claude" ] || RUN_ARGS+=(-e "CLAUDE_CONFIG_DIR=/logins/claude-profiles/$claude/home")
   [ -z "$codex" ] || RUN_ARGS+=(-e "CODEX_HOME=/logins/codex-accounts/$codex/home")
 }
 # Nothing runs in the worker and nobody has touched its agents for two minutes. An agent that stopped on a usage limit is `done`.
+# Git counts as well: a new worker clones its repository without any agent. The number is printed, because docker fails with 1 too.
 resting() {
   timeout 20 docker exec "$N" orca-ide agent list --json </dev/null \
-    | jq -e '((now - 120) * 1000) as $quiet | [.result.agents[] | select((.state != "done" and .state != "idle") or (.updatedAt // infinite) > $quiet)] == []' >/dev/null
+    | jq -e '((now - 120) * 1000) as $quiet | [.result.agents[] | select((.state != "done" and .state != "idle") or (.updatedAt // infinite) > $quiet)] == []' >/dev/null || return 1
+  [ "$(timeout 20 docker exec "$N" sh -c 'pgrep -x git >/dev/null; echo $?' </dev/null)" = 1 ]
 }
 # A worker keeps the accounts it started with. When its area has moved to another one, as Orca does by itself when a limit runs out,
 # a worker that rests starts again with the new one; files and chats stay. Repointing a link instead would be quicker, but an agent
 # that runs could then write the renewed token of its old account into the folder of the new one.
 follow() {
-  local RUN_ARGS=() state arg old='' inner kept="/run/orca-projects/$1.stays"
+  local RUN_ARGS=() state arg old='' inner notes="/run/orca-projects/$1"
   need_worker "$1"; if asleep || night_shift "$AREA" || early_morning; then return 0; fi
   ( N=orca-$AREA; orca_ready ) || return 0   # its own check reports that
-  worker_logins
+  worker_logins || return 0                  # nobody selected is no other account
   state=$(docker inspect "$N")
   for arg in "${RUN_ARGS[@]}"; do
     case "$arg" in *=/logins/*) jq -e --arg e "$arg" '.[0].Config.Env | index($e)' <<< "$state" >/dev/null || old=yes ;; esac
   done
-  [ -n "$old" ] || { rm -f "$kept"; return 0; }
+  [ -n "$old" ] || { rm -f "$notes.stays" "$notes.failed"; return 0; }
   # At most every ten minutes, should the area go back and forth.
   jq -e '.[0].State.StartedAt | sub("\\..*"; "Z") | fromdateiso8601 < now - 600' <<< "$state" >/dev/null || return 0
+  # `new` and `wake` hold this until the worker is set up.
+  exec 7> "/run/orca-projects/orca-$AREA.workers"; flock -n 7 || return 0
   resting || return 0
   inner=$(timeout 20 docker exec "$N" docker ps -q </dev/null)
   if [ -n "$inner" ]; then
     # Starting again would stop them. Said once per change of the account: a forgotten database would hold the worker back for good.
-    if [ "$(cat "$kept" 2>/dev/null)" != "${RUN_ARGS[*]}" ]; then
-      printf '%s' "${RUN_ARGS[*]}" > "$kept"
+    if [ "$(cat "$notes.stays" 2>/dev/null)" != "${RUN_ARGS[*]}" ]; then
       notify "$1: $AREA uses another account now, but this worker stays on the old one while containers run in it. Stop them, or put it to sleep and wake it."
+      printf '%s' "${RUN_ARGS[*]}" > "$notes.stays"
     fi
     return 0
   fi
   lock; flock -n 8 || return 0
   echo "$1: $AREA uses another account now, starting the worker again"
   up "$1" resting
+}
+# A single failure is only in the log, the owner hears of the tenth; `follow` forgets them once the accounts agree.
+follow_failed() {
+  local notes="/run/orca-projects/$1.failed" left
+  echo "$1: could not follow the account of its area"
+  # The old containers may be gone already. Whoever puts a worker to sleep or removes it turns the unit off first. It tries again every 20 s.
+  if left=$(docker ps -q --filter "name=^$N\$") && [ -z "$left" ] && systemctl is-active -q "orca@$1.service"; then systemctl restart --no-block "orca@$1.service" || true; fi
+  if grep -qx told "$notes" 2>/dev/null; then return 0; fi
+  echo failed >> "$notes"
+  if [ "$(wc -l < "$notes")" -ge 10 ] && notify "$1: it cannot follow the account of its area, see journalctl -u orca-check"; then echo told >> "$notes"; fi
 }
 
 lock() { mkdir -p /run/orca-projects; exec 8> "/run/orca-projects/$N.lock"; }
@@ -287,7 +301,7 @@ up() {
   install -d -m 755 "$GATE_DIR"; install -d -m 750 -g 1000 "$GATE_DIR/$AREA"
   if [ -n "$WORKER_OF" ]; then
     ( N=$net; wait_for orca_ready 60 ) || die "$WORKER_OF does not run"
-    worker_logins
+    worker_logins || die "$AREA has no selected account"
   else
     docker network inspect "$N" >/dev/null 2>&1 || docker network create "$N" >/dev/null
     share_logins
@@ -507,7 +521,7 @@ wipe() {
   remove "$N-docker" "$N" "$N-net"
   unshare_files "${N#orca-}"
   for d in data docker; do if mountpoint -q "$B/$d"; then umount "$B/$d"; fi; done
-  rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rm -rf "$B/plugins" "$B/plugins.new"; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
+  rm -f "$B/home.img" "$B/docker.img" "$B/config" "$B/config.old" "$B/asleep"; rm -rf "$B/plugins" "$B/plugins.new"; rm -f "/run/orca-projects/${N#orca-}".{stays,failed}; rmdir "$B/data" "$B/docker" "$B" 2>/dev/null || true
 }
 remove_worker() {
   local left stamp
@@ -837,9 +851,7 @@ check() {
     if [ -z "$WORKER_OF" ] && [ -e "$NIGHTS/$p.cut" ] && night_over "$p"; then timeout 300 "$0" night-net "$p" on || true; fi
     now=$(problems | paste -sd ';')
     # It may start the worker again, which needs the lock. A separate process for set -e.
-    if [ -z "$now" ] && [ -n "$WORKER_OF" ]; then
-      flock -u 8; timeout 300 "$0" follow "$p" || now="could not follow the account of its area, see journalctl -u orca-check"
-    fi
+    if [ -z "$now" ] && [ -n "$WORKER_OF" ]; then flock -u 8; timeout 300 "$0" follow "$p" || follow_failed "$p"; fi
     before=$(cat "/run/orca-projects/$p" 2>/dev/null || true)
     if [ "$now" != "$before" ]; then notify "$p: ${now:-OK again}"; fi
     printf '%s' "$now" > "/run/orca-projects/$p"

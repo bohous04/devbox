@@ -80,8 +80,8 @@ export interface World {
   agents: (area: string) => (Agent & { where: string })[];
   /** The session of the area's dispatcher. Throws NotSent when there is none or it is not clear which one it is. */
   dispatcher: (area: string) => string;
-  /** Of every Claude account that agents of the area use now. */
-  limits: (area: string) => (Limits | undefined)[];
+  /** Of every Claude account that agents of the area use now; `where` names the area, or the workers on that account with a comma. */
+  limits: (area: string) => { where: string; limits?: Limits }[];
   /** Throws NotSent when nothing went out; after another error nobody knows. */
   tell: (area: string, text: string) => void;
   reach: (area: string) => Promise<NonNullable<State["reach"]>>;
@@ -150,7 +150,7 @@ export function reportOf(area: string, s: State, waiting: number): { title: stri
   if (!s.finished.length && !(waiting && s.why)) return undefined;
   const done = s.finished.filter((f) => f.result === "done").length;
   const lines = s.finished.map((f) => [`${WORDS[f.result]}: ${f.title}`, f.note, f.url ?? (f.trouble && f.result !== "failed" ? `Na GitHub nešlo: ${f.trouble}. Práce zůstala u agenta.` : "")].filter(Boolean).join("\n"));
-  if (waiting) lines.push(`Čeká dál: ${waiting}.${s.why ? ` Důvod: ${REASONS[s.why] ?? s.why}.` : ""}`);
+  if (waiting) lines.push(`Čeká dál: ${waiting}.${s.why ? ` Důvod: ${reason(s.why)}.` : ""}`);
   lines.push("Nic se nesloučilo ani nenasadilo. Co potřebuje tvoje schválení, je ve Schválení.");
   const text = lines.join("\n\n");
   return { title: oneLine(s.finished.length ? `Noční směna ${area}: hotovo ${done} z ${s.finished.length}` : `Noční směna ${area}: nic neběželo`, 90), text: text.length > 2000 ? `${text.slice(0, 1999)}…` : text };
@@ -162,6 +162,8 @@ const REASONS: Record<string, string> = {
   "the area does not answer": "oblast neodpovídala", "SSH access is open": "oblast má otevřený přístup přes SSH", "the dispatcher has no open chat": "dispečer nemá otevřený chat", "it is not clear who the dispatcher is": "není jasné, kdo je dispečer", "what the area can reach is not known": "nešlo ověřit, kam oblast dosáhne", "the vault is locked": "trezor v devd je zamčený", "the state of the shift was damaged": "stav směny byl poškozený",
   "the area could not be cut off": "oblast se nepodařilo na noc odpojit",
 };
+/** `room` puts the workers in front when it is their account, not the area's. */
+const reason = (why: string) => { const [, who, what] = /^(\S+): (.+)$/.exec(why) ?? []; return REASONS[why] ?? (what && REASONS[what] ? `${REASONS[what]} (účet, na kterém jede ${who!.replaceAll(",", ", ")})` : why); };
 const REFUSED: Record<string, string> = {
   "the branch already exists": "větev toho jména už na GitHubu je", "GitHub does not show the repository": "GitHub repozitář neukazuje", "the repository has another name now": "repozitář se mezitím přejmenoval", "the repository is archived": "repozitář je archivovaný",
   "the repository is public": "repozitář je veřejný a nikdo to ještě nečetl", "Coolify would build a preview of it": "Coolify by z ní samo nasadilo náhled", "a webhook would be told about it": "repozitář ji hlásí jiné službě",
@@ -255,11 +257,14 @@ async function blocked(w: World, area: string, s: State): Promise<string | undef
   return p.length ? `push jinam než na GitHub by mohl nasadit: ${p.slice(0, 5).join(", ")}${p.length > 5 ? ` a další (${p.length - 5})` : ""}` : undefined;
 }
 function room(w: World, area: string, at: typeof START_AT): string | undefined {
-  let all: (Limits | undefined)[] = [undefined];
+  let all: ReturnType<World["limits"]> = [{ where: area }];
   try { all = w.limits(area); } catch (e) { w.log(`${area}: ${message(e)}`); }
-  const why = all.map((l) => noRoom(l, w.now(), morningOf(placeOf(w.now()).night), at));
+  const full = all.flatMap(({ where, limits }) => { const why = noRoom(limits, w.now(), morningOf(placeOf(w.now()).night), at); return why ? [{ where, why }] : []; });
   // A limit that surely runs out counts at once, one missing reading does not.
-  return why.find((x) => x && x !== UNKNOWN) ?? why.find(Boolean);
+  const first = full.find((x) => x.why !== UNKNOWN) ?? full[0];
+  if (!first || first.where === area) return first?.why;
+  w.log(`${area}: the account of ${first.where} holds the shift back: ${first.why}`);
+  return `${first.where}: ${first.why}`;
 }
 
 /** When it is certain that nothing went out, `undo` forgets the message, so that the next tick sends it. Not for the one about the
@@ -278,8 +283,8 @@ function follow(w: World, area: string, s: State, left: number): void {
   if (r.told === "limit") return giveUp(w, area, s, "Došel by limit předplatného.");
   const full = room(w, area, STOP_AT);
   // One reading can get lost, the next one is five minutes away.
-  const lost = full === UNKNOWN && !r.blind;
-  if (!!r.blind !== (full === UNKNOWN)) { r.blind = !r.blind; w.save(area, s); }
+  const unknown = !!full?.endsWith(UNKNOWN), lost = unknown && !r.blind;
+  if (!!r.blind !== unknown) { r.blind = !r.blind; w.save(area, s); }
   if (full && !lost) {
     r.told = "limit"; s.why = full; w.save(area, s);
     return w.tell(area, `[Night shift] The limits run out: in 5 minutes the workers stop. Have the agent commit to its branch now, then write ~/dispatcher/night/done/${r.file} with "unfinished" and what is missing.`);
@@ -462,10 +467,16 @@ export function limitsOf(answer: string): Limits | undefined {
   return week.length ? { at: c.updatedAt, week, session: of(c.session)[0] } : undefined;
 }
 
-/** The workers whose agents use another Claude account than the one selected in the area. `env` is what the host started a worker with. */
-export function elsewhere(answer: string, workers: { name: string; env: string[] }[]): string[] {
-  const active = JSON.parse(answer).result?.claude?.activeAccountId;
-  return workers.filter((w) => !active || !w.env.includes(`CLAUDE_CONFIG_DIR=/logins/claude-profiles/${active}/home`)).map((w) => w.name);
+/** The workers whose agents use another Claude account than the one selected in the area, together those with the same one. `env` is
+ *  what the host started a worker with. */
+export function elsewhere(answer: string, workers: { name: string; env: string[] }[]): string[][] {
+  const active = JSON.parse(answer).result?.claude?.activeAccountId, groups = new Map<string, string[]>();
+  for (const { name, env } of workers) {
+    // Without a shared login it has one of its own.
+    const account = env.map((e) => /^CLAUDE_CONFIG_DIR=\/logins\/claude-profiles\/([^/]+)\/home$/.exec(e)?.[1]).find(Boolean) ?? name;
+    if (account !== active) groups.set(account, [...groups.get(account) ?? [], name]);
+  }
+  return [...groups.values()];
 }
 
 /** What `orca-project login` copies into the area in the daytime. A closed area does not get the owner's GitHub login. */
@@ -515,7 +526,8 @@ function feed(project: string, repo: string, fresh: boolean): void {
   finally { rmSync(join(dir, "out.bundle"), { force: true }); }
 }
 
-function server(): World {
+/** `projects`: where their folders orca-NAME are. */
+export function server(projects = "/var/lib"): World {
   const env = existsSync("/etc/orca-night.env") ? Object.fromEntries(readFileSync("/etc/orca-night.env", "utf8").split("\n").flatMap((l) => { const m = /^([A-Z_]+)=(.*)$/.exec(l.trim()); return m ? [[m[1]!, m[2]!]] : []; })) : {};
   const hub = async (method: string, path: string, body?: unknown): Promise<any> => {
     const r = await fetch(`${env.HUB_URL}${path}`, { method, headers: { authorization: `Bearer ${env.HUB_TOKEN}`, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20_000), redirect: "error" });
@@ -531,7 +543,7 @@ function server(): World {
     return r.stdout.toString().trim();
   };
   const file = (area: string) => join(STATE, `${area}.json`);
-  const workers = (area: string) => readdirSync("/var/lib").map((d) => new RegExp(`^orca-(${area}-w[0-9]+)$`).exec(d)?.[1]).filter((n): n is string => !!n && existsSync(`/var/lib/orca-${n}/config`) && !existsSync(`/var/lib/orca-${n}/asleep`));
+  const workers = (area: string) => readdirSync(projects).map((d) => new RegExp(`^orca-(${area}-w[0-9]+)$`).exec(d)?.[1]).filter((n): n is string => !!n && existsSync(`${projects}/orca-${n}/config`) && !existsSync(`${projects}/orca-${n}/asleep`));
   const settings = (area: string) => readFileSync(join(AREAS, `${area}.night`), "utf8").split("\n").map((l) => l.trim().split(/\s+/));
   const devd = async (area: string): Promise<{ autoDeploys: AutoDeploy[] }> => {
     const r = await fetch(`${env.DEVD_URL ?? "http://127.0.0.1:4300"}/api/orca-night/${area}`, { signal: AbortSignal.timeout(120_000), redirect: "error" });
@@ -553,17 +565,24 @@ function server(): World {
     dispatcher: dispatcherOf,
     limits: (area) => {
       const list = (project: string) => sh(["docker", "exec", `orca-${project}`, "orca-ide", "account", "list", "--json"]);
-      const of = (project: string): Limits | undefined => {
+      const read = (project: string): Limits | undefined => {
         const known = limitsOf(list(project));
         if (known && Date.now() - known.at < ASK_AFTER) return known;
         // Orca answers after 10 s at the latest or not; the new reading is then in its list a moment later.
         try { sh(["docker", "exec", "-i", `orca-${project}`, "node", "-e", readFileSync(join(LIB, "orca-rpc.js"), "utf8"), "accounts.list"], '{"refreshProvider":"claude"}'); } catch (e) { console.error(`${project}: ${message(e)}`); }
         return limitsOf(list(project));
       };
+      // One that does not answer is unknown, the others still count.
+      const of = (project: string) => { try { return read(project); } catch (e) { console.error(`${project}: ${message(e)}`); return undefined; } };
       // The work runs in the workers, and one keeps its account until it rests (`orca-project follow`). The area's counts too: its dispatcher
-      // uses it, and so does every worker that is woken. The others are not asked, Anthropic refuses who asks about one account too often.
-      const envs = workers(area).map((name) => ({ name, env: JSON.parse(sh(["docker", "inspect", "-f", "{{json .Config.Env}}", `orca-${name}`])) as string[] }));
-      return [area, ...elsewhere(list(area), envs)].map(of);
+      // uses it, and so does every worker that is woken. Each account is asked about once, Anthropic refuses who asks too often; another
+      // worker on it is asked only when the first does not know. In one whose container is gone nobody works.
+      const running = new Set(sh(["docker", "ps", "--format", "{{.Names}}"]).split("\n"));
+      const envs = workers(area).sort().filter((name) => running.has(`orca-${name}`)).map((name) => {
+        try { return { name, env: JSON.parse(sh(["docker", "inspect", "-f", "{{json .Config.Env}}", `orca-${name}`])) as string[] }; } catch (e) { console.error(`${name}: ${message(e)}`); return { name, env: [] }; }
+      });
+      const first = (names: string[]) => { for (const n of names) { const l = of(n); if (l) return l; } return undefined; };
+      return [[area], ...elsewhere(list(area), envs)].map((names) => ({ where: names.join(), limits: first(names) }));
     },
     reach: async (area) => {
       const list = join(AREAS, `${area}.repos`), apps = (await devd(area)).autoDeploys;
@@ -655,7 +674,7 @@ if (import.meta.main) {
       for (const f of Array.isArray(files) ? files : []) if (/\.ya?ml$/i.test(f.name)) texts.push(Buffer.from((await github(`repos/${repo}/contents/${f.path}`))?.content ?? "", "base64").toString());
       branches[repo] = await branchDanger(github, repo, apps, texts) ?? "yes";
     }
-    console.log(JSON.stringify({ limits: w.limits(area).map((l) => l ?? null), otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
+    console.log(JSON.stringify({ limits: w.limits(area).map((l) => ({ where: l.where, limits: l.limits ?? null })), otherServersMayDeploy: others, branchInTheMorning: branches }, null, 2));
   }
   else if (cmd === "status") for (const a of areas()) try { console.log(a, JSON.stringify(w.load(a) ?? {})); } catch (e) { console.log(a, message(e)); }
   else { console.error(`usage: ${LIB}/night-shift.ts tick | stop AREA [agent] | check AREA | status`); process.exit(2); }

@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Fixable, Refused } from "./night-git.ts";
 import { elsewhere, FILE, limitsOf, morningOf, noRoom, NotSent, placeOf, pullRequest, resultOf, stateOf, stop, VaultLocked, tick, type Agent, type Finished, type Limits, type State, type World } from "./night-shift.ts";
 
@@ -19,7 +22,7 @@ function night(ideas: Record<string, string> = { "a.md": "Hledání na webu\nown
     move: (_a, from, to) => { files[to] = files[from]!; delete files[from]; }, agents: () => { if (s.areaDown) throw new Error("down"); return s.agents; }, dispatcher: () => { if (s.unclear) throw new NotSent("two chats", "it is not clear who the dispatcher is"); return "chat"; }, workers: () => s.awake, reach: async () => ({ others: s.others, apps: [] }),
     offline: () => { log.push("off"); if (s.leaky) throw new Error("reachable"); s.online = false; }, online: () => { log.push("on"); s.online = true; }, allowed: (_a, repo) => repo.startsWith("o/"),
     feed: (_a, repo) => { log.push(`feed ${repo}`); }, take: (_a, _r, branch) => { log.push(`take ${branch}`); return s.take(); }, send: async (_a, f) => { log.push(`send ${f.branch} ${s.online ? "online" : "offline"}`); return s.send(); },
-    limits: () => [s.limits === null ? undefined : s.limits ?? roomy(s.now), ...s.workersLimits],
+    limits: (a) => [{ where: a, limits: s.limits === null ? undefined : s.limits ?? roomy(s.now) }, ...s.workersLimits.map((limits, i) => ({ where: `${a}-w${i + 1}`, limits }))],
     tell: (_a, t) => { if (!s.chat) throw new NotSent("no open chat"); told.push(t); if (s.lost) throw new Error("timed out"); }, halt: (n) => { log.push(`halt ${n}`); if (s.stuck.includes(n)) throw new Error("no answer"); halted.push(n); s.awake = s.awake.filter((x) => x !== n); }, mark: (_a, u) => { marks.push(u); }, isPrivate: () => s.private,
     hub: { answers: async () => s.answers, report: async (key, i) => { if (s.hubDown) throw new Error("down"); reports.push({ key, title: i.title, text: i.text }); } },
   };
@@ -328,11 +331,30 @@ test("a pull request is a draft, where there are none it says so in the title, a
 
 test("a worker on another account counts with that account", async () => {
   const full = (now: number): Limits => ({ at: now, week: [{ pct: 100, resetsAt: now + 3 * DAY, length: 7 * DAY }] });
-  const h = night(); h.s.workersLimits = [full(at(10, "22:00"))]; await h.to(10, "22:00"); expect([h.told, h.state().why]).toEqual([[], "the weekly limit runs out faster than the week"]);
-  h.s.workersLimits = [undefined]; await h.to(10, "22:05"); expect([h.told, h.state().why]).toEqual([[], "the limits are not known"]);
+  const h = night(); h.s.workersLimits = [full(at(10, "22:00"))]; await h.to(10, "22:00"); expect([h.told, h.state().why]).toEqual([[], "apps-w1: the weekly limit runs out faster than the week"]);
+  h.s.workersLimits = [undefined]; await h.to(10, "22:05"); expect([h.told, h.state().why]).toEqual([[], "apps-w1: the limits are not known"]);
   h.s.workersLimits = [roomy(at(10, "22:10"))]; await h.to(10, "22:10"); expect(h.told.length).toBe(1);
   // Known to be full outweighs a reading that got lost, which would get one more tick.
   h.s.limits = null; h.s.workersLimits = [full(at(10, "22:15"))]; await h.to(10, "22:15"); expect(h.told.at(-1)).toContain("limits run out");
+  const told = night(); told.s.workersLimits = [full(at(10, "22:00"))]; await told.to(10, "22:00"); await told.to(11, "07:00");
+  expect(told.reports[0]!.text).toContain("Důvod: týdenní limit ubývá rychleji než týden (účet, na kterém jede apps-w1).");
+  // One lost reading of a worker does not end a task either.
+  const lost = night(); await lost.to(10, "22:00"); lost.s.workersLimits = [undefined]; await lost.to(10, "22:05"); expect(lost.told.length).toBe(1); await lost.to(10, "22:10"); expect(lost.told.at(-1)).toContain("limits run out");
+});
+
+test("the limits of the area and of every other account its running workers use, each asked about once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "night-limits-")), log = join(dir, "log"); mkdirSync(join(dir, "bin"));
+  for (const n of [1, 2, 3, 4, 5, 6]) { mkdirSync(join(dir, `orca-web-w${n}`)); writeFileSync(join(dir, `orca-web-w${n}/config`), ""); }
+  writeFileSync(join(dir, "orca-web-w6/asleep"), ""); // and w4 has lost its container
+  const answer = (active: string | null, pct: number, status = "ok") => JSON.stringify({ result: { claude: { activeAccountId: active }, rateLimits: { claude: { status, updatedAt: Date.now(), weekly: { usedPercent: pct, resetsAt: 8 }, usageMetadata: { readingAccount: { accountId: active } } } } } });
+  const env = (id: string) => JSON.stringify([`CLAUDE_CONFIG_DIR=/logins/claude-profiles/${id}/home`]);
+  const says: Record<string, string> = { "list orca-web": answer("b2", 1), "list orca-web-w2": answer(null, 2, "error"), "list orca-web-w3": answer(null, 3), "env orca-web-w1": env("b2"), "env orca-web-w2": env("a1"), "env orca-web-w3": env("a1"), "env orca-web-w5": env("c3") };
+  for (const [name, text] of Object.entries(says)) writeFileSync(join(dir, name), text);
+  writeFileSync(join(dir, "bin/docker"), `#!/bin/bash\ncase "$*" in "ps "*) printf 'orca-web\\norca-web-w1\\norca-web-w2\\norca-web-w3\\norca-web-w5\\n';; *"account list"*) echo "$2" >> "${log}"; cat "${dir}/list $2";; inspect*) cat "${dir}/env \${!#}";; *) exit 1;; esac\n`, { mode: 0o755 });
+  const r = Bun.spawnSync(["bun", "-e", `const { server } = await import(${JSON.stringify(join(import.meta.dir, "night-shift.ts"))}); console.log(JSON.stringify(server(${JSON.stringify(dir)}).limits("web").map((l) => [l.where, l.limits?.week[0].pct])))`], { env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}` } });
+  const asked = readFileSync(log, "utf8"); rmSync(dir, { recursive: true });
+  // w5 does not answer, which makes only its own account unknown.
+  expect(JSON.parse(r.stdout.toString())).toEqual([["web", 1], ["web-w2,web-w3", 3], ["web-w5", null]]); expect(asked).not.toContain("web-w1\n");
 });
 
 test("which account a reading is of", () => {
@@ -340,5 +362,5 @@ test("which account a reading is of", () => {
   expect([of("b2", "b2"), of(null, null), of("b2", "a1"), of("b2", undefined)]).toEqual([true, true, false, false]);
   const workers = [{ name: "web-w1", env: ["A=1", "CLAUDE_CONFIG_DIR=/logins/claude-profiles/a1/home"] }, { name: "web-w2", env: ["CLAUDE_CONFIG_DIR=/logins/claude-profiles/b2/home"] }];
   const asks = (active: string | null) => elsewhere(JSON.stringify({ result: { claude: { activeAccountId: active } } }), workers);
-  expect([asks("b2"), asks("a1"), asks(null)]).toEqual([["web-w1"], ["web-w2"], ["web-w1", "web-w2"]]);
+  expect([asks("b2"), asks("a1"), asks(null)]).toEqual([[["web-w1"]], [["web-w2"]], [["web-w1"], ["web-w2"]]]);
 });
