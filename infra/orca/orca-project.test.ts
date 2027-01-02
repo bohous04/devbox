@@ -76,7 +76,7 @@ test.skipIf(!gnuTar)("the backup leaves out Orca's lock, which would stop a rest
 });
 
 test("from 1:55 to 5:00 an area with a night shift starts no worker", () => {
-  const guard = script.match(/^no_night_work\(\) \{[\s\S]*?^\}/m)![0], dir = mkdtempSync(join(root, "night-")); writeFileSync(join(dir, "web.night"), "");
+  const dir = mkdtempSync(join(root, "night-")), guard = take(dir, "no_night_work", "early_morning"); writeFileSync(join(dir, "web.night"), "");
   const ask = (area: string, time: string) => Bun.spawnSync(["bash", "-c", `set -euo pipefail; die() { echo refused; exit 3; }; date() { echo ${time}; }; ${guard}\nno_night_work "$1"; echo starts`, "-", area], { env: { ...process.env, AREAS: dir, NIGHTS: dir } }).stdout.toString().trim();
   for (const [time, says] of [["0154", "starts"], ["0155", "refused"], ["0308", "refused"], ["0459", "refused"], ["0500", "starts"], ["2200", "starts"]] as const) expect([time, ask("web", time)]).toEqual([time, says]);
   expect(ask("other", "0300")).toBe("starts");
@@ -269,4 +269,81 @@ test("a login at night leaves GitHub out, in the morning everybody gets it back 
 test("the night is over only after the time in root's file; what cannot be read is night", () => {
   for (const [until, is] of [[Date.now() + 60_000, 1], [Date.now() - 60_000, 0], [undefined, 0], [NaN, 1]] as const) expect([until, atNight("off", until).run("night_over web").code]).toEqual([until, is]);
   expect([...["off", "", "x"].map((s) => { const h = atNight("off"); writeFileSync(join(h.dir, "nights/web.cut"), s); return h.run("cut_off web").code; }), atNight("back").run("cut_off web").code, atNight("").run("cut_off web").code]).toEqual([0, 0, 0, 1, 1]);
+});
+
+/** The worker `web-w1` of the area `web`, started half an hour ago with `a1` while the area uses `b2` by now. */
+function moved() {
+  const dir = join(root, String(made++)), log = join(dir, "log"); for (const d of ["nights", "run", "orca-web-w1"]) mkdirSync(join(dir, d), { recursive: true });
+  const s = { selected: "b2" as string | null, codex: "c3" as string | null, env: ["CLAUDE_CONFIG_DIR=/logins/claude-profiles/a1/home", "CODEX_HOME=/logins/codex-accounts/c3/home"], started: 30, agents: [] as object[] | null, later: undefined as object[] | undefined, git: 1 as number | null, inner: "", areaUp: true, time: "1200", locked: false, setup: false, push: true };
+  const ago = (minutes: number) => Date.now() - minutes * 60_000;
+  const run = () => {
+    const agents = (a: object[] | null) => (a ? JSON.stringify({ result: { agents: a } }) : "");
+    writeFileSync(log, ""); writeFileSync(join(dir, "agents"), agents(s.agents)); writeFileSync(join(dir, "later"), agents(s.later ?? s.agents));
+    writeFileSync(join(dir, "accounts"), JSON.stringify({ result: { claude: { activeAccountId: s.selected }, codex: { activeAccountId: s.codex } } }));
+    writeFileSync(join(dir, "inspect"), JSON.stringify([{ Config: { Env: ["PATH=/bin", ...s.env] }, State: { StartedAt: new Date(ago(s.started)).toISOString().replace("Z", "123456Z") } }]));
+    const r = Bun.spawnSync(["bash", "-c", `set -eo pipefail; die() { echo "$*"; exit 3; }; load() { N=orca-$1; AREA=web; WORKER_OF=web; B=${dir}/$N; LOGINS=/l; }; timeout() { shift; "$@"; }; date() { echo ${s.time}; }; notify() { echo "told $*" >> ${log}; ${s.push}; }
+      orca_ready() { [ "$N" != orca-web ] || ${s.areaUp}; }; lock() { :; }; flock() { case "$*" in "-n 7") ${!s.setup};; "-n 8") ${!s.locked};; *) exit 9;; esac; }
+      docker() { case "$*" in *"account list"*) cat ${dir}/accounts;; inspect*) cat ${dir}/inspect;; *"agent list"*) if [ -e ${dir}/asked ]; then cat ${dir}/later; else cat ${dir}/agents; fi;; *pgrep*) ${s.git === null ? "return 1" : `echo ${s.git}`};; *"docker ps"*) printf '%s' "${s.inner}";; *) exit 9;; esac; }
+      up() { touch ${dir}/asked; ${script.match(/^  if \[ "\$\{2:-\}" = resting \].*$/m)![0]}; echo "up $* \${RUN_ARGS[*]}" >> ${log}; }
+      ${take(dir, "need_worker", "asleep", "night_over", "night_shift", "early_morning", "worker_logins", "resting", "follow").replaceAll("/run/orca-projects", `${dir}/run`)}\nfollow web-w1`], { env: { PATH: process.env.PATH!, NIGHTS: join(dir, "nights") } });
+    rmSync(join(dir, "asked"), { force: true });
+    return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString(), log: readFileSync(log, "utf8") };
+  };
+  return { dir, s, run, ago };
+}
+
+test("a worker at rest starts again when its area has moved to another account", () => {
+  const h = moved(), again = { code: 0, log: expect.stringContaining("up web-w1 resting") }, stays = { code: 0, log: "" };
+  expect(h.run()).toMatchObject(again); expect(h.run().log).toContain("/claude-profiles/b2/home");
+  h.s.agents = [{ state: "done", updatedAt: h.ago(3) }, { state: "idle", updatedAt: h.ago(60) }]; expect(h.run()).toMatchObject(again);
+  h.s.selected = "a1"; expect(h.run()).toMatchObject(stays); h.s.codex = "d4"; expect(h.run()).toMatchObject(again);
+  // Nobody selected is not another account.
+  h.s.codex = null; expect(h.run()).toMatchObject(stays); h.s.selected = null; expect(h.run()).toMatchObject(stays);
+});
+
+test("a worker is left alone while anybody works in it, at night, and right after a start", () => {
+  const cases: Record<string, (h: ReturnType<typeof moved>) => void> = {
+    works: (h) => { h.s.agents = [{ state: "working", updatedAt: h.ago(60) }]; }, asks: (h) => { h.s.agents = [{ state: "waiting", updatedAt: h.ago(60) }]; }, "asks too": (h) => { h.s.agents = [{ state: "blocked", updatedAt: h.ago(60) }]; },
+    "just finished": (h) => { h.s.agents = [{ state: "done", updatedAt: h.ago(1) }]; }, "no time given": (h) => { h.s.agents = [{ state: "done" }]; }, "no answer": (h) => { h.s.agents = null; },
+    // A new worker clones its repository without any agent; 1 of docker itself says nothing.
+    "git runs": (h) => { h.s.git = 0; }, "pgrep fails": (h) => { h.s.git = 2; }, "docker fails": (h) => { h.s.git = null; }, "being made or woken": (h) => { h.s.setup = true; },
+    "begins meanwhile": (h) => { h.s.later = [{ state: "working", updatedAt: h.ago(0) }]; }, "being started": (h) => { h.s.locked = true; }, "area down": (h) => { h.s.areaUp = false; },
+    "started now": (h) => { h.s.started = 9; }, backups: (h) => { h.s.time = "0155"; }, updates: (h) => { h.s.time = "0459"; },
+    sleeps: (h) => writeFileSync(join(h.dir, "orca-web-w1/asleep"), ""), "night shift": (h) => writeFileSync(join(h.dir, "nights/web.until"), String(h.ago(-60))), "cut off": (h) => writeFileSync(join(h.dir, "nights/web.cut"), "back"),
+  };
+  for (const [name, set] of Object.entries(cases)) { const h = moved(); set(h); const r = h.run(); expect([name, r.code, r.log]).toEqual([name, 0, ""]); }
+  const h = moved(); h.s.time = "0500"; expect(h.run().log).toContain("up ");
+});
+
+test("containers in a worker keep it on its account, the owner hears of it once per change", () => {
+  const h = moved(); h.s.inner = "4f2a\n";
+  expect(h.run().log).toMatch(/^told web-w1: .*containers run in it.*\n$/); expect(h.run().log).toBe("");
+  h.s.selected = "e5"; expect(h.run().log).toContain("told "); h.s.selected = "a1"; expect(h.run().log).toBe(""); h.s.selected = "e5"; expect(h.run().log).toContain("told "); h.s.inner = ""; expect(h.run().log).toContain("up ");
+  const lost = moved(); lost.s.inner = "4f2a\n"; lost.s.push = false; lost.run(); lost.s.push = true; expect(lost.run().log).toContain("told "); // a push that failed is tried again
+});
+
+test("new and wake hold the lock of the area's workers, which follow does not wait for, until the worker is set up", () => {
+  const body = (n: string) => take(root, n);
+  expect(body("worker")).toMatch(/exec 7> "\/run\/orca-projects\/\$N\.workers"; flock 7\n[\s\S]*worker-setup "\$w" 7>&-[\s\S]*is ready/); expect(body("wake")).toMatch(/exec 7> .*\.workers"; flock 7\n[\s\S]*systemctl enable[\s\S]*login/);
+  for (const n of ["worker", "wake"]) expect(body(n)).not.toMatch(/flock -u 7|exec 7>&-/);
+  expect(body("follow")).toMatch(/orca-\$AREA\.workers"; flock -n 7 \|\| return 0\n  resting/);
+});
+
+test("check has every worker follow its area, starts one again that a failure took down, and tells the owner only when it lasts", () => {
+  const dir = join(root, String(made++)), log = join(dir, "log"), self = join(dir, "self"); for (const d of ["run", "orca-web", "orca-web-w1"]) mkdirSync(join(dir, d), { recursive: true });
+  for (const p of ["web", "web-w1"]) writeFileSync(join(dir, `orca-${p}/config`), "");
+  const run = (o: { fails?: boolean; containers?: string; active?: boolean; push?: boolean; trouble?: string; ps?: number } = {}) => {
+    writeFileSync(log, ""); writeFileSync(self, `#!/bin/sh\necho "self $*" >> ${log}\nexit ${o.fails ? 1 : 0}\n`, { mode: 0o755 });
+    const r = Bun.spawnSync(["bash", "-c", `set -eo pipefail; load() { N=orca-$1; B=${dir}/$N; AREA=web; WORKER_OF=; [ "$1" = web ] || WORKER_OF=web; }; lock() { :; }; flock() { echo "flock $*" >> ${log}; }; nft() { :; }; paste() { cat; }; timeout() { shift; "$@"; }; problems() { printf '%s' "${o.trouble ?? ""}"; }
+      docker() { [ "$1" = ps ] || return 9; printf '%s' "${o.containers ?? "4f2a"}"; return ${o.ps ?? 0}; }; systemctl() { case "$1" in is-active) ${o.active ?? true};; *) echo "systemctl $*" >> ${log};; esac; }; notify() { echo "told $*" >> ${log}; ${o.push ?? true}; }
+      ${take(dir, "projects", "follow_failed", "check").replaceAll("/run/orca-projects", `${dir}/run`)}\ncheck`, self], { env: { PATH: process.env.PATH!, NIGHTS: join(dir, "nights") } });
+    expect([r.exitCode, r.stderr.toString()]).toEqual([0, ""]); return readFileSync(log, "utf8");
+  };
+  const fine = run(); expect(fine.match(/^self .*$/gm)).toEqual(["self follow web-w1"]); expect(fine).toContain("flock -u 8\nself follow"); expect(run({ trouble: "down" })).not.toContain("follow");
+  expect(run({ fails: true })).not.toMatch(/cannot|restart/); // its containers run, somebody may work there
+  const again = "systemctl restart --no-block orca@web-w1.service";
+  expect(run({ fails: true, containers: "" })).toContain(again);
+  expect(run({ fails: true, containers: "", active: false })).not.toContain(again); expect(run({ fails: true, containers: "", ps: 1 })).not.toContain(again);
+  for (let i = 5; i < 10; i++) expect([i, run({ fails: true })]).toEqual([i, expect.not.stringContaining("told web-w1: it cannot")]);
+  expect(run({ fails: true, push: false })).toContain("told web-w1: it cannot"); expect(run({ fails: true })).toContain("told web-w1: it cannot"); expect(run({ fails: true })).not.toContain("told web-w1");
 });
